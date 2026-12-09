@@ -16,7 +16,7 @@ use tracing::{
     Level, dispatcher, event_enabled, level_filters::LevelFilter,
     subscriber::NoSubscriber,
 };
-use tracing_log::LogTracer;
+use tracing_log::{AsLog, LogTracer};
 #[cfg(feature = "telemetry")]
 use tracing_opentelemetry::OpenTelemetryLayer;
 #[cfg(target_os = "ios")]
@@ -115,7 +115,14 @@ pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
     guard
         .filter
         .reload(runtime_log_filter(&guard.runtime_base, level)?)?;
+    sync_log_max_level();
     Ok(())
+}
+
+/// `LogTracer` leaves `log` at TRACE, so every `log::trace!` would run the
+/// filter chain.
+fn sync_log_max_level() {
+    tracing_log::log::set_max_level(LevelFilter::current().as_log());
 }
 
 /// Report the core target's threshold, including any startup RUST_LOG override.
@@ -339,6 +346,7 @@ fn setup_logging_inner(
 
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|x| anyhow!("setup logging error: {}", x))?;
+    sync_log_max_level();
 
     Ok(LoggingGuard {
         filter: filter_handle,
@@ -370,7 +378,8 @@ fn runtime_log_filter(
         !meta.is_event()
             || !is_core_target(meta.target())
             || *meta.level() <= threshold
-    });
+    })
+    .with_max_level_hint(LevelFilter::TRACE);
     Ok(global_filter(filter.and(core_events)))
 }
 
@@ -384,9 +393,13 @@ where
     F: Filter<Registry> + Send + Sync + 'static,
 {
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
-    let filter = filter.and(filter_fn(|meta| {
-        !meta.target().contains("tokio") && !meta.target().contains("runtime")
-    }));
+    let filter = filter.and(
+        filter_fn(|meta| {
+            !meta.target().contains("tokio") && !meta.target().contains("runtime")
+        })
+        // Without a hint, `and` drops the EnvFilter's max level.
+        .with_max_level_hint(LevelFilter::TRACE),
+    );
     GlobalFilter(filter).boxed()
 }
 
@@ -585,6 +598,23 @@ mod tests {
             assert!(event_enabled!(target: "clash_lib_extra", Level::TRACE));
             assert!(!event_enabled!(target: "clash_lib::app", Level::DEBUG));
         });
+    }
+
+    #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
+    #[test]
+    fn runtime_filter_reports_its_max_level() {
+        use tracing_subscriber::{Layer, filter::LevelFilter};
+        let (_, runtime_base) = parse_log_filters("warn").unwrap();
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Info).unwrap();
+        assert_eq!(
+            Layer::<tracing_subscriber::Registry>::max_level_hint(&filter),
+            Some(LevelFilter::INFO)
+        );
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        assert_eq!(
+            Layer::<tracing_subscriber::Registry>::max_level_hint(&filter),
+            Some(LevelFilter::DEBUG)
+        );
     }
 
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
