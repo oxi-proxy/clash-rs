@@ -123,6 +123,12 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
       const ms = result[group.name];
       if (ms !== undefined) {
         setGroupLatencyMap((prev) => ({ ...prev, [group.name]: ms }));
+        // The group test measures the active member; mirror it on that member
+        // so the header and the selected chip show the same value.
+        const activeName = group.now;
+        if (activeName) {
+          setProxyDelayMap((prev) => ({ ...prev, [activeName]: ms }));
+        }
       }
       await Promise.all([
         queryClient.refetchQueries({ queryKey: ['proxies'] }),
@@ -186,10 +192,15 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
         const isSelector = group.type === 'Selector';
         const accentColor = getGroupAccentColor(group.type);
         const typeBadge = getGroupTypeBadgeStyle(group.type);
-        // Group's own latency: from last test result, falling back to group history
         const groupProxy = proxies[group.name];
         const historyLatency = getLastDelay(groupProxy?.history);
-        const headerLatency = groupLatencyMap[group.name] ?? historyLatency;
+        // A group with an active member shows that member's latency, so the
+        // header always matches the selected chip; otherwise fall back to the
+        // group's own test result / history.
+        const activeLatency = group.now
+          ? (proxyDelayMap[group.now] ?? getLastDelay(mergedProxies[group.now]?.history))
+          : undefined;
+        const headerLatency = activeLatency ?? groupLatencyMap[group.name] ?? historyLatency;
         const headerLatencyColor = getLatencyColor(headerLatency);
 
         return (
