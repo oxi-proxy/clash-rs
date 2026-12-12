@@ -36,7 +36,7 @@ CARGO_ARTIFACTS = {
             "clash-rs",
             "--no-default-features",
             "--features",
-            "tun,wireguard,tuic",
+            "tun,wireguard,tuic,shadowsocks",
         ],
     ),
 }
