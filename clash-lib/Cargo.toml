@@ -174,17 +174,17 @@ arti-client = { version = "0.48", optional = true, default-features = false, fea
 tor-rtcompat = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls"] }
 
 
-# Keep all Wind crates on the same exact revision.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", optional = true, default-features = false, features = ["client", "quinn", "aws-lc-rs"] }
-wind-core = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", optional = true, default-features = false }
+# Keep all Wind crates on the same exact release.
+wind-tuic = { version = "=0.2.1", optional = true, default-features = false, features = ["client", "quinn"] }
+wind-core = { version = "=0.2.1", optional = true, default-features = false }
 # Cronet loads at runtime wherever the target supports it. Apple targets link the
 # static archive by default and only load a shared library with naive-dynamic;
 # Android links statically only when the naive-static feature is enabled.
-wind-naive = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", optional = true, default-features = false }
-wind-quic = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", optional = true, default-features = false, features = ["quinn", "aws-lc-rs"] }
-# Keep Wind's Quinn fork separate from the crates.io Quinn used by Hysteria2.
-wind-quinn = { package = "quinn", git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", optional = true, default-features = false, features = ["runtime-tokio"] }
-wind-quinn-proto = { package = "quinn-proto", git = "https://github.com/Tipuch/quinn.git", rev = "0ebaf7e2c9932e432ef5e7caf916291b02d8277e", optional = true, default-features = false }
+wind-naive = { version = "=0.2.1", optional = true, default-features = false }
+wind-quic = { version = "=0.2.1", optional = true, default-features = false, features = ["quinn"] }
+# Explicit aliases distinguish the fork's quinn and quinn_proto libraries from Hysteria2's Quinn.
+wind-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false, features = ["runtime-tokio"] }
+wind-quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false }
 
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-aws-lc-rs"] }
 
@@ -245,8 +245,8 @@ moka = { version = "0.12", features = ["future"] }
 # quinn/tls.rs imports `quinn::outbound`, which only exists with `client`.
 # Without it, a build without the `tuic` feature (e.g. `cargo test -p
 # clash-lib`) fails to compile wind-tuic.
-wind-tuic = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8", default-features = false, features = ["server", "client", "quinn"] }
-wind-base = { git = "https://github.com/rust-proxy/wind", rev = "071024d3b1d746884fe96eb7e599b0df8f542ec8" }
+wind-tuic = { version = "=0.2.1", default-features = false, features = ["server", "client", "quinn"] }
+wind-base = { version = "=0.2.1" }
 eyre = "0.6"
 
 [build-dependencies]

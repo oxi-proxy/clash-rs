@@ -22,7 +22,7 @@ CARGO_ARTIFACTS = {
             "clash-lib",
             "--no-default-features",
             "--features",
-            "tun,wireguard,wind-tuic/aws-lc-rs",
+            "tun,wireguard",
             "--test",
             "tun_reload",
             "--no-run",
