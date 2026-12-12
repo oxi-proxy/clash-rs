@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-use tracing::{error, trace, warn};
+use tracing::{error, info, trace, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 struct FakeIpMappings {
@@ -282,6 +282,10 @@ impl CacheFile {
                     (Db::default(), true)
                 }
             },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                info!("cache file `{}` not found, initializing a new one", path);
+                (Db::default(), false)
+            }
             Err(e) => {
                 warn!("failed to read cache file: {}, initializing a new one", e);
                 // e.g. invalid UTF-8; a missing file stays unwritten until used
