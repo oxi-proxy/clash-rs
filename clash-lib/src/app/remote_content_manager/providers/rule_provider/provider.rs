@@ -406,12 +406,20 @@ impl Provider for RuleProviderImpl {
 
         if let Some(fetcher) = &self.fetcher {
             trace!("initializing rule provider {} with fetcher", self.name());
-            let ele = fetcher.initial().await.map_err(map_io_error)?;
-            if let Some(updater) = fetcher.on_update.as_ref() {
-                updater(ele).await; // Directly pass RuleContent
-            }
+            let initial = match fetcher.initial().await {
+                Ok(ele) => {
+                    if let Some(updater) = fetcher.on_update.as_ref() {
+                        updater(ele).await; // Directly pass RuleContent
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(map_io_error(e)),
+            };
             // Only after the initial rules are installed, so an immediate
-            // refresh of a stale cache isn't overwritten by them.
+            // refresh of a stale cache isn't overwritten by them. Started
+            // even when the first load failed (e.g. the network is not up
+            // yet): polling then retries it, and watching picks up a file
+            // that appears later.
             fetcher.start_polling().await;
             // Auto-watch local file providers. Best-effort: watcher setup can
             // fail (inotify limits, unsupported filesystems), so log and keep
@@ -424,6 +432,7 @@ impl Provider for RuleProviderImpl {
                     e
                 );
             }
+            initial?;
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(
@@ -717,6 +726,56 @@ mod tests {
             destination: SocksAddr::Domain("test.google.com".to_owned(), 443),
             ..Default::default()
         }));
+    }
+
+    /// A rule set whose first load fails (e.g. the network is not up yet) is
+    /// loaded by a later retry instead of staying empty until a restart.
+    #[tokio::test(start_paused = true)]
+    async fn failed_first_load_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mock_vehicle = MockProviderVehicle::new();
+        mock_vehicle.expect_path().return_const(
+            dir.path().join("rule-set.txt").to_str().unwrap().to_owned(),
+        );
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = reads.clone();
+        mock_vehicle.expect_read().returning(move || {
+            if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Err(std::io::Error::other("network is unreachable"))
+            } else {
+                Ok("+.google.com".into())
+            }
+        });
+        mock_vehicle
+            .expect_typ()
+            .return_const(ProviderVehicleType::File);
+
+        let provider = RuleProviderImpl::new(
+            "retry".to_string(),
+            RuleSetBehavior::Domain,
+            RuleSetFormat::Text,
+            None,
+            Some(Arc::new(mock_vehicle)),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(provider.initialize().await.is_err());
+
+        let sess = Session {
+            destination: SocksAddr::Domain("test.google.com".to_owned(), 443),
+            ..Default::default()
+        };
+        assert!(!provider.search(&sess));
+        for _ in 0..60 {
+            if provider.search(&sess) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(provider.search(&sess));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// A refresh must never make the rule set look empty: traffic would fall

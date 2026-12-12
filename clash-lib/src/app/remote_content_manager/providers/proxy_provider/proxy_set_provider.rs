@@ -333,13 +333,21 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        let ele = self.fetcher.initial().await.map_err(map_io_error)?;
-        debug!("{} initialized with {} proxies", self.name(), ele.len());
-        if let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
+        let initial = match self.fetcher.initial().await {
+            Ok(ele) => {
+                debug!("{} initialized with {} proxies", self.name(), ele.len());
+                if let Some(updater) = self.fetcher.on_update.as_ref() {
+                    updater(ele).await;
+                }
+                Ok(())
+            }
+            Err(e) => Err(map_io_error(e)),
+        };
         // Only after the initial proxies are installed, so an immediate
-        // refresh of a stale cache isn't overwritten by them.
+        // refresh of a stale cache isn't overwritten by them. Started even
+        // when the first load failed (e.g. the network is not up yet):
+        // polling then retries it, and watching picks up a file that
+        // appears later.
         self.fetcher.start_polling().await;
         // Auto-watch local file providers. Best-effort: watcher setup can fail
         // (inotify limits, unsupported filesystems), so log and keep serving
@@ -353,7 +361,7 @@ impl Provider for ProxySetProvider {
                 e
             );
         }
-        Ok(())
+        initial
     }
 
     async fn update(&self) -> std::io::Result<()> {
