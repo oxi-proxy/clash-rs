@@ -402,6 +402,12 @@ mod desktop {
 
         #[cfg(target_os = "windows")]
         {
+            // Windows adds the interface metric to each route's metric.
+            // Leave existing adapters and manually routed TUNs alone.
+            if assign_addresses && cfg.auto_route {
+                builder = builder.metric(0);
+            }
+
             // Use the configured GUID, or derive a deterministic one from the
             // name so the same adapter is reused across restarts instead of
             // a new one being created every time.

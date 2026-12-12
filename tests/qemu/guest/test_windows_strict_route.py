@@ -25,6 +25,7 @@ def assert_strict_route(report):
         "FWPM_CONDITION_IP_REMOTE_ADDRESS": "ff02::1:2/128",
     }
     assert report["before"] == report["after_disable"] == empty
+    assert report["manual"]["automatic"] == "Enabled", report["manual"]
     previous_ids = set()
     matrix = (
         ("hijack", False, False),
@@ -36,6 +37,11 @@ def assert_strict_route(report):
     for row, (mode, ipv6, strict) in zip(report["cases"], matrix, strict=True):
         assert (row["mode"], row["v6"], row["strict"]) == (mode, ipv6, strict)
         assert row["loopback"] == loopback, row
+        families = ("IPv4", "IPv6") if ipv6 else ("IPv4",)
+        assert row["metrics"] == {
+            family: {"automatic": "Disabled", "metric": 0} for family in families
+        }, row
+        assert len(row["system_dns"]) == 1, row
         ids = {rule["id"] for rule in row["filters"]}
         assert bool(ids) == strict and ids.isdisjoint(previous_ids), row
         previous_ids = ids
@@ -62,9 +68,10 @@ def assert_strict_route(report):
         tun_dns = row["tun_dns"]
         assert set(tun_dns) == expected_transports, row
         assert len(set(tun_dns.values())) == 1, row
-        assert ipaddress.ip_address(tun_dns["udp4"]) in ipaddress.ip_network(
-            "198.18.42.0/24"
-        ), row
+        for address in (tun_dns["udp4"], row["system_dns"][0]):
+            assert ipaddress.ip_address(address) in ipaddress.ip_network(
+                "198.18.42.0/24"
+            ), row
 
         for target in ("ipv4", "ula", "link_local", "global", "excluded"):
             assert row["peer_routes"][target] == ["StrictRoutePeerQA"], row

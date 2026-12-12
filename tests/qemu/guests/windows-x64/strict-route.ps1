@@ -173,7 +173,19 @@ function Get-TunState {
     }
 }
 
-function New-Config([string]$mode, [bool]$ipv6, [bool]$strict, [bool]$enable = $true) {
+function Get-TunMetric([string]$family) {
+    $iface = Get-NetIPInterface -InterfaceAlias $adapter -AddressFamily $family
+    # Get-NetIPInterface can report null for zero. Read the numeric Idx and Met
+    # columns from netsh without depending on localized headings or state names.
+    foreach ($line in (netsh.exe interface $family show interfaces)) {
+        if ($line -match "^\s*$($iface.InterfaceIndex)\s+(\d+)\s+") {
+            return @{automatic = $iface.AutomaticMetric.ToString(); metric = [int]$Matches[1]}
+        }
+    }
+    throw "no $family metric for $adapter"
+}
+
+function New-Config([string]$mode, [bool]$ipv6, [bool]$strict, [bool]$enable = $true, [bool]$autoRoute = $true) {
     $routes = "'192.0.2.53/32'"
     $gateway6 = ''
     if ($ipv6) {
@@ -195,7 +207,7 @@ tun:
   device: $adapter
   gateway: 198.19.67.1/30
 $gateway6
-  auto-route: true
+  auto-route: $($autoRoute.ToString().ToLowerInvariant())
   strict-route: $($strict.ToString().ToLowerInvariant())
   dns-mode: $mode
   dns-hijack: ['any:53']
@@ -279,6 +291,9 @@ try {
             $reply.StatusCode -eq 200
         } catch { $false }
     }
+    Set-Phase 'checking the default metric without automatic routing'
+    Set-ClashConfig (New-Config disabled $false $false -autoRoute $false)
+    $report.manual = Get-TunMetric IPv4
     foreach ($case in @(
         @{mode = 'hijack'; v6 = $false; strict = $false},
         @{mode = 'hijack'; v6 = $false; strict = $true},
@@ -293,6 +308,13 @@ try {
         Set-Phase "$scenario - reading WFP filters and testing loopback"
         $case.filters = @(Get-Policy)
         $case.loopback = Get-LoopbackResults
+        Set-Phase "$scenario - checking interface metrics and system DNS"
+        $case.metrics = @{IPv4 = Get-TunMetric IPv4}
+        if ($case.v6) { $case.metrics.IPv6 = Get-TunMetric IPv6 }
+        # Use a fresh name on every reload so the DNS client cannot reuse a cached answer.
+        $name = "metric-$($report.cases.Count).test."
+        $case.system_dns = @(Resolve-DnsName -Name $name -Type A -DnsOnly -NoHostsFile |
+            Where-Object Type -eq A | ForEach-Object IPAddress)
         Set-Phase "$scenario - querying TUN DNS"
         $case.tun_dns = @{
             udp4 = Read-TunDns '192.0.2.53' udp
