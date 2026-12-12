@@ -242,7 +242,6 @@ where
             .expect("md5 must be 16 bytes");
 
         let mut this = state.inner.write().await;
-        this.loaded = true;
         if hash == this.hash {
             this.updated_at = now;
             // Only bump the mtime of an http cache file (for the staleness
@@ -258,6 +257,7 @@ where
                 })
                 .await??;
             }
+            this.loaded = true;
             return Ok((proxies, true));
         }
 
@@ -267,6 +267,7 @@ where
 
         this.hash = hash;
         this.updated_at = now;
+        this.loaded = true;
 
         Ok((proxies, false))
     }
@@ -446,7 +447,9 @@ where
                         _ = cancel_token.cancelled() => return,
                         _ = tokio::time::sleep(delay) => {}
                     }
-                    if run(()).await {
+                    // A manual update or the file watcher may have loaded
+                    // the content in the meantime.
+                    if state.inner.read().await.loaded || run(()).await {
                         break;
                     }
                     delay = (delay * 2).min(max_retry_delay);
@@ -815,6 +818,45 @@ mod tests {
         f.start_polling().await;
         sleep(Duration::from_secs(6)).await;
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A manual update that succeeds while a failed first load waits for its
+    /// retry stops the retries; with no interval nothing is polled after it.
+    #[tokio::test(start_paused = true)]
+    async fn manual_update_stops_first_load_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(path.to_str().unwrap().to_owned());
+        let r = reads.clone();
+        vehicle.expect_read().returning(move || {
+            // The first load fails, the manual update works, anything later
+            // fails.
+            match r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                1 => Ok(b"rules".to_vec()),
+                _ => Err(std::io::Error::other("network is unreachable")),
+            }
+        });
+        vehicle.expect_typ().return_const(ProviderVehicleType::File);
+        let f = Fetcher::new(
+            "retry".to_string(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            |i: &[u8]| -> anyhow::Result<String> {
+                Ok(String::from_utf8_lossy(i).into_owned())
+            },
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+
+        assert!(f.initial().await.is_err());
+        f.start_polling().await;
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(f.update().await.unwrap().0, "rules");
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
