@@ -3,13 +3,15 @@ use std::{
     fmt::{Debug, Display},
 };
 
+use tracing::warn;
+
 use crate::{
     app::{
         remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
-        router::{RuleMatcher, map_rule_type},
+        router::{RuleMatcher, map_rule_type, rules::geodata::GeoSiteMatcher},
     },
     common::{geodata::GeoDataLookup, mmdb::MmdbLookup},
-    config::internal::rule::RuleType,
+    config::internal::rule::{RuleKind, RuleType},
     session,
 };
 
@@ -80,9 +82,16 @@ fn split_sub_rule_options(rest: &str) -> (&str, Vec<&str>) {
     (payload.trim(), params)
 }
 
+enum ParsedExpression {
+    Active(RuleExpression),
+    Disabled(String),
+}
+
 pub struct CompositeRule {
     operator: String,
-    expression: RuleExpression,
+    /// `None` when a required GeoSite category is unavailable, disabling the
+    /// entire enclosing composite rule until the configuration is reloaded.
+    expression: Option<RuleExpression>,
     target: String,
     raw_expression: String, // Keep the original string for payload()
 }
@@ -102,13 +111,22 @@ impl CompositeRule {
         geodata: Option<GeoDataLookup>,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
     ) -> Result<Self, crate::Error> {
-        let parsed_expr = Self::parse_expression(
+        let parsed_expr = match Self::parse_expression(
             operator,
             expression,
             mmdb,
             geodata,
             rule_provider_registry,
-        )?;
+        )? {
+            ParsedExpression::Active(expr) => Some(expr),
+            ParsedExpression::Disabled(reason) => {
+                warn!(
+                    "disabling composite rule `{operator},{expression}` until \
+                     config reload: {reason}"
+                );
+                None
+            }
+        };
 
         Ok(Self {
             operator: operator.to_string(),
@@ -126,7 +144,7 @@ impl CompositeRule {
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-    ) -> Result<RuleExpression, crate::Error> {
+    ) -> Result<ParsedExpression, crate::Error> {
         let expr = expression.trim();
         if !expr.starts_with('(') || !expr.ends_with(')') {
             return Err(crate::Error::InvalidConfig(format!(
@@ -144,19 +162,41 @@ impl CompositeRule {
             rule_provider_registry,
         )?;
 
+        let mut active_exprs = Vec::with_capacity(sub_exprs.len());
+        let mut disabled_reason = None;
+        for sub in sub_exprs {
+            match sub {
+                ParsedExpression::Active(e) => active_exprs.push(e),
+                ParsedExpression::Disabled(reason) => {
+                    disabled_reason.get_or_insert(reason);
+                }
+            }
+        }
+
         match operator {
-            "AND" => Ok(RuleExpression::And(sub_exprs)),
-            "OR" => Ok(RuleExpression::Or(sub_exprs)),
+            "AND" => Ok(match disabled_reason {
+                Some(reason) => ParsedExpression::Disabled(reason),
+                None => ParsedExpression::Active(RuleExpression::And(active_exprs)),
+            }),
+            "OR" => Ok(match disabled_reason {
+                Some(reason) => ParsedExpression::Disabled(reason),
+                None => ParsedExpression::Active(RuleExpression::Or(active_exprs)),
+            }),
             "NOT" => {
-                if sub_exprs.len() != 1 {
+                let total =
+                    active_exprs.len() + usize::from(disabled_reason.is_some());
+                if total != 1 {
                     return Err(crate::Error::InvalidConfig(
                         "NOT operator requires exactly one sub-expression"
                             .to_string(),
                     ));
                 }
-                Ok(RuleExpression::Not(Box::new(
-                    sub_exprs.into_iter().next().unwrap(),
-                )))
+                Ok(match disabled_reason {
+                    Some(reason) => ParsedExpression::Disabled(reason),
+                    None => ParsedExpression::Active(RuleExpression::Not(Box::new(
+                        active_exprs.into_iter().next().unwrap(),
+                    ))),
+                })
             }
             _ => Err(crate::Error::InvalidConfig(format!(
                 "unknown composite operator: {}",
@@ -172,7 +212,7 @@ impl CompositeRule {
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-    ) -> Result<Vec<RuleExpression>, crate::Error> {
+    ) -> Result<Vec<ParsedExpression>, crate::Error> {
         let mut expressions = Vec::new();
         let chars: Vec<char> = input.chars().collect();
         let mut i = 0;
@@ -241,7 +281,7 @@ impl CompositeRule {
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-    ) -> Result<RuleExpression, crate::Error> {
+    ) -> Result<ParsedExpression, crate::Error> {
         let expr_str = expr_str.trim();
         if !expr_str.starts_with('(') || !expr_str.ends_with(')') {
             return Err(crate::Error::InvalidConfig(format!(
@@ -299,8 +339,28 @@ impl CompositeRule {
                  sub-rules, set it on the composite rule instead: {expr_str}"
             )));
         }
+        let (kind, _) = rule.clone().into_parts();
+        if let RuleKind::GeoSite {
+            country_code,
+            target,
+        } = kind
+        {
+            return match GeoSiteMatcher::new(
+                country_code.clone(),
+                target,
+                geodata.as_ref(),
+            ) {
+                Ok(matcher) => Ok(ParsedExpression::Active(RuleExpression::Rule(
+                    Box::new(matcher),
+                ))),
+                Err(e) => Ok(ParsedExpression::Disabled(format!(
+                    "geosite matcher for `{country_code}` unavailable: {e}"
+                ))),
+            };
+        }
+
         let matcher = map_rule_type(rule, mmdb, geodata, rule_provider_registry);
-        Ok(RuleExpression::Rule(matcher))
+        Ok(ParsedExpression::Active(RuleExpression::Rule(matcher)))
     }
 }
 
@@ -328,7 +388,9 @@ impl Debug for CompositeRule {
 
 impl RuleMatcher for CompositeRule {
     fn apply(&self, sess: &session::Session) -> bool {
-        self.expression.evaluate(sess)
+        self.expression
+            .as_ref()
+            .is_some_and(|expr| expr.evaluate(sess))
     }
 
     fn target(&self) -> &str {
@@ -344,11 +406,15 @@ impl RuleMatcher for CompositeRule {
     }
 
     fn should_resolve_ip(&self) -> bool {
-        self.expression.should_resolve_ip()
+        self.expression
+            .as_ref()
+            .is_some_and(|expr| expr.should_resolve_ip())
     }
 
     fn should_find_process(&self) -> bool {
-        self.expression.should_find_process()
+        self.expression
+            .as_ref()
+            .is_some_and(|expr| expr.should_find_process())
     }
 }
 
@@ -904,5 +970,79 @@ mod tests {
 
         let sess = create_test_session("b.com", 443, Network::Tcp);
         assert!(!rule.apply(&sess));
+    }
+
+    #[test]
+    fn test_missing_geosite_disables_enclosing_not_rule_while_valid_geosite_negates()
+    {
+        use crate::{
+            app::router::rules::geodata::DomainGroupMatcher,
+            common::geodata::{GeoDataLookup, MockGeoDataLookupTrait},
+        };
+        use std::sync::Arc;
+
+        struct ExactDomain(&'static str);
+        impl DomainGroupMatcher for ExactDomain {
+            fn apply(&self, domain: &str) -> bool {
+                domain == self.0
+            }
+        }
+
+        // Unavailable GeoSite inside NOT must disable the whole composite rule.
+        let disabled = CompositeRule::new(
+            "NOT",
+            "((GEOSITE,missing))",
+            "PROXY",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let sess = create_test_session("example.com", 443, Network::Tcp);
+        assert!(!disabled.apply(&sess));
+        assert!(!disabled.should_resolve_ip());
+
+        // When GeoSite category exists, NOT continues to invert matches
+        // normally.
+        let mut mock_geo = MockGeoDataLookupTrait::new();
+        mock_geo.expect_matcher().returning(|code| {
+            if code == "known" {
+                Ok(Box::new(ExactDomain("cn.example")))
+            } else {
+                Err(crate::Error::InvalidConfig(format!("missing {code}")))
+            }
+        });
+        let geo: GeoDataLookup = Arc::new(mock_geo);
+
+        let active = CompositeRule::new(
+            "NOT",
+            "((GEOSITE,known))",
+            "PROXY",
+            None,
+            Some(geo.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(!active.apply(&create_test_session(
+            "cn.example",
+            443,
+            Network::Tcp
+        )));
+        assert!(active.apply(&create_test_session(
+            "global.example",
+            443,
+            Network::Tcp
+        )));
+
+        // Syntax errors inside an expression with a missing GeoSite still fail.
+        let bad_arity = CompositeRule::new(
+            "NOT",
+            "((GEOSITE,missing),(DOMAIN,a.com))",
+            "PROXY",
+            None,
+            Some(geo),
+            None,
+        );
+        assert!(bad_arity.is_err());
     }
 }
