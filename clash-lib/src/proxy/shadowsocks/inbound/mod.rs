@@ -10,7 +10,7 @@ use crate::{
         inbound::InboundHandlerTrait,
         shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
         utils::{
-            ToCanonical, apply_tcp_options, new_udp_socket,
+            ToCanonical, apply_tcp_options, new_inbound_udp_socket,
             try_create_dualstack_tcplistener,
         },
     },
@@ -275,8 +275,7 @@ impl ShadowsocksInbound {
             );
         }
 
-        let socket =
-            new_udp_socket(Some(self.addr), None, self.fw_mark, None).await?;
+        let socket = new_inbound_udp_socket(self.addr, self.fw_mark).await?;
         info!(
             "Shadowsocks UDP listening at: {}",
             socket.local_addr().unwrap_or(self.addr)

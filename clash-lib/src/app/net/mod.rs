@@ -303,14 +303,21 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         .filter(|iface: &OutboundInterface| {
             sys::carries_outbound(iface)
                 && !iface.name.contains("tun")
+                // OpenHarmony cellular IMS interfaces (e.g. `rmnet_ims00`) only
+                // carry carrier signaling, not general outbound traffic.
+                && !(cfg!(all(target_os = "linux", target_env = "ohos"))
+                    && iface.name.starts_with("rmnet_ims"))
                 && (iface.addr_v4.is_some() || iface.addr_v6.is_some())
         })
         .collect::<Vec<_>>();
 
-    let priority: &[&str] = if cfg!(target_os = "android") {
+    let priority: &[&str] = if cfg!(any(
+        target_os = "android",
+        all(target_os = "linux", target_env = "ohos")
+    )) {
         &[
-            "wlan",  // Android Wi-Fi interface
-            "rmnet", // Android mobile data interface
+            "wlan",  // Android / OpenHarmony Wi-Fi interface
+            "rmnet", // Android / OpenHarmony mobile data interface
         ]
     } else if cfg!(target_os = "windows") {
         &["Ethernet", "Wi-Fi", "Tailscale"]
@@ -335,13 +342,22 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
             }
             _ => {}
         }
+        // On OpenHarmony, match by prefix so compatibility bridge interfaces
+        // like `ancowlan0` do not match `"wlan"` as a substring.
+        let matches_priority = |name: &str, pat: &str| {
+            if cfg!(all(target_os = "linux", target_env = "ohos")) {
+                name.starts_with(pat)
+            } else {
+                name.contains(pat)
+            }
+        };
         let left = priority
             .iter()
-            .position(|x| left.name.contains(x))
+            .position(|x| matches_priority(&left.name, x))
             .unwrap_or(usize::MAX);
         let right = priority
             .iter()
-            .position(|x| right.name.contains(x))
+            .position(|x| matches_priority(&right.name, x))
             .unwrap_or(usize::MAX);
 
         left.cmp(&right)

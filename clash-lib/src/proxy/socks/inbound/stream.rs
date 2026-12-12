@@ -7,7 +7,7 @@ use crate::{
             inbound::{Socks5UDPCodec, datagram::InboundUdp},
             socks5::{auth_methods, response_code, socks_command},
         },
-        utils::new_udp_socket,
+        utils::new_inbound_udp_socket,
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -173,8 +173,7 @@ pub async fn handle_tcp(
         }
         socks_command::UDP_ASSOCIATE => {
             let udp_addr = SocketAddr::new(s.local_addr()?.ip(), 0);
-            let udp_inbound =
-                new_udp_socket(Some(udp_addr), None, None, None).await?;
+            let udp_inbound = new_inbound_udp_socket(udp_addr, None).await?;
 
             trace!(
                 "Got a UDP_ASSOCIATE request from {}, UDP assigned at {}",
