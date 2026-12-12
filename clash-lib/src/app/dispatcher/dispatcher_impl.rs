@@ -120,7 +120,7 @@ impl Dispatcher {
             match reverse_lookup(&self.resolver, &sess.destination).await {
                 Some(dest) => dest,
                 None => {
-                    warn!("failed to resolve destination {}", sess);
+                    debug!("failed to resolve destination {}", sess);
                     return;
                 }
             };
@@ -331,7 +331,7 @@ impl Dispatcher {
                 // another domain while a flow is cached.
                 let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
                 else {
-                    warn!("failed to resolve destination {}", packet.dst_addr);
+                    debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
                 };
                 if routes.get(&route_key, mode, &dest).is_none() {
@@ -724,7 +724,7 @@ pub(crate) async fn reverse_lookup(
         crate::session::SocksAddr::Ip(socket_addr) => {
             if resolver.fake_ip_enabled() {
                 let ip = socket_addr.ip();
-                if resolver.is_fake_ip(ip).await {
+                if resolver.is_fake_ip_range(ip).await {
                     trace!("looking up fake ip: {}", socket_addr.ip());
                     let host = resolver.reverse_lookup(ip).await;
                     match host {
@@ -736,7 +736,7 @@ pub(crate) async fn reverse_lookup(
                             }
                         },
                         None => {
-                            error!("failed to reverse lookup fake ip: {}", ip);
+                            debug!("failed to reverse lookup fake ip: {}", ip);
                             return None;
                         }
                     }
@@ -1474,5 +1474,45 @@ mod tests {
             cache.insert(route_key(port), cached_route(RunMode::Rule));
         }
         assert!(cache.0.len() <= ROUTE_CACHE_MAX);
+    }
+
+    #[tokio::test]
+    async fn reverse_lookup_drops_stale_fake_ip_instead_of_routing_as_real_ip() {
+        use crate::app::dns::MockClashResolver;
+
+        let active_fake: std::net::IpAddr = "198.18.0.10".parse().unwrap();
+        let stale_fake: std::net::IpAddr = "198.18.0.11".parse().unwrap();
+        let real_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
+
+        let mut mock = MockClashResolver::new();
+        mock.expect_fake_ip_enabled().return_const(true);
+        mock.expect_is_fake_ip_range()
+            .returning(move |ip| ip == active_fake || ip == stale_fake);
+        mock.expect_reverse_lookup().returning(move |ip| {
+            (ip == active_fake).then(|| "example.com".to_owned())
+        });
+
+        let resolver: Arc<dyn ClashResolver> = Arc::new(mock);
+
+        // Active fake IP resolves back to its domain.
+        let resolved =
+            reverse_lookup(&resolver, &SocketAddr::new(active_fake, 443).into())
+                .await;
+        assert_eq!(
+            resolved,
+            Some(SocksAddr::try_from(("example.com".to_owned(), 443)).unwrap())
+        );
+
+        // Evicted/flushed fake IP inside the lease range must be dropped
+        // (None), not returned as a literal destination IP.
+        let stale =
+            reverse_lookup(&resolver, &SocketAddr::new(stale_fake, 443).into())
+                .await;
+        assert_eq!(stale, None);
+
+        // Real IP outside the fake-IP pool passes through unchanged.
+        let direct =
+            reverse_lookup(&resolver, &SocketAddr::new(real_ip, 443).into()).await;
+        assert_eq!(direct, Some(SocketAddr::new(real_ip, 443).into()));
     }
 }
