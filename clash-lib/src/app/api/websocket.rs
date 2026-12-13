@@ -8,12 +8,15 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{debug, warn};
 
-use crate::app::api::{
-    AppState,
-    handlers::{flows::build_flow_records, memory::GetMemoryResponse},
+use crate::app::{
+    api::{
+        AppState,
+        handlers::{flows::build_flow_records, memory::GetMemoryResponse},
+    },
+    logging::LogEvent,
 };
 
 #[derive(Deserialize)]
@@ -122,9 +125,12 @@ async fn flows(
 }
 
 async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    stream_logs(ws, state.log_source_tx.subscribe())
+}
+
+fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {
     ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
         move |mut socket| async move {
-            let mut rx = state.log_source_tx.subscribe();
             loop {
                 let evt = match rx.recv().await {
                     Ok(evt) => evt,
@@ -150,32 +156,56 @@ async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Respon
 
 #[cfg(test)]
 mod tests {
-    use axum::{Router, extract::WebSocketUpgrade, routing::get};
-    use futures::StreamExt;
+    use super::*;
+    use crate::config::def::LogLevel;
+    use futures::{StreamExt, TryStreamExt};
 
-    /// `interval=0` used to panic, which aborts a release build.
-    #[tokio::test]
-    async fn zero_interval_keeps_streaming() -> anyhow::Result<()> {
+    /// Serve `handler` and return its first `count` messages.
+    async fn messages<F>(handler: F, count: usize) -> anyhow::Result<Vec<String>>
+    where
+        F: Fn(WebSocketUpgrade) -> Response + Clone + Send + Sync + 'static,
+    {
         let app = Router::new().route(
             "/",
-            get(|ws: WebSocketUpgrade| async {
-                super::stream_json(ws, 0, || std::future::ready(1))
-            }),
+            get(move |ws: WebSocketUpgrade| std::future::ready(handler(ws))),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-
-        let (mut ws, _) =
+        let (ws, _) =
             tokio_tungstenite::connect_async(format!("ws://{addr}/")).await?;
-        for _ in 0..2 {
-            let message = ws
-                .next()
-                .await
-                .ok_or_else(|| anyhow::anyhow!("stream ended"))??;
-            assert_eq!(message.to_text()?, "1");
-        }
+        let received = ws
+            .take(count)
+            .map(|message| anyhow::Ok(message?.to_text()?.to_owned()))
+            .try_collect()
+            .await;
         server.abort();
+        received
+    }
+
+    /// `interval=0` used to panic, which aborts a release build.
+    #[tokio::test]
+    async fn zero_interval_keeps_streaming() -> anyhow::Result<()> {
+        let handler = |ws| stream_json(ws, 0, || std::future::ready(1));
+        assert_eq!(messages(handler, 2).await?, ["1", "1"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn log_stream_survives_missed_events() -> anyhow::Result<()> {
+        let (tx, _) = tokio::sync::broadcast::channel(1);
+        let handler = move |ws| {
+            let rx = tx.subscribe();
+            for msg in ["missed", "kept"] {
+                _ = tx.send(LogEvent {
+                    level: LogLevel::Info,
+                    msg: msg.to_owned(),
+                });
+            }
+            stream_logs(ws, rx)
+        };
+        let logs = messages(handler, 1).await?;
+        assert!(logs.iter().any(|log| log.contains("kept")), "{logs:?}");
         Ok(())
     }
 }

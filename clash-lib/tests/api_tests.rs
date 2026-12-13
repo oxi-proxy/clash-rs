@@ -2179,3 +2179,41 @@ async fn test_cache_fakeip_flush_enabled() {
             .expect("Failed to send POST /cache/fakeip/flush");
     assert_eq!(resp.status(), http::StatusCode::NO_CONTENT);
 }
+
+/// First message of the WebSocket stream at `path`.
+async fn first_ws_message(
+    port: u16,
+    path: &str,
+) -> anyhow::Result<serde_json::Value> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut req = format!("ws://127.0.0.1:{port}{path}").into_client_request()?;
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer clash-rs"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
+    let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("{path} ended without a message"))??;
+    Ok(serde_json::from_str(message.to_text()?)?)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_websocket_streams() -> anyhow::Result<()> {
+    let (_clash, port) = start_unique_client();
+
+    // Both the plain and the `/ws` paths upgrade.
+    for (path, field) in [
+        ("/connections?interval=0", "connections"),
+        ("/ws/connections", "connections"),
+        ("/traffic", "up"),
+        ("/memory?interval=0", "inuse"),
+    ] {
+        let message = first_ws_message(port, path).await?;
+        assert!(message.get(field).is_some(), "{path}: {message}");
+    }
+    assert!(first_ws_message(port, "/flows?top=1").await?.is_array());
+    Ok(())
+}
