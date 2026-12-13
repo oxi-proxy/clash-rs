@@ -141,19 +141,17 @@ impl HttpClient {
                 format!("uri must have a host: {uri}"),
             )
         })?;
-        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-            None => 80,
-            Some(s) => match s {
-                "http" => 80,
-                "https" => 443,
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("unsupported scheme: {s}"),
-                    ));
-                }
-            },
-        });
+        let tls = match uri.scheme_str() {
+            None | Some("http") => false,
+            Some("https") => true,
+            Some(s) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsupported scheme: {s}"),
+                ));
+            }
+        };
+        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
 
         if req.headers_mut().get(http::header::HOST).is_none() {
             let value = match uri.port() {
@@ -191,7 +189,7 @@ impl HttpClient {
             tokio::time::timeout(self.timeout, self.connect(sess, outbound_name))
                 .await??;
 
-        let stream: AnyStream = if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+        let stream: AnyStream = if tls {
             let server_name = host
                 .to_owned()
                 .try_into()

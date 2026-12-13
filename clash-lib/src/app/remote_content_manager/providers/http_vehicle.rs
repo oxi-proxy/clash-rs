@@ -275,6 +275,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn other_schemes_are_not_sent_as_http() -> anyhow::Result<()> {
+        initialize();
+        let server = MockServer::start();
+        let url = format!("ftp://{}/list", server.address());
+        let read = vehicle(url, Default::default()).await?.read().await;
+        assert!(
+            read.is_err_and(|e| format!("{e:?}").contains("unsupported scheme"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn request_names_the_path_and_the_host_with_port() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
