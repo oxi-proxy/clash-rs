@@ -24,7 +24,20 @@ pub type MmdbLookup = Arc<dyn MmdbLookupTrait + Send + Sync>;
 // issue
 #[derive(Debug)]
 pub struct MmdbLookupCountry {
-    pub country_code: String,
+    /// Country codes and service tags, e.g. `["TELEGRAM", "NL"]`. Not empty.
+    pub codes: Vec<String>,
+}
+
+impl MmdbLookupCountry {
+    pub fn matches(&self, code: &str) -> bool {
+        self.codes.iter().any(|c| c.eq_ignore_ascii_case(code))
+    }
+
+    /// The code to display: the first country, or else the first tag.
+    pub fn display_code(&self) -> String {
+        let country = self.codes.iter().find(|code| code.len() == 2);
+        country.or(self.codes.first()).cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Debug)]
@@ -41,25 +54,28 @@ pub trait MmdbLookupTrait {
 
 impl MmdbLookupTrait for Mmdb {
     fn lookup_country(&self, ip: IpAddr) -> std::io::Result<MmdbLookupCountry> {
-        match self
-            .reader
-            .lookup(ip)
-            .map_err(map_io_error)?
-            .decode::<geoip2::Country>()
-        {
-            Err(err) => Err(new_io_error(err)),
-            Ok(Some(country)) => Ok(MmdbLookupCountry {
-                country_code: country
-                    .country
-                    .iso_code
-                    .unwrap_or_default()
-                    .to_string(),
-            }),
-            Ok(None) => Err(std::io::Error::new(
+        let record = self.reader.lookup(ip).map_err(map_io_error)?;
+        let mut codes = if let Ok(country) = record.decode::<geoip2::Country>() {
+            let code = country.and_then(|c| c.country.iso_code);
+            code.map(str::to_owned).into_iter().collect()
+        } else if let Ok(code) = record.decode::<String>() {
+            // mihomo's geoip.metadb stores a string or a list of strings.
+            code.into_iter().collect()
+        } else {
+            let codes = record.decode::<Vec<String>>().map_err(new_io_error)?;
+            codes.unwrap_or_default()
+        };
+        codes.retain(|code| !code.is_empty());
+        if codes.is_empty() {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "country not found",
-            )),
+            ));
         }
+        codes
+            .iter_mut()
+            .for_each(|code| code.make_ascii_uppercase());
+        Ok(MmdbLookupCountry { codes })
     }
 
     fn lookup_asn(&self, ip: IpAddr) -> std::io::Result<MmdbLookupAsn> {
@@ -149,5 +165,81 @@ impl Mmdb {
                 })?)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a one-node IPv4 MMDB by replacing the data record inside the
+    /// test fixture while keeping its search tree and metadata footer intact.
+    fn mmdb_with_record(data_record: &[u8]) -> Mmdb {
+        let template = include_bytes!("../../tests/data/geo-update.mmdb");
+        let marker = b"\xab\xcd\xefMaxMind.com";
+        let meta_pos = template
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("metadata marker");
+        // 1 node (6 bytes) + 16-byte null separator = 22 bytes before data
+        // section.
+        let mut bytes = Vec::from(&template[..22]);
+        bytes.extend_from_slice(data_record);
+        bytes.extend_from_slice(&template[meta_pos..]);
+        let reader = maxminddb::Reader::from_source(bytes).expect("valid mmdb");
+        Mmdb { reader }
+    }
+
+    fn mmdb_str(s: &str) -> Vec<u8> {
+        assert!(s.len() < 29);
+        let mut out = vec![0x40 | (s.len() as u8)];
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    fn mmdb_map(key: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xe1];
+        if let Some(extra) = key.len().checked_sub(29) {
+            out.extend([0x5d, extra as u8]);
+            out.extend_from_slice(key.as_bytes());
+        } else {
+            out.extend(mmdb_str(key));
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn lookup_country_reads_geolite2_and_mihomo_records() {
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let iso_code =
+            |code| mmdb_map("country", &mmdb_map("iso_code", &mmdb_str(code)));
+        let list = |a, b| [vec![0x02, 0x04], mmdb_str(a), mmdb_str(b)].concat();
+
+        for (record, codes, display) in [
+            (iso_code("CN"), vec!["CN"], "CN"),
+            // Loyalsoldier's Country.mmdb has service tags here.
+            (iso_code("TELEGRAM"), vec!["TELEGRAM"], "TELEGRAM"),
+            (mmdb_str("private"), vec!["PRIVATE"], "PRIVATE"),
+            (list("telegram", "nl"), vec!["TELEGRAM", "NL"], "NL"),
+            (list("hk", "cn"), vec!["HK", "CN"], "HK"),
+        ] {
+            let country = mmdb_with_record(&record).lookup_country(ip).unwrap();
+            assert_eq!(country.codes, codes);
+            assert_eq!(country.display_code(), display);
+            assert!(codes.iter().all(|c| country.matches(&c.to_lowercase())));
+            assert!(!country.matches("US"));
+        }
+    }
+
+    #[test]
+    fn lookup_country_rejects_asn_records() {
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let db = mmdb_with_record(&mmdb_map(
+            "autonomous_system_organization",
+            &mmdb_str("CLOUDFLARENET"),
+        ));
+        assert!(db.lookup_country(ip).is_err());
+        assert_eq!(db.lookup_asn(ip).unwrap().asn_name, "CLOUDFLARENET");
     }
 }

@@ -714,14 +714,13 @@ impl OutboundManager {
 
             if let Some(provider_names) = use_provider {
                 for provider_name in provider_names {
-                    // Missing when undefined or when it failed to initialize.
                     // Fail this load (startup or reload) instead of exiting.
                     let provider = provider_registry
                         .get(provider_name)
                         .ok_or_else(|| {
                             Error::InvalidConfig(format!(
                                 "proxy group {name}: provider {provider_name} not \
-                                 found or failed to initialize"
+                                 found"
                             ))
                         })?
                         .clone();
@@ -1120,19 +1119,16 @@ impl OutboundManager {
             provider_registry.insert(name, provider);
         }
 
-        let mut failed = Vec::new();
         for p in provider_registry.values() {
-            let name = p.name().to_owned();
+            let name = p.name();
             info!("initializing provider {}", name);
-            if let Err(err) = p.initialize().await {
-                error!("failed to initialize proxy provider {}: {}", name, err);
-                failed.push(name);
-                continue;
+            match p.initialize().await {
+                Ok(()) => info!("initialized provider {}", name),
+                // Kept without proxies: it retries in the background.
+                Err(err) => {
+                    error!("failed to initialize proxy provider {}: {}", name, err)
+                }
             }
-            info!("initialized provider {}", name);
-        }
-        for name in &failed {
-            provider_registry.remove(name);
         }
 
         Ok(())
@@ -1145,8 +1141,8 @@ mod tests {
     use crate::{
         app::{dns::MockClashResolver, profile::ThreadSafeCacheFile},
         config::internal::proxy::{
-            OutboundGroupFallback, OutboundGroupProtocol, OutboundGroupSelect,
-            OutboundGroupUrlTest,
+            self as proxy, OutboundFileProvider, OutboundGroupFallback,
+            OutboundGroupProtocol, OutboundGroupSelect, OutboundGroupUrlTest,
         },
         proxy::mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
     };
@@ -1187,6 +1183,69 @@ mod tests {
         );
         let global = mgr.get_outbound(PROXY_GLOBAL).await.unwrap();
         assert!(Arc::ptr_eq(listed.last().unwrap(), &global));
+    }
+
+    /// A proxy provider whose first load fails must not fail the config. Its
+    /// proxies, and the stored selection, appear once a retry succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn failed_proxy_provider_is_kept_and_retried() {
+        let cwd = tempfile::tempdir().unwrap();
+        // Missing directory: the file can't be watched, only retried.
+        let path = cwd.path().join("sub/provider.yaml");
+        let cache_store = ThreadSafeCacheFile::new(
+            cwd.path().join("cache.db").to_str().unwrap(),
+            true,
+        );
+        cache_store.set_selected("group", "b").await;
+        let mgr = OutboundManager::new(
+            vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+                name: "group".to_owned(),
+                proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                use_provider: Some(vec!["late".to_owned()]),
+                ..Default::default()
+            })],
+            HashMap::from([(
+                "late".to_owned(),
+                OutboundProxyProviderDef::File(OutboundFileProvider {
+                    name: "late".to_owned(),
+                    path: path.to_str().unwrap().to_owned(),
+                    interval: None,
+                    health_check: Some(proxy::HealthCheck {
+                        enable: Some(false),
+                        url: None,
+                        interval: None,
+                        lazy: None,
+                    }),
+                }),
+            )]),
+            vec![],
+            Arc::new(MockClashResolver::new()),
+            cache_store,
+            cwd.path().to_str().unwrap().to_owned(),
+            None,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let group = mgr.get_selector_control("group").unwrap();
+        assert_eq!(group.current().await, "<none>");
+
+        std::fs::create_dir(cwd.path().join("sub")).unwrap();
+        std::fs::write(
+            &path,
+            "proxies:\n  - {name: a, type: socks5, server: localhost, port: 1}\n  \
+             - {name: b, type: socks5, server: localhost, port: 2}\n",
+        )
+        .unwrap();
+        for _ in 0..60 {
+            if group.current().await == "b" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("the provider was not retried");
     }
 
     #[tokio::test]

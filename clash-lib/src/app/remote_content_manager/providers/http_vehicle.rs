@@ -59,12 +59,19 @@ impl ProviderVehicle for Vehicle {
             .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
         *req.body_mut() = http_body_util::Empty::<bytes::Bytes>::new();
         *req.uri_mut() = self.url.clone();
-        let mut body = self
+        let res = self
             .http_client
             .request(req)
             .await
-            .map_err(|x| io::Error::other(x.to_string()))?
-            .into_body();
+            .map_err(|x| io::Error::other(x.to_string()))?;
+        // An error page must not be installed as provider content.
+        if !res.status().is_success() {
+            return Err(io::Error::other(format!(
+                "unexpected status {}",
+                res.status()
+            )));
+        }
+        let mut body = res.into_body();
         let mut data = Vec::new();
         // Fail a stalled body after the client's request timeout of silence.
         while let Some(frame) =
@@ -128,6 +135,25 @@ mod tests {
         let data = v.read().await.unwrap();
         mock.assert();
         assert_eq!(str::from_utf8(&data).unwrap(), "HTTPBIN is awesome");
+    }
+
+    #[tokio::test]
+    async fn error_status_is_rejected() {
+        initialize();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/missing");
+            then.status(404).body("not found");
+        });
+        let v = super::Vehicle::new(
+            server.url("/missing").parse::<Uri>().unwrap(),
+            std::env::temp_dir().join("test_http_vehicle_error_status"),
+            None,
+            Default::default(),
+            Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
+        );
+        let err = v.read().await.unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
     }
 
     #[tokio::test]

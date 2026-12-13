@@ -24,9 +24,7 @@ fn is_foreign_ip(ip: IpAddr, code: &str, mmdb: Option<&MmdbLookup>) -> bool {
     let Some(mmdb) = mmdb else {
         return true;
     };
-    mmdb.lookup_country(ip).is_ok_and(|x| {
-        !x.country_code.is_empty() && !x.country_code.eq_ignore_ascii_case(code)
-    })
+    mmdb.lookup_country(ip).is_ok_and(|x| !x.matches(code))
 }
 
 /// Private-use ranges: RFC 1918, CGNAT (RFC 6598), link-local and IPv6 ULA.
@@ -135,7 +133,7 @@ impl FallbackFilter {
                 (ForeignIp(code), Some(ip)) => is_foreign_ip(ip, code, mmdb),
                 (GeoIp(code), Some(ip)) => mmdb
                     .and_then(|x| x.lookup_country(ip).ok())
-                    .is_some_and(|x| x.country_code.eq_ignore_ascii_case(code)),
+                    .is_some_and(|x| x.matches(code)),
             };
             if matched {
                 return if rule.fallback {
@@ -163,8 +161,6 @@ mod tests {
             let code = match ip.to_string().as_str() {
                 "1.2.4.8" => "CN",
                 "8.8.8.8" => "US",
-                // the MMDB has a record but no ISO code
-                "203.0.113.1" => "",
                 _ => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -173,7 +169,7 @@ mod tests {
                 }
             };
             Ok(MmdbLookupCountry {
-                country_code: code.to_owned(),
+                codes: vec![code.to_owned()],
             })
         });
         let lock = Arc::new(OnceLock::new());
@@ -189,9 +185,8 @@ mod tests {
 
         assert!(polluted("8.8.8.8"));
         assert!(!polluted("1.2.4.8"));
-        // unknown country / no ISO code
+        // unknown country
         assert!(!polluted("198.51.100.1"));
-        assert!(!polluted("203.0.113.1"));
         // LAN / intranet answers
         for ip in [
             "10.0.0.1",

@@ -21,7 +21,7 @@ use crate::{
         group::GroupProxyAPIResponse,
         utils::{
             DirectConnector, ProxyConnector, RemoteConnector,
-            provider_helper::get_proxies_from_providers,
+            provider_helper::{any_provider_empty, get_proxies_from_providers},
         },
     },
     session::Session,
@@ -56,6 +56,10 @@ impl Handler {
     }
 
     async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
+        // Never shorten the chain because a provider has not loaded yet.
+        if any_provider_empty(&self.providers).await {
+            return vec![];
+        }
         get_proxies_from_providers(&self.providers, touch).await
     }
 }
@@ -200,6 +204,40 @@ impl GroupProxyAPIResponse for Handler {
 
     fn icon(&self) -> Option<String> {
         self.opts.common_opts.icon.clone()
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use crate::proxy::{
+        mocks::MockDummyProxyProvider,
+        utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+    };
+
+    /// With one hop's provider still empty, the remaining hops must not be
+    /// used on their own.
+    #[tokio::test]
+    async fn unloaded_provider_does_not_shorten_the_chain() {
+        let mut loaded = MockDummyProxyProvider::new();
+        loaded.expect_touch().returning(|| ());
+        loaded
+            .expect_proxies()
+            .returning(|| vec![Arc::new(NoopOutboundHandler { name: "a".into() })]);
+        let mut empty = MockDummyProxyProvider::new();
+        empty.expect_touch().returning(|| ());
+        empty.expect_proxies().returning(Vec::new);
+
+        let handler = Handler::new(
+            Default::default(),
+            vec![Arc::new(loaded), Arc::new(empty)],
+        );
+        let error = handler
+            .connect_stream(&Session::default(), Arc::new(NoopResolver))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "no proxy available");
     }
 }
 

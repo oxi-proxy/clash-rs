@@ -17,7 +17,10 @@ use crate::{
         AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{
+            RemoteConnector,
+            provider_helper::{any_provider_empty, get_proxies_from_providers},
+        },
     },
     session::Session,
 };
@@ -61,10 +64,13 @@ impl Handler {
         providers: Vec<ArcProxyProvider>,
         selected: Option<String>,
     ) -> Self {
+        // Checked first, so a load finishing meanwhile keeps the selection.
+        let loading = any_provider_empty(&providers).await;
         let proxies = get_proxies_from_providers(&providers, false).await;
         // A stored selection that no longer exists falls back to the first
-        // proxy.
-        let selected = selected.filter(|s| proxies.iter().any(|p| p.name() == s));
+        // proxy, unless a provider that may have it is still loading.
+        let selected =
+            selected.filter(|s| loading || proxies.iter().any(|p| p.name() == s));
 
         Self {
             opts,
@@ -87,6 +93,12 @@ impl Handler {
         };
         if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
             return Some(proxy.clone());
+        }
+        if any_provider_empty(&self.providers).await {
+            // Fail rather than send traffic through a proxy (or DIRECT) the
+            // user did not select.
+            warn!("selected proxy `{}` not loaded yet", name);
+            return None;
         }
         warn!("selected proxy `{}` not found", name);
         // The selected proxy is gone (e.g. removed by a provider refresh):
@@ -335,6 +347,49 @@ mod tests {
         reversed.store(true, Ordering::Relaxed);
         assert_eq!(handler.current().await, "a");
         assert_eq!(handler.selected_proxy(false).await.unwrap().name(), "a");
+    }
+
+    /// A stored selection from a provider that has not loaded yet is kept,
+    /// and nothing else is used in its place meanwhile.
+    #[tokio::test]
+    async fn stored_selection_waits_for_its_provider() {
+        use super::SelectorControl;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let provider = |names: &'static [&'static str], loaded: Arc<AtomicBool>| {
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || {
+                if !loaded.load(Ordering::Relaxed) {
+                    return vec![];
+                }
+                names
+                    .iter()
+                    .map(|n| {
+                        let mut p = MockDummyOutboundHandler::new();
+                        p.expect_name().return_const((*n).to_owned());
+                        Arc::new(p) as _
+                    })
+                    .collect()
+            });
+            Arc::new(provider)
+        };
+        let loaded = Arc::new(AtomicBool::new(false));
+        let handler = super::Handler::new(
+            super::HandlerOptions {
+                name: "test".to_owned(),
+                ..Default::default()
+            },
+            vec![
+                provider(&["DIRECT"], Arc::new(AtomicBool::new(true))),
+                provider(&["a", "b"], loaded.clone()),
+            ],
+            Some("b".to_owned()),
+        )
+        .await;
+        assert_eq!(handler.current().await, "<none>");
+
+        loaded.store(true, Ordering::Relaxed);
+        assert_eq!(handler.current().await, "b");
     }
 
     #[tokio::test]
