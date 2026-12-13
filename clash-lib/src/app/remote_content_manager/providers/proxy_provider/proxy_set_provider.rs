@@ -1,16 +1,4 @@
 use super::ProxyProvider;
-#[cfg(feature = "shadowsocks")]
-use crate::proxy::shadowsocks;
-#[cfg(feature = "ssh")]
-use crate::proxy::ssh;
-#[cfg(feature = "tailscale")]
-use crate::proxy::tailscale;
-#[cfg(feature = "onion")]
-use crate::proxy::tor;
-#[cfg(feature = "tuic")]
-use crate::proxy::tuic;
-#[cfg(feature = "wireguard")]
-use crate::proxy::wg;
 use crate::{
     Error,
     app::remote_content_manager::{
@@ -21,16 +9,16 @@ use crate::{
         },
     },
     common::errors::map_io_error,
-    config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths},
+    config::{
+        internal::proxy::{OutboundProxyProtocol, PROXY_GLOBAL},
+        safe_paths::SafePaths,
+    },
     proxy::{
-        AnyOutboundHandler, Plugins, anytls,
-        direct::{self},
-        hysteria2, reject, socks, trojan,
+        AnyOutboundHandler, Plugins, reject,
         utils::{
             DirectConnector, OutboundHandlerRegistry, ProxyConnector,
             RemoteConnector,
         },
-        vless, vmess,
     },
 };
 use async_trait::async_trait;
@@ -85,10 +73,7 @@ impl ProxySetProvider {
         vehicle: ThreadSafeProviderVehicle,
         hc: HealthCheck,
         registry: Option<OutboundHandlerRegistry>,
-        #[cfg_attr(not(feature = "tailscale"), allow(unused_variables))] cwd: Option<
-            std::path::PathBuf,
-        >,
-        #[cfg_attr(not(feature = "plugin"), allow(unused_variables))]
+        cwd: Option<std::path::PathBuf>,
         plugins: Plugins,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
@@ -127,13 +112,32 @@ impl ProxySetProvider {
                         > = HashMap::new();
                         for handler in &input {
                             if let Some(connector_name) = handler.support_dialer() {
-                                let outbound =
+                                let mut outbound =
                                     reg.get(connector_name).cloned().or_else(|| {
                                         input
                                             .iter()
                                             .find(|p| p.name() == connector_name)
                                             .cloned()
                                     });
+                                // GLOBAL also has the proxies of other
+                                // providers. It is there once startup is done.
+                                if outbound.is_none()
+                                    && let Some(global) = reg.get(PROXY_GLOBAL)
+                                    && let Some(global) =
+                                        global.try_as_group_handler()
+                                {
+                                    outbound = global
+                                        .get_proxies()
+                                        .await
+                                        .into_iter()
+                                        .find(|p| p.name() == connector_name)
+                                        // Never dial without the first hop.
+                                        .or_else(|| {
+                                            Some(Arc::new(reject::Handler::new(
+                                                connector_name,
+                                            )))
+                                        });
+                                }
                                 if let Some(outbound) = outbound {
                                     let connector = connectors
                                         .entry(connector_name.to_string())
@@ -215,97 +219,15 @@ impl ProxySetProvider {
                     })
                     .filter_map(|mut x| {
                         let name = x.name().to_owned();
-                        let build = || -> Result<AnyOutboundHandler, Error> {
+                        let build = || {
                             if let Some(root) = policy {
                                 root.outbound(&mut x)?;
                             }
-                            match x {
-                                OutboundProxyProtocol::Direct(d) => {
-                                    Ok(Arc::new(direct::Handler::new(&d.name)) as _)
-                                }
-                                OutboundProxyProtocol::Reject(r) => {
-                                    Ok(Arc::new(reject::Handler::new(&r.name)) as _)
-                                }
-                                #[cfg(feature = "shadowsocks")]
-                                OutboundProxyProtocol::Ss(s) => {
-                                    let h: shadowsocks::outbound::Handler =
-                                        s.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Socks5(s) => {
-                                    let h: socks::outbound::Handler =
-                                        s.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Anytls(anytls) => {
-                                    let h: anytls::Handler = anytls.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Trojan(tr) => {
-                                    let h: trojan::Handler = tr.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Vmess(vm) => {
-                                    let h: vmess::Handler = vm.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Vless(vl) => {
-                                    let h: vless::Handler = vl.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                OutboundProxyProtocol::Hysteria2(h) => {
-                                    let h: hysteria2::Handler = h.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "ssh")]
-                                OutboundProxyProtocol::Ssh(s) => {
-                                    let h: ssh::Handler = s.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "wireguard")]
-                                OutboundProxyProtocol::Wireguard(wg) => {
-                                    let h: wg::Handler = wg.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "onion")]
-                                OutboundProxyProtocol::Tor(tor) => {
-                                    let h: tor::Handler = tor.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "tuic")]
-                                OutboundProxyProtocol::Tuic(tuic) => {
-                                    let h: tuic::Handler = tuic.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "naive")]
-                                OutboundProxyProtocol::Naive(config) => {
-                                    config.validate_provider_options()?;
-                                    let h: crate::proxy::naive::Handler =
-                                        config.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "shadowquic")]
-                                OutboundProxyProtocol::ShadowQuic(sq) => {
-                                    let h: crate::proxy::shadowquic::Handler =
-                                        sq.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "tailscale")]
-                                OutboundProxyProtocol::Tailscale(mut tscfg) => {
-                                    if let Some(ref cwd) = cwd {
-                                        tscfg.resolve_state_dir(cwd);
-                                    }
-                                    let h: tailscale::Handler = tscfg.try_into()?;
-                                    Ok(Arc::new(h) as _)
-                                }
-                                #[cfg(feature = "plugin")]
-                                OutboundProxyProtocol::Plugin(p) => {
-                                    let h = crate::proxy::plugin::Handler::new(
-                                        p, &plugins,
-                                    )?;
-                                    Ok(Arc::new(h) as _)
-                                }
+                            #[cfg(feature = "naive")]
+                            if let OutboundProxyProtocol::Naive(config) = &x {
+                                config.validate_provider_options()?;
                             }
+                            x.into_handler(cwd.as_deref(), &plugins)
                         };
                         build()
                             .map_err(|e| {

@@ -1,18 +1,4 @@
 use super::utils::proxy_groups_dag_sort;
-#[cfg(feature = "shadowquic")]
-use crate::proxy::shadowquic;
-#[cfg(feature = "shadowsocks")]
-use crate::proxy::shadowsocks;
-#[cfg(feature = "ssh")]
-use crate::proxy::ssh;
-#[cfg(feature = "tailscale")]
-use crate::proxy::tailscale;
-#[cfg(feature = "onion")]
-use crate::proxy::tor;
-#[cfg(feature = "tuic")]
-use crate::proxy::tuic;
-#[cfg(feature = "wireguard")]
-use crate::proxy::wg;
 use crate::{
     Error,
     app::{
@@ -36,15 +22,12 @@ use crate::{
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
     proxy::{
-        AnyOutboundHandler, Plugins, anytls,
-        direct::{self},
-        fallback,
+        AnyOutboundHandler, Plugins, fallback,
         group::smart,
-        hysteria2, loadbalance, reject, relay,
+        loadbalance, reject, relay,
         selector::{self, ThreadSafeSelectorControl},
-        socks, trojan, urltest,
+        urltest,
         utils::{DirectConnector, OutboundHandlerRegistry, ProxyConnector},
-        vless, vmess,
     },
 };
 use anyhow::Result;
@@ -388,200 +371,23 @@ impl OutboundManager {
 
     /// Load the plain (non-group) outbounds at startup.
     ///
-    /// `cwd` is the directory containing the configuration and is used to
-    /// resolve relative paths such as Tailscale's `state-dir`. The parameter
-    /// remains in the signature when the `tailscale` feature is disabled so
-    /// that call sites stay feature-independent.
+    /// One that can't be built rejects its traffic: without a handler of that
+    /// name, the traffic would go DIRECT.
     pub fn load_plain_outbounds(
         outbounds: Vec<OutboundProxyProtocol>,
-        #[cfg_attr(
-            not(any(feature = "tailscale", feature = "naive")),
-            allow(unused_variables)
-        )]
         cwd: &std::path::Path,
-        #[cfg_attr(not(feature = "plugin"), allow(unused_variables))]
         plugins: &Plugins,
     ) -> Vec<AnyOutboundHandler> {
         outbounds
             .into_iter()
-            .filter_map(|outbound| match outbound {
-                OutboundProxyProtocol::Direct(d) => {
-                    Some(Arc::new(direct::Handler::new(&d.name)) as _)
-                }
-                OutboundProxyProtocol::Reject(r) => {
-                    Some(Arc::new(reject::Handler::new(&r.name)) as _)
-                }
-                #[cfg(feature = "shadowsocks")]
-                OutboundProxyProtocol::Ss(s) => {
-                    let name = s.common_opts.name.clone();
-                    s.try_into()
-                        .map(|x: shadowsocks::outbound::Handler| {
-                            Arc::new(x) as AnyOutboundHandler
-                        })
-                        .inspect_err(|e| {
-                            error!(
-                                "failed to load shadowsocks outbound {}: {}",
-                                name, e
-                            );
-                        })
-                        .ok()
-                }
-                OutboundProxyProtocol::Socks5(s) => {
-                    let name = s.common_opts.name.clone();
-                    s.try_into()
-                        .map(|x: socks::outbound::Handler| {
-                            Arc::new(x) as AnyOutboundHandler
-                        })
-                        .inspect_err(|e| {
-                            error!("failed to load socks5 outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                OutboundProxyProtocol::Anytls(v) => {
-                    let name = v.common_opts.name.clone();
-                    v.try_into()
-                        .map(|x: anytls::Handler| Arc::new(x) as _)
-                        .inspect_err(|e| {
-                            error!("failed to load anytls outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                OutboundProxyProtocol::Vmess(v) => {
-                    let name = v.common_opts.name.clone();
-                    v.try_into()
-                        .map(|x: vmess::Handler| Arc::new(x) as AnyOutboundHandler)
-                        .inspect_err(|e| {
-                            error!("failed to load vmess outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                OutboundProxyProtocol::Vless(v) => {
-                    let name = v.common_opts.name.clone();
-                    v.try_into()
-                        .map(|x: vless::Handler| Arc::new(x) as AnyOutboundHandler)
-                        .inspect_err(|e| {
-                            error!("failed to load vless outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                OutboundProxyProtocol::Trojan(v) => {
-                    let name = v.common_opts.name.clone();
-                    v.try_into()
-                        .map(|x: trojan::Handler| Arc::new(x) as _)
-                        .inspect_err(|e| {
-                            error!("failed to load trojan outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                OutboundProxyProtocol::Hysteria2(h) => {
-                    let name = h.name.clone();
-                    h.try_into()
-                        .map(|x: hysteria2::Handler| Arc::new(x) as _)
-                        .inspect_err(|e| {
-                            error!(
-                                "failed to load hysteria2 outbound {}: {}",
-                                name, e
-                            );
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "naive")]
-                OutboundProxyProtocol::Naive(mut config) => {
-                    config.resolve_paths(cwd);
-                    let name = &config.common_opts.name;
-                    let handler = crate::proxy::naive::Handler::try_from(&config)
-                        .inspect_err(|e| {
-                            error!("failed to load naive outbound {}: {}", name, e);
-                        })
-                        .ok()?;
-                    Some(Arc::new(handler) as AnyOutboundHandler)
-                }
-                #[cfg(feature = "wireguard")]
-                OutboundProxyProtocol::Wireguard(wg) => {
-                    let name = wg.common_opts.name.clone();
-                    wg.try_into()
-                        .map(|x: wg::Handler| Arc::new(x) as AnyOutboundHandler)
-                        .inspect_err(|e| {
-                            error!(
-                                "failed to load wireguard outbound {}: {}",
-                                name, e
-                            );
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "ssh")]
-                OutboundProxyProtocol::Ssh(ssh) => {
-                    let name = ssh.common_opts.name.clone();
-                    ssh.try_into()
-                        .map(|x: ssh::Handler| Arc::new(x) as _)
-                        .inspect_err(|e| {
-                            error!("failed to load ssh outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "onion")]
-                OutboundProxyProtocol::Tor(tor) => {
-                    let name = tor.name.clone();
-                    tor.try_into()
-                        .map(|x: tor::Handler| Arc::new(x) as _)
-                        .inspect_err(|e| {
-                            error!("failed to load tor outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "tuic")]
-                OutboundProxyProtocol::Tuic(tuic) => {
-                    let name = tuic.common_opts.name.clone();
-                    tuic.try_into()
-                        .map(|x: tuic::Handler| Arc::new(x) as _)
-                        .inspect_err(|e| {
-                            error!("failed to load tuic outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "shadowquic")]
-                OutboundProxyProtocol::ShadowQuic(sqcfg) => {
-                    let name = sqcfg.common_opts.name.clone();
-                    sqcfg
-                        .try_into()
-                        .map(|x: shadowquic::Handler| {
-                            Arc::new(x) as AnyOutboundHandler
-                        })
-                        .inspect_err(|e| {
-                            error!(
-                                "failed to load shadowquic outbound {}: {}",
-                                name, e
-                            );
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "tailscale")]
-                OutboundProxyProtocol::Tailscale(mut tscfg) => {
-                    let name = tscfg.name.clone();
-                    tscfg.resolve_state_dir(cwd);
-                    tscfg
-                        .try_into()
-                        .map(|x: tailscale::Handler| {
-                            Arc::new(x) as AnyOutboundHandler
-                        })
-                        .inspect_err(|e| {
-                            error!(
-                                "failed to load tailscale outbound {}: {}",
-                                name, e
-                            );
-                        })
-                        .ok()
-                }
-                #[cfg(feature = "plugin")]
-                OutboundProxyProtocol::Plugin(p) => {
-                    let name = p.name.clone();
-                    crate::proxy::plugin::Handler::new(p, plugins)
-                        .map(|x| Arc::new(x) as AnyOutboundHandler)
-                        .inspect_err(|e| {
-                            error!("failed to load plugin outbound {}: {}", name, e);
-                        })
-                        .ok()
-                }
+            .map(|outbound| {
+                let name = outbound.name().to_owned();
+                outbound
+                    .into_handler(Some(cwd), plugins)
+                    .unwrap_or_else(|e| {
+                        error!("outbound {name} rejects all traffic: {e}");
+                        Arc::new(reject::Handler::new(&name))
+                    })
             })
             .collect()
     }
@@ -1145,7 +951,12 @@ mod tests {
             self as proxy, OutboundFileProvider, OutboundGroupFallback,
             OutboundGroupProtocol, OutboundGroupSelect, OutboundGroupUrlTest,
         },
-        proxy::mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+        proxy::{
+            direct,
+            mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+            utils::test_utils::noop::NoopResolver,
+        },
+        session::Session,
     };
     use std::sync::Arc;
 
@@ -1184,6 +995,85 @@ mod tests {
         );
         let global = mgr.get_outbound(PROXY_GLOBAL).await.unwrap();
         assert!(Arc::ptr_eq(listed.last().unwrap(), &global));
+    }
+
+    /// WebSocket without its options cannot be built.
+    #[test]
+    fn a_proxy_that_cannot_be_built_rejects_its_traffic() -> anyhow::Result<()> {
+        let bad: HashMap<String, serde_yaml::Value> = serde_yaml::from_str(
+            "{name: bad, type: trojan, server: a.test, port: 1, password: p, \
+             network: ws}",
+        )?;
+        let handlers = OutboundManager::load_plain_outbounds(
+            vec![OutboundProxyProtocol::try_from(bad)?],
+            std::path::Path::new("."),
+            &Default::default(),
+        );
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0].name(), "bad");
+        assert_eq!(handlers[0].proto().to_string(), "Reject");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refreshed_proxies_never_skip_their_dialer() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let node = |name: &str, dialer: &str| {
+            format!(
+                "  - {{name: {name}, type: socks5, server: 127.0.0.1, port: \
+                 {port}, dialer-proxy: {dialer}}}\n"
+            )
+        };
+        let provider = |name: &str, content: String| -> anyhow::Result<_> {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content)?;
+            let definition = serde_yaml::from_str(&format!(
+                "{{name: {name}, type: file, path: '{}', health-check: {{enable: \
+                 false}}}}",
+                path.display()
+            ))?;
+            Ok((name.to_owned(), definition))
+        };
+        let mgr = OutboundManager::new(
+            vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            vec![],
+            HashMap::from([
+                provider("hops", "proxies: [{name: hop, type: direct}]".into())?,
+                provider("nodes", format!("proxies:\n{}", node("old", "hop")))?,
+            ]),
+            vec![],
+            Arc::new(MockClashResolver::new()),
+            ThreadSafeCacheFile::new("", false),
+            dir.path().to_string_lossy().into_owned(),
+            None,
+            Default::default(),
+            Default::default(),
+        )
+        .await?;
+
+        std::fs::write(
+            dir.path().join("nodes"),
+            format!("proxies:\n{}{}", node("found", "hop"), node("lost", "none")),
+        )?;
+        let nodes = mgr
+            .get_proxy_provider("nodes")
+            .ok_or_else(|| anyhow::anyhow!("no provider"))?;
+        nodes.update().await?;
+
+        let sess = Session::default();
+        for proxy in nodes.proxies().await {
+            let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+            tokio::select! {
+                _ = server.accept() => assert_eq!(proxy.name(), "found"),
+                result = proxy.connect_stream(&sess, resolver) => {
+                    assert_eq!(proxy.name(), "lost");
+                    assert!(result.is_err());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A proxy provider whose first load fails must not fail the config. Its
