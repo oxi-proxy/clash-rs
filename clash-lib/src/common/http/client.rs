@@ -6,10 +6,7 @@ use crate::{
     },
     common::tls::GLOBAL_ROOT_STORE,
     config::internal::proxy::PROXY_DIRECT,
-    proxy::{
-        direct,
-        utils::{DirectConnector, OutboundHandlerRegistry},
-    },
+    proxy::{direct, utils::OutboundHandlerRegistry},
     session::{Session, SocksAddr},
 };
 use futures::FutureExt;
@@ -37,7 +34,6 @@ enum HttpRouting {
 pub struct HttpClient {
     dns_resolver: ThreadSafeDNSResolver,
     routing: HttpRouting,
-    direct: DirectConnector,
     tls_config: Arc<rustls::ClientConfig>,
     timeout: tokio::time::Duration,
 }
@@ -58,15 +54,9 @@ impl HttpClient {
         Ok(HttpClient {
             dns_resolver,
             routing: HttpRouting::Bootstrap(bootstrap_outbounds),
-            direct: DirectConnector::default(),
             tls_config: Arc::new(tls_config),
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
         })
-    }
-
-    pub(crate) fn with_direct_connector(mut self, direct: DirectConnector) -> Self {
-        self.direct = direct;
-        self
     }
 
     pub(crate) fn timeout(&self) -> tokio::time::Duration {
@@ -117,12 +107,8 @@ impl HttpClient {
                     }
                     _ => None,
                 };
-                handler.unwrap_or_else(|| {
-                    Arc::new(direct::Handler::with_connector(
-                        PROXY_DIRECT,
-                        self.direct,
-                    ))
-                })
+                handler
+                    .unwrap_or_else(|| Arc::new(direct::Handler::new(PROXY_DIRECT)))
             }
         };
         trace!(outbound = %outbound.name(), "using outbound");

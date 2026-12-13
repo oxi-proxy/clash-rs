@@ -2,7 +2,9 @@ use super::inbound::InboundHandlerTrait;
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{ToCanonical, try_create_dualstack_tcplistener},
+    proxy::utils::{
+        ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener,
+    },
     session::{Network, Session, Type},
 };
 
@@ -84,7 +86,7 @@ impl InboundHandlerTrait for RedirInbound {
                 }
             }
 
-            if let Err(e) = self.dispatcher.apply_tcp_options(&socket) {
+            if let Err(e) = apply_tcp_options(&socket) {
                 warn!("redir apply_tcp_options failed: {e}");
                 continue;
             }

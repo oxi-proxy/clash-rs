@@ -593,7 +593,7 @@ impl RemoteConnector for RecordingConnector {
             .lock()
             .unwrap()
             .push((address.to_owned(), port, packet_mark));
-        DirectConnector::default()
+        DirectConnector::new()
             .connect_stream(resolver, address, port, iface, None)
             .await
     }

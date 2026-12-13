@@ -30,7 +30,6 @@ use crate::{
 #[derive(Default)]
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
-    pub(crate) direct: DirectConnector,
     pub name: String,
 }
 
@@ -103,7 +102,7 @@ impl OutboundHandler for Handler {
             }
             _ => {
                 let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(self.opts.direct);
+                    Box::new(DirectConnector::new());
                 let (proxies, last) = proxies.split_at(proxies.len() - 1);
                 for proxy in proxies {
                     debug!(
@@ -148,7 +147,7 @@ impl OutboundHandler for Handler {
             }
             _ => {
                 let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(self.opts.direct);
+                    Box::new(DirectConnector::new());
                 let (proxies, last) = proxies.split_at(proxies.len() - 1);
                 for proxy in proxies {
                     debug!(

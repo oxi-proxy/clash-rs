@@ -152,7 +152,7 @@ impl DhcpClient {
                     })
                     .collect(),
                 None,
-                direct_only_registry(None),
+                direct_only_registry(),
                 None,
                 self.fw_mark,
                 None,

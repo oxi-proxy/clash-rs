@@ -5,6 +5,7 @@ use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -12,6 +13,13 @@ use tokio::{
     time::timeout,
 };
 use tracing::{debug, error, instrument, trace};
+
+static TCP_KEEPALIVE_DISABLED: AtomicBool =
+    AtomicBool::new(crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE);
+
+pub(crate) fn set_tcp_keepalive_disabled(disabled: bool) {
+    TCP_KEEPALIVE_DISABLED.store(disabled, Ordering::Relaxed);
+}
 
 enum TcpSide {
     Inbound,
@@ -55,12 +63,11 @@ impl TcpSide {
     }
 }
 
-pub fn apply_tcp_options(
-    s: &TcpStream,
-    disable_keep_alive: bool,
-) -> std::io::Result<()> {
-    TcpSide::Inbound
-        .apply_keepalive(&socket2::SockRef::from(s), disable_keep_alive)?;
+pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
+    TcpSide::Inbound.apply_keepalive(
+        &socket2::SockRef::from(s),
+        TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed),
+    )?;
     // Disable Nagle's algorithm so that small writes (e.g. HTTP response
     // headers arriving from the proxy side) are forwarded to the client
     // immediately without waiting for a full TCP segment.
@@ -112,7 +119,6 @@ pub async fn new_tcp_stream(
     endpoint: SocketAddr,
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
-    disable_keep_alive: bool,
 ) -> std::io::Result<TcpStream> {
     let family = socket2::Domain::for_address(endpoint);
     let socket = socket2::Socket::new(family, socket2::Type::STREAM, None)?;
@@ -129,7 +135,8 @@ pub async fn new_tcp_stream(
         mark.apply_to(&socket)?;
     }
 
-    TcpSide::Outbound.apply_keepalive(&socket, disable_keep_alive)?;
+    TcpSide::Outbound
+        .apply_keepalive(&socket, TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed))?;
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
 
@@ -207,20 +214,22 @@ pub async fn new_tcp_stream_happy_eyeballs(
     endpoints: &[SocketAddr],
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
-    disable_keep_alive: bool,
 ) -> std::io::Result<TcpStream> {
     if endpoints.is_empty() {
         return Err(std::io::Error::other("no destination address provided"));
     }
     if endpoints.len() == 1 {
-        return new_tcp_stream(endpoints[0], iface, so_mark, disable_keep_alive)
-            .await;
+        return new_tcp_stream(endpoints[0], iface, so_mark).await;
     }
 
-    let connect_candidate = |addr| async move {
-        let res = new_tcp_stream(addr, iface, so_mark, disable_keep_alive).await;
+    async fn connect_candidate(
+        addr: SocketAddr,
+        iface: Option<OutboundInterface>,
+        so_mark: Option<SocketMark>,
+    ) -> (std::io::Result<TcpStream>, SocketAddr) {
+        let res = new_tcp_stream(addr, iface.as_ref(), so_mark).await;
         (res, addr)
-    };
+    }
 
     let sorted = sort_addrs_happy_eyeballs(endpoints);
     let mut candidate_idx = 0;
@@ -230,7 +239,7 @@ pub async fn new_tcp_stream_happy_eyeballs(
     // Start dialing the first candidate immediately
     let first_addr = sorted[candidate_idx];
     candidate_idx += 1;
-    in_flight.push(connect_candidate(first_addr));
+    in_flight.push(connect_candidate(first_addr, iface.cloned(), so_mark));
 
     let mut delay_timer = Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)));
 
@@ -250,7 +259,11 @@ pub async fn new_tcp_stream_happy_eyeballs(
                         if in_flight.is_empty() && candidate_idx < sorted.len() {
                             let next_addr = sorted[candidate_idx];
                             candidate_idx += 1;
-                            in_flight.push(connect_candidate(next_addr));
+                            in_flight.push(connect_candidate(
+                                next_addr,
+                                iface.cloned(),
+                                so_mark,
+                            ));
                             delay_timer = if candidate_idx < sorted.len() {
                                 Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)))
                             } else {
@@ -275,7 +288,11 @@ pub async fn new_tcp_stream_happy_eyeballs(
             }, if delay_timer.is_some() && candidate_idx < sorted.len() => {
                 let next_addr = sorted[candidate_idx];
                 candidate_idx += 1;
-                in_flight.push(connect_candidate(next_addr));
+                in_flight.push(connect_candidate(
+                    next_addr,
+                    iface.cloned(),
+                    so_mark,
+                ));
                 delay_timer = if candidate_idx < sorted.len() {
                     Some(Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY)))
                 } else {
@@ -487,7 +504,6 @@ pub fn try_create_dualstack_tcplistener(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE;
     use std::{net::SocketAddrV6, time::Duration};
 
     #[cfg(windows)]
@@ -575,35 +591,21 @@ mod tests {
         for addr in ["127.0.0.1:0", "[::1]:0"] {
             let listener = TcpListener::bind(addr).await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let control =
-                new_tcp_stream(addr, None, None, DEFAULT_DISABLE_KEEP_ALIVE)
-                    .await
-                    .unwrap();
+            let control = new_tcp_stream(addr, None, None).await.unwrap();
             let expected = socket2::SockRef::from(&control).mark().unwrap();
             assert_ne!(expected & 0xffff, 0, "netd must select a network");
             assert_eq!(expected & MARK, 0);
 
-            let marked = new_tcp_stream(
-                addr,
-                None,
-                Some(MARK.into()),
-                DEFAULT_DISABLE_KEEP_ALIVE,
-            )
-            .await
-            .unwrap();
+            let marked =
+                new_tcp_stream(addr, None, Some(MARK.into())).await.unwrap();
             assert_eq!(
                 socket2::SockRef::from(&marked).mark().unwrap(),
                 expected | MARK
             );
 
-            let err = new_tcp_stream(
-                addr,
-                None,
-                Some(256.into()),
-                DEFAULT_DISABLE_KEEP_ALIVE,
-            )
-            .await
-            .unwrap_err();
+            let err = new_tcp_stream(addr, None, Some(256.into()))
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
     }
@@ -854,13 +856,12 @@ mod tests {
             &[dummy_addr, working_addr],
             None,
             None,
-            !DEFAULT_DISABLE_KEEP_ALIVE,
         )
-        .await
-        .expect("Happy Eyeballs should connect to the working address");
-        assert_eq!(
-            socket2::SockRef::from(&stream).keepalive().unwrap(),
-            DEFAULT_DISABLE_KEEP_ALIVE
+        .await;
+
+        assert!(
+            stream.is_ok(),
+            "Happy Eyeballs should connect to the working address"
         );
     }
 
@@ -870,21 +871,21 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let accept = tokio::spawn(async move { listener.accept().await });
-        let stream =
-            super::new_tcp_stream(addr, None, None, DEFAULT_DISABLE_KEEP_ALIVE)
-                .await
-                .unwrap();
+        let stream = super::new_tcp_stream(addr, None, None).await.unwrap();
         let (peer, _) = accept.await.unwrap().unwrap();
-        apply_tcp_options(&peer, DEFAULT_DISABLE_KEEP_ALIVE).unwrap();
+        apply_tcp_options(&peer).unwrap();
 
         for (stream, side) in
             [(&stream, TcpSide::Outbound), (&peer, TcpSide::Inbound)]
         {
             let socket = socket2::SockRef::from(stream);
             assert!(stream.nodelay().unwrap());
-            assert_eq!(socket.keepalive().unwrap(), !DEFAULT_DISABLE_KEEP_ALIVE);
+            assert_eq!(
+                socket.keepalive().unwrap(),
+                !crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE
+            );
 
-            // Check both overrides on the same socket.
+            // Exercise both overrides without mutating process-wide settings.
             side.apply_keepalive(&socket, false).unwrap();
             assert!(socket.keepalive().unwrap());
             #[cfg(any(

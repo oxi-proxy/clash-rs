@@ -13,7 +13,7 @@ use crate::{
     config::internal::listener::InboundUser,
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, try_create_dualstack_tcplistener},
+        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
     },
 };
 use async_trait::async_trait;
@@ -122,7 +122,7 @@ impl InboundHandlerTrait for AnytlsInbound {
                         continue;
                     }
 
-                    if let Err(e) = self.dispatcher.apply_tcp_options(&stream) {
+                    if let Err(e) = apply_tcp_options(&stream) {
                         warn!(
                             "anytls inbound {}: apply_tcp_options failed: {e}",
                             self.addr

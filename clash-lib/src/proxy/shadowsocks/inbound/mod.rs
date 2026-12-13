@@ -9,7 +9,10 @@ use crate::{
         datagram::PacketDatagram,
         inbound::InboundHandlerTrait,
         shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
-        utils::{ToCanonical, new_udp_socket, try_create_dualstack_tcplistener},
+        utils::{
+            ToCanonical, apply_tcp_options, new_udp_socket,
+            try_create_dualstack_tcplistener,
+        },
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -213,7 +216,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
 
                         debug!("Shadowsocks TCP connection target: {:?}", target);
 
-                        if dispatcher.apply_tcp_options(socket.get_ref()).is_err() {
+                        if apply_tcp_options(socket.get_ref()).is_err() {
                             warn!("Failed to apply TCP options to Shadowsocks socket");
                             return;
                         }
