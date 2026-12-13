@@ -100,3 +100,34 @@ impl TryFrom<&OutboundWireguard> for Handler {
         Ok(h)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "KIlDUePHyYwzjgn18przw/ZwPioJhh2aEyhxb/dtCXI=";
+
+    #[test]
+    fn bad_keys_fail_without_showing_the_key() -> anyhow::Result<()> {
+        let valid: OutboundWireguard = serde_yaml::from_str(&format!(
+            "{{name: wg, server: 127.0.0.1, port: 51820, ip: 10.0.0.2/32, \
+             private-key: {KEY}, public-key: {KEY}, preshared-key: {KEY}}}"
+        ))?;
+        Handler::try_from(&valid)?;
+
+        for field in ["private-key", "public-key", "pre-shared-key"] {
+            let mut config = serde_yaml::to_value(&valid)?;
+            config[field] = "secret".into();
+            let config: OutboundWireguard = serde_yaml::from_value(config)?;
+            let error = Handler::try_from(&config).err().map(|e| e.to_string());
+            assert_eq!(
+                error,
+                Some(format!(
+                    "invalid config: invalid wireguard {field} of wg: illegal key \
+                     size"
+                ))
+            );
+        }
+        Ok(())
+    }
+}
