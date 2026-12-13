@@ -187,6 +187,7 @@ impl ProxySetProvider {
                     Error::InvalidConfig(format!("{n}: proxies is empty"))
                 })?;
                 let policy = SafePaths::current();
+                let listed = !proxies.is_empty();
                 let mut error = None;
                 let handlers: Vec<_> = proxies
                     .into_iter()
@@ -317,11 +318,15 @@ impl ProxySetProvider {
                             .ok()
                     })
                     .collect();
-                match error {
-                    // Keep the previous proxies if none of the new ones work.
-                    Some(e) if handlers.is_empty() => Err(e.into()),
-                    _ => Ok(handlers),
+                // Keep the previous proxies if none of the new ones work.
+                if handlers.is_empty() && listed {
+                    return Err(error
+                        .unwrap_or_else(|| {
+                            Error::InvalidConfig(format!("{n}: no usable proxy"))
+                        })
+                        .into());
                 }
+                Ok(handlers)
             },
         );
 
@@ -515,9 +520,12 @@ mod tests {
         let bad = "{name: bad, type: trojan, server: a.test, port: 1, password: p, \
                    network: ws}";
         let dir = tempfile::tempdir()?;
+        let unreadable = "{name: unreadable, type: trojan}";
         for (proxies, expected) in [
             (format!("[{bad}, {good}]"), Some(vec!["good".to_owned()])),
             (format!("[{bad}]"), None),
+            (format!("[{unreadable}]"), None),
+            ("[]".to_owned(), Some(vec![])),
         ] {
             let file = dir.path().join("provider.yaml");
             std::fs::write(&file, format!("proxies: {proxies}"))?;
