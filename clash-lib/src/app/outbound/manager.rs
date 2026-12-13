@@ -34,7 +34,7 @@ use anyhow::Result;
 use erased_serde::Serialize;
 use hyper::Uri;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 static RESERVED_PROVIDER_NAME: &str = "default";
@@ -349,12 +349,23 @@ impl OutboundManager {
         let mut connectors = HashMap::new();
         for handler in all_handlers.values() {
             if let Some(connector_name) = handler.support_dialer() {
-                let outbound = all_handlers
-                    .get(connector_name)
-                    .ok_or(Error::InvalidConfig(format!(
-                        "connector {connector_name} not found"
-                    )))?
-                    .clone();
+                let outbound = match all_handlers.get(connector_name) {
+                    Some(outbound) => outbound.clone(),
+                    None if handlers.contains_key(handler.name()) => {
+                        return Err(Error::InvalidConfig(format!(
+                            "connector {connector_name} not found"
+                        )));
+                    }
+                    // Downloaded content must not keep the config from loading.
+                    None => {
+                        warn!(
+                            "{} rejects all traffic: connector {connector_name} \
+                             not found",
+                            handler.name()
+                        );
+                        Arc::new(reject::Handler::new(connector_name))
+                    }
+                };
                 let connector =
                     connectors.entry(connector_name).or_insert_with(|| {
                         Arc::new(ProxyConnector::new(
@@ -1044,8 +1055,9 @@ mod tests {
                 provider(
                     "nodes",
                     format!(
-                        "proxies:\n  - {{name: removed, type: direct}}\n{}",
-                        node("old", "hop")
+                        "proxies:\n  - {{name: removed, type: direct}}\n{}{}",
+                        node("old", "hop"),
+                        node("broken", "missing")
                     ),
                 )?,
             ]),
