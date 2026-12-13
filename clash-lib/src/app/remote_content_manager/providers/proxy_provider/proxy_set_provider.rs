@@ -106,6 +106,8 @@ impl ProxySetProvider {
                     if let Some(registry) = registry.as_ref().and_then(Weak::upgrade)
                     {
                         let reg = registry.read().await;
+                        // Still listed by GLOBAL.
+                        let replaced = inner.read().await.proxies.clone();
                         let mut connectors: HashMap<
                             String,
                             Arc<dyn RemoteConnector>,
@@ -130,7 +132,12 @@ impl ProxySetProvider {
                                         .get_proxies()
                                         .await
                                         .into_iter()
-                                        .find(|p| p.name() == connector_name)
+                                        .find(|p| {
+                                            p.name() == connector_name
+                                                && !replaced
+                                                    .iter()
+                                                    .any(|old| Arc::ptr_eq(old, p))
+                                        })
                                         // Never dial without the first hop.
                                         .or_else(|| {
                                             Some(Arc::new(reject::Handler::new(

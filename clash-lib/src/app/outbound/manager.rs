@@ -1041,7 +1041,13 @@ mod tests {
             vec![],
             HashMap::from([
                 provider("hops", "proxies: [{name: hop, type: direct}]".into())?,
-                provider("nodes", format!("proxies:\n{}", node("old", "hop")))?,
+                provider(
+                    "nodes",
+                    format!(
+                        "proxies:\n  - {{name: removed, type: direct}}\n{}",
+                        node("old", "hop")
+                    ),
+                )?,
             ]),
             vec![],
             Arc::new(MockClashResolver::new()),
@@ -1055,7 +1061,11 @@ mod tests {
 
         std::fs::write(
             dir.path().join("nodes"),
-            format!("proxies:\n{}{}", node("found", "hop"), node("lost", "none")),
+            format!(
+                "proxies:\n{}{}",
+                node("found", "hop"),
+                node("lost", "removed")
+            ),
         )?;
         let nodes = mgr
             .get_proxy_provider("nodes")
