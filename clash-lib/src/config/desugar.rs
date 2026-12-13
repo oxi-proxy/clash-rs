@@ -5,12 +5,14 @@ use cors::LegacyCorsToControllerCors;
 use dns::DnsListenToMultiple;
 use port::TopLevelPortsToListeners;
 use provider::{ImplicitProviderPaths, ProviderKeysToNames};
+use tun::RoutingMarkToTunMark;
 use tunnel::TopLevelTunnelsToListeners;
 
 mod cors;
 mod dns;
 mod port;
 mod provider;
+mod tun;
 mod tunnel;
 
 /// One rewrite of a configuration definition. Applying it twice should have
@@ -28,6 +30,7 @@ impl def::Config {
         LegacyCorsToControllerCors::desugar(self)?;
         DnsListenToMultiple::desugar(self)?;
         ProviderKeysToNames::desugar(self)?;
-        ImplicitProviderPaths::desugar(self)
+        ImplicitProviderPaths::desugar(self)?;
+        RoutingMarkToTunMark::desugar(self)
     }
 }
