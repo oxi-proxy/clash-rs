@@ -149,6 +149,17 @@ Main configuration sections:
 - `proxies` - Outbound proxy definitions
 - `proxy-groups` - Proxy group configurations
 
+## Code Changes
+
+- Before adding a function or type, search for one that already does the job, and extend it instead of adding a second version.
+- When new code replaces old code, remove the old path in the same PR.
+- Do not add code, options, or parameters that nothing uses yet.
+- Give a type one `new`. When a function needs many parameters, or callers pass several `None`s or `bool`s, take an options struct.
+- Do not add `.unwrap()` or `.expect()`, including in tests. Return a `Result` and use `?`. Input from configs, subscriptions, and the network must never cause a panic.
+- Keep the PR to what was asked. Leave unrelated code alone.
+- Keep comments short, and only explain what the code cannot show.
+- Before opening a PR, read your own diff again for duplicated or unused code, then run `cargo +nightly fmt --all` and `cargo clippy --workspace --all-features --all-targets`.
+
 ## Git Workflow
 
 **Never commit or push directly to `master`** — always create a PR branch and open a pull request.
