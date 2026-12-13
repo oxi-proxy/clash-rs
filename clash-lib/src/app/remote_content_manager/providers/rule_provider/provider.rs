@@ -416,10 +416,8 @@ impl Provider for RuleProviderImpl {
                 Err(e) => Err(map_io_error(e)),
             };
             // Only after the initial rules are installed, so an immediate
-            // refresh of a stale cache isn't overwritten by them. Started
-            // even when the first load failed (e.g. the network is not up
-            // yet): polling then retries it, and watching picks up a file
-            // that appears later.
+            // refresh of a stale cache isn't overwritten by them. Also runs
+            // after a failed first load, to retry it.
             fetcher.start_polling().await;
             // Auto-watch local file providers. Best-effort: watcher setup can
             // fail (inotify limits, unsupported filesystems), so log and keep
@@ -728,8 +726,6 @@ mod tests {
         }));
     }
 
-    /// A rule set whose first load fails (e.g. the network is not up yet) is
-    /// loaded by a later retry instead of staying empty until a restart.
     #[tokio::test(start_paused = true)]
     async fn failed_first_load_is_retried() {
         let dir = tempfile::tempdir().unwrap();

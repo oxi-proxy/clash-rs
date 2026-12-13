@@ -15,8 +15,7 @@ use crate::common::utils;
 
 use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 
-/// First delay before retrying a first load that failed. Doubles after each
-/// failed attempt, up to [`FIRST_LOAD_RETRY_MAX`] or the update interval.
+/// Backoff range for retrying a failed first load.
 const FIRST_LOAD_RETRY_MIN: Duration = Duration::from_secs(5);
 const FIRST_LOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -26,7 +25,7 @@ struct Inner {
     /// The content loaded by `initial()` came from a cache older than the
     /// interval, so polling should refresh right away.
     stale: bool,
-    /// Content has been loaded at least once, by `initial()` or an update.
+    /// Content has been loaded at least once.
     loaded: bool,
 }
 
@@ -196,9 +195,7 @@ where
     /// right away, and its `on_update` must not be overwritten by the older
     /// initial items.
     ///
-    /// Also call it when [`Fetcher::initial`] failed: the first load is then
-    /// retried with a backoff until it succeeds (even without an update
-    /// interval), and regular polling starts after that.
+    /// If `initial` failed, the load is first retried with a backoff.
     pub async fn start_polling(&self) {
         let (stale, loaded) = {
             let inner = self.state.inner.read().await;
@@ -447,14 +444,12 @@ where
                         _ = cancel_token.cancelled() => return,
                         _ = tokio::time::sleep(delay) => {}
                     }
-                    // A manual update or the file watcher may have loaded
-                    // the content in the meantime.
+                    // A manual update or the watcher may have loaded it.
                     if state.inner.read().await.loaded || run(()).await {
                         break;
                     }
                     delay = (delay * 2).min(max_retry_delay);
                 }
-                // The content was just loaded: wait a full interval again.
                 if let Some(ticker) = ticker.as_mut() {
                     ticker.reset();
                 }
@@ -723,8 +718,6 @@ mod tests {
         }
     }
 
-    /// A first load that fails (e.g. the network is not up yet) is retried
-    /// with a backoff, and regular polling takes over once it succeeds.
     #[tokio::test(start_paused = true)]
     async fn failed_first_load_is_retried() {
         let dir = tempfile::tempdir().unwrap();
@@ -736,15 +729,13 @@ mod tests {
             .return_const(path.to_str().unwrap().to_owned());
         let r = reads.clone();
         vehicle.expect_read().returning(move || {
-            // The first load and the first two retries fail.
             if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
                 Err(std::io::Error::other("network is unreachable"))
             } else {
                 Ok(b"rules".to_vec())
             }
         });
-        // A `File` vehicle keeps the cache write (a blocking task) out of the
-        // paused clock's way.
+        // `File` skips the blocking cache write, which upsets the paused clock.
         vehicle.expect_typ().return_const(ProviderVehicleType::File);
 
         let installed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -769,7 +760,7 @@ mod tests {
         assert!(f.initial().await.is_err());
         f.start_polling().await;
 
-        // Retries after 5s and 10s more fail; the one 20s after that works.
+        // Retries run at 5s, 15s and 35s; the last one succeeds.
         sleep(Duration::from_secs(34)).await;
         assert_eq!(reads(), 3);
         assert!(installed.lock().unwrap().is_empty());
@@ -777,15 +768,13 @@ mod tests {
         assert_eq!(reads(), 4);
         assert_eq!(*installed.lock().unwrap(), ["rules"]);
 
-        // Then the regular interval, counted from the successful load.
+        // Regular polling counts from the successful load.
         sleep(Duration::from_secs(3598)).await;
         assert_eq!(reads(), 4);
         sleep(Duration::from_secs(2)).await;
         assert_eq!(reads(), 5);
     }
 
-    /// Without an update interval, a failed first load is still retried, and
-    /// nothing is polled after it succeeds.
     #[tokio::test(start_paused = true)]
     async fn failed_first_load_is_retried_without_interval() {
         let dir = tempfile::tempdir().unwrap();
@@ -822,8 +811,6 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
-    /// A manual update that succeeds while a failed first load waits for its
-    /// retry stops the retries; with no interval nothing is polled after it.
     #[tokio::test(start_paused = true)]
     async fn manual_update_stops_first_load_retries() {
         let dir = tempfile::tempdir().unwrap();
@@ -835,8 +822,7 @@ mod tests {
             .return_const(path.to_str().unwrap().to_owned());
         let r = reads.clone();
         vehicle.expect_read().returning(move || {
-            // The first load fails, the manual update works, anything later
-            // fails.
+            // Only the manual update succeeds.
             match r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 1 => Ok(b"rules".to_vec()),
                 _ => Err(std::io::Error::other("network is unreachable")),
