@@ -81,6 +81,8 @@ fn set_fake_ip_gateway(
 }
 
 pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error> {
+    c.desugar()?;
+
     let mut proxy_names =
         vec![String::from(PROXY_DIRECT), String::from(PROXY_REJECT)];
 
@@ -177,7 +179,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                 (name, provider)
             })
             .collect(),
-        listeners: listener::convert(c.listeners.take(), c.tunnels.take(), &c)?,
+        listeners: listener::convert(c.listeners.take(), &c)?,
         inbound_providers: c
             .inbound_provider
             .take()

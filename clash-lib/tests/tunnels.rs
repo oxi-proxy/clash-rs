@@ -1,6 +1,6 @@
 mod common;
 
-use clash_lib::{Config, Options};
+use clash_lib::{ClashConfigDef, Config, Options, config::listener::InboundOpts};
 use common::{ClashInstance, send_http_request, wait_port_ready};
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
@@ -8,6 +8,63 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
 };
+
+#[test]
+fn desugar_tunnels_once_before_runtime_conversion() {
+    let mut config = r#"
+routing-mark: 2097152
+mixed-port: 8000
+listeners:
+  - {name: native, type: http, listen: 127.0.0.1, port: 8001}
+tunnels:
+  - "udp/tcp/udp,localhost:8002,example.org:80,DIRECT"
+  - {network: [tcp], address: "[::1]:8003", target: "[::1]:53"}
+"#
+    .parse::<ClashConfigDef>()
+    .unwrap();
+    let native = config.listeners.as_ref().unwrap()[0].clone();
+    config.desugar().unwrap();
+    assert!(config.tunnels.is_none());
+    let listeners = config.listeners.clone().unwrap();
+    assert_eq!(listeners.len(), 3);
+    assert_eq!(listeners[0], native);
+    let InboundOpts::Tunnel {
+        common_opts,
+        network,
+        target,
+        proxy,
+    } = &listeners[1]
+    else {
+        panic!("expected a tunnel listener");
+    };
+    assert_eq!(common_opts.fw_mark, config.routing_mark);
+    assert_eq!(common_opts.port, 8002);
+    assert_eq!(network, &["tcp", "udp"]);
+    assert_eq!(target, "example.org:80");
+    assert_eq!(proxy.as_deref(), Some("DIRECT"));
+
+    config.desugar().unwrap();
+    assert_eq!(config.listeners.as_ref(), Some(&listeners));
+    // The mixed port shortcut is still handled by runtime conversion.
+    assert_eq!(config.mixed_port.unwrap().0, 8000);
+    let runtime = Config::Def(config).try_parse().unwrap();
+    assert_eq!(runtime.listeners.len(), 4);
+}
+
+#[test]
+fn conflicting_tunnels_leave_the_definition_unchanged() {
+    let mut config = r#"
+tunnels:
+  - "tcp/udp,localhost:8002,example.org:80"
+  - "udp,127.0.0.1:8002,example.org:53"
+"#
+    .parse::<ClashConfigDef>()
+    .unwrap();
+    let error = config.desugar().unwrap_err();
+    assert!(error.to_string().contains("duplicate tunnel listener: udp"));
+    assert!(config.listeners.is_none());
+    assert_eq!(config.tunnels.unwrap().len(), 2);
+}
 
 #[test]
 fn parse_tunnels_alongside_native_listeners() {

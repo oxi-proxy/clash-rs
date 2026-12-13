@@ -1,4 +1,5 @@
 pub mod def;
+pub mod desugar;
 pub mod internal;
 pub mod safe_paths;
 mod tunnel;

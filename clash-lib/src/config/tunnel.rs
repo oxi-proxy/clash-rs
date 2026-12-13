@@ -1,4 +1,8 @@
-use std::{fmt, net::SocketAddr};
+use std::{
+    collections::HashSet,
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
 
 use serde::{
     Deserialize, Deserializer,
@@ -7,6 +11,8 @@ use serde::{
 
 use super::{
     config::BindAddress,
+    def,
+    desugar::DesugarAction,
     listener::{CommonInboundOpts, InboundOpts},
 };
 use crate::{Error, app::net::SocketMark, session::SocksAddr};
@@ -61,12 +67,34 @@ impl<'de> Deserialize<'de> for Tunnel {
     }
 }
 
+impl DesugarAction for Tunnel {
+    fn desugar(config: &mut def::Config) -> crate::Result<()> {
+        let Some(tunnels) = &config.tunnels else {
+            return Ok(());
+        };
+
+        // Validate all shorthand entries before changing either field.
+        let mut listeners = Vec::with_capacity(tunnels.len());
+        let mut sockets = HashSet::new();
+        for tunnel in tunnels {
+            listeners.push(tunnel.to_listener(config.routing_mark, &mut sockets)?);
+        }
+
+        if !listeners.is_empty() {
+            config.listeners.get_or_insert_default().extend(listeners);
+        }
+        config.tunnels = None;
+        Ok(())
+    }
+}
+
 impl Tunnel {
-    pub(super) fn into_listener(
-        self,
+    fn to_listener(
+        &self,
         fw_mark: Option<SocketMark>,
+        sockets: &mut HashSet<(IpAddr, u16, String)>,
     ) -> Result<InboundOpts, Error> {
-        let mut network = self.network;
+        let mut network = self.network.clone();
         if network.is_empty()
             || network.iter().any(|n| !matches!(n.as_str(), "tcp" | "udp"))
         {
@@ -111,6 +139,15 @@ impl Tunnel {
                 self.target
             )));
         }
+        for transport in &network {
+            if !sockets.insert((listen.ip(), listen.port(), transport.clone())) {
+                return Err(Error::InvalidConfig(format!(
+                    "duplicate tunnel listener: {transport} on {}:{}",
+                    listen.ip(),
+                    listen.port()
+                )));
+            }
+        }
         Ok(InboundOpts::Tunnel {
             common_opts: CommonInboundOpts {
                 name: format!("tunnel-{}-{listen}", network.join("-")),
@@ -121,7 +158,7 @@ impl Tunnel {
             },
             network,
             target: target.to_string(),
-            proxy: self.proxy.filter(|name| !name.is_empty()),
+            proxy: self.proxy.clone().filter(|name| !name.is_empty()),
         })
     }
 }
