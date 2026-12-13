@@ -32,6 +32,7 @@ impl TryFrom<&OutboundVmess> for Handler {
             );
         }
 
+        let network = s.network.as_deref().filter(|x| *x != "tcp");
         let h = Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
@@ -44,10 +45,8 @@ impl TryFrom<&OutboundVmess> for Handler {
             alter_id: s.alter_id,
             security: s.cipher.clone().unwrap_or_default(),
             udp: s.udp.unwrap_or(true),
-            transport: s
-                .network
-                .clone()
-                .map(|x| match x.as_str() {
+            transport: network
+                .map(|x| match x {
                     "ws" => s
                         .ws_opts
                         .as_ref()
@@ -128,9 +127,8 @@ impl TryFrom<&OutboundVmess> for Handler {
                             })
                             .unwrap_or(s.common_opts.server.to_owned()),
                     ),
-                    s.network
-                        .as_ref()
-                        .map(|x| match x.as_str() {
+                    network
+                        .map(|x| match x {
                             "ws" => Ok(vec!["http/1.1".to_owned()]),
                             "http" => Ok(vec![]),
                             "h2" | "grpc" | "xhttp" | "splithttp" => {
@@ -158,6 +156,18 @@ impl TryFrom<&OutboundVmess> for Handler {
 mod tests {
     use super::*;
     use crate::config::internal::proxy::{CommonConfigOptions, XhttpOpt};
+
+    #[test]
+    fn tcp_is_the_same_as_no_network() -> Result<(), Error> {
+        for network in [None, Some("tcp".to_owned())] {
+            Handler::try_from(&OutboundVmess {
+                network,
+                tls: Some(true),
+                ..Default::default()
+            })?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_vmess_network_xhttp() {

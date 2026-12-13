@@ -24,7 +24,6 @@ use crate::{
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
-    pub udp: bool,
 }
 
 pub struct Handler {
@@ -87,9 +86,6 @@ impl OutboundHandler for Handler {
 
     /// whether the outbound handler support UDP
     async fn support_udp(&self) -> bool {
-        if self.opts.udp {
-            return true;
-        }
         match self.find_alive_proxy(false).await {
             Some(proxy) => proxy.support_udp().await,
             None => false,

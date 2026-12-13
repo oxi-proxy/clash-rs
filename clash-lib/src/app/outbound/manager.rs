@@ -843,7 +843,6 @@ impl OutboundManager {
                                 url: Some(proto.url.clone()),
                                 connector: None,
                             },
-                            ..Default::default()
                         },
                         proto.tolerance.unwrap_or_default(),
                         providers,
@@ -893,7 +892,6 @@ impl OutboundManager {
                                     url: Some(proto.url.clone()),
                                     connector: None,
                                 },
-                                ..Default::default()
                             },
                             providers,
                             proxy_manager.clone(),

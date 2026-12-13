@@ -71,8 +71,9 @@ impl TryFrom<&OutboundTrojan> for Handler {
             },
             transport: s
                 .network
-                .as_ref()
-                .map(|x| match x.as_str() {
+                .as_deref()
+                .filter(|x| *x != "tcp")
+                .map(|x| match x {
                     "ws" => s
                         .ws_opts
                         .as_ref()
