@@ -15,7 +15,6 @@ use crate::{
         config::RuleProviderDef,
         rule::{RuleKind, RuleType},
     },
-    print_and_exit,
     session::Session,
 };
 
@@ -49,7 +48,7 @@ pub type ThreadSafeRouter = ArcRouter;
 const MATCH: &str = "MATCH";
 
 impl Router {
-    pub async fn new(
+    pub fn new(
         rules: Vec<RuleType>,
         rule_providers: HashMap<String, RuleProviderDef>,
         dns_resolver: ThreadSafeDNSResolver,
@@ -57,7 +56,7 @@ impl Router {
         asn_mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         cwd: String,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         if asn_mmdb.is_none()
             && rules.iter().any(|rule| match rule.kind() {
                 RuleKind::IpAsn { .. } => true,
@@ -70,37 +69,39 @@ impl Router {
             warn!("IP-ASN rules never match because `asn-mmdb` is not set");
         }
 
-        let mut rule_provider_registry = HashMap::new();
-
-        Self::load_rule_providers(
+        let rule_providers = Self::build_rule_providers(
             rule_providers,
-            &mut rule_provider_registry,
             dns_resolver.clone(),
             country_mmdb.clone(),
             geodata.clone(),
             cwd,
-        )
-        .await
-        .ok();
+        )?;
 
-        Self {
-            rules: rules
-                .into_iter()
-                .map(|r| {
-                    map_rule_entry(
-                        r,
-                        country_mmdb.clone(),
-                        geodata.clone(),
-                        Some(&rule_provider_registry),
-                    )
-                })
-                .collect(),
+        let rules = rules
+            .into_iter()
+            .map(|r| {
+                map_rule_entry(
+                    r,
+                    country_mmdb.clone(),
+                    geodata.clone(),
+                    Some(&rule_providers),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Only a configuration that loaded may start background work.
+        for provider in rule_providers.values() {
+            Self::spawn_initialize(provider.clone());
+        }
+
+        Ok(Self {
+            rules,
             dns_resolver,
 
             country_mmdb,
             asn_mmdb,
-            rule_providers: rule_provider_registry,
-        }
+            rule_providers,
+        })
     }
 
     pub fn get_rule_providers(&self) -> &HashMap<String, ThreadSafeRuleProvider> {
@@ -239,21 +240,25 @@ impl Router {
         }
     }
 
-    async fn load_rule_providers(
+    fn build_rule_providers(
         rule_providers: HashMap<String, RuleProviderDef>,
-        rule_provider_registry: &mut HashMap<String, ThreadSafeRuleProvider>,
         resolver: ThreadSafeDNSResolver,
         mmdb: Option<MmdbLookup>,
         geodata: Option<GeoDataLookup>,
         cwd: String,
-    ) -> Result<(), Error> {
+    ) -> Result<HashMap<String, ThreadSafeRuleProvider>, Error> {
+        let mut rule_provider_registry: HashMap<String, ThreadSafeRuleProvider> =
+            HashMap::new();
         for (name, provider) in rule_providers.into_iter() {
             match provider {
                 RuleProviderDef::Http(http) => {
                     let vehicle = http_vehicle::Vehicle::new(
-                        http.url.parse::<Uri>().unwrap_or_else(|_| {
-                            print_and_exit!("invalid provider url: {}", http.url)
-                        }),
+                        http.url.parse::<Uri>().map_err(|e| {
+                            Error::InvalidConfig(format!(
+                                "rule provider {name}: invalid url {}: {e}",
+                                http.url
+                            ))
+                        })?,
                         http.path,
                         Some(cwd.clone()),
                         http.header,
@@ -323,26 +328,25 @@ impl Router {
             }
         }
 
-        for p in rule_provider_registry.values() {
-            let p = p.clone();
-            tokio::spawn(async move {
-                info!("initializing rule provider {}", p.name());
-                match p.initialize().await {
-                    Ok(_) => {
-                        info!("rule provider {} initialized", p.name());
-                    }
-                    Err(err) => {
-                        error!(
-                            "failed to initialize rule provider {}: {}",
-                            p.name(),
-                            err
-                        );
-                    }
-                }
-            });
-        }
+        Ok(rule_provider_registry)
+    }
 
-        Ok(())
+    fn spawn_initialize(p: ThreadSafeRuleProvider) {
+        tokio::spawn(async move {
+            info!("initializing rule provider {}", p.name());
+            match p.initialize().await {
+                Ok(_) => {
+                    info!("rule provider {} initialized", p.name());
+                }
+                Err(err) => {
+                    error!(
+                        "failed to initialize rule provider {}: {}",
+                        p.name(),
+                        err
+                    );
+                }
+            }
+        });
     }
 
     /// API handlers
@@ -381,20 +385,21 @@ fn map_rule_entry(
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
     rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-) -> RuleEntry {
+) -> Result<RuleEntry, Error> {
     let interface = rule_type.interface().map(str::to_owned);
-    RuleEntry {
-        matcher: map_rule_type(rule_type, mmdb, geodata, rule_provider_registry),
+    Ok(RuleEntry {
+        matcher: map_rule_type(rule_type, mmdb, geodata, rule_provider_registry)?,
         interface,
-    }
+    })
 }
 
+/// `rule_provider_registry` is `None` for rules that come from a rule provider.
 pub fn map_rule_type(
     rule_type: RuleType,
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
     rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-) -> Box<dyn RuleMatcher> {
+) -> Result<Box<dyn RuleMatcher>, Error> {
     let (rule_kind, options) = rule_type.into_parts();
     let matcher: Box<dyn RuleMatcher> = match rule_kind {
         RuleKind::Domain { domain, target, .. } => {
@@ -514,24 +519,22 @@ pub fn map_rule_type(
         }),
         RuleKind::RuleSet {
             rule_set, target, ..
-        } => match rule_provider_registry {
-            Some(rule_provider_registry) => Box::new(RuleSet::new(
+        } => {
+            let registry = rule_provider_registry.ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "RULE-SET,{rule_set} cannot be used inside a rule provider"
+                ))
+            })?;
+            let provider = registry.get(&rule_set).ok_or_else(|| {
+                Error::InvalidConfig(format!("rule provider {rule_set} not found"))
+            })?;
+            Box::new(RuleSet::new(
                 rule_set.clone(),
                 target,
-                rule_provider_registry
-                    .get(&rule_set)
-                    .unwrap_or_else(|| {
-                        print_and_exit!("rule provider {} not found", rule_set)
-                    })
-                    .clone(),
+                provider.clone(),
                 options.no_resolve,
-            )),
-            None => {
-                // this is called in remote rule provider with no rule provider
-                // registry, in this case, we should panic
-                unreachable!("you shouldn't nest rule-set within another rule-set")
-            }
-        },
+            ))
+        }
         RuleKind::Network {
             network, target, ..
         } => Box::new(rules::network::NetworkRule { network, target }),
@@ -550,6 +553,8 @@ pub fn map_rule_type(
                 rule_provider_registry,
             ) {
                 Ok(rule) => Box::new(rule),
+                // A match-all fallback would make the whole provider match.
+                Err(e) if rule_provider_registry.is_none() => return Err(e),
                 Err(e) => {
                     error!(
                         "failed to create composite rule: {}, expression: {}. \
@@ -565,7 +570,7 @@ pub fn map_rule_type(
         RuleKind::Match { target, .. } => Box::new(Final { target }),
     };
 
-    matcher
+    Ok(matcher)
 }
 
 #[cfg(test)]
@@ -587,21 +592,22 @@ mod tests {
     };
 
     #[test]
-    fn test_interface_metadata_is_mapped() {
+    fn test_interface_metadata_is_mapped() -> anyhow::Result<()> {
         let entry = super::map_rule_entry(
             RuleType::try_from("DOMAIN,example.com,PROXY,interface=en0".to_string())
                 .unwrap(),
             None,
             None,
             None,
-        );
+        )?;
 
         assert_eq!(entry.matcher().target(), "PROXY");
         assert_eq!(entry.interface(), Some("en0"));
+        Ok(())
     }
 
     #[test]
-    fn test_rule_set_should_resolve_ip() {
+    fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
         use crate::app::remote_content_manager::providers::rule_provider::{
             RuleProviderImpl, RuleSetBehavior, RuleSetFormat, ThreadSafeRuleProvider,
         };
@@ -636,18 +642,19 @@ mod tests {
                 None,
                 Some(&registry),
             )
-            .should_resolve_ip()
+            .map(|m| m.should_resolve_ip())
         };
 
-        assert!(should_resolve("RULE-SET,cidr,DIRECT"));
-        assert!(!should_resolve("RULE-SET,cidr,DIRECT,no-resolve"));
-        assert!(should_resolve("RULE-SET,classical,DIRECT"));
-        assert!(!should_resolve("RULE-SET,classical,DIRECT,no-resolve"));
-        assert!(!should_resolve("RULE-SET,domains,DIRECT"));
+        assert!(should_resolve("RULE-SET,cidr,DIRECT")?);
+        assert!(!should_resolve("RULE-SET,cidr,DIRECT,no-resolve")?);
+        assert!(should_resolve("RULE-SET,classical,DIRECT")?);
+        assert!(!should_resolve("RULE-SET,classical,DIRECT,no-resolve")?);
+        assert!(!should_resolve("RULE-SET,domains,DIRECT")?);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_ip_asn_in_match_route() {
+    async fn test_ip_asn_in_match_route() -> anyhow::Result<()> {
         use crate::{
             common::mmdb::{MmdbLookup, MmdbLookupAsn, MockMmdbLookupTrait},
             session::SocksAddr,
@@ -659,7 +666,7 @@ mod tests {
             rule: &str,
             host: &str,
             has_mmdb: bool,
-        ) -> String {
+        ) -> anyhow::Result<String> {
             let mut resolver = MockClashResolver::new();
             resolver
                 .expect_resolve()
@@ -685,43 +692,50 @@ mod tests {
                 has_mmdb.then(|| Arc::new(mmdb) as MmdbLookup),
                 None,
                 String::new(),
-            )
-            .await;
+            )?;
             let mut sess = Session {
                 destination: SocksAddr::try_from((host.to_owned(), 443)).unwrap(),
                 resolved_ip,
                 ..Default::default()
             };
-            router.match_route(&mut sess).await.0.to_owned()
+            Ok(router.match_route(&mut sess).await.0.to_owned())
         }
-        async fn route(rule: &str, host: &str, has_mmdb: bool) -> String {
+        async fn route(
+            rule: &str,
+            host: &str,
+            has_mmdb: bool,
+        ) -> anyhow::Result<String> {
             route_from(None, rule, host, has_mmdb).await
         }
 
         let rule = "IP-ASN,62041,PROXY";
         // The ASN follows the address when the domain resolves to another one.
         let packet_ip = "192.0.2.2".parse().ok();
-        assert_eq!(route_from(packet_ip, rule, "a.test", true).await, "PROXY");
-        assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
-        assert_eq!(route(rule, "192.0.2.2", true).await, "DIRECT");
-        assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
-        assert_eq!(route(rule, "a.test", true).await, "PROXY");
+        assert_eq!(route_from(packet_ip, rule, "a.test", true).await?, "PROXY");
+        assert_eq!(route(rule, "192.0.2.1", true).await?, "PROXY");
+        assert_eq!(route(rule, "192.0.2.2", true).await?, "DIRECT");
+        assert_eq!(route(rule, "192.0.2.1", false).await?, "DIRECT");
+        assert_eq!(route(rule, "a.test", true).await?, "PROXY");
         let rule = "IP-ASN,62041,PROXY,no-resolve";
-        assert_eq!(route(rule, "a.test", true).await, "DIRECT");
+        assert_eq!(route(rule, "a.test", true).await?, "DIRECT");
         let rule = "AND,((IP-ASN,62041),(NETWORK,TCP)),PROXY";
-        assert_eq!(route(rule, "192.0.2.1", true).await, "PROXY");
-        assert_eq!(route(rule, "192.0.2.1", false).await, "DIRECT");
+        assert_eq!(route(rule, "192.0.2.1", true).await?, "PROXY");
+        assert_eq!(route(rule, "192.0.2.1", false).await?, "DIRECT");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_rule_set_resolution_in_match_route() {
+    async fn test_rule_set_resolution_in_match_route() -> anyhow::Result<()> {
         use crate::{
             app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
             config::internal::config::{InlineRuleProvider, RuleProviderDef},
         };
         use std::collections::HashMap;
 
-        async fn route(rule: &str, expected_resolves: usize) -> String {
+        async fn route(
+            rule: &str,
+            expected_resolves: usize,
+        ) -> anyhow::Result<String> {
             let mut resolver = MockClashResolver::new();
             resolver
                 .expect_resolve()
@@ -756,15 +770,14 @@ mod tests {
                 None,
                 None,
                 String::new(),
-            )
-            .await;
+            )?;
             // providers are initialized in the background; make sure they are
             // loaded before matching
             for p in router.get_rule_providers().values() {
                 p.initialize().await.unwrap();
             }
 
-            router
+            Ok(router
                 .match_route(&mut Session {
                     destination: crate::session::SocksAddr::Domain(
                         "internal.example".to_owned(),
@@ -774,19 +787,20 @@ mod tests {
                 })
                 .await
                 .0
-                .to_owned()
+                .to_owned())
         }
 
         // resolves the domain and matches the resolved IP
-        assert_eq!(route("RULE-SET,cidr,PROXY", 1).await, "PROXY");
+        assert_eq!(route("RULE-SET,cidr,PROXY", 1).await?, "PROXY");
         // no-resolve: no DNS lookup, so the domain cannot match
-        assert_eq!(route("RULE-SET,cidr,PROXY,no-resolve", 0).await, "MATCH");
+        assert_eq!(route("RULE-SET,cidr,PROXY,no-resolve", 0).await?, "MATCH");
         // domain rule-sets never trigger a lookup
-        assert_eq!(route("RULE-SET,domains,PROXY", 0).await, "MATCH");
+        assert_eq!(route("RULE-SET,domains,PROXY", 0).await?, "MATCH");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_should_find_process() {
+    async fn test_should_find_process() -> anyhow::Result<()> {
         use crate::{
             app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
             config::internal::config::{InlineRuleProvider, RuleProviderDef},
@@ -821,8 +835,7 @@ mod tests {
             None,
             None,
             String::new(),
-        )
-        .await;
+        )?;
         for p in router.get_rule_providers().values() {
             p.initialize().await.unwrap();
         }
@@ -833,12 +846,13 @@ mod tests {
             .map(|r| r.matcher.should_find_process())
             .collect();
         assert_eq!(found, [false, true, true, false]);
+        Ok(())
     }
 
     /// With DNS down, a connection must pay for one failed lookup, not one
     /// per IP rule.
     #[tokio::test]
-    async fn failed_resolution_is_not_retried_per_ip_rule() {
+    async fn failed_resolution_is_not_retried_per_ip_rule() -> anyhow::Result<()> {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve()
@@ -860,8 +874,7 @@ mod tests {
             None,
             None,
             String::new(),
-        )
-        .await;
+        )?;
 
         let mut sess = Session {
             destination: crate::session::SocksAddr::Domain(
@@ -872,12 +885,13 @@ mod tests {
         };
         assert_eq!(router.match_route(&mut sess).await.0, "MATCH");
         assert_eq!(sess.resolved_ip, None);
+        Ok(())
     }
 
     /// An IP with no country (e.g. a LAN address) is looked up once per match,
     /// not once per rule.
     #[tokio::test]
-    async fn geo_lookup_runs_once_per_match() {
+    async fn geo_lookup_runs_once_per_match() -> anyhow::Result<()> {
         let mut mmdb = crate::common::mmdb::MockMmdbLookupTrait::new();
         mmdb.expect_lookup_country()
             .times(1)
@@ -895,8 +909,7 @@ mod tests {
             None,
             None,
             String::new(),
-        )
-        .await;
+        )?;
 
         let mut sess = Session {
             destination: crate::session::SocksAddr::Ip(
@@ -905,11 +918,15 @@ mod tests {
             ..Default::default()
         };
         router.match_route(&mut sess).await;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_composite_resolution_in_match_route() {
-        async fn route(rule: &str, expected_resolves: usize) -> String {
+    async fn test_composite_resolution_in_match_route() -> anyhow::Result<()> {
+        async fn route(
+            rule: &str,
+            expected_resolves: usize,
+        ) -> anyhow::Result<String> {
             let mut resolver = MockClashResolver::new();
             resolver
                 .expect_resolve()
@@ -924,10 +941,9 @@ mod tests {
                 None,
                 None,
                 String::new(),
-            )
-            .await;
+            )?;
 
-            router
+            Ok(router
                 .match_route(&mut Session {
                     destination: crate::session::SocksAddr::Domain(
                         "internal.example".to_owned(),
@@ -938,12 +954,12 @@ mod tests {
                 })
                 .await
                 .0
-                .to_owned()
+                .to_owned())
         }
 
         // resolves the domain and matches the IP sub-rule
         assert_eq!(
-            route("AND,((IP-CIDR,10.0.0.0/8),(NETWORK,UDP)),PROXY", 1).await,
+            route("AND,((IP-CIDR,10.0.0.0/8),(NETWORK,UDP)),PROXY", 1).await?,
             "PROXY"
         );
         // no-resolve: no DNS lookup, so the IP sub-rule cannot match
@@ -952,18 +968,19 @@ mod tests {
                 "AND,((IP-CIDR,10.0.0.0/8,no-resolve),(NETWORK,UDP)),PROXY",
                 0
             )
-            .await,
+            .await?,
             "MATCH"
         );
         // source-address sub-rules never trigger a lookup
         assert_eq!(
-            route("AND,((SRC-IP-CIDR,10.0.0.0/8),(NETWORK,UDP)),PROXY", 0).await,
+            route("AND,((SRC-IP-CIDR,10.0.0.0/8),(NETWORK,UDP)),PROXY", 0).await?,
             "MATCH"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_route_match() {
+    async fn test_route_match() -> anyhow::Result<()> {
         initialize();
 
         let mut mock_resolver = MockClashResolver::new();
@@ -1038,8 +1055,7 @@ mod tests {
             None,
             Some(Arc::new(geodata)),
             temp_dir.path().to_str().unwrap().to_string(),
-        )
-        .await;
+        )?;
 
         let cases = vec![
             ("china.com", "DIRECT", "should resolve and match IP"),
@@ -1076,10 +1092,11 @@ mod tests {
                 desc
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_network_rule() {
+    async fn test_network_rule() -> anyhow::Result<()> {
         initialize();
 
         let mut mock_resolver = MockClashResolver::new();
@@ -1105,8 +1122,7 @@ mod tests {
             None,
             None,
             std::env::temp_dir().to_str().unwrap().to_string(),
-        )
-        .await;
+        )?;
 
         // Test TCP network rule
         let mut tcp_session = Session {
@@ -1137,10 +1153,12 @@ mod tests {
             "UDP-PROXY",
             "should match UDP network rule"
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn missing_geosite_category_degrades_without_panicking() {
+    async fn missing_geosite_category_degrades_without_panicking()
+    -> anyhow::Result<()> {
         use super::{Error, HashMap, Router, ThreadSafeDNSResolver};
         use crate::common::geodata::{GeoDataLookup, MockGeoDataLookupTrait};
 
@@ -1165,8 +1183,7 @@ mod tests {
             None,
             None,
             String::new(),
-        )
-        .await;
+        )?;
 
         let mut sess = Session {
             destination: crate::session::SocksAddr::Domain(
@@ -1197,12 +1214,54 @@ mod tests {
             None,
             Some(Arc::new(mock_geo) as GeoDataLookup),
             String::new(),
-        )
-        .await;
+        )?;
 
         assert_eq!(
             router_missing_cat.match_route(&mut sess).await.0,
             "FALLBACK"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_rule_set_and_bad_provider_url_are_errors() -> anyhow::Result<()>
+    {
+        use crate::{
+            app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
+            config::internal::config::{HttpRuleProvider, RuleProviderDef},
+        };
+        use std::collections::HashMap;
+
+        let build_err = |rules, providers| {
+            super::Router::new(
+                rules,
+                providers,
+                Arc::new(MockClashResolver::new()),
+                None,
+                None,
+                None,
+                String::new(),
+            )
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+        };
+
+        let err =
+            build_err(vec!["RULE-SET,missing,DIRECT".parse()?], HashMap::new());
+        assert!(err.contains("missing not found"), "{err}");
+
+        let provider = RuleProviderDef::Http(HttpRuleProvider {
+            url: "not a url".to_owned(),
+            interval: 0,
+            behavior: RuleSetBehavior::Domain,
+            path: String::new(),
+            format: None,
+            inline_rules: None,
+            header: Default::default(),
+        });
+        let err = build_err(vec![], HashMap::from([("bad".to_owned(), provider)]));
+        assert!(err.contains("rule provider bad: invalid url"), "{err}");
+        Ok(())
     }
 }

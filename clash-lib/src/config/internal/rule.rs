@@ -141,7 +141,8 @@ impl From<RuleKind> for RuleType {
     }
 }
 
-fn split_rule_tokens(line: &str) -> Vec<&str> {
+/// Split on commas outside parentheses.
+pub(crate) fn split_rule_tokens(line: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = 0usize;
     let mut depth = 0i32;

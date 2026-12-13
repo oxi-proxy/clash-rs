@@ -22,7 +22,7 @@ use crate::{
         errors::map_io_error, geodata::GeoDataLookup, mmdb::MmdbLookup,
         succinct_set, trie,
     },
-    config::internal::rule::{RuleKind, RuleType},
+    config::internal::rule::{RuleKind, RuleType, split_rule_tokens},
     session::Session,
 };
 
@@ -570,7 +570,7 @@ fn make_classical_rules(
     let mut other_rules = Vec::new();
 
     for rule in rules {
-        let parts = rule.split(',').map(str::trim).collect::<Vec<&str>>();
+        let parts = split_rule_tokens(&rule);
 
         // the rule inside RULE-SET is slightly different from the rule in
         // config the target is always empty as it's held in the
@@ -584,42 +584,40 @@ fn make_classical_rules(
         }?;
 
         let options = rule_type.options();
-        match rule_type.kind() {
+        let indexed = match rule_type.kind() {
             RuleKind::Domain { domain, .. } => {
                 exact_domains.insert(domain.to_ascii_lowercase());
+                true
             }
             RuleKind::DomainSuffix { domain_suffix, .. } => {
                 domain_suffix_trie.insert(domain_suffix, ());
+                true
             }
             RuleKind::DomainKeyword { domain_keyword, .. } => {
                 keywords.push(domain_keyword.clone());
+                true
             }
             RuleKind::IpCidr { ipnet, .. } if !options.no_resolve => {
                 ip_cidr.insert(&ipnet.to_string());
+                true
             }
             RuleKind::IpAsn { asn, .. } => {
                 asns.insert(*asn);
+                true
             }
-            _ => {
-                let rule_matcher =
-                    map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None);
-                raw_rules.push(format!(
-                    "{},{}",
-                    rule_matcher.type_name(),
-                    rule_matcher.payload()
-                ));
-                other_rules.push(rule_matcher);
-                continue;
-            }
-        }
+            _ => false,
+        };
 
         let rule_matcher =
-            map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None);
+            map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None)?;
         raw_rules.push(format!(
             "{},{}",
             rule_matcher.type_name(),
             rule_matcher.payload()
         ));
+        if !indexed {
+            other_rules.push(rule_matcher);
+        }
     }
 
     let domain_keywords_ac = if !keywords.is_empty() {
@@ -1082,5 +1080,32 @@ mod tests {
         // list_rules
         let listed = provider.list_rules(10).await;
         assert_eq!(listed.len(), 5);
+    }
+
+    #[test]
+    fn classical_rules_reject_nested_rule_sets() {
+        for rule in ["RULE-SET,other", "AND,((RULE-SET,other),(NETWORK,TCP))"] {
+            let err = super::make_classical_rules(vec![rule.to_owned()], None, None)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("inside a rule provider"), "{err}");
+        }
+    }
+
+    #[test]
+    fn classical_rules_accept_composites() -> anyhow::Result<()> {
+        let rules = super::make_classical_rules(
+            vec!["AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443))".to_owned()],
+            None,
+            None,
+        )?;
+        let sess = |port| Session {
+            destination: SocksAddr::Domain("a.example.com".to_owned(), port),
+            ..Default::default()
+        };
+        assert!(rules.search(&sess(443)));
+        assert!(!rules.search(&sess(80)));
+        Ok(())
     }
 }

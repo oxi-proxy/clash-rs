@@ -295,7 +295,7 @@ impl CompositeRule {
         // Find first comma to get the rule type/operator
         let mut depth = 0;
         let mut first_comma_pos = None;
-        for (i, ch) in inner.chars().enumerate() {
+        for (i, ch) in inner.char_indices() {
             match ch {
                 '(' => depth += 1,
                 ')' => depth -= 1,
@@ -359,7 +359,7 @@ impl CompositeRule {
             };
         }
 
-        let matcher = map_rule_type(rule, mmdb, geodata, rule_provider_registry);
+        let matcher = map_rule_type(rule, mmdb, geodata, rule_provider_registry)?;
         Ok(ParsedExpression::Active(RuleExpression::Rule(matcher)))
     }
 }
