@@ -106,9 +106,22 @@ impl OutboundHandler for Handler {
             while let Some(group) = active.try_as_group_handler() {
                 match group.get_active_proxy().await {
                     Some(next) => active = next,
-                    None if group.get_proxies().await.is_empty() => return false,
-                    // Load balancing picks one per connection.
-                    None => break,
+                    // Load balancing may pick any member.
+                    None => {
+                        let members = group.get_proxies().await;
+                        if members.is_empty() {
+                            return false;
+                        }
+                        for member in members.iter().filter(|_| proxies.len() > 1) {
+                            if matches!(
+                                member.support_connector().await,
+                                ConnectorType::None
+                            ) {
+                                return false;
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             let connects = match active.support_connector().await {
@@ -215,10 +228,10 @@ mod chain_tests {
     -> anyhow::Result<()> {
         use crate::{
             app::remote_content_manager::ProxyManager,
-            proxy::{direct, group::fallback, hysteria2, socks, trojan},
+            proxy::{direct, group::loadbalance, hysteria2, socks, trojan},
         };
 
-        let hop = |name: &str| -> anyhow::Result<AnyOutboundHandler> {
+        fn hop(name: &str) -> anyhow::Result<AnyOutboundHandler> {
             let options =
                 format!("name: {name}, server: a.test, port: 1, udp: true");
             Ok(match name {
@@ -240,14 +253,20 @@ mod chain_tests {
                     ))?;
                     Arc::new(hysteria2::Handler::try_from(config)?)
                 }
-                "empty-group" => {
+                "balance" | "balance hysteria2" => {
+                    let members = name
+                        .split(' ')
+                        .skip(1)
+                        .map(hop)
+                        .collect::<anyhow::Result<Vec<_>>>()?;
                     let mut provider = MockDummyProxyProvider::new();
-                    provider.expect_proxies().returning(Vec::new);
-                    Arc::new(fallback::Handler::new(
-                        fallback::HandlerOptions {
+                    provider.expect_proxies().returning(move || members.clone());
+                    Arc::new(loadbalance::Handler::new(
+                        loadbalance::HandlerOptions {
                             common_opts: Default::default(),
                             name: name.into(),
                             udp: false,
+                            strategy: Default::default(),
                         },
                         vec![Arc::new(provider)],
                         ProxyManager::new(Arc::new(NoopResolver), None),
@@ -255,7 +274,7 @@ mod chain_tests {
                 }
                 _ => Arc::new(NoopOutboundHandler { name: name.into() }),
             })
-        };
+        }
         for (hops, expected) in [
             (vec![], false),
             (vec!["direct"], true),
@@ -273,7 +292,8 @@ mod chain_tests {
             // Hysteria2 can't connect another hop, but works on its own.
             (vec!["hysteria2", "socks"], false),
             (vec!["hysteria2"], true),
-            (vec!["empty-group", "trojan"], false),
+            (vec!["balance", "trojan"], false),
+            (vec!["balance hysteria2", "trojan"], false),
         ] {
             let proxies = hops
                 .iter()
