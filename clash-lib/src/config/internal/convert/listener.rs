@@ -13,13 +13,6 @@ pub(super) fn convert(
     raw: Option<Vec<InboundOpts>>,
     c: &def::Config,
 ) -> Result<HashSet<InboundOpts>, crate::Error> {
-    let http_port = c.port;
-    let socks_port = c.socks_port;
-    let mixed_port = c.mixed_port;
-    #[cfg(feature = "tproxy")]
-    let tproxy_port = c.tproxy_port;
-    #[cfg(feature = "redir")]
-    let redir_port = c.redir_port;
     let bind_address = if c.bind_address == BindAddress::default() && c.ipv6 {
         BindAddress::dual_stack()
     } else {
@@ -36,76 +29,79 @@ pub(super) fn convert(
     }
 
     // Add short-handed top-level proxies to inbounds
-    if let Some(Port(http_port)) = http_port
-        && !all_inbounds.insert(InboundOpts::Http {
-            common_opts: CommonInboundOpts {
-                name: "HTTP-IN".into(),
-                listen: bind_address,
-                port: http_port,
-                allow_lan: None,
-                fw_mark: c.routing_mark,
-            },
-        })
-    {
-        warn!("Duplicate HTTP inbound listener found: {}", http_port);
-    }
-    if let Some(Port(socks_port)) = socks_port
-        && !all_inbounds.insert(InboundOpts::Socks {
-            common_opts: CommonInboundOpts {
-                name: "SOCKS-IN".into(),
-                listen: bind_address,
-                port: socks_port,
-                allow_lan: None,
-                fw_mark: c.routing_mark,
-            },
-            udp: true,
-        })
-    {
-        warn!("Duplicate SOCKS inbound listener found: {}", socks_port);
-    }
-    if let Some(Port(mixed_port)) = mixed_port
-        && !all_inbounds.insert(InboundOpts::Mixed {
-            common_opts: CommonInboundOpts {
-                name: "MIXED-IN".into(),
-                listen: bind_address,
-                port: mixed_port,
-                allow_lan: None,
-                fw_mark: c.routing_mark,
-            },
-            udp: true,
-        })
-    {
-        warn!("Duplicate MIXED inbound listener found: {}", mixed_port);
-    }
+    let mut add_shortcut =
+        |port: Option<Port>,
+         name: &str,
+         build: fn(CommonInboundOpts) -> InboundOpts| {
+            let Some(Port(port)) = port else { return };
+            let inbound = |allow_lan| {
+                build(CommonInboundOpts {
+                    name: name.to_owned(),
+                    listen: bind_address,
+                    port,
+                    allow_lan,
+                    fw_mark: c.routing_mark,
+                })
+            };
+            // The same listener with its own allow-lan takes precedence.
+            if [None, Some(true), Some(false)]
+                .into_iter()
+                .any(|allow_lan| all_inbounds.contains(&inbound(allow_lan)))
+            {
+                warn!("Duplicate {name} inbound listener found: {port}");
+            } else {
+                all_inbounds.insert(inbound(None));
+            }
+        };
+    add_shortcut(c.port, "HTTP-IN", |common_opts| InboundOpts::Http {
+        common_opts,
+    });
+    add_shortcut(c.socks_port, "SOCKS-IN", |common_opts| InboundOpts::Socks {
+        common_opts,
+        udp: true,
+    });
+    add_shortcut(c.mixed_port, "MIXED-IN", |common_opts| InboundOpts::Mixed {
+        common_opts,
+        udp: true,
+    });
     #[cfg(feature = "redir")]
-    if let Some(Port(redir_port)) = redir_port
-        && !all_inbounds.insert(InboundOpts::Redir {
-            common_opts: CommonInboundOpts {
-                name: "REDIR-IN".into(),
-                listen: bind_address,
-                port: redir_port,
-                allow_lan: None,
-                fw_mark: c.routing_mark,
-            },
-        })
-    {
-        warn!("Duplicate REDIR inbound listener found: {}", redir_port);
-    }
+    add_shortcut(c.redir_port, "REDIR-IN", |common_opts| InboundOpts::Redir {
+        common_opts,
+    });
     #[cfg(feature = "tproxy")]
-    if let Some(Port(tproxy_port)) = tproxy_port
-        && !all_inbounds.insert(InboundOpts::TProxy {
-            common_opts: CommonInboundOpts {
-                name: "TPROXY-IN".into(),
-                listen: bind_address,
-                port: tproxy_port,
-                allow_lan: None,
-                fw_mark: c.routing_mark,
-            },
+    add_shortcut(c.tproxy_port, "TPROXY-IN", |common_opts| {
+        InboundOpts::TProxy {
+            common_opts,
             udp: true,
             dns_hijack: true,
-        })
-    {
-        warn!("Duplicate TPROXY inbound listener found: {}", tproxy_port);
-    }
+        }
+    });
     Ok(all_inbounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_with_its_own_allow_lan_replaces_the_shortcut() -> anyhow::Result<()>
+    {
+        for allow_lan in ["", ", allow-lan: true", ", allow-lan: false"] {
+            let c: def::Config = serde_yaml::from_str(&format!(
+                "{{port: 7890, socks-port: 7891, bind-address: 0.0.0.0, listeners: \
+                 [{{name: HTTP-IN, type: http, listen: 0.0.0.0, port: \
+                 7890{allow_lan}}}]}}"
+            ))?;
+            let explicit = c.listeners.clone();
+            let inbounds = convert(explicit.clone(), None, &c)?;
+            assert_eq!(inbounds.len(), 2, "{allow_lan}");
+            assert!(
+                explicit
+                    .into_iter()
+                    .flatten()
+                    .all(|l| inbounds.contains(&l))
+            );
+        }
+        Ok(())
+    }
 }

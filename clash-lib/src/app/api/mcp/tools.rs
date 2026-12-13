@@ -1293,11 +1293,9 @@ fn rule_views(c: &RuntimeComponents) -> Vec<audit::RuleView> {
 /// /configs` changes them, and inbound providers add listeners.
 async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
     let mut f = (*c.config_facts).clone();
+    let listeners = c.inbound_manager.listener_opts().await;
     let allow_lan = c.inbound_manager.get_allow_lan();
-    f.listeners = c
-        .inbound_manager
-        .listener_opts()
-        .await
+    f.listeners = listeners
         .iter()
         .map(|opts| ListenerFacts::new(opts, allow_lan))
         .collect();
