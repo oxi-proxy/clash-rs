@@ -5,7 +5,7 @@ use cors::LegacyCorsToControllerCors;
 use dns::{DnsListenToMultiple, SingleValuesToLists};
 use port::TopLevelPortsToListeners;
 use provider::{ImplicitProviderPaths, ProviderKeysToNames};
-use tun::RoutingMarkToTunMark;
+use tun::{RoutingMarkToTunMark, SharedTunDefaults};
 use tunnel::TopLevelTunnelsToListeners;
 
 mod cors;
@@ -32,6 +32,7 @@ impl def::Config {
         SingleValuesToLists::desugar(self)?;
         ProviderKeysToNames::desugar(self)?;
         ImplicitProviderPaths::desugar(self)?;
-        RoutingMarkToTunMark::desugar(self)
+        RoutingMarkToTunMark::desugar(self)?;
+        SharedTunDefaults::desugar(self)
     }
 }
