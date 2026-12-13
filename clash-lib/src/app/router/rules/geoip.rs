@@ -23,10 +23,6 @@ impl RuleMatcher for GeoIP {
 
         if let Some(ip) = ip {
             if let Some(mmdb) = &self.mmdb {
-                // Match against any country code or service tag associated with
-                // the IP (supports Loyalsoldier tags like `TELEGRAM`/`PRIVATE`
-                // and multi-entry Mihomo `geoip.metadb` records like
-                // `["telegram", "nl"]` or `["hk", "cn"]`).
                 mmdb.lookup_country(ip)
                     .is_ok_and(|country| country.matches(&self.country_code))
             } else {

@@ -39,7 +39,7 @@ impl FallbackIPFilter for GeoIPFilter {
             return true;
         };
         match mmdb.lookup_country(*ip) {
-            Ok(country) => country.has_code() && !country.matches(&self.0),
+            Ok(country) => !country.matches(&self.0),
             Err(_) => false,
         }
     }
@@ -109,8 +109,6 @@ mod tests {
             let code = match ip.to_string().as_str() {
                 "1.2.4.8" => "CN",
                 "8.8.8.8" => "US",
-                // the MMDB has a record but no ISO code
-                "203.0.113.1" => "",
                 _ => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -119,8 +117,7 @@ mod tests {
                 }
             };
             Ok(MmdbLookupCountry {
-                country_code: code.to_owned(),
-                ..Default::default()
+                codes: vec![code.to_owned()],
             })
         });
         let lock = Arc::new(OnceLock::new());
@@ -135,9 +132,8 @@ mod tests {
 
         assert!(polluted("8.8.8.8"));
         assert!(!polluted("1.2.4.8"));
-        // unknown country / no ISO code
+        // unknown country
         assert!(!polluted("198.51.100.1"));
-        assert!(!polluted("203.0.113.1"));
         // LAN / intranet answers
         for ip in [
             "10.0.0.1",

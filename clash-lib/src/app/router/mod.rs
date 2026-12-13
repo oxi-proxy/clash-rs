@@ -197,8 +197,8 @@ impl Router {
         {
             match country_mmdb.lookup_country(ip) {
                 Ok(country) => {
-                    trace!("country for {} is {:?}", ip, country.country_code);
-                    sess.country = Some(country.country_code);
+                    trace!("country for {} is {:?}", ip, country.codes);
+                    sess.country = Some(country.display_code());
                 }
                 Err(e) => {
                     trace!("failed to lookup country for {}: {}", ip, e);
@@ -214,7 +214,7 @@ impl Router {
             // try simplified mmdb first (e.g. Country.mmdb doubles as a fast
             // country-code lookup on the asn_mmdb slot)
             if let Ok(country) = asn_mmdb.lookup_country(ip) {
-                sess.asn = Some(country.country_code);
+                sess.asn = Some(country.display_code());
                 return;
             }
             // fall back to full ASN lookup
