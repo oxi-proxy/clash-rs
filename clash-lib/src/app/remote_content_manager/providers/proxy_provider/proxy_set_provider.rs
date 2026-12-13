@@ -199,6 +199,7 @@ impl ProxySetProvider {
                 })?;
                 let policy = SafePaths::current();
                 let listed = !proxies.is_empty();
+                let mut usable = false;
                 let mut error = None;
                 let handlers: Vec<_> = proxies
                     .into_iter()
@@ -224,7 +225,7 @@ impl ProxySetProvider {
                             None
                         }
                     })
-                    .filter_map(|mut x| {
+                    .map(|mut x| {
                         let name = x.name().to_owned();
                         let build = || {
                             if let Some(root) = policy {
@@ -236,19 +237,26 @@ impl ProxySetProvider {
                             }
                             x.into_handler(cwd.as_deref(), &plugins)
                         };
-                        build()
-                            .map_err(|e| {
+                        match build() {
+                            Ok(handler) => {
+                                usable = true;
+                                handler
+                            }
+                            // Without it, a group that selected this proxy
+                            // would use another member, such as DIRECT.
+                            Err(e) => {
                                 warn!(
                                     provider = n.as_str(),
-                                    "skipping invalid proxy {name}: {e}"
+                                    "proxy {name} rejects all traffic: {e}"
                                 );
                                 error = Some(e);
-                            })
-                            .ok()
+                                Arc::new(reject::Handler::new(&name))
+                            }
+                        }
                     })
                     .collect();
                 // Keep the previous proxies if none of the new ones work.
-                if handlers.is_empty() && listed {
+                if !usable && listed {
                     return Err(error
                         .unwrap_or_else(|| {
                             Error::InvalidConfig(format!("{n}: no usable proxy"))
@@ -357,6 +365,7 @@ impl ProxyProvider for ProxySetProvider {
 
 #[cfg(test)]
 mod tests {
+    use crate::proxy::OutboundType;
     use std::{sync::Arc, time::Duration};
 
     use tokio::time::sleep;
@@ -444,14 +453,18 @@ mod tests {
 
     /// WebSocket without its options cannot be built.
     #[tokio::test]
-    async fn an_invalid_proxy_does_not_drop_the_valid_ones() -> anyhow::Result<()> {
+    async fn an_invalid_proxy_rejects_and_keeps_the_valid_ones() -> anyhow::Result<()>
+    {
         let good = "{name: good, type: socks5, server: a.test, port: 1}";
         let bad = "{name: bad, type: trojan, server: a.test, port: 1, password: p, \
                    network: ws}";
         let dir = tempfile::tempdir()?;
         let unreadable = "{name: unreadable, type: trojan}";
         for (proxies, expected) in [
-            (format!("[{bad}, {good}]"), Some(vec!["good".to_owned()])),
+            (
+                format!("[{bad}, {good}]"),
+                Some(vec![("bad".to_owned(), true), ("good".to_owned(), false)]),
+            ),
             (format!("[{bad}]"), None),
             (format!("[{unreadable}]"), None),
             ("[]".to_owned(), Some(vec![])),
@@ -481,13 +494,16 @@ mod tests {
                 None,
                 Default::default(),
             )?;
-            let names = provider.fetcher.initial().await.ok().map(|proxies| {
+            let loaded = provider.fetcher.initial().await.ok().map(|proxies| {
                 proxies
                     .iter()
-                    .map(|p| p.name().to_owned())
+                    .map(|p| {
+                        let rejects = matches!(p.proto(), OutboundType::Reject);
+                        (p.name().to_owned(), rejects)
+                    })
                     .collect::<Vec<_>>()
             });
-            assert_eq!(names, expected);
+            assert_eq!(loaded, expected);
         }
         Ok(())
     }
