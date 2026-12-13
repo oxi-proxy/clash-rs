@@ -210,6 +210,16 @@ dns:
     domain:               # Always use fallback for these domains
       - "+.google.com"
       - "+.facebook.com"
+    # Alternatively, `rules` replaces all of the fields above. The target is
+    # nameserver or fallback, the first match applies and MATCH must be last.
+    # RULE-SET takes a domain or ipcidr rule provider, shared with routing.
+    # A domain rule only queries its target; list domain rules first.
+    # rules:
+    #   - DOMAIN-SUFFIX,google.com,fallback
+    #   - IP-CIDR,240.0.0.0/4,fallback
+    #   - RULE-SET,private_ip,nameserver
+    #   - RULE-SET,cn_ip,nameserver      # or GEOIP,CN,nameserver
+    #   - MATCH,fallback
 
   # Route specific domain lookups to specific nameservers.
   # Same fragment parameters (proxy=, interface=) apply to values here too.

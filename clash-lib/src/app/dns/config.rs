@@ -11,6 +11,7 @@ use crate::{
             DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet,
             RuleProviderDef,
         },
+        internal::rule::{RuleKind, RuleType},
         utils::OneOrMany,
     },
 };
@@ -65,23 +66,28 @@ fn parse_rule_sets(entry: &str) -> Option<Vec<String>> {
         .then(|| names.split(',').map(|x| x.trim().to_owned()).collect())
 }
 
+fn rule_set_behavior(
+    option: &str,
+    name: &str,
+    providers: Option<&HashMap<String, RuleProviderDef>>,
+) -> Result<RuleSetBehavior, Error> {
+    match providers.and_then(|x| x.get(name)) {
+        Some(RuleProviderDef::Http(x)) => Ok(x.behavior),
+        Some(RuleProviderDef::File(x)) => Ok(x.behavior),
+        Some(RuleProviderDef::Inline(x)) => Ok(x.behavior),
+        None => Err(Error::InvalidConfig(format!(
+            "dns.{option}: rule provider `{name}` not found"
+        ))),
+    }
+}
+
 fn check_rule_sets<'a>(
     option: &str,
     names: impl IntoIterator<Item = &'a String>,
     providers: Option<&HashMap<String, RuleProviderDef>>,
 ) -> Result<(), Error> {
     for name in names {
-        let behavior = match providers.and_then(|x| x.get(name)) {
-            Some(RuleProviderDef::Http(x)) => x.behavior,
-            Some(RuleProviderDef::File(x)) => x.behavior,
-            Some(RuleProviderDef::Inline(x)) => x.behavior,
-            None => {
-                return Err(Error::InvalidConfig(format!(
-                    "dns.{option}: rule provider `{name}` not found"
-                )));
-            }
-        };
-        if behavior == RuleSetBehavior::Ipcidr {
+        if rule_set_behavior(option, name, providers)? == RuleSetBehavior::Ipcidr {
             return Err(Error::InvalidConfig(format!(
                 "dns.{option}: rule provider `{name}` has no domains"
             )));
@@ -90,8 +96,38 @@ fn check_rule_sets<'a>(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub enum FallbackFilter {
+    Legacy(LegacyFallbackFilter),
+    Rules(Vec<FallbackRule>),
+}
+
+impl Default for FallbackFilter {
+    fn default() -> Self {
+        Self::Legacy(Default::default())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FallbackMatcher {
+    Domain(String),
+    DomainSuffix(String),
+    DomainRuleSet(String),
+    IpCidr(ipnet::IpNet),
+    GeoIp(String),
+    IpRuleSet(String),
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallbackRule {
+    pub matcher: FallbackMatcher,
+    /// Use the fallback servers rather than the main ones.
+    pub fallback: bool,
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct FallbackFilter {
+pub struct LegacyFallbackFilter {
     pub geo_ip: bool,
     pub geo_ip_code: String,
     pub ip_cidr: Option<Vec<ipnet::IpNet>>,
@@ -602,7 +638,10 @@ impl TryFrom<&crate::config::def::Config> for Config {
             fw_mark: c.routing_mark,
             nameserver: nameservers,
             fallback,
-            fallback_filter: dc.fallback_filter.clone().into(),
+            fallback_filter: parse_fallback_filter(
+                &dc.fallback_filter,
+                c.rule_provider.as_ref(),
+            )?,
             listen: dc
                 .listen
                 .clone()
@@ -751,19 +790,112 @@ fn parse_edns_client_subnet(
     Ok(EdnsClientSubnet { ipv4, ipv6 })
 }
 
-impl From<crate::config::def::FallbackFilter> for FallbackFilter {
-    fn from(c: crate::config::def::FallbackFilter) -> Self {
-        Self {
-            geo_ip: c.geo_ip,
-            geo_ip_code: c.geo_ip_code.to_uppercase(),
-            ip_cidr: Some(Config::parse_fallback_ip_cidr(&c.ip_cidr)),
-            domain: c
+fn parse_fallback_filter(
+    raw: &crate::config::def::FallbackFilter,
+    providers: Option<&HashMap<String, RuleProviderDef>>,
+) -> Result<FallbackFilter, Error> {
+    let Some(rules) = &raw.rules else {
+        return Ok(FallbackFilter::Legacy(LegacyFallbackFilter {
+            geo_ip: raw.geo_ip.unwrap_or(true),
+            geo_ip_code: raw.geo_ip_code.as_deref().unwrap_or("CN").to_uppercase(),
+            ip_cidr: raw.ip_cidr.as_deref().map(Config::parse_fallback_ip_cidr),
+            domain: raw
                 .domain
                 .iter()
+                .flatten()
                 .map(|d| super::normalize_domain(d))
                 .collect(),
-        }
+        }));
+    };
+    if raw.geo_ip.is_some()
+        || raw.geo_ip_code.is_some()
+        || raw.ip_cidr.is_some()
+        || raw.domain.is_some()
+    {
+        return Err(Error::InvalidConfig(
+            "dns.fallback-filter: `rules` cannot be combined with geoip, \
+             geoip-code, ipcidr or domain"
+                .into(),
+        ));
     }
+    let rules = rules
+        .iter()
+        .map(|rule| parse_fallback_rule(rule, providers))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !matches!(rules.last(), Some(x) if x.matcher == FallbackMatcher::Any) {
+        return Err(Error::InvalidConfig(
+            "dns.fallback-filter: the last rule must be MATCH".into(),
+        ));
+    }
+    Ok(FallbackFilter::Rules(rules))
+}
+
+fn parse_fallback_rule(
+    line: &str,
+    providers: Option<&HashMap<String, RuleProviderDef>>,
+) -> Result<FallbackRule, Error> {
+    let invalid = |reason: String| {
+        Error::InvalidConfig(format!("dns.fallback-filter: rule `{line}`: {reason}"))
+    };
+    let (kind, options) = line
+        .parse::<RuleType>()
+        .map_err(|e| invalid(e.to_string()))?
+        .into_parts();
+    if options.no_resolve || options.interface.is_some() {
+        return Err(invalid("options are not supported".into()));
+    }
+    let (matcher, target) = match kind {
+        RuleKind::Domain { domain, target } if !domain.is_empty() => (
+            FallbackMatcher::Domain(super::normalize_domain(&domain)),
+            target,
+        ),
+        RuleKind::DomainSuffix {
+            domain_suffix,
+            target,
+        } if !domain_suffix.is_empty() => (
+            FallbackMatcher::DomainSuffix(super::normalize_domain(&domain_suffix)),
+            target,
+        ),
+        RuleKind::GeoIP {
+            country_code,
+            target,
+        } if !country_code.is_empty() => {
+            (FallbackMatcher::GeoIp(country_code), target)
+        }
+        RuleKind::Domain { .. }
+        | RuleKind::DomainSuffix { .. }
+        | RuleKind::GeoIP { .. } => {
+            return Err(invalid("expected TYPE,payload,target".into()));
+        }
+        RuleKind::IpCidr { ipnet, target } => {
+            (FallbackMatcher::IpCidr(ipnet), target)
+        }
+        RuleKind::RuleSet { rule_set, target } => {
+            let matcher =
+                match rule_set_behavior("fallback-filter", &rule_set, providers)? {
+                    RuleSetBehavior::Domain => {
+                        FallbackMatcher::DomainRuleSet(rule_set)
+                    }
+                    RuleSetBehavior::Ipcidr => FallbackMatcher::IpRuleSet(rule_set),
+                    RuleSetBehavior::Classical => {
+                        return Err(invalid(
+                            "classical rule providers are not supported".into(),
+                        ));
+                    }
+                };
+            (matcher, target)
+        }
+        RuleKind::Match { target } => (FallbackMatcher::Any, target),
+        _ => return Err(invalid("unsupported rule type".into())),
+    };
+    let fallback = match target.as_str() {
+        "nameserver" => false,
+        "fallback" => true,
+        _ => {
+            return Err(invalid("the target must be nameserver or fallback".into()));
+        }
+    };
+    Ok(FallbackRule { matcher, fallback })
 }
 
 #[cfg(test)]
@@ -894,15 +1026,22 @@ mod tests {
 
     #[test]
     fn bad_fallback_ip_cidr_entry_keeps_the_rest() {
-        let filter: FallbackFilter = crate::config::def::FallbackFilter {
-            ip_cidr: vec![
+        let raw = crate::config::def::FallbackFilter {
+            ip_cidr: Some(vec![
                 "240.0.0.0/4".to_owned(),
                 "not-a-cidr".to_owned(),
                 "0.0.0.0/32".to_owned(),
-            ],
+            ]),
             ..Default::default()
-        }
-        .into();
+        };
+        let FallbackFilter::Legacy(filter) =
+            parse_fallback_filter(&raw, None).unwrap()
+        else {
+            panic!("expected the legacy filter");
+        };
+        // Unset fields keep their defaults.
+        assert!(filter.geo_ip);
+        assert_eq!(filter.geo_ip_code, "CN");
         let nets = filter.ip_cidr.expect("valid entries must be kept");
         assert_eq!(
             nets,
@@ -915,11 +1054,15 @@ mod tests {
 
     #[test]
     fn dns_domain_keys_are_normalized() {
-        let filter: FallbackFilter = crate::config::def::FallbackFilter {
-            domain: vec!["+.Google.COM".to_owned()],
+        let raw = crate::config::def::FallbackFilter {
+            domain: Some(vec!["+.Google.COM".to_owned()]),
             ..Default::default()
-        }
-        .into();
+        };
+        let FallbackFilter::Legacy(filter) =
+            parse_fallback_filter(&raw, None).unwrap()
+        else {
+            panic!("expected the legacy filter");
+        };
         assert_eq!(filter.domain, vec!["+.google.com".to_owned()]);
 
         let policy = Config::parse_nameserver_policy(&IndexMap::from([(
@@ -1024,6 +1167,76 @@ dns:
         }
         // The filter is unused without fake-ip.
         parse_dns("dns: {fake-ip-filter: ['rule-set:x']}").unwrap();
+    }
+
+    const FALLBACK_PROVIDERS: &str = r#"
+rule-providers:
+  names: {type: inline, behavior: domain, payload: ["a.test"]}
+  ips: {type: inline, behavior: ipcidr, payload: ["192.0.2.0/24"]}
+  mixed: {type: inline, behavior: classical, payload: ["DOMAIN,b.test"]}
+"#;
+
+    #[test]
+    fn fallback_filter_rules_are_parsed_in_order() {
+        let dns = parse_dns(&format!(
+            r#"{FALLBACK_PROVIDERS}
+dns:
+  fallback-filter:
+    rules:
+      - DOMAIN,A.test.,nameserver
+      - DOMAIN-SUFFIX,Google.com,fallback
+      - RULE-SET,names,fallback
+      - IP-CIDR,240.0.0.0/4,fallback
+      - RULE-SET,ips,nameserver
+      - GEOIP,CN,nameserver
+      - MATCH,fallback
+"#
+        ))
+        .unwrap();
+        let FallbackFilter::Rules(rules) = dns.fallback_filter else {
+            panic!("expected rules");
+        };
+        use FallbackMatcher::*;
+        let expected = [
+            (Domain("a.test".into()), false),
+            (DomainSuffix("google.com".into()), true),
+            (DomainRuleSet("names".into()), true),
+            (IpCidr("240.0.0.0/4".parse().unwrap()), true),
+            (IpRuleSet("ips".into()), false),
+            (GeoIp("CN".into()), false),
+            (Any, true),
+        ]
+        .map(|(matcher, fallback)| FallbackRule { matcher, fallback });
+        assert_eq!(rules, expected);
+    }
+
+    #[test]
+    fn invalid_fallback_filter_rules_are_rejected() {
+        for (filter, expected) in [
+            ("{geoip: false, rules: ['MATCH,fallback']}", "combined"),
+            ("{geoip-code: CN, rules: ['MATCH,fallback']}", "combined"),
+            ("{ipcidr: [], rules: ['MATCH,fallback']}", "combined"),
+            ("{domain: [], rules: ['MATCH,fallback']}", "combined"),
+            ("{rules: []}", "must be MATCH"),
+            ("{rules: ['DOMAIN,a.test,fallback']}", "must be MATCH"),
+            ("{rules: ['MATCH,PROXY']}", "target must be"),
+            ("{rules: ['DOMAIN,fallback']}", "TYPE,payload,target"),
+            ("{rules: ['DST-PORT,53,fallback']}", "unsupported rule type"),
+            (
+                "{rules: ['IP-CIDR,192.0.2.0/24,fallback,no-resolve']}",
+                "options are not supported",
+            ),
+            ("{rules: ['RULE-SET,x,fallback']}", "not found"),
+            ("{rules: ['RULE-SET,mixed,fallback']}", "classical"),
+        ] {
+            let err = parse_dns(&format!(
+                "{FALLBACK_PROVIDERS}dns: {{fallback-filter: {filter}}}"
+            ))
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains(expected), "{filter}: {err}");
+        }
     }
 
     #[test]

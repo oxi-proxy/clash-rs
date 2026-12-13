@@ -868,21 +868,27 @@ pub enum DNSMode {
     RedirHost,
 }
 
-#[derive(Serialize, Deserialize, Clone, Educe)]
+/// Either `rules` or the other fields. Every field is optional so that mixing
+/// them can be rejected.
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
-#[educe(Default)]
 pub struct FallbackFilter {
+    /// Use the fallback answer when the IP is outside `geoip-code`. Defaults
+    /// to true.
     #[serde(rename = "geoip")]
-    #[educe(Default = true)]
-    pub geo_ip: bool,
-
+    pub geo_ip: Option<bool>,
+    /// Defaults to `CN`.
     #[serde(rename = "geoip-code")]
-    #[educe(Default = "CN")]
-    pub geo_ip_code: String,
-
+    pub geo_ip_code: Option<String>,
+    /// Use the fallback answer when the IP is in these ranges.
     #[serde(rename = "ipcidr")]
-    pub ip_cidr: Vec<String>,
-    pub domain: Vec<String>,
+    pub ip_cidr: Option<Vec<String>>,
+    /// Only query the fallback servers for these domains.
+    pub domain: Option<Vec<String>>,
+    /// `TYPE,payload,target` rules where the target is `nameserver` or
+    /// `fallback`. The first match applies and the last rule must be `MATCH`.
+    /// Supports DOMAIN, DOMAIN-SUFFIX, IP-CIDR, GEOIP, RULE-SET and MATCH.
+    pub rules: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
@@ -1208,7 +1214,7 @@ dns:
         let parsed = cfg
             .parse::<Config>()
             .expect("unknown inner-struct field should be ignored");
-        assert!(!parsed.dns.fallback_filter.geo_ip);
+        assert_eq!(parsed.dns.fallback_filter.geo_ip, Some(false));
     }
 
     #[test]
@@ -1665,7 +1671,7 @@ rules:
         let des: Config =
             serde_yaml::from_str(example_cfg).expect("should parse yaml");
         assert_eq!(des.port.expect("invalid port"), Port(7890));
-        assert_eq!(des.dns.fallback_filter.geo_ip_code, String::from("CN"));
+        assert!(des.dns.fallback_filter.geo_ip_code.is_none());
 
         let proxies = des.proxy.as_ref().expect("proxies should be set");
         assert_eq!(proxies.len(), 14);

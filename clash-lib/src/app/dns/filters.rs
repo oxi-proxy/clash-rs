@@ -3,8 +3,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use super::{config::FallbackFilter, normalize_domain};
+use super::{
+    RuleSets,
+    config::{FallbackFilter, FallbackMatcher, FallbackRule},
+    normalize_domain,
+};
 use crate::common::{mmdb::MmdbLookup, trie};
+use tracing::warn;
 
 pub trait FallbackIPFilter: Sync + Send {
     fn apply(&self, ip: &net::IpAddr) -> bool;
@@ -110,6 +115,11 @@ pub enum FallbackSelector {
         domains: DomainFilter,
         ips: Vec<Box<dyn FallbackIPFilter>>,
     },
+    Rules {
+        rules: Vec<FallbackRule>,
+        mmdb: Option<PendingMmdb>,
+        rule_sets: RuleSets,
+    },
 }
 
 impl Default for FallbackSelector {
@@ -122,7 +132,31 @@ impl Default for FallbackSelector {
 }
 
 impl FallbackSelector {
-    pub fn new(filter: &FallbackFilter, mmdb: Option<PendingMmdb>) -> Self {
+    pub fn new(
+        filter: &FallbackFilter,
+        mmdb: Option<PendingMmdb>,
+        rule_sets: RuleSets,
+    ) -> Self {
+        let filter = match filter {
+            FallbackFilter::Legacy(filter) => filter,
+            FallbackFilter::Rules(rules) => {
+                if mmdb.is_none()
+                    && rules
+                        .iter()
+                        .any(|x| matches!(x.matcher, FallbackMatcher::GeoIp(_)))
+                {
+                    warn!(
+                        "dns.fallback-filter: GEOIP rules never match because \
+                         `mmdb` is not set"
+                    );
+                }
+                return Self::Rules {
+                    rules: rules.clone(),
+                    mmdb,
+                    rule_sets,
+                };
+            }
+        };
         let mut ips: Vec<Box<dyn FallbackIPFilter>> = vec![];
         if filter.geo_ip {
             ips.push(Box::new(GeoIPFilter::new(&filter.geo_ip_code, mmdb)));
@@ -136,6 +170,20 @@ impl FallbackSelector {
             ),
             ips,
         }
+    }
+
+    /// Whether the rule set `name` affects the decision.
+    pub fn uses_rule_set(&self, name: &str) -> bool {
+        let Self::Rules { rules, .. } = self else {
+            return false;
+        };
+        rules.iter().any(|rule| {
+            matches!(
+                &rule.matcher,
+                FallbackMatcher::DomainRuleSet(x) | FallbackMatcher::IpRuleSet(x)
+                    if x == name
+            )
+        })
     }
 
     /// `ip` is the main nameservers' answer, `None` before they are queried.
@@ -154,6 +202,46 @@ impl FallbackSelector {
                     Some(_) => Decision::Nameserver,
                 }
             }
+            Self::Rules {
+                rules,
+                mmdb,
+                rule_sets,
+            } => {
+                let domain = normalize_domain(domain);
+                for rule in rules {
+                    let matched = match (&rule.matcher, ip) {
+                        (FallbackMatcher::Any, _) => true,
+                        (FallbackMatcher::Domain(x), _) => domain == *x,
+                        (FallbackMatcher::DomainSuffix(x), _) => domain
+                            .strip_suffix(x.as_str())
+                            .is_some_and(|x| x.is_empty() || x.ends_with('.')),
+                        (FallbackMatcher::DomainRuleSet(x), _) => {
+                            rule_sets.matches(std::slice::from_ref(x), &domain)
+                        }
+                        // Later rules must wait for this one.
+                        (_, None) => return Decision::NeedIp,
+                        (FallbackMatcher::IpCidr(x), Some(ip)) => x.contains(&ip),
+                        (FallbackMatcher::IpRuleSet(x), Some(ip)) => {
+                            rule_sets.matches_ip(std::slice::from_ref(x), ip)
+                        }
+                        (FallbackMatcher::GeoIp(code), Some(ip)) => mmdb
+                            .as_ref()
+                            .and_then(|lock| lock.get())
+                            .and_then(|mmdb| mmdb.lookup_country(ip).ok())
+                            .is_some_and(|x| {
+                                x.country_code.eq_ignore_ascii_case(code)
+                            }),
+                    };
+                    if matched {
+                        return if rule.fallback {
+                            Decision::Fallback
+                        } else {
+                            Decision::Nameserver
+                        };
+                    }
+                }
+                unreachable!("the last rule is MATCH")
+            }
         }
     }
 }
@@ -163,7 +251,7 @@ mod tests {
     use super::*;
     use crate::common::mmdb::{MmdbLookupCountry, MockMmdbLookupTrait};
 
-    fn geoip_filter() -> GeoIPFilter {
+    fn mmdb() -> PendingMmdb {
         let mut mmdb = MockMmdbLookupTrait::new();
         mmdb.expect_lookup_country().returning(|ip| {
             let code = match ip.to_string().as_str() {
@@ -184,12 +272,12 @@ mod tests {
         });
         let lock = Arc::new(OnceLock::new());
         let _ = lock.set(Arc::new(mmdb) as MmdbLookup);
-        GeoIPFilter::new("CN", Some(lock))
+        lock
     }
 
     #[test]
     fn geoip_filter_only_flags_known_foreign_public_ips() {
-        let f = geoip_filter();
+        let f = GeoIPFilter::new("CN", Some(mmdb()));
         let polluted = |ip: &str| f.apply(&ip.parse().unwrap());
 
         assert!(polluted("8.8.8.8"));
@@ -225,5 +313,47 @@ mod tests {
         assert!(f.apply("WWW.GOOGLE.COM"));
         assert!(f.apply("google.com."));
         assert!(!f.apply("example.com"));
+    }
+
+    #[test]
+    fn rules_apply_in_order_and_wait_for_the_ip() {
+        use Decision::*;
+        use FallbackMatcher as M;
+
+        let rule = |matcher, fallback| FallbackRule { matcher, fallback };
+        let rules = FallbackFilter::Rules(vec![
+            rule(M::Domain("lan.test".into()), false),
+            rule(M::DomainSuffix("google.com".into()), true),
+            rule(M::IpCidr("1.2.4.0/24".parse().unwrap()), true),
+            rule(M::DomainSuffix("late.test".into()), false),
+            rule(M::GeoIp("cn".into()), false),
+            rule(M::Any, true),
+        ]);
+        let f = FallbackSelector::new(&rules, Some(mmdb()), RuleSets::default());
+        let decide = |domain, ip: &str| f.decide(domain, Some(ip.parse().unwrap()));
+
+        assert_eq!(f.decide("LAN.test.", None), Nameserver);
+        assert_eq!(f.decide("www.Google.com", None), Fallback);
+        assert_eq!(f.decide("google.com", None), Fallback);
+        assert_eq!(f.decide("notgoogle.com", None), NeedIp);
+        // The earlier IP rule decides first.
+        assert_eq!(f.decide("late.test", None), NeedIp);
+        assert_eq!(decide("late.test", "1.2.4.8"), Fallback);
+        assert_eq!(decide("late.test", "8.8.8.8"), Nameserver);
+        assert_eq!(decide("a.test", "8.8.8.8"), Fallback);
+
+        let rules = FallbackFilter::Rules(vec![
+            rule(M::GeoIp("cn".into()), false),
+            rule(M::Any, true),
+        ]);
+        let ip = Some("1.2.4.8".parse().unwrap());
+        for (mmdb, expected) in [
+            (Some(mmdb()), Nameserver),
+            (Some(Arc::new(OnceLock::new())), Fallback),
+            (None, Fallback),
+        ] {
+            let f = FallbackSelector::new(&rules, mmdb, RuleSets::default());
+            assert_eq!(f.decide("a.test", ip), expected);
+        }
     }
 }

@@ -324,7 +324,11 @@ impl EnhancedResolver {
             } else {
                 None
             },
-            fallback_selector: FallbackSelector::new(&cfg.fallback_filter, mmdb),
+            fallback_selector: FallbackSelector::new(
+                &cfg.fallback_filter,
+                mmdb,
+                cfg.rule_sets.clone(),
+            ),
             lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(1024))),
             policy,
             rule_sets: cfg.rule_sets.clone(),
@@ -936,7 +940,8 @@ impl ClashResolver for EnhancedResolver {
     async fn rule_set_loaded(&self, name: &str) {
         if self.policy.iter().any(|policy| {
             matches!(policy, Policy::RuleSets(names, _) if names.iter().any(|x| x == name))
-        }) {
+        }) || self.fallback_selector.uses_rule_set(name)
+        {
             self.clear_answers();
         }
     }
@@ -1029,7 +1034,10 @@ mod tests {
     use crate::{
         app::dns::{
             ClashResolver, ThreadSafeDNSClient,
-            config::{Config, NameServer},
+            config::{
+                Config, FallbackFilter, FallbackMatcher, FallbackRule,
+                LegacyFallbackFilter, NameServer,
+            },
             dns_client::{DNSNetMode, DnsClient, Opts},
             filters::{Decision, FallbackSelector},
             resolver::enhanced::EnhancedResolver,
@@ -1972,10 +1980,14 @@ dns:
                 temp_dir.path().join("cache.db").to_str().unwrap(),
                 false,
             );
-            let mut config = Config::default();
-            config.fallback_filter.geo_ip = geo_ip;
-            config.fallback_filter.ip_cidr =
-                Some(vec!["240.0.0.0/4".parse().unwrap()]);
+            let config = Config {
+                fallback_filter: FallbackFilter::Legacy(LegacyFallbackFilter {
+                    geo_ip,
+                    ip_cidr: Some(vec!["240.0.0.0/4".parse().unwrap()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
             let resolver = EnhancedResolver::new(
                 config,
                 cache_store,
@@ -1984,7 +1996,10 @@ dns:
                 None,
             )
             .await;
-            let FallbackSelector::Legacy { ips, .. } = resolver.fallback_selector;
+            let FallbackSelector::Legacy { ips, .. } = resolver.fallback_selector
+            else {
+                panic!("expected the legacy filter");
+            };
             assert_eq!(ips.len(), expected);
         }
     }
@@ -2331,11 +2346,12 @@ dns:
             resolver.fallback = Some(vec![fallback.clone()]);
             if polluted {
                 resolver.fallback_selector = FallbackSelector::new(
-                    &crate::app::dns::config::FallbackFilter {
+                    &FallbackFilter::Legacy(LegacyFallbackFilter {
                         ip_cidr: Some(vec!["192.0.2.0/24".parse().unwrap()]),
                         ..Default::default()
-                    },
+                    }),
                     None,
+                    Default::default(),
                 );
             }
 
@@ -2389,11 +2405,12 @@ dns:
         );
 
         resolver.fallback_selector = FallbackSelector::new(
-            &crate::app::dns::config::FallbackFilter {
+            &FallbackFilter::Legacy(LegacyFallbackFilter {
                 domain: vec!["+.google.com".to_owned()],
                 ..Default::default()
-            },
+            }),
             None,
+            Default::default(),
         );
         assert_eq!(
             resolver.fallback_selector.decide("WWW.Google.COM.", None),
@@ -2482,5 +2499,77 @@ dns:
         assert_eq!(answer(&resolver, "other.test.").await, None);
         assert!(fake_dns.should_skip("a.example.com"));
         assert!(!fake_dns.should_skip("b.example.com"));
+    }
+
+    #[tokio::test]
+    async fn fallback_filter_rules_pick_the_servers() {
+        use crate::app::remote_content_manager::providers::rule_provider::{
+            RuleProviderImpl, RuleSetBehavior, RuleSetFormat, ThreadSafeRuleProvider,
+        };
+        use std::sync::atomic::Ordering;
+
+        const MAIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        const FALLBACK: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+
+        let rule = |matcher, fallback| FallbackRule { matcher, fallback };
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.fallback_selector = FallbackSelector::new(
+            &FallbackFilter::Rules(vec![
+                rule(FallbackMatcher::Domain("main.test".into()), false),
+                rule(FallbackMatcher::Domain("fallback.test".into()), true),
+                rule(FallbackMatcher::IpRuleSet("trusted".into()), false),
+                rule(FallbackMatcher::Any, true),
+            ]),
+            None,
+            resolver.rule_sets.clone(),
+        );
+        // (answer, calls to main, calls to fallback)
+        let ask = async |resolver: &mut EnhancedResolver, host: &str, main| {
+            let main = Arc::new(FakeUpstream::new(main, 0));
+            let fallback = FakeUpstream::answer(FALLBACK, 50);
+            resolver.main = vec![main.clone()];
+            resolver.fallback = Some(vec![fallback.clone()]);
+            let reply = resolver.ip_exchange(&a_query(host)).await.unwrap();
+            (
+                EnhancedResolver::ip_list_of_message(&reply)
+                    .first()
+                    .copied(),
+                main.calls.load(Ordering::SeqCst),
+                fallback.calls.load(Ordering::SeqCst),
+            )
+        };
+        let ok = Some((op::ResponseCode::NoError, Some(MAIN)));
+        let empty = Some((op::ResponseCode::NoError, None));
+        let ip = |x| Some(net::IpAddr::V4(x));
+
+        // An explicit domain rule never reaches the other servers.
+        let r = &mut resolver;
+        assert_eq!(ask(r, "main.test.", ok).await, (ip(MAIN), 1, 0));
+        assert_eq!(ask(r, "main.test.", empty).await, (None, 1, 0));
+        assert_eq!(ask(r, "fallback.test.", ok).await, (ip(FALLBACK), 0, 1));
+
+        // The rule set has not been loaded yet.
+        assert_eq!(ask(r, "a.test.", ok).await, (ip(FALLBACK), 1, 1));
+
+        let provider: ThreadSafeRuleProvider = Arc::new(RuleProviderImpl::new(
+            "trusted".to_owned(),
+            RuleSetBehavior::Ipcidr,
+            RuleSetFormat::Yaml,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["192.0.2.0/24".to_owned()]),
+            None,
+        ));
+        provider.initialize().await.unwrap();
+        let providers =
+            std::collections::HashMap::from([("trusted".to_owned(), provider)]);
+        r.rule_sets.bind(&providers);
+        assert_eq!(ask(r, "a.test.", ok).await, (ip(MAIN), 1, 1));
+        assert_eq!(ask(r, "a.test.", empty).await, (ip(FALLBACK), 1, 1));
+
+        assert!(r.fallback_selector.uses_rule_set("trusted"));
+        assert!(!r.fallback_selector.uses_rule_set("other"));
     }
 }

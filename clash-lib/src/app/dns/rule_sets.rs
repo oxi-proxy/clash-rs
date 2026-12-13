@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -30,11 +31,24 @@ impl RuleSets {
 
     /// Whether any of the rule sets `names` contains `domain`.
     pub fn matches(&self, names: &[String], domain: &str) -> bool {
+        self.search(names, || SocksAddr::Domain(domain.to_owned(), 0))
+    }
+
+    /// Whether any of the rule sets `names` contains `ip`.
+    pub fn matches_ip(&self, names: &[String], ip: IpAddr) -> bool {
+        self.search(names, || SocksAddr::Ip((ip, 0).into()))
+    }
+
+    fn search(
+        &self,
+        names: &[String],
+        destination: impl FnOnce() -> SocksAddr,
+    ) -> bool {
         let Some(providers) = self.0.get().filter(|_| !names.is_empty()) else {
             return false;
         };
         let sess = Session {
-            destination: SocksAddr::Domain(domain.to_owned(), 0),
+            destination: destination(),
             ..Default::default()
         };
         names
