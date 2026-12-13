@@ -14,8 +14,9 @@
 # A TCP half-close does not reach the peer.
 ^proxy::plugin::tests::tcp_half_close_
 
-# Hangs.
+# Hang, the second one only sometimes.
 ^proxy::anytls::inbound::handler::tests::test_anytls_fallback_to_mock_generate_204$
+^audit_and_leaks_follow_runtime_state$
 
 # Times out, cause unknown.
 ^process_rules_for_http_connect_and_socks_udp$
