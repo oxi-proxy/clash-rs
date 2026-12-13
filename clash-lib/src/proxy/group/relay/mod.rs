@@ -119,9 +119,7 @@ impl OutboundHandler for Handler {
             }
             datagrams &= matches!(
                 active.proto(),
-                OutboundType::Direct
-                    | OutboundType::Shadowsocks
-                    | OutboundType::Socks5
+                OutboundType::Direct | OutboundType::Shadowsocks
             );
         }
         !proxies.is_empty()
@@ -210,7 +208,8 @@ mod chain_tests {
         use crate::proxy::{direct, socks, trojan};
 
         let hop = |name: &str| -> anyhow::Result<AnyOutboundHandler> {
-            let options = "name: a, server: a.test, port: 1, udp: true";
+            let options =
+                format!("name: {name}, server: a.test, port: 1, udp: true");
             Ok(match name {
                 "direct" => Arc::new(direct::Handler::new("direct")),
                 "socks" => {
@@ -231,8 +230,8 @@ mod chain_tests {
             (vec![], false),
             (vec!["direct"], true),
             (vec!["no-udp"], false),
-            // Trojan sends UDP over TCP. SOCKS5 and DIRECT need the hop before
-            // them to carry datagrams.
+            // Trojan and SOCKS5 only dial TCP through the hop before them,
+            // DIRECT also sends datagrams through it.
             (vec!["direct", "trojan"], true),
             (vec!["direct", "socks"], true),
             (vec!["trojan", "direct"], true),
