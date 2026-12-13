@@ -22,7 +22,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use h3_quinn::Connection as H3QuinnConnection;
-use quinn::{Connection, Endpoint, ServerConfig};
+use quinn::{Connection, Endpoint, Incoming, ServerConfig};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -198,21 +198,13 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                         continue;
                     }
 
-                    let conn = match incoming.await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            warn!("hysteria2 inbound {}: accept error: {e}", self.addr);
-                            continue;
-                        }
-                    };
-
                     let dispatcher = self.dispatcher.clone();
                     let fw_mark = self.fw_mark;
                     let user_map = Arc::clone(&user_map);
 
                     tokio::spawn(async move {
                         handle_connection(
-                            conn, src_addr, dispatcher, fw_mark, user_map,
+                            incoming, src_addr, dispatcher, fw_mark, user_map,
                         )
                         .await;
                     });
@@ -238,15 +230,22 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     }
 }
 
-/// Handle a single QUIC connection: authenticate, then relay TCP streams and
-/// UDP datagrams until the connection closes.
+/// Handle a single QUIC connection: finish the handshake, authenticate, then
+/// relay TCP streams and UDP datagrams until the connection closes.
 async fn handle_connection(
-    conn: Connection,
+    incoming: Incoming,
     src_addr: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     user_map: Arc<HashMap<String, String>>,
 ) {
+    let conn = match incoming.await {
+        Ok(conn) => conn,
+        Err(e) => {
+            warn!("hysteria2 handshake with {src_addr} failed: {e}");
+            return;
+        }
+    };
     let (inbound_user, _h3_conn) = match authenticate(&conn, &user_map).await {
         Ok(u) => u,
         Err(e) => {
