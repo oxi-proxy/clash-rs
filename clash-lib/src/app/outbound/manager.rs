@@ -929,6 +929,7 @@ impl OutboundManager {
                                     url: Some(proto.url.clone()),
                                     connector: None,
                                 },
+                                strategy: proto.strategy.unwrap_or_default(),
                                 ..Default::default()
                             },
                             providers,

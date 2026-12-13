@@ -5,7 +5,7 @@ use crate::{
     config::internal::proxy::OutboundWireguard,
     proxy::{
         HandlerCommonOptions,
-        wg::{Handler, HandlerOptions},
+        wg::{Handler, HandlerOptions, KeyBytes},
     },
 };
 
@@ -31,6 +31,15 @@ impl TryFrom<&OutboundWireguard> for Handler {
                 )));
             }
         }
+        // The key itself stays out of the error.
+        let key = |field: &str, value: &str| {
+            value.parse::<KeyBytes>().map_err(|e| {
+                Error::InvalidConfig(format!(
+                    "invalid wireguard {field} of {}: {e}",
+                    s.common_opts.name
+                ))
+            })
+        };
         let h = Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
@@ -74,9 +83,13 @@ impl TryFrom<&OutboundWireguard> for Handler {
                         .ok()
                 })
                 .transpose()?,
-            private_key: s.private_key.to_owned(),
-            public_key: s.public_key.to_owned(),
-            pre_shared_key: s.pre_shared_key.as_ref().map(|x| x.to_owned()),
+            private_key: key("private-key", &s.private_key)?,
+            public_key: key("public-key", &s.public_key)?,
+            pre_shared_key: s
+                .pre_shared_key
+                .as_deref()
+                .map(|value| key("pre-shared-key", value))
+                .transpose()?,
             remote_dns_resolve: s.remote_dns_resolve.unwrap_or_default(),
             dns: s.dns.as_ref().map(|x| x.to_owned()),
             mtu: s.mtu,
