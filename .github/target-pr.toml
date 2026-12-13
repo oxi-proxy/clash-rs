@@ -50,12 +50,13 @@ postfix = ".exe"
 extra-args = "-F plus,naive-static,naive-download"
 nasm = true
 
-# Lint only: linking and testing need macOS, which Coverage covers on master
-# and ci:full covers on pull requests.
+# Runs in Darling instead of on a macOS runner. .github/darling/skip.txt lists
+# what Darling cannot test; Coverage tests on macOS on master and with ci:full.
 [[target]]
 os = "ubuntu-latest"
 target = "x86_64-apple-darwin"
 release-name = "x86_64-apple-darwin"
-tool = "cargo-zigbuild"
+tool = "cross"
+container-opts = "--init --cap-add SYS_ADMIN --cap-add SYS_PTRACE --security-opt seccomp=unconfined --security-opt apparmor=unconfined"
 extra-args = "-F plus,naive-static,naive-download"
-skip-test = true
+rustflags = "--cfg tokio_unstable -Z unstable-options -C linker-flavor=darwin-lld -C linker=rust-lld -C link-arg=-syslibroot -C link-arg=/opt/darling/libexec/darling -C link-arg=-framework -C link-arg=UniformTypeIdentifiers"
