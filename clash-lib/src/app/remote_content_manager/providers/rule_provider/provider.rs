@@ -570,7 +570,14 @@ fn make_classical_rules(
     let mut other_rules = Vec::new();
 
     for rule in rules {
-        let parts = split_rule_tokens(&rule);
+        // A regex may hold an unbalanced parenthesis, so only composite rules
+        // are split around them.
+        let parts = match rule.split_once(',') {
+            Some((kind, _)) if matches!(kind.trim(), "AND" | "OR" | "NOT") => {
+                split_rule_tokens(&rule)
+            }
+            _ => rule.split(',').map(str::trim).collect(),
+        };
 
         // the rule inside RULE-SET is slightly different from the rule in
         // config the target is always empty as it's held in the
@@ -1106,6 +1113,20 @@ mod tests {
         };
         assert!(rules.search(&sess(443)));
         assert!(!rules.search(&sess(80)));
+        Ok(())
+    }
+
+    #[test]
+    fn classical_regex_keeps_an_unbalanced_parenthesis() -> anyhow::Result<()> {
+        let rules = super::make_classical_rules(
+            vec!["DOMAIN-REGEX,^[^(]+$,interface=en0".to_owned()],
+            None,
+            None,
+        )?;
+        assert!(rules.search(&Session {
+            destination: SocksAddr::Domain("example.com".to_owned(), 443),
+            ..Default::default()
+        }));
         Ok(())
     }
 }

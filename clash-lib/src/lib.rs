@@ -943,7 +943,7 @@ async fn create_components(
     debug!("initializing router");
     // Rule providers compile GeoSite groups whenever they refresh.
     let keep_sites = !config.rule_providers.is_empty();
-    let router = Arc::new(Router::new(
+    let router = Router::new(
         config.rules,
         config.rule_providers,
         dns_resolver.clone(),
@@ -951,7 +951,10 @@ async fn create_components(
         geo_databases.mmdb(Database::Asn),
         geo_databases.sites(),
         cwd.to_string_lossy().to_string(),
-    )?);
+    )
+    // Its provider refreshes and group tasks are already running.
+    .inspect_err(|_| outbound_manager.stop())?;
+    let router = Arc::new(router);
     dns_rule_sets.bind(router.get_rule_providers());
     // Some providers may have loaded before they were bound.
     for name in router.get_rule_providers().keys() {
