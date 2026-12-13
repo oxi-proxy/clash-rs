@@ -278,10 +278,9 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
 
             let mut comps = path.components();
             let top = comps.next();
-            // If the entry has only one component (a file directly at archive
-            // root with no subdirectory), there is no common top-level
-            // directory to strip.
-            if comps.next().is_none() {
+            // A file directly at the archive root means there is no common
+            // top-level directory to strip. The directory itself may be listed.
+            if comps.next().is_none() && !entry.header().entry_type().is_dir() {
                 all_share = false;
                 break;
             }
@@ -575,6 +574,24 @@ mod tests {
         assert!(tmp.path().join("index.html").exists());
         assert!(tmp.path().join("app.js").exists());
         assert!(!tmp.path().join("dist").exists());
+    }
+
+    #[test]
+    fn tgz_strips_a_top_level_dir_with_its_own_entry() -> anyhow::Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("index.html"), "hello")?;
+        let mut ar =
+            tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        ar.append_dir_all("dist", source.path())?;
+        let bytes = ar.into_inner()?.finish()?;
+
+        let target = tempfile::tempdir()?;
+        extract_tgz(&bytes, target.path())?;
+        assert!(target.path().join("index.html").exists());
+        assert!(!target.path().join("dist").exists());
+        Ok(())
     }
 
     #[test]

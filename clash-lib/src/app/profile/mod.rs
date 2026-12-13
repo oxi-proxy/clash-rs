@@ -61,25 +61,34 @@ impl Db {
     }
 }
 
+/// What the `profile` section asks to keep across restarts.
+#[derive(Clone, Copy)]
+pub(crate) struct Persistence {
+    pub selected: bool,
+    pub fake_ip: bool,
+    pub smart_stats: bool,
+}
+
 #[derive(Clone)]
 pub struct ThreadSafeCacheFile(Arc<tokio::sync::RwLock<CacheFile>>);
 
 impl ThreadSafeCacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
-        Self::with_persistence(path, store_selected, false)
+        Self::with_persistence(
+            path,
+            Persistence {
+                selected: store_selected,
+                fake_ip: false,
+                smart_stats: true,
+            },
+        )
     }
 
-    pub(crate) fn with_persistence(
-        path: &str,
-        store_selected: bool,
-        store_fake_ip: bool,
-    ) -> Self {
-        let store = Arc::new(tokio::sync::RwLock::new(CacheFile::new(
-            path,
-            store_selected,
-        )));
+    pub(crate) fn with_persistence(path: &str, persist: Persistence) -> Self {
+        let store =
+            Arc::new(tokio::sync::RwLock::new(CacheFile::new(path, persist)));
 
-        if store_selected || store_fake_ip {
+        if persist.selected || persist.fake_ip || persist.smart_stats {
             let path = path.to_string();
             let weak_store = Arc::downgrade(&store);
             tokio::spawn(async move {
@@ -137,14 +146,14 @@ impl ThreadSafeCacheFile {
 
     pub async fn set_selected(&self, group: &str, server: &str) {
         let mut g = self.0.write().await;
-        if g.store_selected() {
+        if g.persist.selected {
             g.set_selected(group, server);
         }
     }
 
     pub async fn get_selected(&self, group: &str) -> Option<String> {
         let g = self.0.read().await;
-        if g.store_selected() {
+        if g.persist.selected {
             g.db.selected.get(group).cloned()
         } else {
             None
@@ -154,7 +163,7 @@ impl ThreadSafeCacheFile {
     #[allow(dead_code)]
     pub async fn get_selected_map(&self) -> HashMap<String, String> {
         let g = self.0.read().await;
-        if g.store_selected() {
+        if g.persist.selected {
             g.get_selected_map()
         } else {
             HashMap::new()
@@ -247,7 +256,9 @@ impl ThreadSafeCacheFile {
         stats: crate::proxy::group::smart::state::SmartStateData,
     ) {
         let mut g = self.0.write().await;
-        g.set_smart_stats(group_name, stats);
+        if g.persist.smart_stats {
+            g.set_smart_stats(group_name, stats);
+        }
     }
 
     /// Get smart proxy group statistics
@@ -256,7 +267,11 @@ impl ThreadSafeCacheFile {
         group_name: &str,
     ) -> Option<crate::proxy::group::smart::state::SmartStateData> {
         let g = self.0.read().await;
-        g.get_smart_stats(group_name)
+        if g.persist.smart_stats {
+            g.get_smart_stats(group_name)
+        } else {
+            None
+        }
     }
 }
 
@@ -265,11 +280,11 @@ struct CacheFile {
     /// Changed since the last flush.
     dirty: bool,
 
-    store_selected: bool,
+    persist: Persistence,
 }
 
 impl CacheFile {
-    pub fn new(path: &str, store_selected: bool) -> Self {
+    pub fn new(path: &str, persist: Persistence) -> Self {
         // A corrupt file is replaced on the first flush.
         let (db, dirty) = match std::fs::read_to_string(path) {
             Ok(s) => match serde_yaml::from_str(&s) {
@@ -293,15 +308,7 @@ impl CacheFile {
             }
         };
 
-        Self {
-            db,
-            dirty,
-            store_selected,
-        }
-    }
-
-    pub fn store_selected(&self) -> bool {
-        self.store_selected
+        Self { db, dirty, persist }
     }
 
     pub fn set_selected(&mut self, group: &str, server: &str) {
@@ -381,8 +388,11 @@ mod tests {
         let open = || ThreadSafeCacheFile::new(path.to_str().unwrap(), false);
         let cache = ThreadSafeCacheFile::with_persistence(
             path.to_str().unwrap(),
-            false,
-            true,
+            Persistence {
+                selected: false,
+                fake_ip: true,
+                smart_stats: false,
+            },
         );
         assert_eq!(cache.fake_ip_for(host, false).await, Some(v4));
         cache.set_fake_ip(v6, host).await;
@@ -412,5 +422,26 @@ mod tests {
         reopened.flush_fake_ip_family(true).await;
         assert_eq!(reopened.fake_host_for(v6).await, None);
         assert_eq!(reopened.fake_host_for(v4).await.as_deref(), Some(host));
+    }
+
+    #[tokio::test]
+    async fn smart_stats_are_kept_only_when_asked() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cache.db");
+        std::fs::write(&path, "smart_stats: {g: {penalty: {}, site_stats: {}}}")?;
+        for smart_stats in [true, false] {
+            let cache = ThreadSafeCacheFile::with_persistence(
+                &path.to_string_lossy(),
+                Persistence {
+                    selected: false,
+                    fake_ip: false,
+                    smart_stats,
+                },
+            );
+            assert_eq!(cache.get_smart_stats("g").await.is_some(), smart_stats);
+            cache.set_smart_stats("new", Default::default()).await;
+            assert_eq!(cache.0.read().await.dirty, smart_stats);
+        }
+        Ok(())
     }
 }

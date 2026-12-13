@@ -792,8 +792,11 @@ async fn create_components(
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::with_persistence(
         cwd.join(cache_name).as_path().to_str().unwrap(),
-        config.profile.store_selected,
-        config.dns.store_fake_ip,
+        profile::Persistence {
+            selected: config.profile.store_selected,
+            fake_ip: config.dns.store_fake_ip,
+            smart_stats: config.profile.store_smart_stats,
+        },
     );
 
     let system_resolver = Arc::new(

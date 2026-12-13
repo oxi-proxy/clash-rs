@@ -175,7 +175,6 @@ pub struct Config {
     pub fake_ip_filter: Vec<String>,
     pub fake_ip_filter_rule_sets: Vec<String>,
     pub store_fake_ip: bool,
-    pub store_smart_stats: bool,
     pub hosts: Option<trie::StringTrie<Vec<IpAddr>>>,
     pub nameserver_policy: Vec<NameServerPolicy>,
     pub rule_sets: super::RuleSets,
@@ -699,7 +698,6 @@ impl TryFrom<&crate::config::def::Config> for Config {
             fake_ip_filter_rule_sets,
             rule_sets: Default::default(),
             store_fake_ip: c.profile.store_fake_ip,
-            store_smart_stats: c.profile.store_smart_stats,
             hosts: if dc.use_hosts && !c.hosts.is_empty() {
                 Config::parse_hosts(&c.hosts).ok()
             } else {
