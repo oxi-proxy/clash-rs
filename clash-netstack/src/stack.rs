@@ -165,8 +165,11 @@ impl futures::Sink<Packet> for StackSplitSink {
 
         trace_ip_packet("tun inbound packet", item.data());
 
-        let packet = IpPacket::new_checked(item.data())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // One bad packet must not end the stream of good ones.
+        let Ok(packet) = IpPacket::new_checked(item.data()) else {
+            debug!("dropping invalid IP packet");
+            return Ok(());
+        };
 
         let protocol = packet.protocol();
         if matches!(
