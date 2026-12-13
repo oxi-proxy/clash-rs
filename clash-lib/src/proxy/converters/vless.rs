@@ -3,10 +3,8 @@ use crate::{
     config::internal::proxy::OutboundVless,
     proxy::{
         HandlerCommonOptions,
-        transport::{
-            GrpcClient, H2Client, RealityClient, TlsClient, TransportLayer,
-            WsClient, XhttpClient,
-        },
+        converters::utils::{Network, build_transport},
+        transport::{RealityClient, TlsClient, TransportLayer},
         vless::{Handler, HandlerOptions},
     },
 };
@@ -128,65 +126,17 @@ impl TryFrom<&OutboundVless> for Handler {
             port: s.common_opts.port,
             uuid: s.uuid.clone(),
             udp: s.udp.unwrap_or(true),
-            transport: s
-                .network
-                .clone()
-                .map(|x| match x.as_str() {
-                    "tcp" => Ok(None),
-                    "ws" => s
-                        .ws_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: WsClient = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid ws options");
-                            Some(TransportLayer::Ws(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "ws_opts is required for ws".to_owned(),
-                        )),
-                    "h2" => s
-                        .h2_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: H2Client = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid h2 options");
-                            Some(TransportLayer::H2(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "h2_opts is required for h2".to_owned(),
-                        )),
-                    "grpc" => s
-                        .grpc_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: GrpcClient =
-                                (s.server_name.clone(), x, &s.common_opts)
-                                    .try_into()
-                                    .expect("invalid grpc options");
-                            Some(TransportLayer::Grpc(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "grpc_opts is required for grpc".to_owned(),
-                        )),
-                    "xhttp" | "splithttp" => {
-                        let default_opts = Default::default();
-                        let opts = s.xhttp_opts.as_ref().unwrap_or(&default_opts);
-                        let client: XhttpClient =
-                            (opts, &s.common_opts).try_into().map_err(|e| {
-                                Error::InvalidConfig(format!(
-                                    "invalid xhttp options: {e}"
-                                ))
-                            })?;
-                        Ok(Some(TransportLayer::Xhttp(client)))
-                    }
-                    _ => Err(Error::InvalidConfig(format!(
-                        "unsupported network: {x}"
-                    ))),
-                })
-                .transpose()?
-                .flatten(),
+            transport: build_transport(
+                Network {
+                    kind: s.network.as_deref(),
+                    sni: s.server_name.as_ref(),
+                    ws: s.ws_opts.as_ref(),
+                    h2: s.h2_opts.as_ref(),
+                    grpc: s.grpc_opts.as_ref(),
+                    xhttp: s.xhttp_opts.as_ref(),
+                },
+                &s.common_opts,
+            )?,
             tls,
             flow: s.flow.clone(),
         }))

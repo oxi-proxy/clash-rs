@@ -8,7 +8,8 @@ use crate::{
     config::internal::proxy::OutboundTrojan,
     proxy::{
         HandlerCommonOptions,
-        transport::{GrpcClient, TlsClient, TransportLayer, WsClient},
+        converters::utils::{Network, build_transport},
+        transport::{TlsClient, TransportLayer},
         trojan::{Handler, HandlerOptions},
     },
 };
@@ -69,41 +70,23 @@ impl TryFrom<&OutboundTrojan> for Handler {
                 )?;
                 Some(TransportLayer::Tls(client))
             },
-            transport: s
-                .network
-                .as_deref()
-                .filter(|x| *x != "tcp")
-                .map(|x| match x {
-                    "ws" => s
-                        .ws_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: WsClient = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid ws_opts");
-                            TransportLayer::Ws(client)
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "ws_opts is required for ws".to_owned(),
-                        )),
-                    "grpc" => s
-                        .grpc_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: GrpcClient =
-                                (s.sni.clone(), x, &s.common_opts)
-                                    .try_into()
-                                    .expect("invalid grpc_opts");
-                            TransportLayer::Grpc(client)
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "grpc_opts is required for grpc".to_owned(),
-                        )),
-                    _ => Err(Error::InvalidConfig(format!(
+            transport: match s.network.as_deref() {
+                Some(x) if !matches!(x, "tcp" | "ws" | "grpc") => {
+                    return Err(Error::InvalidConfig(format!(
                         "unsupported trojan network: {x}"
-                    ))),
-                })
-                .transpose()?,
+                    )));
+                }
+                kind => build_transport(
+                    Network {
+                        kind,
+                        sni: s.sni.as_ref(),
+                        ws: s.ws_opts.as_ref(),
+                        grpc: s.grpc_opts.as_ref(),
+                        ..Default::default()
+                    },
+                    &s.common_opts,
+                )?,
+            },
         });
         Ok(h)
     }
