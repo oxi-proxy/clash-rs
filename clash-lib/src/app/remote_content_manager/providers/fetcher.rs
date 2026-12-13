@@ -445,7 +445,11 @@ where
             // Kept alive in the task so events keep flowing.
             let _watcher = loop {
                 match watcher {
-                    Ok(watcher) => break watcher,
+                    Ok(watcher) => {
+                        // The file may have changed before it was watched.
+                        let _ = tx.try_send(());
+                        break watcher;
+                    }
                     Err(_) => {
                         tokio::select! {
                             _ = cancel_token.cancelled() => return,
@@ -453,10 +457,6 @@ where
                         }
                         delay = (delay * 2).min(RETRY_MAX);
                         watcher = watch_file(&file_path, tx.clone());
-                        // The file may have changed in the meantime.
-                        if watcher.is_ok() {
-                            let _ = tx.try_send(());
-                        }
                     }
                 }
             };
