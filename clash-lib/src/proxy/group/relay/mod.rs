@@ -97,16 +97,19 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        for proxy in self.get_proxies(false).await {
-            match proxy.support_connector().await {
-                ConnectorType::All => return true,
-                ConnectorType::None | ConnectorType::Tcp => (),
-            }
-            if !proxy.support_udp().await {
+        let proxies = self.get_proxies(false).await;
+        for proxy in &proxies {
+            if !proxy.support_udp().await
+                || (proxies.len() > 1
+                    && !matches!(
+                        proxy.support_connector().await,
+                        ConnectorType::All
+                    ))
+            {
                 return false;
             }
         }
-        true
+        !proxies.is_empty()
     }
 
     async fn connect_stream(
@@ -115,13 +118,18 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
         let (last, connector) = self.last_hop().await?;
-        let Some(connector) = connector else {
-            return last.connect_stream(sess, resolver).await;
+        let stream = match connector {
+            Some(connector) => {
+                last.connect_stream_with_connector(
+                    sess,
+                    resolver,
+                    connector.as_ref(),
+                )
+                .await?
+            }
+            None => last.connect_stream(sess, resolver).await?,
         };
-        let chained = InstrumentedStreamWrapper::new(
-            last.connect_stream_with_connector(sess, resolver, connector.as_ref())
-                .await?,
-        );
+        let chained = InstrumentedStreamWrapper::new(stream);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -132,13 +140,18 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
         let (last, connector) = self.last_hop().await?;
-        let Some(connector) = connector else {
-            return last.connect_datagram(sess, resolver).await;
+        let datagram = match connector {
+            Some(connector) => {
+                last.connect_datagram_with_connector(
+                    sess,
+                    resolver,
+                    connector.as_ref(),
+                )
+                .await?
+            }
+            None => last.connect_datagram(sess, resolver).await?,
         };
-        let chained = InstrumentedDatagramWrapper::new(
-            last.connect_datagram_with_connector(sess, resolver, connector.as_ref())
-                .await?,
-        );
+        let chained = InstrumentedDatagramWrapper::new(datagram);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -178,6 +191,30 @@ mod chain_tests {
         mocks::MockDummyProxyProvider,
         utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
     };
+
+    #[tokio::test]
+    async fn udp_needs_every_hop() {
+        use crate::proxy::direct;
+
+        let relay = |udp: &[bool]| {
+            let hops: Vec<AnyOutboundHandler> = udp
+                .iter()
+                .map(|udp| -> AnyOutboundHandler {
+                    if *udp {
+                        Arc::new(direct::Handler::new("direct"))
+                    } else {
+                        Arc::new(NoopOutboundHandler { name: "a".into() })
+                    }
+                })
+                .collect();
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || hops.clone());
+            Handler::new(HandlerOptions::default(), vec![Arc::new(provider)])
+        };
+        assert!(relay(&[true]).support_udp().await);
+        assert!(!relay(&[false]).support_udp().await);
+        assert!(!relay(&[true, false]).support_udp().await);
+    }
 
     /// With one hop's provider still empty, the remaining hops must not be
     /// used on their own.
