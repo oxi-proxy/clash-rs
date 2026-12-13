@@ -165,7 +165,9 @@ impl ProxySetProvider {
                     hc.update(input).await;
                     if hc.auto() {
                         tokio::spawn(async move {
-                            hc.check(false).await;
+                            hc.cancel_token()
+                                .run_until_cancelled(hc.check(false))
+                                .await;
                         });
                     }
                 })

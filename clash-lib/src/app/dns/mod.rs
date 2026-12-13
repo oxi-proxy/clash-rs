@@ -23,7 +23,7 @@ mod server;
 pub use config::{Config, EdnsClientSubnet};
 
 pub use filters::PendingMmdb;
-pub use rule_dispatch::{PendingOutboundManager, PendingRouter, RuleDispatch};
+pub use rule_dispatch::RuleDispatch;
 pub use rule_sets::RuleSets;
 
 pub use resolver::{EnhancedResolver, SystemResolver, new as new_resolver};

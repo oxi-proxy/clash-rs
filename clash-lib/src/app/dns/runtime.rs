@@ -68,18 +68,20 @@ impl DnsRuntimeProvider {
     }
 
     /// Pick the outbound handler for an upstream DNS dial. When
-    /// `rule_dispatch` is set and both of its `OnceLock`s are populated, this
+    /// `rule_dispatch` is set and both of its handles are populated, this
     /// asks the rule engine which outbound to use for `sess` (whose
     /// destination is always an IP — see `connect_tcp` / `bind_udp` — so
     /// `Router::match_route` never re-enters DNS). Otherwise, falls back to
     /// the static `outbound` (DIRECT or `#proxy=...`).
-    async fn pick_outbound(&self, sess: &mut Session) -> AnyOutboundHandler {
+    async fn pick_outbound(
+        &self,
+        sess: &mut Session,
+    ) -> io::Result<AnyOutboundHandler> {
         let Some(rd) = &self.rule_dispatch else {
-            return self.outbound.clone();
+            return Ok(self.outbound.clone());
         };
-        let (Some(router), Some(mgr)) = (rd.router.get(), rd.outbound_manager.get())
-        else {
-            return self.outbound.clone();
+        let Some((router, mgr)) = rd.get()? else {
+            return Ok(self.outbound.clone());
         };
         let (name, rule) = router.match_route(sess).await;
         if let Some(interface) = rule.and_then(|rule| rule.interface())
@@ -87,9 +89,10 @@ impl DnsRuntimeProvider {
         {
             sess.iface = Some(iface);
         }
-        mgr.get_outbound(name)
+        Ok(mgr
+            .get_outbound(name)
             .await
-            .unwrap_or_else(|| self.outbound.clone())
+            .unwrap_or_else(|| self.outbound.clone()))
     }
 }
 
@@ -129,7 +132,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
             ..Default::default()
         };
         let connect = async move {
-            let outbound = provider.pick_outbound(&mut sess).await;
+            let outbound = provider.pick_outbound(&mut sess).await?;
             let stream = outbound.connect_stream(&sess, dns);
             stream.await.map(AsyncIoTokioAsStd)
         };
@@ -175,7 +178,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
         };
 
         Box::pin(async move {
-            let outbound = provider.pick_outbound(&mut sess).await;
+            let outbound = provider.pick_outbound(&mut sess).await?;
             // A local server is unreachable through a physical interface;
             // a proxy still needs it to reach its server.
             if server_addr.ip().is_loopback()

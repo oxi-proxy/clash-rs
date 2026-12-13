@@ -920,7 +920,10 @@ async fn create_components(
     );
 
     if let Some(rd) = &rule_dispatch
-        && rd.outbound_manager.set(outbound_manager.clone()).is_err()
+        && rd
+            .outbound_manager
+            .set(Arc::downgrade(&outbound_manager))
+            .is_err()
     {
         warn!(
             "RuleDispatch outbound_manager OnceLock was already set — this is \
@@ -965,7 +968,7 @@ async fn create_components(
     }
 
     if let Some(rd) = &rule_dispatch
-        && rd.router.set(router.clone()).is_err()
+        && rd.router.set(Arc::downgrade(&router)).is_err()
     {
         warn!(
             "RuleDispatch router OnceLock was already set — this is unexpected and \
