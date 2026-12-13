@@ -161,49 +161,6 @@ impl ThreadSafeCacheFile {
         }
     }
 
-    pub async fn set_ip_to_host(&self, ip: &str, host: &str) {
-        self.db_mut()
-            .await
-            .fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok())
-            .ip_to_host
-            .insert(ip.into(), host.into());
-    }
-
-    pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
-        self.db_mut()
-            .await
-            .fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok())
-            .host_to_ip
-            .insert(host.into(), ip.into());
-    }
-
-    pub async fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
-        let cache = self.0.read().await;
-        for maps in [&cache.db.fake_ipv4, &cache.db.fake_ipv6] {
-            if let Some(result) = maps
-                .ip_to_host
-                .get(ip_or_host)
-                .or_else(|| maps.host_to_ip.get(ip_or_host))
-            {
-                return Some(result.clone());
-            }
-        }
-        None
-    }
-
-    pub async fn delete_fake_ip_pair(&self, ip: &str, host: &str) {
-        let mut db = self.db_mut().await;
-        let maps = db.fake_ips_mut(ip.parse::<std::net::Ipv6Addr>().is_ok());
-        maps.ip_to_host.remove(ip);
-        maps.host_to_ip.remove(host);
-    }
-
-    pub async fn flush_fake_ip(&self) {
-        let mut db = self.db_mut().await;
-        db.fake_ipv4 = FakeIpMappings::default();
-        db.fake_ipv6 = FakeIpMappings::default();
-    }
-
     pub(crate) async fn set_fake_ip(&self, ip: std::net::IpAddr, host: &str) {
         self.db_mut()
             .await

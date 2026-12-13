@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use serde::Serialize;
 use std::{
     io,
     sync::{Arc, atomic::AtomicBool},
@@ -16,34 +15,6 @@ use crate::{
     },
     proxy::AnyStream,
 };
-
-#[derive(Serialize, Clone, Default)]
-pub struct TLSOptions {
-    pub skip_cert_verify: bool,
-    pub sni: String,
-    pub alpn: Option<Vec<String>>,
-    /// File path or inline PEM client certificate for mTLS.
-    /// Must be set together with `tls_key`.
-    pub tls_cert: Option<String>,
-    /// File path or inline PEM client private key for mTLS.
-    /// Must be set together with `tls_cert`.
-    pub tls_key: Option<String>,
-}
-
-impl TryFrom<TLSOptions> for Client {
-    type Error = io::Error;
-
-    fn try_from(opt: TLSOptions) -> Result<Self, Self::Error> {
-        Client::new(
-            opt.skip_cert_verify,
-            opt.sni,
-            opt.alpn,
-            None,
-            opt.tls_cert.as_deref(),
-            opt.tls_key.as_deref(),
-        )
-    }
-}
 
 pub struct Client {
     pub sni: String,

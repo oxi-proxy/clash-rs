@@ -5,15 +5,13 @@ use tracing::debug;
 pub async fn exchange_with_resolver<'a>(
     resolver: &'a ThreadSafeDNSResolver,
     req: &'a Message,
-    enhanced: bool,
 ) -> Result<Message, watfaq_dns::DNSError> {
     let query = req.queries.first().ok_or_else(|| {
         watfaq_dns::DNSError::InvalidOpQuery("malformed query message".into())
     })?;
     // HTTPS and SVCB records can carry real addresses (ipv4hint, ipv6hint). A
     // client that connects to one bypasses the fake IP and the domain rules.
-    if enhanced && matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB)
-    {
+    if matches!(query.query_type(), RecordType::HTTPS | RecordType::SVCB) {
         let name = query.name().to_ascii();
         let mut host = name.trim_end_matches('.');
         // Service labels come before the host: _8443._https.example.com.
@@ -23,10 +21,10 @@ pub async fn exchange_with_resolver<'a>(
             host = parent;
         }
         if resolver.answers_with_fake_ip(host).await {
-            return Ok(build_dns_response_message(req, true, false));
+            return Ok(build_dns_response_message(req, true));
         }
     }
-    if enhanced && let Some(response) = resolver.fake_ip_response(req).await {
+    if let Some(response) = resolver.fake_ip_response(req).await {
         return Ok(response);
     }
     resolver.exchange(req).await.map_err(|e| {
@@ -63,7 +61,7 @@ mod tests {
             let mut request = Message::query();
             let name = Name::from_ascii("router.lan.")?;
             request.add_query(Query::query(name.clone(), kind));
-            let mut upstream = build_dns_response_message(&request, false, false);
+            let mut upstream = build_dns_response_message(&request, false);
             upstream.add_answers(
                 answers
                     .into_iter()
@@ -90,8 +88,7 @@ mod tests {
     #[tokio::test]
     async fn missing_question_is_rejected_before_resolution() {
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
-        let result =
-            exchange_with_resolver(&resolver, &Message::query(), true).await;
+        let result = exchange_with_resolver(&resolver, &Message::query()).await;
         assert!(matches!(
             result,
             Err(watfaq_dns::DNSError::InvalidOpQuery(_))
@@ -105,13 +102,12 @@ mod tests {
             (RecordType::HTTPS, "_8443._https.example.test."),
             (RecordType::SVCB, "_853._dns.example.test."),
         ] {
-            for (enhanced, fake) in [(true, true), (true, false), (false, true)] {
-                let hidden = enhanced && fake;
+            for fake in [true, false] {
                 let mut request = Message::query();
                 let name = Name::from_ascii(name).unwrap();
                 request.add_query(Query::query(name.clone(), kind));
                 // The record type doesn't matter for passing it through.
-                let mut upstream = build_dns_response_message(&request, true, false);
+                let mut upstream = build_dns_response_message(&request, true);
                 upstream.add_answer(Record::from_rdata(
                     name,
                     60,
@@ -119,8 +115,8 @@ mod tests {
                         TXT::try_new(std::iter::once(b"answer".as_slice())).unwrap(),
                     ),
                 ));
-                let expected = if hidden {
-                    build_dns_response_message(&request, true, false)
+                let expected = if fake {
+                    build_dns_response_message(&request, true)
                 } else {
                     upstream.clone()
                 };
@@ -132,12 +128,11 @@ mod tests {
                     .return_const(fake);
                 resolver
                     .expect_exchange()
-                    .times(usize::from(!hidden))
+                    .times(usize::from(!fake))
                     .returning(move |_| Ok(upstream.clone()));
                 let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-                let response = exchange_with_resolver(&resolver, &request, enhanced)
-                    .await
-                    .unwrap();
+                let response =
+                    exchange_with_resolver(&resolver, &request).await.unwrap();
                 assert_eq!(response, expected);
             }
         }
@@ -155,7 +150,7 @@ mod tests {
                 TXT::try_new(std::iter::once(b"example".as_slice())).unwrap(),
             ),
         );
-        let mut upstream = build_dns_response_message(&request, true, false);
+        let mut upstream = build_dns_response_message(&request, true);
         upstream.add_answer(answer);
         let expected = upstream.clone();
         let mut resolver = MockClashResolver::new();
@@ -166,9 +161,7 @@ mod tests {
             .once()
             .return_once(move |_| Ok(upstream));
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-        let response = exchange_with_resolver(&resolver, &request, true)
-            .await
-            .unwrap();
+        let response = exchange_with_resolver(&resolver, &request).await.unwrap();
         assert_eq!(response, expected);
     }
 }

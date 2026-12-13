@@ -12,7 +12,6 @@ use sha2::Digest;
 use std::{
     collections::HashMap,
     fmt::Write,
-    num::ParseIntError,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,14 +27,6 @@ where
 
 pub fn rand_fill(buf: &mut [u8]) {
     rand::fill(buf)
-}
-
-#[allow(dead_code)]
-pub fn decode_hex(s: &str) -> Result<Vec<u8>, ParseIntError> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
-        .collect()
 }
 
 pub fn encode_hex(bytes: &[u8]) -> String {

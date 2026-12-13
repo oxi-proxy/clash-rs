@@ -478,8 +478,6 @@ pub struct Session {
     /// AS number from ASN mmdb, matched by `IP-ASN` rules.
     #[serde(skip)]
     pub asn_number: Option<u32>,
-    /// Traffic statistics for intelligent proxy selection
-    pub traffic_stats: Option<crate::app::remote_content_manager::TrafficStats>,
     /// Authenticated user name from SS2022 EIH (FAC user_id as string).
     /// Set by the Shadowsocks inbound before dispatch; used for per-user
     /// traffic attribution.
@@ -514,10 +512,6 @@ impl Session {
         rv.insert("host".to_string(), Box::new(self.destination.host()) as _);
         rv.insert("asn".to_string(), Box::new(self.asn.clone()) as _);
         rv.insert("country".to_string(), Box::new(self.country.clone()) as _);
-        rv.insert(
-            "traffic_stats".to_string(),
-            Box::new(self.traffic_stats.clone()) as _,
-        );
         if let Some(ref user) = self.inbound_user {
             rv.insert("inboundUser".to_string(), Box::new(user.clone()) as _);
         }
@@ -545,7 +539,6 @@ impl Default for Session {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: None,
         }
@@ -603,7 +596,6 @@ impl Clone for Session {
             country: self.country.clone(),
             asn: self.asn.clone(),
             asn_number: self.asn_number,
-            traffic_stats: self.traffic_stats.clone(),
             inbound_user: self.inbound_user.clone(),
             process: self.process.clone(),
         }

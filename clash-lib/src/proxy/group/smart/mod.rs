@@ -1,8 +1,8 @@
 //! Smart proxy group implementation
 //!
 //! This module provides an intelligent proxy group that automatically selects
-//! the best proxy based on performance metrics, site preferences, traffic
-//! patterns, and adaptive learning algorithms.
+//! the best proxy based on performance metrics, site preferences and
+//! adaptive learning algorithms.
 //!
 //! - [`penalty`] - Proxy penalty system for performance tracking
 //! - [`stats`] - Statistics collection and performance metrics
@@ -189,7 +189,6 @@ impl Handler {
     /// Implements comprehensive proxy selection algorithm that considers:
     /// - Site preferences and stickiness
     /// - Historical performance metrics
-    /// - Traffic pattern analysis
     /// - Custom weight configuration
     /// - Penalty scores
     /// - Real-time health status
@@ -276,24 +275,8 @@ impl Handler {
             return None;
         }
 
-        // Phase 2: Briefly lock smart_state to get traffic_stats for the
-        // enhanced session, then release for the site_tuning call.
-        let mut enhanced_sess = sess.clone();
-        {
-            let state_guard = self.smart_state.lock().await;
-            if let Some(traffic_stats) = state_guard.get_traffic_stats(sess) {
-                enhanced_sess.traffic_stats = Some(traffic_stats);
-                debug!(
-                    "{} using traffic pattern analysis for session {}",
-                    self.name(),
-                    SmartState::generate_session_id(sess)
-                );
-            }
-        }
+        let site_tuning = self.proxy_manager.get_site_tuning(sess);
 
-        let site_tuning = self.proxy_manager.get_site_tuning(&enhanced_sess).await;
-
-        // Use traffic-aware tuning parameters
         let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
         let packet_loss_weight = site_tuning.packet_loss_weight.unwrap_or(1000.0);
         let rtt_weight = site_tuning.rtt_weight.unwrap_or(1.0);
@@ -311,7 +294,7 @@ impl Handler {
             bandwidth_weight
         );
 
-        // Phase 3: Lock smart_state for pure in-memory scoring computation.
+        // Phase 2: Lock smart_state for pure in-memory scoring computation.
         let mut state_guard = self.smart_state.lock().await;
         state_guard.cleanup_stale_if_due();
 
@@ -467,7 +450,7 @@ impl Handler {
     /// - Calculates optimal retry count based on site history
     /// - Uses exponential backoff for retry delays
     /// - Updates performance metrics and penalties
-    /// - Tracks traffic patterns and site preferences
+    /// - Tracks site preferences
     /// - Avoids trying the same failed proxy repeatedly
     ///
     /// # Arguments
@@ -485,13 +468,6 @@ impl Handler {
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
         let mut tried = HashSet::new();
         let mut retry_delay = 100; // Initial retry delay in ms
-
-        // Start traffic tracking for this session
-        {
-            let mut state_guard = self.smart_state.lock().await;
-            state_guard.start_traffic_tracking(sess);
-            state_guard.record_request(sess);
-        }
 
         // Calculate adaptive retry configuration
         let max_retries = self.calculate_max_retries(&site).await;
@@ -524,7 +500,6 @@ impl Handler {
                                 &site,
                                 dest_ip.as_deref(),
                                 delay,
-                                sess,
                             )
                             .await;
 
@@ -551,13 +526,8 @@ impl Handler {
                             );
 
                             // Update failure metrics
-                            self.record_failure(
-                                &name,
-                                &site,
-                                dest_ip.as_deref(),
-                                sess,
-                            )
-                            .await;
+                            self.record_failure(&name, &site, dest_ip.as_deref())
+                                .await;
 
                             // Exponential backoff with jitter
                             tokio::time::sleep(std::time::Duration::from_millis(
@@ -643,7 +613,6 @@ impl Handler {
         site: &str,
         dest_ip: Option<&str>,
         delay: f64,
-        _sess: &Session,
     ) {
         let mut state_guard = self.smart_state.lock().await;
 
@@ -657,16 +626,12 @@ impl Handler {
         proxy_name: &str,
         site: &str,
         dest_ip: Option<&str>,
-        sess: &Session,
     ) {
         let mut state_guard = self.smart_state.lock().await;
 
         // Record connection result - this will apply penalty and update stats
         state_guard
             .record_connection_result(proxy_name, site, dest_ip, 9999.0, false);
-
-        // Record failed request
-        state_guard.record_request(sess);
     }
 }
 impl DialWithConnector for Handler {}

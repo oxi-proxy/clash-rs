@@ -250,10 +250,6 @@ impl<T> InstrumentedStreamWrapper<T> {
             inst: Instrumentation::new(),
         }
     }
-
-    pub fn inner_mut(&mut self) -> &mut T {
-        &mut self.inner
-    }
 }
 
 #[async_trait]

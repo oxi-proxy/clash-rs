@@ -254,10 +254,6 @@ pub struct Manager {
     mem_limit_bytes: AtomicU64,
     /// Current memory limit mode.
     mem_limit_mode: AtomicU8,
-    /// Number of connections closed due to memory pressure (for stats).
-    mem_pressure_closes: AtomicU64,
-    /// Number of new connections rejected due to memory pressure (for stats).
-    mem_pressure_rejects: AtomicU64,
     /// DNS resolver for clearing DNS caches under memory pressure.
     /// Stored as a `Weak` reference to allow the resolver graph to be dropped
     /// immediately when `RuntimeComponents` are replaced during reload.
@@ -361,8 +357,6 @@ impl Manager {
             user_period_stats: Arc::new(Mutex::new(HashMap::new())),
             mem_limit_bytes: AtomicU64::new(limit_bytes),
             mem_limit_mode: AtomicU8::new(mode as u8),
-            mem_pressure_closes: AtomicU64::new(0),
-            mem_pressure_rejects: AtomicU64::new(0),
             dns_resolver: RwLock::new(None),
             mem_hard_ratio_x100: AtomicU64::new(hard_ratio_x100),
             mem_usage_cached: AtomicU64::new(0),
@@ -387,20 +381,9 @@ impl Manager {
         manager
     }
 
-    /// Set memory limit at runtime (bytes). 0 = unlimited.
-    pub async fn set_memory_limit(&self, bytes: u64, mode: MemLimitMode) {
-        self.mem_limit_bytes.store(bytes, Ordering::Relaxed);
-        self.mem_limit_mode.store(mode as u8, Ordering::Relaxed);
-    }
-
     /// Returns the configured memory limit in bytes (0 = unlimited).
     pub fn memory_limit(&self) -> u64 {
         self.mem_limit_bytes.load(Ordering::Relaxed)
-    }
-
-    /// Returns the count of connections closed due to memory pressure.
-    pub fn memory_pressure_closes(&self) -> u64 {
-        self.mem_pressure_closes.load(Ordering::Relaxed)
     }
 
     /// Inject the DNS resolver so caches can be cleared under memory pressure.
@@ -421,7 +404,6 @@ impl Manager {
                 // Memory over limit - reject this new connection.
                 // close_notify signals the connection to close immediately.
                 let _ = close_notify.send(());
-                self.mem_pressure_rejects.fetch_add(1, Ordering::Relaxed);
                 warn!(
                     "memory pressure: {} bytes > {} limit, rejected new connection \
                      (existing conns kept alive)",
@@ -647,16 +629,6 @@ impl Manager {
             connections,
             memory: self.memory_usage(),
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset_statistic(&self) {
-        self.upload_temp.store(0, Ordering::Relaxed);
-        self.upload_blip.store(0, Ordering::Relaxed);
-        self.upload_total.store(0, Ordering::Relaxed);
-        self.download_temp.store(0, Ordering::Relaxed);
-        self.download_blip.store(0, Ordering::Relaxed);
-        self.download_total.store(0, Ordering::Relaxed);
     }
 
     pub fn memory_usage(&self) -> usize {
@@ -911,8 +883,6 @@ impl Manager {
                 }
 
                 if closed > 0 {
-                    self.mem_pressure_closes
-                        .fetch_add(closed, Ordering::Relaxed);
                     warn!(
                         "memory pressure SEVERE: {} bytes > {}x{} limit, \
                          smart-evicted {}/{} connections (target {}, UDP+idle \
@@ -1006,15 +976,10 @@ mod tests {
         assert_eq!(snapshot.await.connections.len(), 1);
     }
 
-    #[tokio::test]
-    async fn memory_limit_mode_round_trips() {
-        let mgr = Manager::new();
+    #[test]
+    fn memory_limit_mode_round_trips() {
         for mode in [MemLimitMode::Hard, MemLimitMode::Soft, MemLimitMode::None] {
-            mgr.set_memory_limit(1, mode).await;
-            assert_eq!(
-                MemLimitMode::from_u8(mgr.mem_limit_mode.load(Ordering::Relaxed)),
-                mode
-            );
+            assert_eq!(MemLimitMode::from_u8(mode as u8), mode);
         }
     }
 

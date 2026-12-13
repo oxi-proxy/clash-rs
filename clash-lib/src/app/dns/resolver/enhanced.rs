@@ -530,7 +530,7 @@ impl EnhancedResolver {
                     q = q.to_string(),
                     "cache hit for DNS query, returning cached response",
                 );
-                let mut reply = build_dns_response_message(message, true, false);
+                let mut reply = build_dns_response_message(message, true);
                 reply.add_answers(cached.answers.iter().cloned());
                 return Ok(reply);
             }
@@ -990,7 +990,7 @@ impl ClashResolver for EnhancedResolver {
             (_, Some(ips)) => pick_v6(ips).map(rr::RData::from),
             (_, None) => pool.lookup_v6(host).await.map(rr::RData::from),
         };
-        let mut response = build_dns_response_message(request, true, false);
+        let mut response = build_dns_response_message(request, true);
         response.add_answers(data.map(|data| {
             rr::Record::from_rdata(
                 query.name().clone(),
@@ -1186,7 +1186,7 @@ mod tests {
             rr::RecordType::SVCB,
         ] {
             let req = query("youtubei.googleapis.com.", ty);
-            let ans = exchange_with_resolver(&resolver, &req, true).await.unwrap();
+            let ans = exchange_with_resolver(&resolver, &req).await.unwrap();
             assert_eq!(ans.metadata.id, req.metadata.id);
             assert_eq!(ans.queries, req.queries);
             assert_eq!(ans.metadata.response_code, op::ResponseCode::NoError);
@@ -1196,7 +1196,6 @@ mod tests {
         let ans = exchange_with_resolver(
             &resolver,
             &query("youtubei.googleapis.com.", rr::RecordType::A),
-            true,
         )
         .await
         .unwrap();
@@ -1210,7 +1209,6 @@ mod tests {
         let ans = exchange_with_resolver(
             &resolver,
             &query("local.test.", rr::RecordType::AAAA),
-            true,
         )
         .await
         .unwrap();
@@ -1265,9 +1263,7 @@ dns:
             );
             let host = "video.example";
             let aaaa = query(host, RecordType::AAAA);
-            let answer = exchange_with_resolver(&resolver, &aaaa, true)
-                .await
-                .unwrap();
+            let answer = exchange_with_resolver(&resolver, &aaaa).await.unwrap();
             let RData::AAAA(addr) = answer.answers[0].data else {
                 panic!("expected AAAA");
             };
@@ -1277,10 +1273,9 @@ dns:
             assert_eq!(resolver.reverse_lookup(ip).await.as_deref(), Some(host));
             assert_eq!(resolver.resolve_v6(host, true).await.unwrap(), Some(addr.0));
 
-            let a =
-                exchange_with_resolver(&resolver, &query(host, RecordType::A), true)
-                    .await
-                    .unwrap();
+            let a = exchange_with_resolver(&resolver, &query(host, RecordType::A))
+                .await
+                .unwrap();
             if ipv4_range.is_empty() {
                 assert_eq!(a.metadata.response_code, op::ResponseCode::NoError);
                 assert!(a.answers.is_empty());
@@ -1296,7 +1291,7 @@ dns:
             }
             for ty in [RecordType::HTTPS, RecordType::SVCB] {
                 assert!(
-                    exchange_with_resolver(&resolver, &query(host, ty), true)
+                    exchange_with_resolver(&resolver, &query(host, ty))
                         .await
                         .unwrap()
                         .answers
@@ -1318,7 +1313,7 @@ dns:
                     .is_none()
             );
             assert!(
-                exchange_with_resolver(&resolver, &aaaa, true)
+                exchange_with_resolver(&resolver, &aaaa)
                     .await
                     .unwrap()
                     .answers

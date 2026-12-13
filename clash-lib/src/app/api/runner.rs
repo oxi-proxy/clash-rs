@@ -58,10 +58,6 @@ impl ApiRunner {
             task_handle: StdMutex::new(None),
         }
     }
-
-    pub fn update_components(&self, new_components: Arc<RuntimeComponents>) {
-        *self.components.write().unwrap() = new_components;
-    }
 }
 
 impl Runner for ApiRunner {
