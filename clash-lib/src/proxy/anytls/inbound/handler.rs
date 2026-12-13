@@ -20,12 +20,14 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+type ServerTls = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+
 /// Forward an unauthenticated TLS stream to a fallback backend for camouflage.
 ///
 /// The 32 bytes already consumed for the password check are prepended before
 /// piping the rest of the (decrypted) application stream to the backend.
 async fn handle_fallback(
-    mut tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    mut tls_stream: ServerTls,
     already_read: &[u8],
     fallback_addr: &str,
     src_addr: SocketAddr,
@@ -63,22 +65,25 @@ async fn handle_fallback(
     let _ = tls_stream.shutdown().await;
 }
 
+enum Handshake {
+    Accepted {
+        tls_stream: ServerTls,
+        inbound_user: Option<String>,
+        dest: SocksAddr,
+        sid: u32,
+    },
+    /// Not one of our clients. Holds the bytes already read.
+    WrongPassword(ServerTls, [u8; 32]),
+}
+
 /// Pre-authentication handshake: TLS + password + padding + frame loop.
-/// Returns `Some((tls_stream, inbound_user, destination, stream_id))` on
-/// success. Returns `None` on any error or if auth fails (fallback is handled
-/// internally).
+/// Returns `None` on any error.
 async fn do_handshake(
     raw_stream: tokio::net::TcpStream,
     src_addr: SocketAddr,
     acceptor: TlsAcceptor,
     user_map: Arc<HashMap<[u8; 32], String>>,
-    fallback: Option<String>,
-) -> Option<(
-    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    Option<String>,
-    SocksAddr,
-    u32,
-)> {
+) -> Option<Handshake> {
     // ── TLS handshake ────────────────────────────────────────────────────────
     let mut tls_stream = match acceptor.accept(raw_stream).await {
         Ok(s) => s,
@@ -103,17 +108,7 @@ async fn do_handshake(
                 Some(name.clone())
             }
         }
-        None => {
-            if let Some(addr) = fallback {
-                handle_fallback(tls_stream, &hash_buf, &addr, src_addr).await;
-            } else {
-                warn!(
-                    "anytls inbound rejected connection from {src_addr}: wrong \
-                     password"
-                );
-            }
-            return None;
-        }
+        None => return Some(Handshake::WrongPassword(tls_stream, hash_buf)),
     };
 
     // ── Skip padding ─────────────────────────────────────────────────────────
@@ -209,7 +204,12 @@ async fn do_handshake(
         }
     };
 
-    Some((tls_stream, inbound_user, destination, sid))
+    Some(Handshake::Accepted {
+        tls_stream,
+        inbound_user,
+        dest: destination,
+        sid,
+    })
 }
 
 /// Handle one accepted TCP connection (runs in a spawned task).
@@ -231,13 +231,29 @@ pub(super) async fn handle_connection(
 
     let handshake_result = timeout(
         HANDSHAKE_TIMEOUT,
-        do_handshake(raw_stream, src_addr, acceptor, user_map, fallback),
+        do_handshake(raw_stream, src_addr, acceptor, user_map),
     )
     .await;
 
     let (tls_stream, inbound_user, dest, sid) = match handshake_result {
-        Ok(Some(result)) => result,
-        Ok(None) => return, // protocol error or auth failure, already logged
+        Ok(Some(Handshake::Accepted {
+            tls_stream,
+            inbound_user,
+            dest,
+            sid,
+        })) => (tls_stream, inbound_user, dest, sid),
+        Ok(Some(Handshake::WrongPassword(tls_stream, read))) => {
+            if let Some(addr) = fallback {
+                handle_fallback(tls_stream, &read, &addr, src_addr).await;
+            } else {
+                warn!(
+                    "anytls inbound rejected connection from {src_addr}: wrong \
+                     password"
+                );
+            }
+            return;
+        }
+        Ok(None) => return, // protocol error, already logged
         Err(_elapsed) => {
             debug!("anytls inbound handshake timeout from {src_addr}");
             return;
@@ -284,7 +300,7 @@ pub(super) async fn handle_connection(
 /// application stream, and pass that stream to `FramedDatagram` for
 /// `u16(len) | payload` datagram exchange.
 async fn handle_udp_session(
-    tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    tls_stream: ServerTls,
     src_addr: SocketAddr,
     stream_id: u32,
     dispatcher: Arc<Dispatcher>,
@@ -415,7 +431,7 @@ async fn handle_udp_session(
 ///
 /// After the handshake we set up a duplex and relay frames bidirectionally.
 async fn handle_tcp_relay(
-    tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    tls_stream: ServerTls,
     src_addr: SocketAddr,
     dest: SocksAddr,
     stream_id: u32,

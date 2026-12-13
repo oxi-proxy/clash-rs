@@ -37,7 +37,8 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     );
 
     r.host().map(|x| {
-        if let Ok(ip) = x.parse::<IpAddr>() {
+        // An IPv6 host keeps its brackets.
+        if let Ok(ip) = x.trim_matches(['[', ']']).parse::<IpAddr>() {
             SocksAddr::Ip((ip, port).into())
         } else {
             SocksAddr::Domain(x.to_string(), port)
@@ -176,5 +177,26 @@ pub async fn handle(
 
     if let Err(http_err) = result {
         warn!("Error while serving HTTP connection: {}", http_err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_literals_are_not_taken_for_domains() -> anyhow::Result<()> {
+        for (uri, expected) in [
+            (
+                "[2001:db8::1]:443",
+                SocksAddr::Ip("[2001:db8::1]:443".parse()?),
+            ),
+            ("192.0.2.1:443", SocksAddr::Ip("192.0.2.1:443".parse()?)),
+            ("http://[::1]/path", SocksAddr::Ip("[::1]:80".parse()?)),
+            ("a.test:443", SocksAddr::Domain("a.test".to_owned(), 443)),
+        ] {
+            assert_eq!(maybe_socks_addr(&uri.parse()?), Some(expected));
+        }
+        Ok(())
     }
 }

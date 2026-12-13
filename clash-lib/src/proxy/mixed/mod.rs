@@ -3,7 +3,7 @@ use crate::{
     app::net::SocketMark,
     common::auth::ThreadSafeAuthenticator,
     proxy::utils::{ToCanonical, try_create_dualstack_tcplistener},
-    session::{Network, Session},
+    session::{Network, Session, Type},
 };
 
 use super::{http, inbound::InboundHandlerTrait, socks, utils::apply_tcp_options};
@@ -155,6 +155,7 @@ impl InboundHandlerTrait for MixedInbound {
                     socks::SOCKS5_VERSION => {
                         let mut sess = Session {
                             network: Network::Tcp,
+                            typ: Type::Socks5,
                             source: src_addr,
                             so_mark: fw_mark,
                             ..Default::default()
