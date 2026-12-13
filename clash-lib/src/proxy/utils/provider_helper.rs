@@ -4,6 +4,16 @@ use crate::{
 };
 use std::collections::HashSet;
 
+/// Whether a provider has no proxies, e.g. because its first load failed.
+pub async fn any_provider_empty(providers: &[ArcProxyProvider]) -> bool {
+    for provider in providers {
+        if provider.proxies().await.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn get_proxies_from_providers(
     providers: &Vec<ArcProxyProvider>,
     touch: bool,
