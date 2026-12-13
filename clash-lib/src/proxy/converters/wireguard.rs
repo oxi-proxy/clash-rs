@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use ipnet::IpNet;
 
 use crate::{
@@ -8,6 +10,17 @@ use crate::{
         wg::{Handler, HandlerOptions, KeyBytes},
     },
 };
+
+/// Parses an interface address, with or without a prefix length.
+fn parse_address(address: &str) -> Result<IpAddr, Error> {
+    address
+        .parse::<IpNet>()
+        .map(|net| net.addr())
+        .or_else(|_| address.parse())
+        .map_err(|_| {
+            Error::InvalidConfig(format!("invalid wireguard address: {address}"))
+        })
+}
 
 impl TryFrom<OutboundWireguard> for Handler {
     type Error = crate::Error;
@@ -25,7 +38,7 @@ impl TryFrom<&OutboundWireguard> for Handler {
         // bad entries here so a typo fails config loading instead of the
         // first connection.
         for server in s.dns.iter().flatten() {
-            if server.parse::<std::net::IpAddr>().is_err() {
+            if server.parse::<IpAddr>().is_err() {
                 return Err(Error::InvalidConfig(format!(
                     "invalid wireguard dns server: {server}, expected an ip address"
                 )));
@@ -48,41 +61,24 @@ impl TryFrom<&OutboundWireguard> for Handler {
             },
             server: s.common_opts.server.to_owned(),
             port: s.common_opts.port,
-            ip: s
-                .ip
-                .parse::<IpNet>()
-                .map(|x| match x.addr() {
-                    std::net::IpAddr::V4(v4) => Ok(v4),
-                    std::net::IpAddr::V6(_) => Err(Error::InvalidConfig(
-                        "invalid ip address: put an v4 address here".to_owned(),
-                    )),
-                })
-                .map_err(|x| {
-                    Error::InvalidConfig(format!(
-                        "invalid ip address: {}, {}",
-                        x, s.ip
-                    ))
-                })??,
-            ipv6: s
-                .ipv6
-                .as_ref()
-                .and_then(|x| {
-                    x.parse::<IpNet>()
-                        .map(|x| match x.addr() {
-                            std::net::IpAddr::V4(_) => Err(Error::InvalidConfig(
-                                "invalid ip address: put an v6 address here"
-                                    .to_owned(),
-                            )),
-                            std::net::IpAddr::V6(v6) => Ok(v6),
-                        })
-                        .map_err(|e| {
-                            Error::InvalidConfig(format!(
-                                "invalid ipv6 address: {e}, {x}"
-                            ))
-                        })
-                        .ok()
-                })
-                .transpose()?,
+            ip: match parse_address(&s.ip)? {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => {
+                    return Err(Error::InvalidConfig(format!(
+                        "wireguard ip must be an IPv4 address: {}",
+                        s.ip
+                    )));
+                }
+            },
+            ipv6: match s.ipv6.as_deref().map(parse_address).transpose()? {
+                None => None,
+                Some(IpAddr::V6(ip)) => Some(ip),
+                Some(IpAddr::V4(ip)) => {
+                    return Err(Error::InvalidConfig(format!(
+                        "wireguard ipv6 must be an IPv6 address: {ip}"
+                    )));
+                }
+            },
             private_key: key("private-key", &s.private_key)?,
             public_key: key("public-key", &s.public_key)?,
             pre_shared_key: s
@@ -128,6 +124,23 @@ mod tests {
                 ))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn addresses_need_no_prefix_but_must_be_valid() -> anyhow::Result<()> {
+        let load = |ip: &str, ipv6: &str| -> anyhow::Result<bool> {
+            let config: OutboundWireguard = serde_yaml::from_str(&format!(
+                "{{name: wg, server: 127.0.0.1, port: 51820, ip: '{ip}', ipv6: \
+                 '{ipv6}', private-key: {KEY}, public-key: {KEY}}}"
+            ))?;
+            Ok(Handler::try_from(&config).is_ok())
+        };
+        assert!(load("10.0.0.2/32", "fd00::2/128")?);
+        assert!(load("10.0.0.2", "fd00::2")?);
+        assert!(!load("10.0.0.2", "fd00::zz")?);
+        assert!(!load("10.0.0.2", "10.0.0.3")?);
+        assert!(!load("fd00::2", "fd00::2")?);
         Ok(())
     }
 }
