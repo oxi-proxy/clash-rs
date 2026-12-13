@@ -484,6 +484,8 @@ async fn start_with_overrides(
             let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
+            // The new components read the file.
+            old_components.cache_store.flush().await;
             #[cfg(feature = "tun")]
             let tun_reload = tun::TunReload::before_bootstrap(
                 &old_components.tun_runner,
@@ -607,6 +609,7 @@ async fn start_with_overrides(
         #[cfg(feature = "tun")]
         components.tun_runner.stop().await;
         components.stop_listeners().await;
+        components.cache_store.flush().await;
     });
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
         .await

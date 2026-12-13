@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, trace, warn};
+use tracing::{error, info, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 struct FakeIpMappings {
@@ -89,7 +89,6 @@ impl ThreadSafeCacheFile {
             Arc::new(tokio::sync::RwLock::new(CacheFile::new(path, persist)));
 
         if persist.selected || persist.fake_ip || persist.smart_stats {
-            let path = path.to_string();
             let weak_store = Arc::downgrade(&store);
             tokio::spawn(async move {
                 loop {
@@ -97,43 +96,46 @@ impl ThreadSafeCacheFile {
                     let Some(store) = weak_store.upgrade() else {
                         break;
                     };
-                    let db = {
-                        let mut w = store.write().await;
-                        if !std::mem::take(&mut w.dirty) {
-                            continue;
-                        }
-                        w.db.clone()
-                    };
-                    drop(store);
-
-                    let p = path.clone();
-                    let r = tokio::task::spawn_blocking(move || {
-                        let s = serde_yaml::to_string(&db)
-                            .map_err(std::io::Error::other)?;
-                        crate::common::utils::write_atomic(
-                            std::path::Path::new(&p),
-                            s.as_bytes(),
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-                    match r {
-                        Err(e) => {
-                            error!("failed to write cache file: {}", e);
-                            // Retry on the next tick.
-                            if let Some(store) = weak_store.upgrade() {
-                                store.write().await.dirty = true;
-                            }
-                        }
-                        _ => {
-                            trace!("cache file flushed to {}", path);
-                        }
-                    }
+                    Self(store).flush().await;
                 }
             });
         }
 
         Self(store)
+    }
+
+    /// Writes unsaved changes to the file. This also happens every 10 seconds.
+    pub(crate) async fn flush(&self) {
+        // One at a time, so that this also waits for a write under way.
+        let flushing = self.0.read().await.flushing.clone();
+        let _flushing = flushing.lock().await;
+        let (path, db) = {
+            let mut w = self.0.write().await;
+            let Persistence {
+                selected,
+                fake_ip,
+                smart_stats,
+            } = w.persist;
+            if !(selected || fake_ip || smart_stats) || !std::mem::take(&mut w.dirty)
+            {
+                return;
+            }
+            (w.path.clone(), w.db.clone())
+        };
+        let written = tokio::task::spawn_blocking(move || {
+            let s = serde_yaml::to_string(&db).map_err(std::io::Error::other)?;
+            crate::common::utils::write_atomic(
+                std::path::Path::new(&path),
+                s.as_bytes(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
+            error!("failed to write cache file: {}", e);
+            // Retry next time.
+            self.0.write().await.dirty = true;
+        }
     }
 
     /// Write access to the db that marks it for the next flush.
@@ -279,6 +281,8 @@ struct CacheFile {
     db: Db,
     /// Changed since the last flush.
     dirty: bool,
+    flushing: Arc<tokio::sync::Mutex<()>>,
+    path: String,
 
     persist: Persistence,
 }
@@ -308,7 +312,13 @@ impl CacheFile {
             }
         };
 
-        Self { db, dirty, persist }
+        Self {
+            db,
+            dirty,
+            flushing: Default::default(),
+            path: path.to_owned(),
+            persist,
+        }
     }
 
     pub fn set_selected(&mut self, group: &str, server: &str) {
@@ -370,6 +380,31 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn flush_saves_at_once_if_the_profile_asks_to() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for stored in [false, true] {
+            let path = dir.path().join(format!("{stored}.yaml"));
+            let path = path.to_string_lossy();
+            let cache = ThreadSafeCacheFile::with_persistence(
+                &path,
+                Persistence {
+                    selected: stored,
+                    fake_ip: false,
+                    smart_stats: false,
+                },
+            );
+            cache.set_selected("group", "server").await;
+            cache.set_ip_to_host("198.18.0.2", "host").await;
+            cache.flush().await;
+            let selected = ThreadSafeCacheFile::new(&path, true)
+                .get_selected("group")
+                .await;
+            assert_eq!(selected.is_some(), stored);
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
