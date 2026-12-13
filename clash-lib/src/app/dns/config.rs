@@ -818,20 +818,22 @@ fn parse_fallback_rule(
         "fallback" => true,
         _ => return invalid("the target must be nameserver or fallback"),
     };
+    let domains = |pattern: String| {
+        if !trie::valid_and_split_domain(&pattern).1 {
+            return Err(Error::InvalidConfig("invalid domain".into()));
+        }
+        Ok(FallbackMatcher::Domains(DomainFilter::new(vec![&pattern])))
+    };
     let matcher = match rule.into_parts().0 {
-        RuleKind::Domain { domain: x, .. }
-        | RuleKind::DomainSuffix {
-            domain_suffix: x, ..
-        }
-        | RuleKind::GeoIP {
-            country_code: x, ..
-        } if x.is_empty() => return invalid("expected TYPE,payload,target"),
         RuleKind::Domain { domain, .. } => {
-            FallbackMatcher::Domains(DomainFilter::new(vec![&domain]))
+            domains(super::normalize_domain(&domain))?
         }
-        RuleKind::DomainSuffix { domain_suffix, .. } => FallbackMatcher::Domains(
-            DomainFilter::new(vec![&format!("+.{domain_suffix}")]),
-        ),
+        RuleKind::DomainSuffix { domain_suffix, .. } => {
+            domains(format!("+.{}", super::normalize_domain(&domain_suffix)))?
+        }
+        RuleKind::GeoIP { country_code, .. } if country_code.is_empty() => {
+            return invalid("missing country code");
+        }
         RuleKind::GeoIP { country_code, .. } => FallbackMatcher::GeoIp(country_code),
         RuleKind::IpCidr { ipnet, .. } => FallbackMatcher::IpCidr(ipnet),
         RuleKind::RuleSet { rule_set, .. } => {
@@ -1180,7 +1182,10 @@ dns:
             ("{rules: []}", "must be MATCH"),
             ("{rules: ['DOMAIN,a.test,fallback']}", "must be MATCH"),
             ("{rules: ['MATCH,PROXY']}", "target must be"),
-            ("{rules: ['DOMAIN,fallback']}", "TYPE,payload,target"),
+            ("{rules: ['DOMAIN,fallback']}", "invalid domain"),
+            ("{rules: ['DOMAIN-SUFFIX,fallback']}", "invalid domain"),
+            ("{rules: ['DOMAIN,a..test,nameserver']}", "invalid domain"),
+            ("{rules: ['GEOIP,fallback']}", "missing country code"),
             ("{rules: ['DST-PORT,53,fallback']}", "unsupported rule type"),
             (
                 "{rules: ['IP-CIDR,192.0.2.0/24,fallback,no-resolve']}",

@@ -938,6 +938,8 @@ async fn create_components(
     let country_mmdb = geo_databases.mmdb(Database::Country);
     if let (Some(pending), Some(mmdb)) = (pending_country_mmdb, &country_mmdb) {
         let _ = pending.set(mmdb.clone());
+        // Earlier answers were accepted without GEOIP.
+        dns_resolver.clear_cache().await;
     }
 
     debug!("initializing router");
