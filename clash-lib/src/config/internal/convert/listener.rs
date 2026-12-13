@@ -93,7 +93,7 @@ mod tests {
                  7890{allow_lan}}}]}}"
             ))?;
             let explicit = c.listeners.clone();
-            let inbounds = convert(explicit.clone(), None, &c)?;
+            let inbounds = convert(explicit.clone(), &c)?;
             assert_eq!(inbounds.len(), 2, "{allow_lan}");
             assert!(
                 explicit

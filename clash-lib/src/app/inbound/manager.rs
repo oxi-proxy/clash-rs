@@ -276,6 +276,16 @@ impl InboundManager {
                                 );
                             }
                             new_handles.insert(opts, entry);
+                        } else if new_handles.contains_key(&opts)
+                            || opts_to_start.contains(&opts)
+                        {
+                            // A second task would replace the handle of the
+                            // first, which could then never be stopped.
+                            warn!(
+                                "inbound provider {provider_name}: duplicate \
+                                 listener '{}' ignored",
+                                opts.common_opts().name
+                            );
                         } else {
                             opts_to_start.push(opts);
                         }
