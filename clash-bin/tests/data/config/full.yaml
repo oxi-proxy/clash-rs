@@ -201,7 +201,8 @@ dns:
     - tls://8.8.8.8:853
     - https://8.8.4.4/dns-query
 
-  # Controls when the fallback answer is preferred over the primary answer
+  # Controls when the fallback answer is preferred over the primary answer.
+  # Only applies to A and AAAA queries; see nameserver-policy for other types.
   fallback-filter:
     geoip: true           # Prefer fallback when IP's country != geoip-code
     geoip-code: CN

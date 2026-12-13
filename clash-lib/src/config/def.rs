@@ -868,8 +868,8 @@ pub enum DNSMode {
     RedirHost,
 }
 
-/// Either `rules` or the other fields. Every field is optional so that mixing
-/// them can be rejected.
+/// Applies to A and AAAA queries. Either `rules` or the other fields. Every
+/// field is optional so that mixing them can be rejected.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct FallbackFilter {
