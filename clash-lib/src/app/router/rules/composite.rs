@@ -82,6 +82,25 @@ fn split_sub_rule_options(rest: &str) -> (&str, Vec<&str>) {
     (payload.trim(), params)
 }
 
+/// Parsing and evaluation recurse, so deep nesting would overflow the stack.
+fn check_nesting(expression: &str) -> Result<(), crate::Error> {
+    const MAX_DEPTH: usize = 100;
+    let mut depth = 0usize;
+    for ch in expression.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MAX_DEPTH {
+            return Err(crate::Error::InvalidConfig(format!(
+                "composite rule is nested more than {MAX_DEPTH} parentheses deep"
+            )));
+        }
+    }
+    Ok(())
+}
+
 enum ParsedExpression {
     Active(RuleExpression),
     Disabled(String),
@@ -111,6 +130,7 @@ impl CompositeRule {
         geodata: Option<GeoDataLookup>,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
     ) -> Result<Self, crate::Error> {
+        check_nesting(expression)?;
         let parsed_expr = match Self::parse_expression(
             operator,
             expression,
@@ -429,6 +449,22 @@ mod tests {
             network,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error() {
+        let nested = |depth: usize| {
+            format!(
+                "({}(DOMAIN,a.test){})",
+                "(NOT,(".repeat(depth),
+                "))".repeat(depth)
+            )
+        };
+        let parse = |expression: &str| {
+            CompositeRule::new("AND", expression, "DIRECT", None, None, None)
+        };
+        assert!(parse(&nested(5)).is_ok());
+        assert!(parse(&nested(10_000)).is_err());
     }
 
     #[test]
