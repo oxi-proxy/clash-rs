@@ -107,7 +107,7 @@ impl std::fmt::Debug for Handler {
 
 impl Handler {
     /// Create a new smart proxy group handler with persistence support
-    pub async fn new_with_cache(
+    pub async fn new(
         opts: HandlerOptions,
         providers: Vec<ArcProxyProvider>,
         proxy_manager: ProxyManager,
@@ -861,9 +861,9 @@ mod tests {
         })?;
         let thread_safe_resolver = Arc::new(resolver);
 
-        let proxy_manager = ProxyManager::new(thread_safe_resolver.clone(), None);
+        let proxy_manager = ProxyManager::for_test(thread_safe_resolver.clone());
 
-        let smart_handler_instance = super::Handler::new_with_cache(
+        let smart_handler_instance = super::Handler::new(
             smart_opts,
             vec![thread_safe_provider],
             proxy_manager,

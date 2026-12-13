@@ -583,7 +583,7 @@ mod tests {
         app::dns::{MockClashResolver, SystemResolver},
         common::{
             geodata::{DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData},
-            http::new_http_client,
+            http::HttpClient,
             mmdb::{DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL, Mmdb},
         },
         config::internal::rule::{RuleKind, RuleType},
@@ -999,7 +999,7 @@ mod tests {
 
         let real_resolver = Arc::new(SystemResolver::new(false).unwrap());
 
-        let client = new_http_client(real_resolver.clone(), None).unwrap();
+        let client = HttpClient::new(real_resolver.clone(), None, None).unwrap();
 
         let temp_dir = tempfile::tempdir().unwrap();
 
@@ -1011,7 +1011,7 @@ mod tests {
         .await
         .unwrap();
 
-        let client = new_http_client(real_resolver.clone(), None).unwrap();
+        let client = HttpClient::new(real_resolver.clone(), None, None).unwrap();
 
         let geodata = GeoData::new(
             &temp_dir.path().join("geodata.geodata"),

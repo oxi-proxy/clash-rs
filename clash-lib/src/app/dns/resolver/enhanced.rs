@@ -1,8 +1,7 @@
 use crate::{
     Error,
     app::{
-        dns::helper::build_dns_response_message,
-        net::{DEFAULT_OUTBOUND_INTERFACE, SharedOutboundInterface},
+        dns::helper::build_dns_response_message, net::SharedOutboundInterface,
         profile::ThreadSafeCacheFile,
     },
     common::{singleflight::SingleFlight, trie},
@@ -156,28 +155,7 @@ impl EnhancedResolver {
         }
     }
 
-    pub async fn new(
-        cfg: Config,
-        store: ThreadSafeCacheFile,
-        mmdb: Option<PendingMmdb>,
-        outbounds: crate::proxy::utils::OutboundHandlerRegistry,
-        rule_dispatch: Option<Arc<RuleDispatch>>,
-    ) -> Self {
-        Self::new_with_interface(
-            cfg,
-            store,
-            mmdb,
-            outbounds,
-            rule_dispatch,
-            // A copy of the process default as it is now, like before.
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(
-                DEFAULT_OUTBOUND_INTERFACE.read().await.clone(),
-            ))),
-        )
-        .await
-    }
-
-    pub(super) async fn new_with_interface(
+    pub(crate) async fn new(
         cfg: Config,
         store: ThreadSafeCacheFile,
         mmdb: Option<PendingMmdb>,
@@ -1260,6 +1238,7 @@ dns:
                     None,
                     Default::default(),
                     None,
+                    None,
                 )
                 .await,
             );
@@ -1718,6 +1697,7 @@ dns:
             None,
             Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             None,
+            None,
         )
         .await;
 
@@ -1772,6 +1752,7 @@ dns:
             cache_store,
             None,
             Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
             None,
         )
         .await;
@@ -1870,7 +1851,8 @@ dns:
         ]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         assert!(resolver.proxy_resolver.is_some());
         let domains = resolver.proxy_server_domains.as_ref().expect(
@@ -1897,7 +1879,8 @@ dns:
         let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         // Sanity: the trie was built
         assert!(resolver.proxy_server_domains.is_some());
@@ -1939,7 +1922,8 @@ dns:
         let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         assert!(resolver.is_proxy_server_domain("proxy.example.com"));
         assert!(!resolver.is_proxy_server_domain("target.example.com"));
@@ -1964,7 +1948,8 @@ dns:
         let outbounds = make_outbound_registry(&[("proxy", "Proxy.Example.COM.")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         assert!(resolver.fake_ip_enabled());
         assert!(resolver.fake_dns_for("proxy.example.com").is_none());
@@ -2018,7 +2003,8 @@ dns:
         let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         let result = tokio::time::timeout(
             Duration::from_millis(500),
@@ -2109,6 +2095,7 @@ dns:
             cache_store,
             None,
             Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
             None,
         )
         .await;

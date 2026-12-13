@@ -423,7 +423,7 @@ impl Handler {
                         format!("connect to {} failed: {}", self.opts.addr, e)
                     })?;
                 let session = Arc::new(session);
-                let hyst_conn = HysteriaConnection::new_with_task_loop(
+                let hyst_conn = HysteriaConnection::new(
                     session,
                     self.opts.udp_mtu,
                     Some(driver),
@@ -602,7 +602,7 @@ pub struct HysteriaConnection {
 }
 
 impl HysteriaConnection {
-    pub fn new_with_task_loop(
+    pub fn new(
         conn: Arc<quinn::Connection>,
         udp_mtu: Option<u32>,
         h3_conn: Option<H3ClientConnection>,
