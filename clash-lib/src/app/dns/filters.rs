@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use super::normalize_domain;
+use super::{config::FallbackFilter, normalize_domain};
 use crate::common::{mmdb::MmdbLookup, trie};
 
 pub trait FallbackIPFilter: Sync + Send {
@@ -79,10 +79,6 @@ impl FallbackIPFilter for IPNetFilter {
     }
 }
 
-pub trait FallbackDomainFilter: Sync + Send {
-    fn apply(&self, domain: &str) -> bool;
-}
-
 pub struct DomainFilter(trie::StringTrie<Option<String>>);
 
 impl DomainFilter {
@@ -93,11 +89,72 @@ impl DomainFilter {
         }
         f
     }
-}
 
-impl FallbackDomainFilter for DomainFilter {
     fn apply(&self, domain: &str) -> bool {
         self.0.search(&normalize_domain(domain)).is_some()
+    }
+}
+
+/// Whose answer to use for a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Nameserver,
+    Fallback,
+    /// Depends on the IP the main nameservers return.
+    NeedIp,
+}
+
+/// Runtime form of `dns.fallback-filter`.
+pub enum FallbackSelector {
+    Legacy {
+        domains: DomainFilter,
+        ips: Vec<Box<dyn FallbackIPFilter>>,
+    },
+}
+
+impl Default for FallbackSelector {
+    fn default() -> Self {
+        Self::Legacy {
+            domains: DomainFilter::new(vec![]),
+            ips: vec![],
+        }
+    }
+}
+
+impl FallbackSelector {
+    pub fn new(filter: &FallbackFilter, mmdb: Option<PendingMmdb>) -> Self {
+        let mut ips: Vec<Box<dyn FallbackIPFilter>> = vec![];
+        if filter.geo_ip {
+            ips.push(Box::new(GeoIPFilter::new(&filter.geo_ip_code, mmdb)));
+        }
+        for subnet in filter.ip_cidr.iter().flatten() {
+            ips.push(Box::new(IPNetFilter::new(*subnet)));
+        }
+        Self::Legacy {
+            domains: DomainFilter::new(
+                filter.domain.iter().map(String::as_str).collect(),
+            ),
+            ips,
+        }
+    }
+
+    /// `ip` is the main nameservers' answer, `None` before they are queried.
+    /// Never returns `NeedIp` when `ip` is given.
+    pub fn decide(&self, domain: &str, ip: Option<net::IpAddr>) -> Decision {
+        match self {
+            Self::Legacy { domains, ips } => {
+                if domains.apply(domain) {
+                    return Decision::Fallback;
+                }
+                match ip {
+                    None => Decision::NeedIp,
+                    Some(ip) if ips.iter().any(|f| f.apply(&ip)) => {
+                        Decision::Fallback
+                    }
+                    Some(_) => Decision::Nameserver,
+                }
+            }
+        }
     }
 }
 
