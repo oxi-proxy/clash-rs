@@ -766,6 +766,19 @@ pub enum DNSListen {
     Multiple(Box<DnsMultipleListenDef>),
 }
 
+impl DNSListen {
+    // Direct DNS config conversions can also receive an unexpanded definition.
+    pub(crate) fn into_multiple(self) -> Box<DnsMultipleListenDef> {
+        match self {
+            Self::Udp(addr) => Box::new(DnsMultipleListenDef {
+                udp: Some(addr),
+                ..Default::default()
+            }),
+            Self::Multiple(listen) => listen,
+        }
+    }
+}
+
 /// DNS client/server settings
 /// This section is optional. When not present, the DNS server will be disabled
 /// and system DNS config will be used # Example

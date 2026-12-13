@@ -608,84 +608,60 @@ impl TryFrom<&crate::config::def::Config> for Config {
             listen: dc
                 .listen
                 .clone()
-                .map(|l| -> Result<DNSListenAddr, Error> {
-                    match l {
-                        DNSListen::Udp(u) => {
-                            let addr = parse_listen_addr(&u)?;
-                            Ok(DNSListenAddr {
-                                udp: Some(addr),
-                                ..Default::default()
+                .map(DNSListen::into_multiple)
+                .map(|m| -> Result<DNSListenAddr, Error> {
+                    let udp = m.udp.as_deref().map(parse_listen_addr).transpose()?;
+                    let tcp = m.tcp.as_deref().map(parse_listen_addr).transpose()?;
+                    // DoHConfig and DoH3Config have identical fields;
+                    // helper
+                    // avoids duplication.
+                    let map_doh_fields = |c: crate::config::def::DohListenDef| {
+                        parse_listen_addr(&c.addr)
+                            .map(|addr| (addr, c.ca_cert, c.ca_key, c.hostname))
+                    };
+                    let doh = m
+                        .doh
+                        .map(|c| {
+                            map_doh_fields(c).map(
+                                |(addr, ca_cert, ca_key, hostname)| DoHConfig {
+                                    addr,
+                                    ca_cert,
+                                    ca_key,
+                                    hostname,
+                                },
+                            )
+                        })
+                        .transpose()?;
+                    let dot = m
+                        .dot
+                        .map(|c| -> Result<DoTConfig, Error> {
+                            Ok(DoTConfig {
+                                addr: parse_listen_addr(&c.addr)?,
+                                ca_cert: c.ca_cert,
+                                ca_key: c.ca_key,
                             })
-                        }
-                        DNSListen::Multiple(m) => {
-                            let udp = m
-                                .udp
-                                .as_deref()
-                                .map(parse_listen_addr)
-                                .transpose()?;
-                            let tcp = m
-                                .tcp
-                                .as_deref()
-                                .map(parse_listen_addr)
-                                .transpose()?;
-                            // DoHConfig and DoH3Config have identical fields;
-                            // helper
-                            // avoids duplication.
-                            let map_doh_fields =
-                                |c: crate::config::def::DohListenDef| {
-                                    parse_listen_addr(&c.addr).map(|addr| {
-                                        (addr, c.ca_cert, c.ca_key, c.hostname)
-                                    })
-                                };
-                            let doh = m
-                                .doh
-                                .map(|c| {
-                                    map_doh_fields(c).map(
-                                        |(addr, ca_cert, ca_key, hostname)| {
-                                            DoHConfig {
-                                                addr,
-                                                ca_cert,
-                                                ca_key,
-                                                hostname,
-                                            }
-                                        },
-                                    )
-                                })
-                                .transpose()?;
-                            let dot = m
-                                .dot
-                                .map(|c| -> Result<DoTConfig, Error> {
-                                    Ok(DoTConfig {
-                                        addr: parse_listen_addr(&c.addr)?,
-                                        ca_cert: c.ca_cert,
-                                        ca_key: c.ca_key,
-                                    })
-                                })
-                                .transpose()?;
-                            let doh3 = m
-                                .doh3
-                                .map(|c| {
-                                    map_doh_fields(c).map(
-                                        |(addr, ca_cert, ca_key, hostname)| {
-                                            DoH3Config {
-                                                addr,
-                                                ca_cert,
-                                                ca_key,
-                                                hostname,
-                                            }
-                                        },
-                                    )
-                                })
-                                .transpose()?;
-                            Ok(DNSListenAddr {
-                                udp,
-                                tcp,
-                                doh,
-                                dot,
-                                doh3,
-                            })
-                        }
-                    }
+                        })
+                        .transpose()?;
+                    let doh3 = m
+                        .doh3
+                        .map(|c| {
+                            map_doh_fields(c).map(
+                                |(addr, ca_cert, ca_key, hostname)| DoH3Config {
+                                    addr,
+                                    ca_cert,
+                                    ca_key,
+                                    hostname,
+                                },
+                            )
+                        })
+                        .transpose()?;
+                    Ok(DNSListenAddr {
+                        udp,
+                        tcp,
+                        doh,
+                        dot,
+                        doh3,
+                    })
                 })
                 .transpose()?
                 .unwrap_or_default(),

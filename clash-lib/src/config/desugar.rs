@@ -2,10 +2,12 @@
 
 use super::def;
 use cors::LegacyCorsToControllerCors;
+use dns::DnsListenToMultiple;
 use port::TopLevelPortsToListeners;
 use tunnel::TopLevelTunnelsToListeners;
 
 mod cors;
+mod dns;
 mod port;
 mod tunnel;
 
@@ -21,6 +23,7 @@ impl def::Config {
     pub fn desugar(&mut self) -> crate::Result<()> {
         TopLevelTunnelsToListeners::desugar(self)?;
         TopLevelPortsToListeners::desugar(self)?;
-        LegacyCorsToControllerCors::desugar(self)
+        LegacyCorsToControllerCors::desugar(self)?;
+        DnsListenToMultiple::desugar(self)
     }
 }
