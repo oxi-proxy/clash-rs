@@ -122,7 +122,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                     .map_err(|x| Error::InvalidConfig(x.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?,
-        rule_providers: rule_provider::convert(c.rule_provider.take()),
+        rule_providers: rule_provider::convert(c.rule_provider.take())?,
         users: c
             .authentication
             .clone()

@@ -4,7 +4,7 @@ use super::def;
 use cors::LegacyCorsToControllerCors;
 use dns::DnsListenToMultiple;
 use port::TopLevelPortsToListeners;
-use provider::ProviderKeysToNames;
+use provider::{ImplicitProviderPaths, ProviderKeysToNames};
 use tunnel::TopLevelTunnelsToListeners;
 
 mod cors;
@@ -27,6 +27,7 @@ impl def::Config {
         TopLevelPortsToListeners::desugar(self)?;
         LegacyCorsToControllerCors::desugar(self)?;
         DnsListenToMultiple::desugar(self)?;
-        ProviderKeysToNames::desugar(self)
+        ProviderKeysToNames::desugar(self)?;
+        ImplicitProviderPaths::desugar(self)
     }
 }
