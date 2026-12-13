@@ -4,19 +4,27 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         outbound::manager::ThreadSafeOutboundManager,
     },
-    common::tls::GLOBAL_ROOT_STORE,
+    common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
     config::internal::proxy::PROXY_DIRECT,
-    proxy::{direct, utils::OutboundHandlerRegistry},
+    proxy::{AnyStream, direct, utils::OutboundHandlerRegistry},
     session::{Session, SocksAddr},
 };
-use futures::FutureExt;
+use anyhow::Context as _;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use http::{HeaderMap, HeaderValue, header};
+use http_body_util::{BodyDataStream, Empty};
 use hyper_util::rt::TokioIo;
 use std::{io, sync::Arc};
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
+
+use super::DEFAULT_USER_AGENT;
+
+const MAX_REDIRECTS: usize = 10;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ClashHTTPClientExt {
-    pub(crate) outbound: Option<String>,
+struct ClashHTTPClientExt {
+    outbound: Option<String>,
 }
 
 #[derive(Clone)]
@@ -57,10 +65,6 @@ impl HttpClient {
             tls_config: Arc::new(tls_config),
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
         })
-    }
-
-    pub(crate) fn timeout(&self) -> tokio::time::Duration {
-        self.timeout
     }
 
     pub(crate) fn for_geodata(
@@ -152,11 +156,20 @@ impl HttpClient {
         });
 
         if req.headers_mut().get(http::header::HOST).is_none() {
+            let value = match uri.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            };
             req.headers_mut().insert(
                 http::header::HOST,
-                host.parse()
+                value
+                    .parse()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             );
+        }
+        // Only a request to a proxy names the whole URL.
+        if let Some(target) = uri.path_and_query() {
+            *req.uri_mut() = target.clone().into();
         }
 
         let outbound_name = req
@@ -178,61 +191,124 @@ impl HttpClient {
             tokio::time::timeout(self.timeout, self.connect(sess, outbound_name))
                 .await??;
 
-        let resp = match uri.scheme() {
-            Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(std::io::Error::other)?;
-
-                tokio::task::spawn(async move {
-                    if let Err(err) = conn.await {
-                        warn!("HTTP connection error: {}", err);
-                    }
-                });
-
-                sender.send_request(req).boxed()
-            }
-            Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                let connector =
-                    tokio_rustls::TlsConnector::from(self.tls_config.clone());
-
-                let stream = tokio::time::timeout(
+        let stream: AnyStream = if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
+            let server_name = host
+                .to_owned()
+                .try_into()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let connector =
+                tokio_rustls::TlsConnector::from(self.tls_config.clone());
+            Box::new(
+                tokio::time::timeout(
                     self.timeout,
-                    connector.connect(
-                        host.to_owned().try_into().map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidInput, e)
-                        })?,
-                        stream,
-                    ),
+                    connector.connect(server_name, stream),
                 )
-                .await??;
-
-                let io = TokioIo::new(stream);
-
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(std::io::Error::other)?;
-
-                tokio::task::spawn(async move {
-                    if let Err(err) = conn.await {
-                        warn!("HTTP connection error: {}", err);
-                    }
-                });
-
-                sender.send_request(req).boxed()
-            }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid url: {uri}: unsupported scheme"),
-                ));
-            }
+                .await??,
+            )
+        } else {
+            Box::new(stream)
         };
 
-        resp.await
-            .map_err(|e| std::io::Error::other(format!("HTTP request failed: {e}")))
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(io::Error::other)?;
+        tokio::task::spawn(async move {
+            if let Err(err) = conn.await {
+                warn!("HTTP connection error: {}", err);
+            }
+        });
+
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| io::Error::other(format!("HTTP request failed: {e}")))
     }
+
+    /// Downloads `url`, following redirects. `#_clash_outbound=<name>` in the
+    /// URL picks the outbound. `headers` are sent to the origin of `url` only,
+    /// as they may hold credentials.
+    ///
+    /// Fails on an error status and on a body that stalls.
+    pub async fn get(
+        &self,
+        url: &str,
+        mut headers: HeaderMap,
+    ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
+        headers
+            .entry(header::USER_AGENT)
+            .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
+        let ext = ClashHTTPClientExt {
+            outbound: fragment_param(url, "_clash_outbound").map(str::to_owned),
+        };
+        let mut url = url::Url::parse(url)?;
+        let mut redirects = 0;
+        let body = loop {
+            // A fragment is not part of an HTTP request.
+            url.set_fragment(None);
+            // The rest of a subscription URL may hold a token.
+            debug!(host = url.host_str(), "downloading data");
+            let mut req = http::Request::get(url.as_str())
+                .extension(ext.clone())
+                .body(Empty::<Bytes>::new())?;
+            *req.headers_mut() = headers.clone();
+            let res = self.request(req).await?;
+
+            let status = res.status();
+            if status.is_redirection() {
+                let location = res
+                    .headers()
+                    .get(header::LOCATION)
+                    .with_context(|| format!("{status} without a location"))?
+                    .to_str()?;
+                anyhow::ensure!(redirects < MAX_REDIRECTS, "too many redirects");
+                redirects += 1;
+                let next = url.join(location)?;
+                if next.origin() != url.origin() {
+                    let agent = headers.remove(header::USER_AGENT);
+                    headers =
+                        agent.map(|a| (header::USER_AGENT, a)).into_iter().collect();
+                }
+                url = next;
+                continue;
+            }
+            anyhow::ensure!(status.is_success(), "unexpected status {status}");
+            break BodyDataStream::new(res.into_body());
+        };
+
+        let timeout = self.timeout;
+        Ok(futures::stream::try_unfold(
+            body,
+            move |mut body| async move {
+                let chunk = tokio::time::timeout(timeout, body.next())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "response body timed out",
+                        )
+                    })?;
+                Ok(chunk
+                    .transpose()
+                    .map_err(map_io_error)?
+                    .map(|chunk| (chunk, body)))
+            },
+        ))
+    }
+}
+
+/// Value of `key` in the `#key=value&...` options of a download URL.
+pub(crate) fn fragment_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let (_, fragment) = url.rsplit_once('#')?;
+    fragment
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find_map(|(k, v)| (k == key).then_some(v))
+}
+
+/// Whether a download URL asks for `#force=true`.
+pub(crate) fn forces_download(url: &str) -> bool {
+    fragment_param(url, "force") == Some("true")
 }
 
 /// Creates a new HTTP client with the given DNS resolver and optional bootstrap

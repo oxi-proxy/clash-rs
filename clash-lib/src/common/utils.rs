@@ -1,22 +1,14 @@
-use crate::{
-    Error,
-    common::{
-        errors::new_io_error,
-        http::{ClashHTTPClientExt, DEFAULT_USER_AGENT, HttpClient},
-    },
-};
+use crate::common::http::HttpClient;
 use futures::StreamExt;
-use http_body_util::{BodyDataStream, Empty};
 use rand::distr::uniform::{SampleRange, SampleUniform};
 use sha2::Digest;
 use std::{
-    collections::HashMap,
     fmt::Write,
     num::ParseIntError,
     path::Path,
+    pin::pin,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tracing::debug;
 
 pub fn rand_range<T, R>(range: R) -> T
 where
@@ -146,74 +138,8 @@ pub async fn download_to_temp(
     parent: &Path,
     http_client: &HttpClient,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
-    let ext = {
-        let fragments = url.rsplit_once('#').map(|x| x.1).unwrap_or_default();
-        let pairs = fragments.split('&').filter_map(|x| {
-            let mut kv = x.splitn(2, '=');
-            if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
-                Some((k.to_owned(), v.to_owned()))
-            } else {
-                None
-            }
-        });
-
-        let params: HashMap<String, String> = pairs.collect();
-        ClashHTTPClientExt {
-            outbound: params.get("_clash_outbound").cloned(),
-        }
-    };
-
-    let mut max_redirects = 10;
-    let mut url = url.to_string();
-    let res = loop {
-        debug!("downloading data from {url}");
-        // Strip URI fragment before parsing: HTTP clients must not include
-        // fragments in request-target URIs (RFC 7230 §5.3), and hyper::Uri
-        // rejects them.
-        let url_no_fragment = url.rsplit_once('#').map(|x| x.0).unwrap_or(&url);
-        let parsed_url = url_no_fragment.parse::<hyper::Uri>()?;
-        let mut req = http::Request::builder()
-            .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
-            .uri(&parsed_url)
-            .method(http::Method::GET)
-            .body(Empty::<bytes::Bytes>::new())?;
-        req.extensions_mut().insert(ext.clone());
-
-        let res = http_client.request(req).await?;
-
-        if res.status().is_redirection() {
-            let location = res
-                .headers()
-                .get(http::header::LOCATION)
-                .ok_or_else(|| {
-                    new_io_error(format!("failed to download from {url}").as_str())
-                })?
-                .to_str()?;
-            debug!("redirected to {location}");
-            if max_redirects == 0 {
-                return Err(Error::InvalidConfig(
-                    "too many redirects, max redirects reached".to_string(),
-                )
-                .into());
-            }
-            max_redirects -= 1;
-            url = url::Url::parse(url_no_fragment)?.join(location)?.into();
-            continue;
-        }
-
-        break res;
-    };
-
-    if !res.status().is_success() {
-        return Err(Error::InvalidConfig(format!(
-            "data download failed: {}",
-            res.status()
-        ))
-        .into());
-    }
-
+    let mut stream = pin!(http_client.get(url, Default::default()).await?);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut stream = BodyDataStream::new(res.into_body());
     while let Some(chunk) = stream.next().await {
         std::io::Write::write_all(&mut tmp, &chunk?)?;
     }

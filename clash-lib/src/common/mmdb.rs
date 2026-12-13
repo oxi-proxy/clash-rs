@@ -1,4 +1,4 @@
-use super::http::HttpClient;
+use super::http::{HttpClient, forces_download};
 use crate::{
     Error,
     common::{
@@ -125,7 +125,7 @@ impl Mmdb {
     ) -> Result<maxminddb::Reader<Vec<u8>>, Error> {
         let mmdb_file = path.as_ref().to_path_buf();
 
-        if !mmdb_file.exists() || download_url.contains("force=true") {
+        if !mmdb_file.exists() || forces_download(&download_url) {
             info!("downloading mmdb from {}", download_url);
             download(&download_url, &mmdb_file, http_client)
                 .await

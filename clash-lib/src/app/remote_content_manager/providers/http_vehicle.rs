@@ -1,20 +1,16 @@
 use super::{ProviderVehicle, ProviderVehicleType};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::{
-        errors::map_io_error,
-        http::{DEFAULT_USER_AGENT, HttpClient, HttpHeaders, new_http_client},
-    },
+    common::http::{HttpClient, HttpHeaders, new_http_client},
 };
 
 use async_trait::async_trait;
 
-use http_body_util::BodyExt;
+use futures::TryStreamExt;
 use hyper::Uri;
 
 use std::io;
 
-use http::{HeaderValue, Request};
 use std::path::{Path, PathBuf};
 
 pub struct Vehicle {
@@ -50,45 +46,16 @@ impl Vehicle {
 #[async_trait]
 impl ProviderVehicle for Vehicle {
     async fn read(&self) -> std::io::Result<Vec<u8>> {
-        let mut req = Request::default();
-        // User-configured headers first, so a configured `User-Agent`
-        // replaces the default one instead of being sent alongside it.
-        *req.headers_mut() = self.headers.header_map().clone();
-        req.headers_mut()
-            .entry(http::header::USER_AGENT)
-            .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
-        *req.body_mut() = http_body_util::Empty::<bytes::Bytes>::new();
-        *req.uri_mut() = self.url.clone();
-        let res = self
-            .http_client
-            .request(req)
+        let headers = self.headers.header_map().clone();
+        self.http_client
+            .get(&self.url.to_string(), headers)
             .await
-            .map_err(|x| io::Error::other(x.to_string()))?;
-        // An error page must not be installed as provider content.
-        if !res.status().is_success() {
-            return Err(io::Error::other(format!(
-                "unexpected status {}",
-                res.status()
-            )));
-        }
-        let mut body = res.into_body();
-        let mut data = Vec::new();
-        // Fail a stalled body after the client's request timeout of silence.
-        while let Some(frame) =
-            tokio::time::timeout(self.http_client.timeout(), body.frame())
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "response body timed out",
-                    )
-                })?
-        {
-            if let Ok(chunk) = frame.map_err(map_io_error)?.into_data() {
+            .map_err(|e| io::Error::other(format!("{e:#}")))?
+            .try_fold(Vec::new(), |mut data, chunk| async move {
                 data.extend_from_slice(&chunk);
-            }
-        }
-        Ok(data)
+                Ok(data)
+            })
+            .await
     }
 
     fn path(&self) -> &str {
@@ -240,5 +207,101 @@ mod tests {
 
         assert_eq!(v.read().await.unwrap(), b"ok");
         mock.assert();
+    }
+
+    async fn vehicle(
+        url: String,
+        headers: crate::common::http::HttpHeaders,
+    ) -> anyhow::Result<super::Vehicle> {
+        Ok(super::Vehicle::new(
+            url.parse::<Uri>()?,
+            "unused",
+            None,
+            headers,
+            Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
+        ))
+    }
+
+    #[tokio::test]
+    async fn redirects_are_followed_without_leaking_headers() -> anyhow::Result<()> {
+        initialize();
+        // Another port is another origin.
+        let (first, other) = (MockServer::start(), MockServer::start());
+        first.mock(|when, then| {
+            when.method(GET).path("/a").header("authorization", "token");
+            then.status(302).header("location", "/b?x=1");
+        });
+        let same_origin = first.mock(|when, then| {
+            when.method(GET)
+                .path("/b")
+                .query_param("x", "1")
+                .header("authorization", "token");
+            then.status(301).header("location", other.url("/c"));
+        });
+        let cross_origin = other.mock(|when, then| {
+            when.method(GET)
+                .path("/c")
+                .header("user-agent", "clash.meta")
+                .header_missing("authorization");
+            then.status(200).body("ok");
+        });
+        let headers = serde_yaml::from_str(
+            "User-Agent: [clash.meta]\nAuthorization: token\n",
+        )?;
+
+        assert_eq!(
+            vehicle(first.url("/a"), headers).await?.read().await?,
+            b"ok"
+        );
+        same_origin.assert();
+        cross_origin.assert();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redirect_loop_ends() -> anyhow::Result<()> {
+        initialize();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/loop");
+            then.status(302).header("location", "/loop");
+        });
+        let read = vehicle(server.url("/loop"), Default::default())
+            .await?
+            .read()
+            .await;
+        assert!(read.is_err_and(|e| e.to_string().contains("too many redirects")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_names_the_path_and_the_host_with_port() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        initialize();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let vehicle =
+            vehicle(format!("http://{addr}/a?b=1"), Default::default()).await?;
+        let serve = async {
+            let (mut peer, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                anyhow::ensure!(peer.read_buf(&mut request).await? != 0, "closed");
+            }
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await?;
+            Ok(String::from_utf8(request)?.to_lowercase())
+        };
+        let (read, request) = tokio::join!(vehicle.read(), serve);
+        let request = request?;
+
+        assert_eq!(read?, b"ok");
+        assert!(request.starts_with("get /a?b=1 http/1.1\r\n"), "{request}");
+        assert!(
+            request.contains(&format!("\r\nhost: {addr}\r\n")),
+            "{request}"
+        );
+        Ok(())
     }
 }

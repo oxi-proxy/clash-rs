@@ -406,7 +406,10 @@ mod tests {
         crate::setup_default_crypto_provider();
         let resolver =
             Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
-        let client = HttpClient::new(resolver, None, None).unwrap();
+        // Only the overall deadline may end the download.
+        let client =
+            HttpClient::new(resolver, None, Some(GEODATA_DOWNLOAD_TIMEOUT * 2))
+                .unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = crate::Config::Str(format!(

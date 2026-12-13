@@ -357,31 +357,24 @@ impl InboundManager {
                 }) as BoxFuture<'static, ()>
             };
 
-            match InboundSetProvider::new(name.clone(), interval, vehicle, on_update)
-            {
-                Ok(provider) => {
-                    let provider = Arc::new(provider);
-                    match provider.initialize().await {
-                        Ok(initial_opts) => {
-                            info!(
-                                "inbound provider '{name}' initialised ({} \
-                                 listeners)",
-                                initial_opts.len()
-                            );
-                            self.inbound_providers
-                                .write()
-                                .await
-                                .insert(name, provider);
-                        }
-                        Err(e) => {
-                            error!(provider = %name, "inbound provider init failed: {e}");
-                        }
-                    }
-                }
+            let provider = InboundSetProvider::new(
+                name.clone(),
+                interval,
+                vehicle,
+                on_update,
+                &self.cancellation_token,
+            );
+            match provider.initialize().await {
+                Ok(()) => info!("inbound provider '{name}' initialised"),
+                // Kept without listeners: it retries in the background.
                 Err(e) => {
-                    error!(provider = %name, "failed to create inbound provider: {e}")
+                    error!(provider = %name, "inbound provider init failed: {e}")
                 }
             }
+            self.inbound_providers
+                .write()
+                .await
+                .insert(name, Arc::new(provider));
         }
     }
 

@@ -6,7 +6,8 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The YAML structure expected at the provider URL / file.
 ///
@@ -43,7 +44,8 @@ impl InboundSetProvider {
         + Send
         + Sync
         + 'static,
-    ) -> anyhow::Result<Self> {
+        cancel_token: &CancellationToken,
+    ) -> Self {
         let n = name.clone();
         let parser: InboundParser = Box::new(move |input: &[u8]| {
             let scheme: ProviderScheme =
@@ -61,22 +63,17 @@ impl InboundSetProvider {
 
         let updater: InboundUpdater = Box::new(move |opts| on_update(opts));
 
-        Ok(Self {
-            fetcher: Fetcher::new(name, interval, vehicle, parser, Some(updater)),
-        })
+        Self {
+            fetcher: Fetcher::new(name, interval, vehicle, parser, Some(updater))
+                .with_cancel_token(cancel_token),
+        }
     }
 
-    pub async fn initialize(&self) -> anyhow::Result<Vec<InboundOpts>> {
-        let items = self.fetcher.initial().await?;
-        if let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(items.clone()).await;
-        }
-        self.fetcher.start_polling().await;
-        Ok(items)
+    /// A failed first load is returned, and retried in the background.
+    pub async fn initialize(&self) -> anyhow::Result<()> {
+        self.fetcher.start().await
     }
 }
-
-pub type ThreadSafeInboundProvider = Arc<InboundSetProvider>;
 
 #[cfg(test)]
 mod tests {
@@ -123,11 +120,10 @@ listeners:
                     received.lock().await.extend(opts);
                 })
             },
-        )
-        .unwrap();
+            &CancellationToken::new(),
+        );
 
-        let initial = provider.initialize().await.unwrap();
-        assert_eq!(initial.len(), 1);
+        provider.initialize().await.unwrap();
 
         let called = received.lock().await;
         assert_eq!(called.len(), 1);
@@ -163,8 +159,8 @@ listeners:
                     received.lock().await.extend(opts);
                 })
             },
-        )
-        .unwrap();
+            &CancellationToken::new(),
+        );
 
         // Any unknown type in the provider file now fails the whole load at
         // parse time.
@@ -189,11 +185,47 @@ listeners:
                     *called.lock().await = true;
                 })
             },
-        )
-        .unwrap();
+            &CancellationToken::new(),
+        );
 
-        let initial = provider.initialize().await.unwrap();
-        assert!(initial.is_empty());
+        provider.initialize().await.unwrap();
         assert!(*called.lock().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_first_load_is_retried() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle
+            .expect_path()
+            .return_const(dir.path().join("cache").to_string_lossy().into_owned());
+        vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+        vehicle
+            .expect_read()
+            .times(1)
+            .returning(|| Err(std::io::Error::other("offline")));
+        vehicle.expect_read().returning(|| {
+            Ok(
+                b"listeners: [{name: a, type: socks, listen: 0.0.0.0, port: 1}]"
+                    .to_vec(),
+            )
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = InboundSetProvider::new(
+            "test".to_owned(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            move |opts| {
+                let _ = tx.send(opts.len());
+                Box::pin(async {})
+            },
+            &CancellationToken::new(),
+        );
+
+        assert!(provider.initialize().await.is_err());
+        let installed =
+            tokio::time::timeout(Duration::from_secs(60), rx.recv()).await?;
+        assert_eq!(installed, Some(1));
+        Ok(())
     }
 }

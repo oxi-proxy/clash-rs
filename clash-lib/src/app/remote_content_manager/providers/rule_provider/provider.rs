@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 use super::cidr_trie::CidrTrie;
 use crate::{
@@ -414,31 +414,7 @@ impl Provider for RuleProviderImpl {
 
         if let Some(fetcher) = &self.fetcher {
             trace!("initializing rule provider {} with fetcher", self.name());
-            let initial = match fetcher.initial().await {
-                Ok(ele) => {
-                    if let Some(updater) = fetcher.on_update.as_ref() {
-                        updater(ele).await; // Directly pass RuleContent
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(map_io_error(e)),
-            };
-            // Only after the initial rules are installed, so an immediate
-            // refresh of a stale cache isn't overwritten by them. Also runs
-            // after a failed first load, to retry it.
-            fetcher.start_polling().await;
-            // Auto-watch local file providers. Best-effort: watcher setup can
-            // fail (inotify limits, unsupported filesystems), so log and keep
-            // serving the loaded rules instead of failing init.
-            if let Err(e) = fetcher.start_watch().await {
-                warn!(
-                    "rule provider '{}': live file watching unavailable, falling \
-                     back to interval polling: {}",
-                    self.name(),
-                    e
-                );
-            }
-            initial?;
+            fetcher.start().await.map_err(map_io_error)?;
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(

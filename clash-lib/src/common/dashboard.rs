@@ -9,7 +9,10 @@ use tracing::{info, warn};
 
 use crate::{
     Error,
-    common::{http::HttpClient, utils::download_to_temp},
+    common::{
+        http::{HttpClient, forces_download},
+        utils::download_to_temp,
+    },
     config::safe_paths::SafePaths,
 };
 
@@ -33,15 +36,7 @@ pub async fn download_dashboard<P: AsRef<Path>>(
         .transpose()?;
     let dir = checked_dir.as_deref().unwrap_or(dir.as_ref());
 
-    // Parse the URL fragment to extract parameters (same convention as
-    // `common::utils::download` uses for `_clash_outbound`).
-    let fragment = download_url
-        .rsplit_once('#')
-        .map(|x| x.1)
-        .unwrap_or_default();
-    let force = fragment.split('&').any(|kv| kv == "force=true");
-
-    let needs_download = force
+    let needs_download = forces_download(download_url)
         || !dir.exists()
         || dir.read_dir().map_or(true, |mut d| d.next().is_none());
 
@@ -383,7 +378,10 @@ mod tests {
         crate::setup_default_crypto_provider();
         let resolver =
             Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
-        let client = HttpClient::new(resolver, None, None).unwrap();
+        // Only the overall deadline may end the download.
+        let client =
+            HttpClient::new(resolver, None, Some(DASHBOARD_DOWNLOAD_TIMEOUT * 2))
+                .unwrap();
 
         for send_headers in [false, true] {
             let temp = tempfile::tempdir().unwrap();

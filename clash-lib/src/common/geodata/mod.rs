@@ -1,4 +1,4 @@
-use super::http::HttpClient;
+use super::http::{HttpClient, forces_download};
 use crate::{
     Error, app::router::rules::geodata::DomainGroupMatcher,
     common::utils::download_to_temp,
@@ -56,9 +56,7 @@ impl GeoData {
         client: &HttpClient,
     ) -> Result<Self, Error> {
         debug!("geosite path: {}", path.display());
-        if path.exists()
-            && !urls.iter().any(|url| url.as_ref().contains("force=true"))
-        {
+        if path.exists() && !urls.iter().any(|url| forces_download(url.as_ref())) {
             return Self::from_file(path).await;
         }
         let parent = path.parent().unwrap_or(Path::new("."));

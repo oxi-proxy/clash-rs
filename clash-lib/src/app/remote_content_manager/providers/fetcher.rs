@@ -19,8 +19,9 @@ use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 const FIRST_LOAD_RETRY_MIN: Duration = Duration::from_secs(5);
 const FIRST_LOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// Longest an update may download, since it keeps other updates waiting.
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest a download may take, since it keeps startup or other updates
+/// waiting.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct Inner {
     updated_at: SystemTime,
@@ -66,7 +67,9 @@ async fn read_vehicle(
     tokio::select! {
         biased;
         _ = cancel_token.cancelled() => anyhow::bail!("provider stopped"),
-        content = vehicle.read() => Ok(content?),
+        content = tokio::time::timeout(DOWNLOAD_TIMEOUT, vehicle.read()) => {
+            Ok(content.map_err(|_| anyhow::anyhow!("download timed out"))??)
+        }
     }
 }
 
@@ -150,13 +153,45 @@ where
         self.state.inner.read().await.updated_at.into()
     }
 
-    pub async fn initial(&self) -> anyhow::Result<T> {
+    /// Load the content, install it with `on_update`, then keep it up to date:
+    /// refresh it periodically and watch a local file.
+    ///
+    /// A failed first load is returned, and retried in the background.
+    pub async fn start(&self) -> anyhow::Result<()> {
+        let loaded = {
+            // Held until the content is installed, see `update_inner`.
+            let _updating = self.state.updating.lock().await;
+            match self.initial().await {
+                Ok(items) => {
+                    if let Some(on_update) = &self.on_update {
+                        on_update(items).await;
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        self.start_polling().await;
+        // Best effort: a watch can fail (inotify limits, unsupported
+        // filesystems) while the loaded content is fine.
+        if let Err(e) = self.start_watch().await {
+            warn!(
+                "provider '{}': live file watching unavailable, falling back to \
+                 interval polling: {e}",
+                self.name
+            );
+        }
+        loaded
+    }
+
+    /// Reads the cache or local file, or downloads it.
+    pub(super) async fn initial(&self) -> anyhow::Result<T> {
         let mut is_local = false;
         let mut immediately_update = false;
 
         let vehicle_path = self.vehicle.path().to_owned();
 
-        let mut inner = self.state.inner.write().await;
+        let mut updated_at = SystemTime::now();
 
         // Whether `content` came from the network rather than the cache.
         let mut downloaded = false;
@@ -166,14 +201,14 @@ where
                 is_local = true;
                 // Clamp future mtimes: `updated_at()` converts to chrono,
                 // which panics on far-future times (possible on tmpfs).
-                inner.updated_at = meta.modified()?.min(SystemTime::now());
+                updated_at = meta.modified()?.min(updated_at);
                 // A cache file dated in the future (no RTC before NTP sync,
                 // or a file copied from another machine) makes
                 // `duration_since` fail. Treat it as fresh: the regular
                 // update interval refreshes it, and we avoid racing an
                 // immediate refresh against the caller installing the cache.
                 immediately_update = SystemTime::now()
-                    .duration_since(inner.updated_at)
+                    .duration_since(updated_at)
                     .is_ok_and(|age| age > self.interval);
                 content
             }
@@ -205,7 +240,7 @@ where
         if downloaded {
             // Fresh content: record when we got it and skip the immediate
             // refresh meant for a stale cache.
-            inner.updated_at = SystemTime::now();
+            updated_at = SystemTime::now();
             immediately_update = false;
             if self.vehicle_type() != ProviderVehicleType::File {
                 save_cache(
@@ -218,6 +253,8 @@ where
         }
 
         // Commit only once the cache write succeeded.
+        let mut inner = self.state.inner.write().await;
+        inner.updated_at = updated_at;
         inner.hash = hash;
         inner.stale = immediately_update;
         inner.loaded = true;
@@ -231,7 +268,7 @@ where
     /// initial items.
     ///
     /// If `initial` failed, the load is first retried with a backoff.
-    pub async fn start_polling(&self) {
+    async fn start_polling(&self) {
         let (stale, loaded) = {
             let inner = self.state.inner.read().await;
             (inner.stale, inner.loaded)
@@ -273,12 +310,7 @@ where
         // Held until the content is installed, so that an older update can't
         // overwrite a newer one.
         let _updating = state.updating.lock().await;
-        let content = tokio::time::timeout(
-            UPDATE_TIMEOUT,
-            read_vehicle(&vehicle, cancel_token),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("update timed out"))??;
+        let content = read_vehicle(&vehicle, cancel_token).await?;
         let proxies = parser(&content)?;
 
         let now = SystemTime::now();
@@ -358,7 +390,7 @@ where
     /// editors that replace the inode — vim, VS Code, `sed -i` — keep working,
     /// filtering events down to the target file name. No-op for non-`File`
     /// vehicles.
-    pub async fn start_watch(&self) -> anyhow::Result<()> {
+    async fn start_watch(&self) -> anyhow::Result<()> {
         use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
 
         if self.vehicle_type() != ProviderVehicleType::File {
@@ -529,7 +561,7 @@ mod tests {
         MockProviderVehicle, ProviderVehicle, ProviderVehicleType,
     };
 
-    use super::{Fetcher, UPDATE_TIMEOUT};
+    use super::{DOWNLOAD_TIMEOUT, Fetcher};
 
     #[tokio::test]
     async fn test_fetcher() {
@@ -1003,14 +1035,14 @@ mod tests {
             slow_vehicle(
                 Path::new("unused"),
                 ProviderVehicleType::File,
-                UPDATE_TIMEOUT * 2,
+                DOWNLOAD_TIMEOUT * 2,
             ),
             parse,
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
         let start = tokio::time::Instant::now();
         assert!(f.update().await.is_err());
-        assert!(start.elapsed() < UPDATE_TIMEOUT + Duration::from_secs(1));
+        assert!(start.elapsed() < DOWNLOAD_TIMEOUT + Duration::from_secs(1));
     }
 
     /// An http cache is replaced atomically, leaving no temp file behind.
