@@ -102,20 +102,26 @@ impl OutboundHandler for Handler {
         // so the hops before them only have to carry TCP.
         let mut datagrams = true;
         for proxy in proxies.iter().rev() {
-            let connects = match proxy.support_connector().await {
+            let mut active = proxy.clone();
+            while let Some(group) = active.try_as_group_handler() {
+                match group.get_active_proxy().await {
+                    Some(next) => active = next,
+                    None if group.get_proxies().await.is_empty() => return false,
+                    // Load balancing picks one per connection.
+                    None => break,
+                }
+            }
+            let connects = match active.support_connector().await {
                 _ if proxies.len() == 1 => true,
-                ConnectorType::All => true,
-                ConnectorType::Tcp => !datagrams,
                 ConnectorType::None => false,
+                _ => match proxy.support_connector().await {
+                    ConnectorType::All => true,
+                    ConnectorType::Tcp => !datagrams,
+                    ConnectorType::None => false,
+                },
             };
             if !connects || (datagrams && !proxy.support_udp().await) {
                 return false;
-            }
-            let mut active = proxy.clone();
-            while let Some(group) = active.try_as_group_handler()
-                && let Some(next) = group.get_active_proxy().await
-            {
-                active = next;
             }
             datagrams &= matches!(
                 active.proto(),
@@ -195,7 +201,9 @@ impl GroupProxyAPIResponse for Handler {
 mod chain_tests {
     use super::*;
     use crate::{
-        config::internal::proxy::{OutboundSocks5, OutboundTrojan},
+        config::internal::proxy::{
+            OutboundHysteria2, OutboundSocks5, OutboundTrojan,
+        },
         proxy::{
             mocks::MockDummyProxyProvider,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
@@ -205,7 +213,10 @@ mod chain_tests {
     #[tokio::test]
     async fn udp_support_depends_on_the_hops_that_carry_datagrams()
     -> anyhow::Result<()> {
-        use crate::proxy::{direct, socks, trojan};
+        use crate::{
+            app::remote_content_manager::ProxyManager,
+            proxy::{direct, group::fallback, hysteria2, socks, trojan},
+        };
 
         let hop = |name: &str| -> anyhow::Result<AnyOutboundHandler> {
             let options =
@@ -222,6 +233,25 @@ mod chain_tests {
                         "{{{options}, password: p}}"
                     ))?;
                     Arc::new(trojan::Handler::try_from(config)?)
+                }
+                "hysteria2" => {
+                    let config: OutboundHysteria2 = serde_yaml::from_str(&format!(
+                        "{{{options}, password: p, skip-cert-verify: true}}"
+                    ))?;
+                    Arc::new(hysteria2::Handler::try_from(config)?)
+                }
+                "empty-group" => {
+                    let mut provider = MockDummyProxyProvider::new();
+                    provider.expect_proxies().returning(Vec::new);
+                    Arc::new(fallback::Handler::new(
+                        fallback::HandlerOptions {
+                            common_opts: Default::default(),
+                            name: name.into(),
+                            udp: false,
+                        },
+                        vec![Arc::new(provider)],
+                        ProxyManager::new(Arc::new(NoopResolver), None),
+                    ))
                 }
                 _ => Arc::new(NoopOutboundHandler { name: name.into() }),
             })
@@ -240,6 +270,10 @@ mod chain_tests {
             (vec!["no-udp", "trojan"], false),
             (vec!["trojan", "socks"], true),
             (vec!["trojan", "no-udp"], false),
+            // Hysteria2 can't connect another hop, but works on its own.
+            (vec!["hysteria2", "socks"], false),
+            (vec!["hysteria2"], true),
+            (vec!["empty-group", "trojan"], false),
         ] {
             let proxies = hops
                 .iter()
