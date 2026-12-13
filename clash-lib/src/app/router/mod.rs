@@ -107,6 +107,15 @@ impl Router {
         &self.rule_providers
     }
 
+    /// Stop refreshing the rule providers. With `dns.respect-rules` the
+    /// resolver and the router reference each other, so dropping the router
+    /// is not enough.
+    pub fn stop(&self) {
+        for provider in self.rule_providers.values() {
+            provider.stop();
+        }
+    }
+
     /// Position of `rule` in this router, so a caller can refer to it
     /// without borrowing the router.
     pub(crate) fn rule_index(&self, rule: &RuleEntry) -> Option<usize> {

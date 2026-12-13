@@ -169,6 +169,8 @@ pub trait RuleProvider: Provider {
         let _ = limit;
         vec![]
     }
+    /// Stop background refreshes, even if the provider is still referenced.
+    fn stop(&self) {}
 }
 
 pub type ThreadSafeRuleProvider = Arc<dyn RuleProvider + Send + Sync>;
@@ -381,6 +383,12 @@ impl RuleProvider for RuleProviderImpl {
             _ => vec![],
         }
     }
+
+    fn stop(&self) {
+        if let Some(fetcher) = &self.fetcher {
+            fetcher.stop();
+        }
+    }
 }
 
 #[async_trait]
@@ -464,11 +472,12 @@ impl Provider for RuleProviderImpl {
 
     async fn update(&self) -> std::io::Result<()> {
         if let Some(fetcher) = &self.fetcher {
-            let (ele, same) = fetcher.update().await.map_err(map_io_error)?;
-            debug!("rule provider {} updated. same? {}", self.name(), same);
-            if !same && let Some(updater) = fetcher.on_update.as_ref() {
-                updater(ele).await; // Directly pass RuleContent
-            }
+            let changed = fetcher.update().await.map_err(map_io_error)?;
+            debug!(
+                "rule provider {} updated. changed? {}",
+                self.name(),
+                changed
+            );
         } else {
             trace!("no fetcher for rule provider {}", self.name());
         }

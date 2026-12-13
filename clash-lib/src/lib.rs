@@ -713,6 +713,7 @@ impl RuntimeComponents {
         // Health checks, provider refreshes and group persistence of a
         // replaced configuration would otherwise keep running.
         self.outbound_manager.stop();
+        self.router.stop();
     }
 }
 
@@ -1064,6 +1065,57 @@ mod tests {
     use std::{sync::Once, thread, time::Duration};
 
     static INIT: Once = Once::new();
+
+    /// `dns.respect-rules` makes the resolver and the router reference each
+    /// other, so a replaced configuration is never dropped.
+    #[tokio::test(start_paused = true)]
+    async fn stopped_components_stop_rule_providers() {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = Config::Str(
+            serde_json::json!({
+                "dns": {
+                    "enable": true,
+                    "respect-rules": true,
+                    "nameserver": ["127.0.0.1"],
+                    "default-nameserver": ["127.0.0.1"],
+                    "proxy-server-nameserver": ["127.0.0.1"],
+                },
+                "rule-providers": {
+                    "late": {
+                        "type": "file",
+                        "behavior": "domain",
+                        "format": "text",
+                        "path": "late.txt",
+                    }
+                },
+                "rules": ["RULE-SET,late,DIRECT"],
+            })
+            .to_string(),
+        )
+        .try_parse()
+        .unwrap();
+        let components =
+            super::create_components(cwd.path().into(), "cache.db", config, None)
+                .await
+                .unwrap();
+        let provider = components.router.get_rule_providers()["late"].clone();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        components.stop_listeners().await;
+        drop(components);
+        std::fs::write(cwd.path().join("late.txt"), "+.example.com").unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        let sess = crate::session::Session {
+            destination: crate::session::SocksAddr::Domain(
+                "www.example.com".to_owned(),
+                443,
+            ),
+            ..Default::default()
+        };
+        assert!(!provider.search(&sess));
+    }
 
     #[cfg(feature = "tun")]
     #[tokio::test(start_paused = true)]

@@ -19,6 +19,9 @@ use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 const FIRST_LOAD_RETRY_MIN: Duration = Duration::from_secs(5);
 const FIRST_LOAD_RETRY_MAX: Duration = Duration::from_secs(300);
 
+/// Longest an update may download, since it keeps other updates waiting.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+
 struct Inner {
     updated_at: SystemTime,
     hash: [u8; 16],
@@ -31,7 +34,8 @@ struct Inner {
 
 struct State {
     inner: RwLock<Inner>,
-    /// Serializes updates without blocking readers during a download.
+    /// Serializes updates, including installing their content, without
+    /// blocking readers during a download.
     updating: Mutex<()>,
 }
 
@@ -54,8 +58,28 @@ impl<U, P> Drop for Fetcher<U, P> {
     }
 }
 
+/// Reads the vehicle, giving up once the fetcher is stopped.
+async fn read_vehicle(
+    vehicle: &ThreadSafeProviderVehicle,
+    cancel_token: &CancellationToken,
+) -> anyhow::Result<Vec<u8>> {
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => anyhow::bail!("provider stopped"),
+        content = vehicle.read() => Ok(content?),
+    }
+}
+
 /// Atomically replaces an http provider's cache file off the async runtime.
-async fn save_cache(path: String, content: Vec<u8>) -> std::io::Result<()> {
+/// A stopped fetcher must not write: its successor may use the same file.
+async fn save_cache(
+    path: String,
+    content: Vec<u8>,
+    cancel_token: &CancellationToken,
+) -> std::io::Result<()> {
+    if cancel_token.is_cancelled() {
+        return Err(std::io::Error::other("provider stopped"));
+    }
     tokio::task::spawn_blocking(move || {
         let path = Path::new(&path);
         if let Some(prefix) = path.parent()
@@ -108,6 +132,12 @@ where
         self
     }
 
+    /// Stop polling, watching and any update under way, even if this fetcher
+    /// is still referenced.
+    pub fn stop(&self) {
+        self.cancel_token.cancel();
+    }
+
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
@@ -149,7 +179,7 @@ where
             }
             Err(_) => {
                 downloaded = true;
-                self.vehicle.read().await?
+                read_vehicle(&self.vehicle, &self.cancel_token).await?
             }
         };
 
@@ -162,7 +192,7 @@ where
                     return Err(e);
                 }
                 // The cache is unreadable: replace it with a fresh copy.
-                content = self.vehicle.read().await?;
+                content = read_vehicle(&self.vehicle, &self.cancel_token).await?;
                 downloaded = true;
                 (parser_guard)(&content)?
             }
@@ -178,7 +208,12 @@ where
             inner.updated_at = SystemTime::now();
             immediately_update = false;
             if self.vehicle_type() != ProviderVehicleType::File {
-                save_cache(self.vehicle.path().to_owned(), content).await?;
+                save_cache(
+                    self.vehicle.path().to_owned(),
+                    content,
+                    &self.cancel_token,
+                )
+                .await?;
             }
         }
 
@@ -215,11 +250,15 @@ where
         self.pull_loop(stale, !loaded, ticker).await;
     }
 
-    pub async fn update(&self) -> anyhow::Result<(T, bool)> {
+    /// Fetch the content and install it with `on_update` if it changed.
+    /// Returns whether it changed.
+    pub async fn update(&self) -> anyhow::Result<bool> {
         Fetcher::<U, P>::update_inner(
             self.state.clone(),
             self.vehicle.clone(),
             self.parser.clone(),
+            self.on_update.clone(),
+            &self.cancel_token,
         )
         .await
     }
@@ -228,9 +267,18 @@ where
         state: Arc<State>,
         vehicle: ThreadSafeProviderVehicle,
         parser: Arc<P>,
-    ) -> anyhow::Result<(T, bool)> {
+        on_update: Option<Arc<U>>,
+        cancel_token: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        // Held until the content is installed, so that an older update can't
+        // overwrite a newer one.
         let _updating = state.updating.lock().await;
-        let content = vehicle.read().await?;
+        let content = tokio::time::timeout(
+            UPDATE_TIMEOUT,
+            read_vehicle(&vehicle, cancel_token),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("update timed out"))??;
         let proxies = parser(&content)?;
 
         let now = SystemTime::now();
@@ -255,23 +303,22 @@ where
                 .await??;
             }
             this.loaded = true;
-            return Ok((proxies, true));
+            return Ok(false);
         }
 
         if vehicle.typ() != ProviderVehicleType::File {
-            save_cache(vehicle.path().to_owned(), content).await?;
+            save_cache(vehicle.path().to_owned(), content, cancel_token).await?;
         }
 
         this.hash = hash;
         this.updated_at = now;
         this.loaded = true;
+        drop(this);
 
-        Ok((proxies, false))
-    }
-
-    #[cfg(test)]
-    pub async fn destroy(&mut self) {
-        self.cancel_token.cancel();
+        if let Some(on_update) = on_update {
+            on_update(proxies).await;
+        }
+        Ok(true)
     }
 
     /// Run one update cycle, invoking `on_update` when the content changed.
@@ -283,24 +330,24 @@ where
         parser: Arc<P>,
         on_update: Option<Arc<U>>,
         name: &str,
+        cancel_token: &CancellationToken,
     ) -> bool {
-        let (elm, same) =
-            match Fetcher::<U, P>::update_inner(state, vehicle, parser).await {
-                Ok(result) => result,
-                Err(e) => {
-                    warn!("{} update failed: {}", name, e);
-                    return false;
-                }
-            };
-
-        if same {
-            trace!("fetcher {} no update", name);
-            return true;
-        }
-
-        if let Some(on_update) = on_update {
-            info!("fetcher {} updated", name);
-            on_update(elm).await;
+        match Fetcher::<U, P>::update_inner(
+            state,
+            vehicle,
+            parser,
+            on_update,
+            cancel_token,
+        )
+        .await
+        {
+            Ok(true) => info!("fetcher {} updated", name),
+            Ok(false) => trace!("fetcher {} no update", name),
+            Err(_) if cancel_token.is_cancelled() => return false,
+            Err(e) => {
+                warn!("{} update failed: {}", name, e);
+                return false;
+            }
         }
         true
     }
@@ -397,6 +444,7 @@ where
                             parser.clone(),
                             on_update.clone(),
                             &name,
+                            &cancel_token,
                         )
                         .await;
                     }
@@ -434,6 +482,7 @@ where
                     parser.clone(),
                     on_update.clone(),
                     &name,
+                    &cancel_token,
                 )
             };
 
@@ -477,10 +526,10 @@ mod tests {
     use tokio::time::sleep;
 
     use crate::app::remote_content_manager::providers::{
-        MockProviderVehicle, ProviderVehicleType,
+        MockProviderVehicle, ProviderVehicle, ProviderVehicleType,
     };
 
-    use super::Fetcher;
+    use super::{Fetcher, UPDATE_TIMEOUT};
 
     #[tokio::test]
     async fn test_fetcher() {
@@ -518,7 +567,7 @@ mod tests {
             })
         };
 
-        let mut f = Fetcher::new(
+        let f = Fetcher::new(
             "test_fetcher".to_string(),
             Duration::from_secs(1),
             Arc::new(mock_vehicle),
@@ -530,7 +579,7 @@ mod tests {
         f.start_polling().await;
 
         sleep(Duration::from_secs_f64(5.5)).await;
-        f.destroy().await;
+        f.stop();
 
         drop(tx);
         drop(f);
@@ -842,9 +891,126 @@ mod tests {
         assert!(f.initial().await.is_err());
         f.start_polling().await;
         sleep(Duration::from_secs(2)).await;
-        assert_eq!(f.update().await.unwrap().0, "rules");
+        assert!(f.update().await.unwrap());
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Returns "v1", "v2", ... after `delay`.
+    struct SlowVehicle {
+        path: String,
+        typ: ProviderVehicleType,
+        delay: Duration,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProviderVehicle for SlowVehicle {
+        async fn read(&self) -> std::io::Result<Vec<u8>> {
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            sleep(self.delay).await;
+            Ok(format!("v{}", n + 1).into_bytes())
+        }
+
+        fn path(&self) -> &str {
+            &self.path
+        }
+
+        fn typ(&self) -> ProviderVehicleType {
+            self.typ
+        }
+    }
+
+    fn slow_vehicle(
+        path: &Path,
+        typ: ProviderVehicleType,
+        delay: Duration,
+    ) -> Arc<SlowVehicle> {
+        Arc::new(SlowVehicle {
+            path: path.to_str().unwrap().to_owned(),
+            typ,
+            delay,
+            reads: Default::default(),
+        })
+    }
+
+    fn parse(i: &[u8]) -> anyhow::Result<String> {
+        Ok(String::from_utf8_lossy(i).into_owned())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_updates_install_in_order() {
+        let installed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let i = installed.clone();
+        let f = Fetcher::new(
+            "order".to_string(),
+            Duration::ZERO,
+            slow_vehicle(
+                Path::new("unused"),
+                ProviderVehicleType::File,
+                Duration::from_millis(1),
+            ),
+            parse,
+            Some(move |input: String| -> BoxFuture<'static, ()> {
+                let installed = i.clone();
+                Box::pin(async move {
+                    if input == "v1" {
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                    installed.lock().unwrap().push(input);
+                })
+            }),
+        );
+
+        let (a, b) = tokio::join!(f.update(), f.update());
+        assert!(a.unwrap() && b.unwrap());
+        assert_eq!(*installed.lock().unwrap(), ["v1", "v2"]);
+    }
+
+    /// A fetcher replaced by a config reload must leave the cache file to its
+    /// successor, even when stopped in the middle of a download.
+    #[tokio::test]
+    async fn stopped_fetcher_does_not_write_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache.yaml");
+        let f = Fetcher::new(
+            "stopped".to_string(),
+            Duration::ZERO,
+            slow_vehicle(
+                &cache,
+                ProviderVehicleType::Http,
+                Duration::from_millis(100),
+            ),
+            parse,
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+
+        let stop = async {
+            sleep(Duration::from_millis(20)).await;
+            f.stop();
+        };
+        let (updated, ()) = tokio::join!(f.update(), stop);
+        assert!(updated.is_err());
+        assert!(f.initial().await.is_err());
+        assert!(!cache.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn endless_download_times_out() {
+        let f = Fetcher::new(
+            "endless".to_string(),
+            Duration::ZERO,
+            slow_vehicle(
+                Path::new("unused"),
+                ProviderVehicleType::File,
+                UPDATE_TIMEOUT * 2,
+            ),
+            parse,
+            None::<fn(String) -> BoxFuture<'static, ()>>,
+        );
+        let start = tokio::time::Instant::now();
+        assert!(f.update().await.is_err());
+        assert!(start.elapsed() < UPDATE_TIMEOUT + Duration::from_secs(1));
     }
 
     /// An http cache is replaced atomically, leaving no temp file behind.
@@ -863,9 +1029,9 @@ mod tests {
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
         assert_eq!(f.initial().await.unwrap(), "old");
-        assert!(!f.update().await.unwrap().1);
+        assert!(f.update().await.unwrap());
         assert_eq!(std::fs::read(&cache).unwrap(), b"new");
-        assert!(f.update().await.unwrap().1);
+        assert!(!f.update().await.unwrap());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

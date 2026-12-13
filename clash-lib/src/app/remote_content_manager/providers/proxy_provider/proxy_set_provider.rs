@@ -357,16 +357,8 @@ impl Provider for ProxySetProvider {
     }
 
     async fn update(&self) -> std::io::Result<()> {
-        let (ele, same) = self.fetcher.update().await.map_err(map_io_error)?;
-        debug!(
-            "{} updated with {} proxies, same? {}",
-            self.name(),
-            ele.len(),
-            same
-        );
-        if !same && let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
+        let changed = self.fetcher.update().await.map_err(map_io_error)?;
+        debug!("{} updated, changed? {}", self.name(), changed);
         Ok(())
     }
 
