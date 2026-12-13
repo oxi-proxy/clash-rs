@@ -157,7 +157,8 @@ const CACHE_UPDATE: usize = 2;
 
 pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
     // 10 minutes, 1024 entries
-    let lru_cache: lru_time_cache::LruCache<u64, usize> =
+    // Proxies are cached by name: a provider may reorder its list.
+    let lru_cache: lru_time_cache::LruCache<u64, String> =
         lru_time_cache::LruCache::with_expiry_duration_and_capacity(
             std::time::Duration::from_secs(60 * 10),
             1024,
@@ -179,7 +180,11 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
                 return Err(no_proxy());
             }
             let buckets = proxies.len() as i32;
-            let cached = lru_cache_clone.lock().await.get(&key).copied();
+            let cached = lru_cache_clone
+                .lock()
+                .await
+                .get(&key)
+                .and_then(|name| proxies.iter().position(|p| p.name() == name));
             let (start_index, hit) = match cached {
                 Some(index) => {
                     #[cfg(test)]
@@ -207,7 +212,10 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
                     //   1. the index is not the same as the start_index
                     //   2. the start_index is not fetched from the cache
                     if index != start_index || !hit {
-                        lru_cache_clone.lock().await.insert(key, index);
+                        lru_cache_clone
+                            .lock()
+                            .await
+                            .insert(key, proxy.name().to_owned());
                         #[cfg(test)]
                         {
                             TEST_LRU_STATE.store(
@@ -224,7 +232,10 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
             }
 
             if let Some(index) = first_alive(&proxy_manager_clone, &proxies).await {
-                lru_cache_clone.lock().await.insert(key, index);
+                lru_cache_clone
+                    .lock()
+                    .await
+                    .insert(key, proxies[index].name().to_owned());
                 #[cfg(test)]
                 {
                     TEST_LRU_STATE
@@ -345,7 +356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sticky_session() {
+    async fn test_sticky_session() -> std::io::Result<()> {
         let resolver = Arc::new(NoopResolver);
         let proxies = proxies(&["a", "b", "c"]);
         let manager = ProxyManager::new(resolver, None);
@@ -405,6 +416,20 @@ mod tests {
         assert_eq!(res.unwrap().name(), session1_outbound_name_2);
         assert_cache_state!(CACHE_HIT);
 
+        // 1.5.1 a reordered list keeps the proxy
+        let mut reordered = proxies.clone();
+        reordered.rotate_left(1);
+        let res = strategy_fn(reordered, &session1).await?;
+        assert_eq!(res.name(), session1_outbound_name_2);
+        assert_cache_state!(CACHE_HIT);
+
+        // 1.5.2 a list without it is a miss
+        let mut others = proxies.clone();
+        others.retain(|p| p.name() != session1_outbound_name_2);
+        let res = strategy_fn(others, &session1).await?;
+        assert_ne!(res.name(), session1_outbound_name_2);
+        assert_cache_state!(CACHE_UPDATE);
+
         for i in 1..100 {
             // 1.6 change the src address, cache miss & update
             let src1_new = Ipv4Addr::new(192, 168, 2, i);
@@ -418,5 +443,6 @@ mod tests {
             assert_eq!(res.unwrap().name(), session1_outbound_name_new);
             assert_cache_state!(CACHE_HIT);
         }
+        Ok(())
     }
 }
