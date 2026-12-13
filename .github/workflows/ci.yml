@@ -27,7 +27,7 @@ jobs:
     name: Build
     permissions:
       contents: write
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@46837d8036d7c7d57173ca7be0ac4368b5fdadaa
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@0483e4d6c09a225b6532063a3b5fe1db279f73c1
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
