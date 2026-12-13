@@ -148,10 +148,16 @@ async fn get_proxy_delay(
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
 ) -> impl IntoResponse {
-    test_delay(&outbound_manager, proxy, &q).await
+    if proxy.try_as_group_handler().is_none() {
+        return test_delay(&outbound_manager, proxy, &q).await;
+    }
+    let timeout = Duration::from_millis(q.timeout.into());
+    let name = proxy.name().to_owned();
+    let result = group_url_test(&outbound_manager, proxy, &q.url, timeout).await;
+    delay_response(&name, result)
 }
 
-/// Tests a proxy or group and reports its delay.
+/// Tests one proxy against the requested URL. A group is tested as a whole.
 pub(super) async fn test_delay(
     outbound_manager: &ThreadSafeOutboundManager,
     proxy: AnyOutboundHandler,
@@ -159,17 +165,18 @@ pub(super) async fn test_delay(
 ) -> Response {
     let timeout = Duration::from_millis(q.timeout.into());
     let name = proxy.name().to_owned();
+    let result = outbound_manager
+        .url_test(&vec![proxy], &q.url, timeout, true)
+        .await
+        .pop()
+        .unwrap_or_else(|| Err(std::io::Error::other("no result")));
+    delay_response(&name, result)
+}
 
-    let result = if proxy.try_as_group_handler().is_some() {
-        group_url_test(outbound_manager, proxy, &q.url, timeout).await
-    } else {
-        outbound_manager
-            .url_test(&vec![proxy], &q.url, timeout, true)
-            .await
-            .pop()
-            .unwrap_or_else(|| Err(std::io::Error::other("no result")))
-    };
-
+fn delay_response(
+    name: &str,
+    result: std::io::Result<(Duration, Duration)>,
+) -> Response {
     let headers = [(header::CONNECTION, "close")];
     match result {
         Ok((actual, overall)) => {
