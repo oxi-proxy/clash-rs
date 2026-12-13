@@ -97,20 +97,24 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        // From the last hop back, until one carries UDP inside a TCP stream.
         let proxies = self.get_proxies(false).await;
+        // From the last hop back. Most protocols carry UDP inside a TCP stream,
+        // so the hops before them only have to carry TCP.
+        let mut datagrams = true;
         for proxy in proxies.iter().rev() {
-            let usable = proxies.len() == 1
-                || matches!(proxy.support_connector().await, ConnectorType::All);
-            if !usable || !proxy.support_udp().await {
+            let connects = match proxy.support_connector().await {
+                _ if proxies.len() == 1 => true,
+                ConnectorType::All => true,
+                ConnectorType::Tcp => !datagrams,
+                ConnectorType::None => false,
+            };
+            if !connects || (datagrams && !proxy.support_udp().await) {
                 return false;
             }
-            if !matches!(
+            datagrams &= matches!(
                 proxy.proto(),
                 OutboundType::Shadowsocks | OutboundType::Socks5
-            ) {
-                return true;
-            }
+            );
         }
         !proxies.is_empty()
     }
@@ -219,9 +223,11 @@ mod chain_tests {
             (vec![], false),
             (vec!["direct"], true),
             (vec!["no-udp"], false),
-            // Trojan sends UDP over TCP, SOCKS5 needs the hop before it.
-            (vec!["no-udp", "trojan"], true),
-            (vec!["no-udp", "socks"], false),
+            // Trojan sends UDP over TCP, SOCKS5 needs the hop before it. DIRECT
+            // can only forward TCP for another hop.
+            (vec!["direct", "trojan"], true),
+            (vec!["direct", "socks"], false),
+            (vec!["no-udp", "trojan"], false),
             (vec!["trojan", "socks"], true),
             (vec!["trojan", "no-udp"], false),
         ] {
