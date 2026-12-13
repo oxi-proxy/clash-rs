@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use serde::Serialize;
 use std::{
     io,
     sync::{Arc, atomic::AtomicBool},
@@ -17,11 +16,11 @@ use crate::{
     proxy::AnyStream,
 };
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Default)]
 pub struct TLSOptions {
     pub skip_cert_verify: bool,
     pub sni: String,
-    pub alpn: Option<Vec<String>>,
+    pub alpn: Vec<String>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls_key`.
     pub tls_cert: Option<String>,
@@ -30,24 +29,8 @@ pub struct TLSOptions {
     pub tls_key: Option<String>,
 }
 
-impl TryFrom<TLSOptions> for Client {
-    type Error = io::Error;
-
-    fn try_from(opt: TLSOptions) -> Result<Self, Self::Error> {
-        Client::new(
-            opt.skip_cert_verify,
-            opt.sni,
-            opt.alpn,
-            None,
-            opt.tls_cert.as_deref(),
-            opt.tls_key.as_deref(),
-        )
-    }
-}
-
 pub struct Client {
     pub sni: String,
-    pub expected_alpn: Option<String>,
     /// Cached connector built once at construction time.
     /// Sharing this across connections enables TLS session resumption
     /// (both TLS 1.2 session IDs/tickets and TLS 1.3 PSK resumption),
@@ -57,28 +40,17 @@ pub struct Client {
 }
 
 impl Client {
-    /// Create a new TLS client.
-    ///
-    /// When `tls_cert` and `tls_key` are both `Some`, mutual TLS (mTLS) is
-    /// enabled: the client will present the given certificate to the server.
-    /// Both must be either `None` (no client auth) or `Some` (mTLS); mixing
-    /// them returns an error.
-    pub fn new(
-        skip_cert_verify: bool,
-        sni: String,
-        alpn: Option<Vec<String>>,
-        expected_alpn: Option<String>,
-        tls_cert: Option<&str>,
-        tls_key: Option<&str>,
-    ) -> io::Result<Self> {
-        let verifier = Arc::new(DefaultTlsVerifier::new(None, skip_cert_verify));
-        let mut tls_config = build_tls_client_config(verifier, tls_cert, tls_key)?;
+    pub fn new(opts: TLSOptions) -> io::Result<Self> {
+        let verifier =
+            Arc::new(DefaultTlsVerifier::new(None, opts.skip_cert_verify));
+        let mut tls_config = build_tls_client_config(
+            verifier,
+            opts.tls_cert.as_deref(),
+            opts.tls_key.as_deref(),
+        )?;
 
-        tls_config.alpn_protocols = alpn
-            .unwrap_or_default()
-            .into_iter()
-            .map(|x| x.as_bytes().to_vec())
-            .collect();
+        tls_config.alpn_protocols =
+            opts.alpn.into_iter().map(String::into_bytes).collect();
 
         if std::env::var("SSLKEYLOGFILE").is_ok() {
             tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
@@ -87,8 +59,7 @@ impl Client {
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
 
         Ok(Self {
-            sni,
-            expected_alpn,
+            sni: opts.sni,
             connector,
         })
     }
@@ -97,7 +68,7 @@ impl Client {
 #[async_trait]
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        Ok(Box::new(self.connect_checked(stream).await?))
+        Ok(Box::new(self.connect(stream).await?))
     }
 
     /// Same handshake, but splice-capable for `xtls-rprx-vision`: an Xray
@@ -111,7 +82,7 @@ impl Transport for Client {
         let read_flag = Arc::new(AtomicBool::new(false));
         let chunked: AnyStream =
             Box::new(RecordChunkIo::new(stream, Arc::clone(&read_flag)));
-        let tls_stream = self.connect_checked(chunked).await?;
+        let tls_stream = self.connect(chunked).await?;
         let splicable = SplicableTlsStream::new(tls_stream, Arc::clone(&read_flag));
         let opts = VisionOptions { read_flag };
         Ok((Box::new(splicable), Some(opts)))
@@ -119,7 +90,7 @@ impl Transport for Client {
 }
 
 impl Client {
-    async fn connect_checked(
+    async fn connect(
         &self,
         stream: AnyStream,
     ) -> io::Result<tokio_rustls::client::TlsStream<AnyStream>> {
@@ -127,23 +98,7 @@ impl Client {
             rustls::pki_types::ServerName::try_from(self.sni.as_str().to_owned())
                 .map_err(map_io_error)?;
 
-        self.connector
-            .connect(dns_name, stream)
-            .await
-            .and_then(|x| {
-                if let Some(expected_alpn) = self.expected_alpn.as_ref()
-                    && x.get_ref().1.alpn_protocol()
-                        != Some(expected_alpn.as_bytes())
-                {
-                    return Err(io::Error::other(format!(
-                        "unexpected alpn protocol: {:?}, expected: {:?}",
-                        x.get_ref().1.alpn_protocol(),
-                        expected_alpn
-                    )));
-                }
-
-                Ok(x)
-            })
+        self.connector.connect(dns_name, stream).await
     }
 }
 

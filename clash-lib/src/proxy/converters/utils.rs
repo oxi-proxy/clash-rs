@@ -5,7 +5,8 @@ use crate::{
     Error,
     config::proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
     proxy::transport::{
-        self, GrpcClient, H2Client, TransportLayer, WsClient, XhttpClient,
+        self, GrpcClient, H2Client, TLSOptions, TransportLayer, WsClient,
+        XhttpClient,
     },
 };
 
@@ -20,9 +21,43 @@ pub struct Network<'a> {
     pub xhttp: Option<&'a XhttpOpt>,
 }
 
+impl Network<'_> {
+    /// The server name and ALPN that TLS below this network needs.
+    pub fn tls_options(&self, common: &CommonConfigOptions) -> TLSOptions {
+        let ws_host = || self.ws?.headers.as_ref()?.get("Host");
+        let xhttp_host = || {
+            let opts = self.xhttp?;
+            opts.host.as_ref().or_else(|| host_header(opts))
+        };
+        let alpn = match self.kind {
+            Some("ws") => vec!["http/1.1".to_owned()],
+            Some("h2" | "grpc" | "xhttp" | "splithttp") => vec!["h2".to_owned()],
+            _ => vec![],
+        };
+        TLSOptions {
+            sni: self
+                .sni
+                .or_else(ws_host)
+                .or_else(xhttp_host)
+                .unwrap_or(&common.server)
+                .clone(),
+            alpn,
+            ..Default::default()
+        }
+    }
+}
+
+fn host_header(opts: &XhttpOpt) -> Option<&String> {
+    opts.headers
+        .as_ref()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v)
+}
+
 /// Builds the layer that carries the proxy protocol. Plain TCP has none.
 pub fn build_transport(
-    network: Network<'_>,
+    network: &Network<'_>,
     common: &CommonConfigOptions,
 ) -> Result<Option<TransportLayer>, Error> {
     fn required<T>(opts: Option<T>, kind: &str) -> Result<T, Error> {
@@ -132,15 +167,10 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
         let (x, common) = pair;
         let host = x
             .host
-            .clone()
-            .or_else(|| {
-                x.headers.as_ref().and_then(|h| {
-                    h.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-                        .map(|(_, v)| v.clone())
-                })
-            })
-            .unwrap_or_else(|| common.server.clone());
+            .as_ref()
+            .or_else(|| host_header(x))
+            .unwrap_or(&common.server)
+            .clone();
         let path_str = x.path.as_deref().unwrap_or("/");
         let (path_part, query_part) = match path_str.split_once('?') {
             Some((p, q)) => (p, Some(q)),
@@ -195,6 +225,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tls_server_name_falls_back_to_the_host_header() {
+        let host = |name: &str| Some([("Host".into(), name.into())].into());
+        let common = CommonConfigOptions {
+            server: "server".into(),
+            ..Default::default()
+        };
+        let (sni, ws, xhttp) = (
+            "sni".to_owned(),
+            WsOpt {
+                headers: host("ws"),
+                ..Default::default()
+            },
+            XhttpOpt {
+                headers: host("xhttp"),
+                ..Default::default()
+            },
+        );
+        for (network, expected) in [
+            (Network::default(), "server"),
+            (
+                Network {
+                    xhttp: Some(&xhttp),
+                    ..Default::default()
+                },
+                "xhttp",
+            ),
+            (
+                Network {
+                    ws: Some(&ws),
+                    ..Default::default()
+                },
+                "ws",
+            ),
+            (
+                Network {
+                    sni: Some(&sni),
+                    ws: Some(&ws),
+                    ..Default::default()
+                },
+                "sni",
+            ),
+        ] {
+            assert_eq!(network.tls_options(&common).sni, expected);
+        }
+    }
+
+    #[test]
     fn bad_transport_options_are_errors() -> Result<(), Error> {
         let common = CommonConfigOptions::default();
         let h2 = H2Opt {
@@ -211,9 +288,9 @@ mod tests {
                 grpc: Some(&grpc),
                 ..Default::default()
             };
-            assert!(build_transport(network, &common).is_err(), "{kind}");
+            assert!(build_transport(&network, &common).is_err(), "{kind}");
         }
-        assert!(build_transport(Network::default(), &common)?.is_none());
+        assert!(build_transport(&Network::default(), &common)?.is_none());
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         converters::utils::{Network, build_transport},
-        transport::{TlsClient, TransportLayer},
+        transport::{TLSOptions, TlsClient, TransportLayer},
         trojan::{Handler, HandlerOptions},
     },
 };
@@ -45,29 +45,19 @@ impl TryFrom<&OutboundTrojan> for Handler {
             password: s.password.clone(),
             udp: s.udp.unwrap_or_default(),
             tls: {
-                let client = TlsClient::new(
+                let client = TlsClient::new(TLSOptions {
                     skip_cert_verify,
-                    s.sni
-                        .as_ref()
-                        .map(|x| x.to_owned())
-                        .unwrap_or(s.common_opts.server.to_owned()),
-                    s.alpn.clone().or(Some({
-                        let network = s.network.as_deref();
-                        let alpn: &[&str] = if let Some("ws") = network {
-                            &DEFAULT_WS_ALPN
-                        } else {
-                            &DEFAULT_ALPN
+                    sni: s.sni.as_ref().unwrap_or(&s.common_opts.server).clone(),
+                    alpn: s.alpn.clone().unwrap_or_else(|| {
+                        let alpn: &[&str] = match s.network.as_deref() {
+                            Some("ws") => &DEFAULT_WS_ALPN,
+                            _ => &DEFAULT_ALPN,
                         };
-
-                        alpn.iter()
-                            .copied()
-                            .map(|x| x.to_owned())
-                            .collect::<Vec<String>>()
-                    })),
-                    None,
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
+                        alpn.iter().map(|x| x.to_string()).collect()
+                    }),
+                    tls_cert: s.tls_cert.clone(),
+                    tls_key: s.tls_key.clone(),
+                })?;
                 Some(TransportLayer::Tls(client))
             },
             transport: match s.network.as_deref() {
@@ -77,7 +67,7 @@ impl TryFrom<&OutboundTrojan> for Handler {
                     )));
                 }
                 kind => build_transport(
-                    Network {
+                    &Network {
                         kind,
                         sni: s.sni.as_ref(),
                         ws: s.ws_opts.as_ref(),

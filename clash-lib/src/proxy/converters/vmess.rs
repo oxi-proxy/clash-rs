@@ -1,12 +1,11 @@
 use tracing::warn;
 
 use crate::{
-    Error,
     config::internal::proxy::OutboundVmess,
     proxy::{
         HandlerCommonOptions,
         converters::utils::{Network, build_transport},
-        transport::{TlsClient, TransportLayer},
+        transport::{TLSOptions, TlsClient, TransportLayer},
         vmess::{Handler, HandlerOptions},
     },
 };
@@ -31,6 +30,14 @@ impl TryFrom<&OutboundVmess> for Handler {
             );
         }
 
+        let network = Network {
+            kind: s.network.as_deref(),
+            sni: s.server_name.as_ref(),
+            ws: s.ws_opts.as_ref(),
+            h2: s.h2_opts.as_ref(),
+            grpc: s.grpc_opts.as_ref(),
+            xhttp: s.xhttp_opts.as_ref(),
+        };
         let h = Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
@@ -43,63 +50,14 @@ impl TryFrom<&OutboundVmess> for Handler {
             alter_id: s.alter_id,
             security: s.cipher.clone().unwrap_or_default(),
             udp: s.udp.unwrap_or(true),
-            transport: build_transport(
-                Network {
-                    kind: s.network.as_deref(),
-                    sni: s.server_name.as_ref(),
-                    ws: s.ws_opts.as_ref(),
-                    h2: s.h2_opts.as_ref(),
-                    grpc: s.grpc_opts.as_ref(),
-                    xhttp: s.xhttp_opts.as_ref(),
-                },
-                &s.common_opts,
-            )?,
+            transport: build_transport(&network, &s.common_opts)?,
             tls: if s.tls.unwrap_or_default() {
-                let client = TlsClient::new(
-                    s.skip_cert_verify.unwrap_or_default(),
-                    s.server_name.as_ref().map(|x| x.to_owned()).unwrap_or(
-                        s.ws_opts
-                            .as_ref()
-                            .and_then(|x| {
-                                x.headers.clone().and_then(|x| {
-                                    let h = x.get("Host");
-                                    h.cloned()
-                                })
-                            })
-                            .or_else(|| {
-                                s.xhttp_opts.as_ref().and_then(|x| {
-                                    x.host.clone().or_else(|| {
-                                        x.headers.as_ref().and_then(|h| {
-                                            h.iter()
-                                                .find(|(k, _)| {
-                                                    k.eq_ignore_ascii_case("host")
-                                                })
-                                                .map(|(_, v)| v.clone())
-                                        })
-                                    })
-                                })
-                            })
-                            .unwrap_or(s.common_opts.server.to_owned()),
-                    ),
-                    s.network
-                        .as_deref()
-                        .map(|x| match x {
-                            "tcp" => Ok(vec![]),
-                            "ws" => Ok(vec!["http/1.1".to_owned()]),
-                            "http" => Ok(vec![]),
-                            "h2" | "grpc" | "xhttp" | "splithttp" => {
-                                Ok(vec!["h2".to_owned()])
-                            }
-                            _ => Err(Error::InvalidConfig(format!(
-                                "unsupported network: {x}"
-                            ))),
-                        })
-                        .transpose()?,
-                    None,
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
-                Some(TransportLayer::Tls(client))
+                Some(TransportLayer::Tls(TlsClient::new(TLSOptions {
+                    skip_cert_verify,
+                    tls_cert: s.tls_cert.clone(),
+                    tls_key: s.tls_key.clone(),
+                    ..network.tls_options(&s.common_opts)
+                })?))
             } else {
                 None
             },
@@ -114,7 +72,7 @@ mod tests {
     use crate::config::internal::proxy::{CommonConfigOptions, XhttpOpt};
 
     #[test]
-    fn tcp_is_the_same_as_no_network() -> Result<(), Error> {
+    fn tcp_is_the_same_as_no_network() -> Result<(), crate::Error> {
         for network in [None, Some("tcp".to_owned())] {
             Handler::try_from(&OutboundVmess {
                 network,
