@@ -18,30 +18,35 @@ use hickory_server::{
     server::{Request, RequestHandler, ResponseHandler, ResponseInfo},
     zone_handler::MessageResponseBuilder,
 };
-use rustls::{server::AlwaysResolvesServerRawPublicKeys, sign::CertifiedKey};
-use std::{sync::Arc, time::Duration};
+use rustls::{
+    crypto::CryptoProvider,
+    server::ResolvesServerCert,
+    sign::{CertifiedKey, SingleCertAndKey},
+};
+use std::{io, path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
-struct CertificateKeyPair {
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: rustls::pki_types::PrivateKeyDer<'static>,
-}
-
-impl From<CertificateKeyPair> for Arc<dyn rustls::server::ResolvesServerCert> {
-    fn from(pair: CertificateKeyPair) -> Self {
-        Arc::new(AlwaysResolvesServerRawPublicKeys::new(Arc::new(
-            CertifiedKey::new(
-                pair.certs,
-                rustls::crypto::CryptoProvider::get_default()
-                    .expect("no default crypto provider installed")
-                    .key_provider
-                    .load_private_key(pair.key)
-                    .expect("unsupported private key type"),
-            ),
-        )))
-    }
+/// The certificate of an encrypted DNS server: the configured one, or a
+/// built-in self-signed one.
+fn server_cert(
+    cwd: &Path,
+    cert: Option<String>,
+    key: Option<String>,
+) -> io::Result<Arc<dyn ResolvesServerCert>> {
+    let (certs, key) = match (cert, key) {
+        (Some(cert), Some(key)) => (
+            load_cert_chain(&cwd.join(cert))?,
+            load_priv_key(&cwd.join(key))?,
+        ),
+        (None, None) => (load_default_cert(), load_default_key()),
+        _ => return Err(new_io_error("ca-cert and ca-key must be set together")),
+    };
+    let provider = CryptoProvider::get_default()
+        .ok_or_else(|| new_io_error("no default crypto provider installed"))?;
+    let key = CertifiedKey::from_der(certs, key, provider).map_err(new_io_error)?;
+    Ok(Arc::new(SingleCertAndKey::from(key)))
 }
 
 struct DnsListener<H: RequestHandler> {
@@ -203,7 +208,7 @@ pub const DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn get_dns_listener<X>(
     listen: DNSListenAddr,
     exchanger: X,
-    cwd: &std::path::Path,
+    cwd: &Path,
 ) -> Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>
 where
     X: DnsMessageExchanger + Sync + Send + Unpin + 'static,
@@ -241,32 +246,10 @@ where
         has_server |= TcpListener::bind(c.addr)
             .await
             .and_then(|x| {
-                if let (Some(k), Some(c)) = (&c.ca_key, &c.ca_cert) {
-                    debug!(
-                        "using custom key and cert for DoH: {:?}/{:?}",
-                        cwd.join(k),
-                        cwd.join(c)
-                    );
-                }
-
-                let server_key = c
-                    .ca_key
-                    .map(|x| load_priv_key(&cwd.join(x)))
-                    .transpose()?
-                    .unwrap_or(load_default_key());
-                let server_cert = c
-                    .ca_cert
-                    .map(|x| load_cert_chain(&cwd.join(x)))
-                    .transpose()?
-                    .unwrap_or(load_default_cert());
                 s.register_https_listener(
                     x,
                     DEFAULT_DNS_SERVER_TIMEOUT,
-                    CertificateKeyPair {
-                        certs: server_cert,
-                        key: server_key,
-                    }
-                    .into(),
+                    server_cert(cwd, c.ca_cert, c.ca_key)?,
                     c.hostname,
                     "/dns-query".to_string(),
                 )?;
@@ -282,32 +265,10 @@ where
         has_server |= TcpListener::bind(c.addr)
             .await
             .and_then(|x| {
-                if let (Some(k), Some(c)) = (&c.ca_key, &c.ca_cert) {
-                    debug!(
-                        "using custom key and cert for DoT: {:?}/{:?}",
-                        cwd.join(k),
-                        cwd.join(c)
-                    );
-                }
-
-                let server_key = c
-                    .ca_key
-                    .map(|x| load_priv_key(&cwd.join(x)))
-                    .transpose()?
-                    .unwrap_or(load_default_key());
-                let server_cert = c
-                    .ca_cert
-                    .map(|x| load_cert_chain(&cwd.join(x)))
-                    .transpose()?
-                    .unwrap_or(load_default_cert());
                 s.register_tls_listener(
                     x,
                     DEFAULT_DNS_SERVER_TIMEOUT,
-                    CertificateKeyPair {
-                        certs: server_cert,
-                        key: server_key,
-                    }
-                    .into(),
+                    server_cert(cwd, c.ca_cert, c.ca_key)?,
                 )?;
                 info!("DoT dns server listening on: {}", c.addr);
                 Ok(())
@@ -322,32 +283,10 @@ where
         has_server |= UdpSocket::bind(c.addr)
             .await
             .and_then(|x| {
-                if let (Some(k), Some(c)) = (&c.ca_key, &c.ca_cert) {
-                    debug!(
-                        "using custom key and cert for DoH3: {:?}/{:?}",
-                        cwd.join(k),
-                        cwd.join(c)
-                    );
-                }
-
-                let server_key = c
-                    .ca_key
-                    .map(|x| load_priv_key(&cwd.join(x)))
-                    .transpose()?
-                    .unwrap_or(load_default_key());
-                let server_cert = c
-                    .ca_cert
-                    .map(|x| load_cert_chain(&cwd.join(x)))
-                    .transpose()?
-                    .unwrap_or(load_default_cert());
                 s.register_h3_listener(
                     x,
                     DEFAULT_DNS_SERVER_TIMEOUT,
-                    CertificateKeyPair {
-                        certs: server_cert,
-                        key: server_key,
-                    }
-                    .into(),
+                    server_cert(cwd, c.ca_cert, c.ca_key)?,
                     c.hostname,
                 )?;
                 info!("DoT3 dns server listening on: {}", c.addr);
