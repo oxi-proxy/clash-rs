@@ -1,7 +1,6 @@
 use std::{io, sync::Arc};
 
 use async_trait::async_trait;
-use futures::stream::{self, StreamExt};
 use tracing::debug;
 
 use crate::{
@@ -62,6 +61,27 @@ impl Handler {
         }
         get_proxies_from_providers(&self.providers, touch).await
     }
+
+    /// The last proxy of the chain, and the connector that reaches it through
+    /// the others. A single proxy needs no connector.
+    async fn last_hop(
+        &self,
+    ) -> io::Result<(AnyOutboundHandler, Option<Box<dyn RemoteConnector>>)> {
+        let mut proxies = self.get_proxies(true).await;
+        let last = proxies
+            .pop()
+            .ok_or_else(|| new_io_error("no proxy available"))?;
+        let mut connector: Option<Box<dyn RemoteConnector>> = None;
+        for proxy in proxies {
+            debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
+            connector = Some(Box::new(ProxyConnector::new(
+                proxy,
+                connector.unwrap_or_else(|| Box::new(DirectConnector::new())),
+            )));
+        }
+        debug!("relay `{}` via proxy `{}`", self.name(), last.name());
+        Ok((last, connector))
+    }
 }
 
 impl DialWithConnector for Handler {}
@@ -94,44 +114,16 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
-        let proxies: Vec<AnyOutboundHandler> =
-            stream::iter(self.get_proxies(true).await).collect().await;
-
-        match proxies.len() {
-            0 => Err(new_io_error("no proxy available")),
-            1 => {
-                let proxy = proxies[0].clone();
-                debug!("tcp relay `{}` via proxy `{}`", self.name(), proxy.name());
-                proxy.connect_stream(sess, resolver).await
-            }
-            _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::new());
-                let (proxies, last) = proxies.split_at(proxies.len() - 1);
-                for proxy in proxies {
-                    debug!(
-                        "tcp relay `{}` via proxy `{}`",
-                        self.name(),
-                        proxy.name()
-                    );
-                    connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
-                }
-
-                debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());
-                let s = last[0]
-                    .connect_stream_with_connector(
-                        sess,
-                        resolver,
-                        connector.as_ref(),
-                    )
-                    .await?;
-
-                let chained = InstrumentedStreamWrapper::new(s);
-                chained.append_to_chain(self.name()).await;
-                Ok(Box::new(chained))
-            }
-        }
+        let (last, connector) = self.last_hop().await?;
+        let Some(connector) = connector else {
+            return last.connect_stream(sess, resolver).await;
+        };
+        let chained = InstrumentedStreamWrapper::new(
+            last.connect_stream_with_connector(sess, resolver, connector.as_ref())
+                .await?,
+        );
+        chained.append_to_chain(self.name()).await;
+        Ok(Box::new(chained))
     }
 
     async fn connect_datagram(
@@ -139,44 +131,16 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        let proxies: Vec<AnyOutboundHandler> =
-            stream::iter(self.get_proxies(true).await).collect().await;
-
-        match proxies.len() {
-            0 => Err(new_io_error("no proxy available")),
-            1 => {
-                let proxy = proxies[0].clone();
-                debug!("udp relay `{}` via proxy `{}`", self.name(), proxy.name());
-                proxy.connect_datagram(sess, resolver).await
-            }
-            _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::new());
-                let (proxies, last) = proxies.split_at(proxies.len() - 1);
-                for proxy in proxies {
-                    debug!(
-                        "udp relay `{}` via proxy `{}`",
-                        self.name(),
-                        proxy.name()
-                    );
-                    connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
-                }
-
-                debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());
-                let d = last[0]
-                    .connect_datagram_with_connector(
-                        sess,
-                        resolver,
-                        connector.as_ref(),
-                    )
-                    .await?;
-
-                let chained = InstrumentedDatagramWrapper::new(d);
-                chained.append_to_chain(self.name()).await;
-                Ok(Box::new(chained))
-            }
-        }
+        let (last, connector) = self.last_hop().await?;
+        let Some(connector) = connector else {
+            return last.connect_datagram(sess, resolver).await;
+        };
+        let chained = InstrumentedDatagramWrapper::new(
+            last.connect_datagram_with_connector(sess, resolver, connector.as_ref())
+                .await?,
+        );
+        chained.append_to_chain(self.name()).await;
+        Ok(Box::new(chained))
     }
 
     async fn support_connector(&self) -> ConnectorType {
