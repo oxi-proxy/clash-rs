@@ -2014,6 +2014,7 @@ dns:
         assert!(resolver.fake_dns_for("PROXY.example.com.").is_none());
         assert!(resolver.fake_dns_for("target.example.com").is_some());
         for ty in [
+            rr::RecordType::A,
             rr::RecordType::AAAA,
             rr::RecordType::HTTPS,
             rr::RecordType::SVCB,
