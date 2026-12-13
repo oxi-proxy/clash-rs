@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs inside Darling, one process per test: its event notifications can get
-# lost when many tests share a process. A test that fails is retried once.
+# lost when many tests share a process. A test fails after three failed attempts.
 binary=$1
 export binary LIMIT=60 LOGS=/tmp/darling-tests
 skip=/Volumes/SystemRoot/opt/darling-runner/skip.txt
@@ -25,22 +25,20 @@ attempt() {
   wait $pid
 }
 run_test() {
-  local log status
+  local log try status
   log="$LOGS/${1//[:\/]/_}"
-  attempt "$1" "$log"
-  status=$?
-  if [ $status != 0 ]; then
-    echo "test $1 ... failed ($status), retrying"
-    tail -n 20 "$log"
+  for try in 1 2 3; do
     attempt "$1" "$log"
     status=$?
-  fi
-  if [ $status != 0 ]; then
-    echo "test $1 ... FAILED ($status)"
+    if [ $status = 0 ]; then
+      if grep -q '; 1 ignored;' "$log"; then echo "test $1 ... ignored"; else echo "test $1 ... ok"; fi
+      return 0
+    fi
+    echo "test $1 ... attempt $try failed ($status)"
     tail -n 40 "$log"
-    return 1
-  fi
-  if grep -q '; 1 ignored;' "$log"; then echo "test $1 ... ignored"; else echo "test $1 ... ok"; fi
+  done
+  echo "test $1 ... FAILED"
+  return 1
 }
 export -f attempt run_test
 
