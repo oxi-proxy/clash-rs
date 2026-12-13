@@ -1,8 +1,10 @@
 //! Expand shorthand in the parsed definition before runtime conversion.
 
 use super::def;
+use port::TopLevelPortsToListeners;
 use tunnel::TopLevelTunnelsToListeners;
 
+mod port;
 mod tunnel;
 
 /// One rewrite of a configuration definition. Applying it twice should have
@@ -15,6 +17,7 @@ impl def::Config {
     /// Run the desugaring rules in order, leaving a definition that can
     /// still be inspected before conversion to [`super::RuntimeConfig`].
     pub fn desugar(&mut self) -> crate::Result<()> {
-        TopLevelTunnelsToListeners::desugar(self)
+        TopLevelTunnelsToListeners::desugar(self)?;
+        TopLevelPortsToListeners::desugar(self)
     }
 }

@@ -179,7 +179,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                 (name, provider)
             })
             .collect(),
-        listeners: listener::convert(c.listeners.take(), &c)?,
+        listeners: listener::convert(c.listeners.take()),
         inbound_providers: c
             .inbound_provider
             .take()

@@ -627,6 +627,16 @@ pub struct PluginDef {
     pub path: String,
 }
 
+impl Config {
+    pub(super) fn effective_bind_address(&self) -> BindAddress {
+        if self.ipv6 && self.bind_address == BindAddress::default() {
+            BindAddress::dual_stack()
+        } else {
+            self.bind_address
+        }
+    }
+}
+
 impl TryFrom<PathBuf> for Config {
     type Error = Error;
 
