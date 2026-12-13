@@ -1,9 +1,11 @@
 //! Expand shorthand in the parsed definition before runtime conversion.
 
 use super::def;
+use cors::LegacyCorsToControllerCors;
 use port::TopLevelPortsToListeners;
 use tunnel::TopLevelTunnelsToListeners;
 
+mod cors;
 mod port;
 mod tunnel;
 
@@ -18,6 +20,7 @@ impl def::Config {
     /// still be inspected before conversion to [`super::RuntimeConfig`].
     pub fn desugar(&mut self) -> crate::Result<()> {
         TopLevelTunnelsToListeners::desugar(self)?;
-        TopLevelPortsToListeners::desugar(self)
+        TopLevelPortsToListeners::desugar(self)?;
+        LegacyCorsToControllerCors::desugar(self)
     }
 }
