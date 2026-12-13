@@ -3,8 +3,8 @@
 # The full .github/target.toml matrix, including mips/musl/cross builds,
 # still runs on pushes to master and on release tags. Pull requests
 # only need the platforms that catch most breakage, because the PR matrix
-# accounts for most of the repository's Actions minutes. One Darwin target
-# only: macOS runners are capped at 5 concurrent jobs per account.
+# accounts for most of the repository's Actions minutes. None of them use
+# macOS runners, which are capped at 5 concurrent jobs per account.
 
 [[target]]
 os = "ubuntu-latest"
@@ -50,8 +50,12 @@ postfix = ".exe"
 extra-args = "-F plus,naive-static,naive-download"
 nasm = true
 
+# Lint only: linking and testing need macOS, which Coverage covers on master
+# and ci:full covers on pull requests.
 [[target]]
-os = "macos-15-intel"
+os = "ubuntu-latest"
 target = "x86_64-apple-darwin"
 release-name = "x86_64-apple-darwin"
+tool = "cargo-zigbuild"
 extra-args = "-F plus,naive-static,naive-download"
+skip-test = true
