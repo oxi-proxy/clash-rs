@@ -36,7 +36,7 @@ use crate::{
         datagram::UdpPacket,
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::InboundHandlerTrait,
-        utils::{SourceFilter, ToCanonical},
+        utils::{AllowLan, SourceFilter, ToCanonical},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -116,7 +116,7 @@ pub struct InboundOptions {
     pub password: String,
     pub certificate: Option<String>,
     pub private_key: Option<String>,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
     pub fw_mark: Option<SocketMark>,
     pub users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
@@ -124,7 +124,7 @@ pub struct InboundOptions {
 
 pub struct Hysteria2Inbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     server_config: ServerConfig,
@@ -169,7 +169,7 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     async fn listen_tcp(&self) -> std::io::Result<()> {
         let endpoint = Endpoint::server(self.server_config.clone(), self.addr)?;
         let local_addr = endpoint.local_addr()?;
-        let sources = SourceFilter::new(self.allow_lan);
+        let sources = SourceFilter::new(self.allow_lan.clone());
 
         let mut users_rx = self.users_rx.clone();
         let mut user_map =
@@ -189,7 +189,7 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                     };
 
                     let src_addr = incoming.remote_address().to_canonical();
-                    if !sources.allows(src_addr.ip()) {
+                    if !sources.allows(src_addr) {
                         warn!(
                             "hysteria2 connection from {src_addr} rejected: \
                              allow-lan is off"

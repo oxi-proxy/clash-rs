@@ -31,7 +31,7 @@ allow-lan: false        # Accept connections from other LAN hosts
 #   "*" or "0.0.0.0"   — all IPv4 interfaces
 #   "::"               — all IPv6 interfaces
 #   "127.0.0.1"        — loopback only (default)
-# Setting a non-loopback address automatically enables allow-lan.
+# Other hosts also need allow-lan: true.
 bind-address: "127.0.0.1"
 
 # ── Run Mode ──────────────────────────────────────────────────────────────────

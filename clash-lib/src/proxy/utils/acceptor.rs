@@ -1,7 +1,10 @@
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    net::{IpAddr, SocketAddr, SocketAddrV6},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,7 +35,7 @@ impl TcpAcceptor {
 
     pub fn bind(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: impl Into<AllowLan>,
         inbound: &'static str,
     ) -> io::Result<Self> {
         Ok(Self::new(
@@ -55,7 +58,7 @@ impl TcpAcceptor {
                     continue;
                 }
             };
-            if !self.sources.allows(src.ip()) {
+            if !self.sources.allows(src) {
                 warn!("{inbound} connection from {src} rejected: allow-lan is off");
                 continue;
             }
@@ -68,6 +71,27 @@ impl TcpAcceptor {
     }
 }
 
+/// An `allow-lan` setting. Clones share it, so running inbounds follow a
+/// change.
+#[derive(Clone, Debug)]
+pub struct AllowLan(Arc<AtomicBool>);
+
+impl AllowLan {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, allow: bool) {
+        self.0.store(allow, Ordering::Relaxed);
+    }
+}
+
+impl From<bool> for AllowLan {
+    fn from(allow: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(allow)))
+    }
+}
+
 /// How long a listing of the host's addresses is trusted.
 const LOCAL_ADDRS_TTL: Duration = Duration::from_secs(5);
 
@@ -76,36 +100,35 @@ const LOCAL_ADDRS_TTL: Duration = Duration::from_secs(5);
 /// is not compared, as TPROXY reports the original destination there and UDP
 /// has none.
 pub struct SourceFilter {
-    allow_lan: bool,
+    allow_lan: AllowLan,
     local: Mutex<LocalAddrs>,
 }
 
 #[derive(Default)]
 struct LocalAddrs {
-    ips: Vec<IpAddr>,
+    ips: Vec<HostAddr>,
     listed_at: Option<Instant>,
 }
 
 impl SourceFilter {
-    pub fn new(allow_lan: bool) -> Self {
+    pub fn new(allow_lan: impl Into<AllowLan>) -> Self {
         Self {
-            allow_lan,
+            allow_lan: allow_lan.into(),
             local: Default::default(),
         }
     }
 
-    pub fn allows(&self, src: IpAddr) -> bool {
-        self.allows_at(src, Instant::now(), list_local_ips)
+    pub fn allows(&self, src: SocketAddr) -> bool {
+        self.allows_at(host_addr(src), Instant::now(), list_local_ips)
     }
 
     fn allows_at(
         &self,
-        src: IpAddr,
+        src: HostAddr,
         now: Instant,
-        list: impl FnOnce() -> Vec<IpAddr>,
+        list: impl FnOnce() -> Vec<HostAddr>,
     ) -> bool {
-        let src = src.to_canonical();
-        if is_allowed_source(self.allow_lan, src, &[]) {
+        if self.allow_lan.get() || src.0.is_loopback() {
             return true;
         }
         {
@@ -116,11 +139,11 @@ impl SourceFilter {
                 .listed_at
                 .is_some_and(|t| now.saturating_duration_since(t) < LOCAL_ADDRS_TTL)
             {
-                return is_allowed_source(false, src, &local.ips);
+                return local.ips.contains(&src);
             }
         }
         let ips = list();
-        let allowed = is_allowed_source(false, src, &ips);
+        let allowed = ips.contains(&src);
         *self.local.lock().unwrap_or_else(|e| e.into_inner()) = LocalAddrs {
             ips,
             listed_at: Some(now),
@@ -129,15 +152,30 @@ impl SourceFilter {
     }
 }
 
-fn list_local_ips() -> Vec<IpAddr> {
+/// A canonical address and, as link-local ones repeat across links, the index
+/// of its interface (0 for any other address).
+type HostAddr = (IpAddr, u32);
+
+fn host_addr(addr: SocketAddr) -> HostAddr {
+    match addr.to_canonical() {
+        SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() => {
+            (IpAddr::V6(*v6.ip()), v6.scope_id())
+        }
+        addr => (addr.ip(), 0),
+    }
+}
+
+fn list_local_ips() -> Vec<HostAddr> {
     use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
     match NetworkInterface::show() {
         Ok(ifaces) => ifaces
             .into_iter()
-            .flat_map(|i| i.addr)
-            .map(|addr| match addr {
-                Addr::V4(v4) => IpAddr::V4(v4.ip),
-                Addr::V6(v6) => IpAddr::V6(v6.ip).to_canonical(),
+            .flat_map(|i| i.addr.into_iter().map(move |addr| (addr, i.index)))
+            .map(|(addr, index)| {
+                host_addr(match addr {
+                    Addr::V4(v4) => (v4.ip, 0).into(),
+                    Addr::V6(v6) => SocketAddrV6::new(v6.ip, 0, 0, index).into(),
+                })
             })
             .collect(),
         Err(e) => {
@@ -147,76 +185,87 @@ fn list_local_ips() -> Vec<IpAddr> {
     }
 }
 
-/// Whether `src` may use the inbound: anyone with allow-lan, otherwise only
-/// loopback and this host's own addresses (`local`, canonical).
-fn is_allowed_source(allow_lan: bool, src: IpAddr, local: &[IpAddr]) -> bool {
-    let src = src.to_canonical();
-    allow_lan || src.is_loopback() || local.contains(&src)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ip(s: &str) -> IpAddr {
-        s.parse().unwrap()
+    /// The source of a connection from `ip`, on interface `scope` if given.
+    fn src(ip: &str, scope: u32) -> anyhow::Result<SocketAddr> {
+        Ok(match ip.parse()? {
+            IpAddr::V4(v4) => (v4, 1234).into(),
+            IpAddr::V6(v6) => SocketAddrV6::new(v6, 1234, 0, scope).into(),
+        })
     }
 
     #[test]
-    fn without_allow_lan_only_this_host_is_allowed() {
-        let local = [ip("192.168.1.10"), ip("2001:db8::10")];
-        for src in [
-            "127.0.0.1",
-            "::1",
-            "192.168.1.10",
-            "::ffff:192.168.1.10",
-            "::ffff:127.0.0.1",
-            "2001:db8::10",
+    fn without_allow_lan_only_this_host_is_allowed() -> anyhow::Result<()> {
+        let local = [
+            host_addr(src("192.168.1.10", 0)?),
+            host_addr(src("2001:db8::10", 2)?),
+            host_addr(src("fe80::1", 2)?),
+        ];
+        let filter = SourceFilter::new(false);
+        let allows = |src| {
+            filter.allows_at(host_addr(src), Instant::now(), || local.to_vec())
+        };
+        for (ip, scope) in [
+            ("127.0.0.1", 0),
+            ("::1", 0),
+            ("::ffff:127.0.0.1", 0),
+            ("192.168.1.10", 0),
+            ("::ffff:192.168.1.10", 0),
+            ("2001:db8::10", 0),
+            ("fe80::1", 2),
         ] {
-            assert!(is_allowed_source(false, ip(src), &local), "{src}");
+            assert!(allows(src(ip, scope)?), "{ip}%{scope}");
         }
-        for src in ["192.168.1.20", "::ffff:192.168.1.20", "2001:db8::20"] {
-            assert!(!is_allowed_source(false, ip(src), &local), "{src}");
+        for (ip, scope) in [
+            ("192.168.1.20", 0),
+            ("::ffff:192.168.1.20", 0),
+            ("2001:db8::20", 0),
+            // The host has this one on another link.
+            ("fe80::1", 3),
+        ] {
+            assert!(!allows(src(ip, scope)?), "{ip}%{scope}");
         }
+        Ok(())
     }
 
     #[test]
-    fn with_allow_lan_anyone_is_allowed() {
-        assert!(is_allowed_source(true, ip("192.168.1.20"), &[]));
-        assert!(is_allowed_source(true, ip("::ffff:10.0.0.1"), &[]));
-    }
-
-    #[test]
-    fn stale_listing_is_relisted_before_accepting() {
+    fn stale_listing_is_relisted_before_accepting() -> anyhow::Result<()> {
         let filter = SourceFilter::new(false);
         let t0 = Instant::now();
-        let own = ip("192.168.1.10");
+        let own = host_addr(src("192.168.1.10", 0)?);
         assert!(filter.allows_at(own, t0, || vec![own]));
 
         // Fresh listing: answered from the cache.
-        let no_list = || -> Vec<IpAddr> { panic!("listed while fresh") };
+        let no_list = || -> Vec<HostAddr> { panic!("listed while fresh") };
         assert!(filter.allows_at(own, t0 + Duration::from_secs(1), no_list));
-        assert!(!filter.allows_at(ip("192.168.1.20"), t0, no_list));
+        let other = host_addr(src("192.168.1.20", 0)?);
+        assert!(!filter.allows_at(other, t0, no_list));
 
         // The host dropped the address: a stale entry no longer admits it.
         let later = t0 + LOCAL_ADDRS_TTL;
         assert!(!filter.allows_at(own, later, Vec::new));
 
         // Loopback never needs a listing.
-        assert!(filter.allows_at(
-            ip("127.0.0.1"),
-            later + LOCAL_ADDRS_TTL * 3,
-            no_list
-        ));
+        let loopback = host_addr(src("127.0.0.1", 0)?);
+        assert!(filter.allows_at(loopback, later + LOCAL_ADDRS_TTL * 3, no_list));
+        Ok(())
     }
 
     #[test]
-    fn filter_accepts_loopback_and_rejects_foreign_sources() {
-        let filter = SourceFilter::new(false);
-        assert!(filter.allows(ip("127.0.0.1")));
+    fn a_running_filter_follows_the_setting() -> anyhow::Result<()> {
+        let allow_lan = AllowLan::from(false);
+        let filter = SourceFilter::new(allow_lan.clone());
         // TEST-NET-3 is never a local address.
-        assert!(!filter.allows(ip("203.0.113.7")));
-        assert!(!filter.allows(ip("203.0.113.8")));
-        assert!(SourceFilter::new(true).allows(ip("203.0.113.7")));
+        let foreign = src("203.0.113.7", 0)?;
+        assert!(!filter.allows(foreign));
+        allow_lan.set(true);
+        assert!(filter.allows(foreign));
+        allow_lan.set(false);
+        assert!(!filter.allows(foreign));
+        assert!(filter.allows(src("127.0.0.1", 0)?));
+        Ok(())
     }
 }

@@ -11,6 +11,7 @@ use crate::{
         mixed::MixedInbound,
         socks::inbound::SocksInbound,
         tunnel::TunnelInbound,
+        utils::AllowLan,
     },
 };
 
@@ -34,6 +35,7 @@ use crate::app::dns::ThreadSafeDNSResolver;
 
 pub(crate) fn build_network_listeners(
     inbound_opts: &InboundOpts,
+    allow_lan: &AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     users_rx: Option<tokio::sync::watch::Receiver<Vec<InboundUser>>>,
@@ -45,6 +47,7 @@ pub(crate) fn build_network_listeners(
 
     if let Some(handler) = build_handler(
         inbound_opts,
+        allow_lan,
         dispatcher,
         authenticator,
         users_rx,
@@ -96,6 +99,7 @@ pub(crate) fn build_network_listeners(
 
 fn build_handler(
     listener: &InboundOpts,
+    allow_lan: &AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     #[allow(unused)] users_rx: Option<
@@ -104,7 +108,10 @@ fn build_handler(
     #[allow(unused)] dns_resolver: Option<ThreadSafeDNSResolver>,
 ) -> Option<Arc<dyn InboundHandlerTrait>> {
     let fw_mark = listener.common_opts().fw_mark;
-    let allow_lan = listener.common_opts().allow_lan.unwrap_or_default();
+    let allow_lan = match listener.common_opts().allow_lan {
+        Some(own) => own.into(),
+        None => allow_lan.clone(),
+    };
     match listener {
         InboundOpts::Http { common_opts, .. } => Some(Arc::new(HttpInbound::new(
             (common_opts.listen.0, common_opts.port).into(),

@@ -2,7 +2,7 @@
 pub mod test_utils;
 
 mod acceptor;
-pub use acceptor::{SourceFilter, TcpAcceptor};
+pub use acceptor::{AllowLan, SourceFilter, TcpAcceptor};
 
 mod platform;
 pub(crate) use platform::must_bind_socket_on_interface;

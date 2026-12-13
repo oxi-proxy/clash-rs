@@ -27,9 +27,7 @@ pub(super) fn convert(
     };
 
     let mut all_inbounds = HashSet::new();
-    for mut inbound in raw.unwrap_or_default() {
-        let common = inbound.common_opts_mut();
-        common.allow_lan = common.allow_lan.or(c.allow_lan);
+    for inbound in raw.unwrap_or_default() {
         if all_inbounds.contains(&inbound) {
             warn!("Duplicate inbound listener found: {:?}", inbound);
             continue;
@@ -44,7 +42,7 @@ pub(super) fn convert(
                 name: "HTTP-IN".into(),
                 listen: bind_address,
                 port: http_port,
-                allow_lan: c.allow_lan,
+                allow_lan: None,
                 fw_mark: c.routing_mark,
             },
         })
@@ -57,7 +55,7 @@ pub(super) fn convert(
                 name: "SOCKS-IN".into(),
                 listen: bind_address,
                 port: socks_port,
-                allow_lan: c.allow_lan,
+                allow_lan: None,
                 fw_mark: c.routing_mark,
             },
             udp: true,
@@ -71,7 +69,7 @@ pub(super) fn convert(
                 name: "MIXED-IN".into(),
                 listen: bind_address,
                 port: mixed_port,
-                allow_lan: c.allow_lan,
+                allow_lan: None,
                 fw_mark: c.routing_mark,
             },
             udp: true,
@@ -86,7 +84,7 @@ pub(super) fn convert(
                 name: "REDIR-IN".into(),
                 listen: bind_address,
                 port: redir_port,
-                allow_lan: c.allow_lan,
+                allow_lan: None,
                 fw_mark: c.routing_mark,
             },
         })
@@ -100,7 +98,7 @@ pub(super) fn convert(
                 name: "TPROXY-IN".into(),
                 listen: bind_address,
                 port: tproxy_port,
-                allow_lan: c.allow_lan,
+                allow_lan: None,
                 fw_mark: c.routing_mark,
             },
             udp: true,
@@ -110,34 +108,4 @@ pub(super) fn convert(
         warn!("Duplicate TPROXY inbound listener found: {}", tproxy_port);
     }
     Ok(all_inbounds)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::Config;
-
-    #[test]
-    fn listeners_follow_the_top_level_allow_lan() -> crate::Result<()> {
-        let config = Config::Str(
-            r#"
-allow-lan: true
-listeners:
-  - {name: inherits, type: http, listen: 0.0.0.0, port: 1}
-  - {name: overrides, type: http, listen: 0.0.0.0, port: 2, allow-lan: false}
-"#
-            .to_owned(),
-        )
-        .try_parse()?;
-        let allow_lan = |name: &str| {
-            config
-                .listeners
-                .iter()
-                .map(|l| l.common_opts())
-                .find(|o| o.name == name)
-                .and_then(|o| o.allow_lan)
-        };
-        assert_eq!(allow_lan("inherits"), Some(true));
-        assert_eq!(allow_lan("overrides"), Some(false));
-        Ok(())
-    }
 }

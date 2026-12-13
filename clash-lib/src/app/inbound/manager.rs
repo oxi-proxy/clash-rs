@@ -18,6 +18,7 @@ use crate::{
             InboundFileProvider, InboundOpts, InboundProviderDef, InboundUser,
         },
     },
+    proxy::utils::AllowLan,
     runner::Runner,
 };
 use std::{
@@ -78,6 +79,8 @@ pub struct InboundManager {
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     dns_resolver: Option<ThreadSafeDNSResolver>,
+    /// The top-level setting, followed by listeners without their own.
+    allow_lan: AllowLan,
 
     /// Inbound options for each inbound type -> listening Task
     inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
@@ -104,6 +107,7 @@ impl Runner for InboundManager {
         let authenticator = self.authenticator.clone();
         let cancellation_token = self.cancellation_token.clone();
         let dns_resolver = self.dns_resolver.clone();
+        let allow_lan = self.allow_lan.clone();
 
         tokio::spawn(async move {
             Self::start_all_listeners(
@@ -112,6 +116,7 @@ impl Runner for InboundManager {
                 inbound_handlers,
                 cancellation_token,
                 dns_resolver,
+                allow_lan,
             )
             .await;
         });
@@ -130,6 +135,7 @@ impl InboundManager {
         dispatcher: Arc<Dispatcher>,
         authenticator: ThreadSafeAuthenticator,
         inbounds_opt: HashSet<InboundOpts>,
+        allow_lan: bool,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
         dns_resolver: Option<ThreadSafeDNSResolver>,
     ) -> Self {
@@ -153,6 +159,7 @@ impl InboundManager {
             dispatcher,
             authenticator,
             dns_resolver,
+            allow_lan: allow_lan.into(),
             cancellation_token: cancellation_token.unwrap_or_default(),
             stopping: Default::default(),
             restart_lock: Default::default(),
@@ -166,7 +173,6 @@ impl InboundManager {
         &self,
         cwd: String,
         providers: HashMap<String, InboundProviderDef>,
-        allow_lan: bool,
         dns_resolver: ThreadSafeDNSResolver,
     ) {
         for (name, def) in providers {
@@ -201,6 +207,7 @@ impl InboundManager {
             let provider_handles = self.provider_handles.clone();
             let dispatcher = self.dispatcher.clone();
             let authenticator = self.authenticator.clone();
+            let allow_lan = self.allow_lan.clone();
             let cancellation_token = self.cancellation_token.clone();
             let provider_name = name.clone();
             let dns_resolver = dns_resolver.clone();
@@ -212,6 +219,7 @@ impl InboundManager {
                 let cancellation_token = cancellation_token.clone();
                 let provider_name = provider_name.clone();
                 let dns_resolver = dns_resolver.clone();
+                let allow_lan = allow_lan.clone();
 
                 Box::pin(async move {
                     let mut provider_handles_guard = provider_handles.write().await;
@@ -229,8 +237,7 @@ impl InboundManager {
                         HashMap::new();
                     let mut opts_to_start: Vec<InboundOpts> = Vec::new();
 
-                    for mut opts in new_opts {
-                        opts.common_opts_mut().allow_lan.get_or_insert(allow_lan);
+                    for opts in new_opts {
                         if let Some(entry) = old_handles.remove(&opts) {
                             // Structural key matched (same
                             // port/cipher/password).
@@ -334,6 +341,7 @@ impl InboundManager {
 
                         let handle = build_network_listeners(
                             &opts,
+                            &allow_lan,
                             dispatcher.clone(),
                             authenticator.clone(),
                             users_rx,
@@ -393,6 +401,7 @@ impl InboundManager {
         inbound_handlers: Arc<RwLock<HashMap<InboundOpts, StaticHandleEntry>>>,
         cancellation_token: tokio_util::sync::CancellationToken,
         dns_resolver: Option<ThreadSafeDNSResolver>,
+        allow_lan: AllowLan,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
         let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
         for (opts, entry) in inbound_handlers.write().await.iter_mut() {
@@ -428,6 +437,7 @@ impl InboundManager {
             entry.users_tx = users_tx;
             entry.handle = build_network_listeners(
                 opts,
+                &allow_lan,
                 dispatcher.clone(),
                 authenticator.clone(),
                 users_rx,
@@ -522,12 +532,14 @@ impl InboundManager {
         let authenticator = self.authenticator.clone();
         let cancellation_token = self.cancellation_token.clone();
         let dns_resolver = self.dns_resolver.clone();
+        let allow_lan = self.allow_lan.clone();
         let failures = Self::start_all_listeners(
             dispatcher,
             authenticator,
             inbound_handlers,
             cancellation_token,
             dns_resolver,
+            allow_lan,
         )
         .await;
         // Bind errors surface right away; a listener that is up keeps running.
@@ -587,22 +599,13 @@ impl InboundManager {
         out
     }
 
-    pub async fn get_allow_lan(&self) -> bool {
-        let guard = self.inbound_handlers.read().await;
-        if let Some((opts, _)) = guard.iter().next() {
-            opts.common_opts().allow_lan.unwrap_or_default()
-        } else {
-            false
-        }
+    pub fn get_allow_lan(&self) -> bool {
+        self.allow_lan.get()
     }
 
-    pub async fn set_allow_lan(&self, allow_lan: bool) {
-        self.update_static(|opts| {
-            let changed = opts.common_opts().allow_lan != Some(allow_lan);
-            opts.common_opts_mut().allow_lan = Some(allow_lan);
-            changed
-        })
-        .await;
+    /// Applies right away to every listener without its own setting.
+    pub fn set_allow_lan(&self, allow_lan: bool) {
+        self.allow_lan.set(allow_lan);
     }
 
     pub async fn get_bind_address(&self) -> BindAddress {

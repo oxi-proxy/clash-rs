@@ -9,7 +9,7 @@ use crate::{
         datagram::PacketDatagram,
         inbound::InboundHandlerTrait,
         shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
-        utils::{SourceFilter, TcpAcceptor, new_udp_socket},
+        utils::{AllowLan, SourceFilter, TcpAcceptor, new_udp_socket},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -36,7 +36,7 @@ pub struct ShadowsocksInbound {
     password: String,
     udp: bool,
     cipher: String,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     #[allow(unused)]
     authenticator: ThreadSafeAuthenticator,
@@ -58,7 +58,7 @@ pub struct InboundOptions {
     pub password: String,
     pub udp: bool,
     pub cipher: String,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
     pub authenticator: ThreadSafeAuthenticator,
     pub fw_mark: Option<SocketMark>,
@@ -133,7 +133,8 @@ impl InboundHandlerTrait for ShadowsocksInbound {
         let method = map_cipher(&self.cipher)?;
         let server_key_bytes: Arc<Vec<u8>> = Arc::new(config.key().to_vec());
 
-        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "shadowsocks")?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "shadowsocks")?;
 
         let mut users_rx = self.users_rx.clone();
         let mut user_manager =
@@ -259,7 +260,7 @@ impl ShadowsocksInbound {
         let wrapped_socket =
             Box::new(PacketDatagram::new(ShadowsocksInboundIo::new(
                 proxy_socket,
-                SourceFilter::new(self.allow_lan),
+                SourceFilter::new(self.allow_lan.clone()),
             )));
         let sess = Session {
             network: Network::Udp,

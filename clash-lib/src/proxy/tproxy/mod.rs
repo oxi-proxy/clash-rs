@@ -9,7 +9,8 @@ use crate::{
         datagram::UdpPacket,
         dns_hijack::DnsHijacker,
         utils::{
-            SourceFilter, TcpAcceptor, ToCanonical, try_create_dualstack_socket,
+            AllowLan, SourceFilter, TcpAcceptor, ToCanonical,
+            try_create_dualstack_socket,
         },
     },
     session::{Network, Session, Type},
@@ -42,7 +43,7 @@ impl Drop for TproxyInbound {
 impl TproxyInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         fw_mark: Option<SocketMark>,
         dns_resolver: Option<ThreadSafeDNSResolver>,
@@ -286,7 +287,7 @@ async fn handle_inbound_datagram(
         let mut buf = vec![0_u8; 1024 * 64];
         loop {
             let meta = socket.recv_msg(&mut buf).await?;
-            if !sources.allows(meta.addr.ip()) {
+            if !sources.allows(meta.addr) {
                 debug!("dropping UDP packet from {}: not allowed", meta.addr);
                 continue;
             }

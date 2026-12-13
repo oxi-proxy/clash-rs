@@ -5,7 +5,10 @@ mod stream;
 use crate::{
     Dispatcher,
     common::auth::ThreadSafeAuthenticator,
-    proxy::{inbound::InboundHandlerTrait, utils::TcpAcceptor},
+    proxy::{
+        inbound::InboundHandlerTrait,
+        utils::{AllowLan, TcpAcceptor},
+    },
     session::{Network, Session, Type},
 };
 
@@ -20,7 +23,7 @@ pub(crate) use datagram::skip_recv_error;
 
 pub struct SocksInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
@@ -35,7 +38,7 @@ impl Drop for SocksInbound {
 impl SocksInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         authenticator: ThreadSafeAuthenticator,
         fw_mark: Option<SocketMark>,
@@ -61,7 +64,8 @@ impl InboundHandlerTrait for SocksInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "socks")?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "socks")?;
 
         loop {
             let (socket, src_addr) = acceptor.accept().await;

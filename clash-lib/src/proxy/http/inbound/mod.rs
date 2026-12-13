@@ -6,7 +6,10 @@ mod proxy;
 use crate::{
     Dispatcher,
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
-    proxy::{inbound::InboundHandlerTrait, utils::TcpAcceptor},
+    proxy::{
+        inbound::InboundHandlerTrait,
+        utils::{AllowLan, TcpAcceptor},
+    },
 };
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
@@ -20,7 +23,7 @@ const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct HttpInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
@@ -35,7 +38,7 @@ impl Drop for HttpInbound {
 impl HttpInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         authenticator: ThreadSafeAuthenticator,
         fw_mark: Option<SocketMark>,
@@ -61,7 +64,7 @@ impl InboundHandlerTrait for HttpInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "http")?;
+        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "http")?;
 
         loop {
             let (socket, src_addr) = acceptor.accept().await;

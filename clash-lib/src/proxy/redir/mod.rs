@@ -2,7 +2,7 @@ use super::inbound::InboundHandlerTrait;
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{TcpAcceptor, ToCanonical},
+    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical},
     session::{Network, Session, Type},
 };
 
@@ -13,7 +13,7 @@ use tracing::{info, trace, warn};
 
 pub struct RedirInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
 }
@@ -27,7 +27,7 @@ impl Drop for RedirInbound {
 impl RedirInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         fw_mark: Option<SocketMark>,
     ) -> Self {
@@ -51,7 +51,8 @@ impl InboundHandlerTrait for RedirInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "redir")?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
 
         loop {
             let (socket, src_addr) = acceptor.accept().await;

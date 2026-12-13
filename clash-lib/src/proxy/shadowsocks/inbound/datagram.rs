@@ -115,7 +115,7 @@ impl PacketIo for ShadowsocksInboundIo {
                     )));
                 }
             };
-            if self.sources.allows(src.ip()) {
+            if self.sources.allows(src) {
                 break (n, src, target, ctrl);
             }
             debug!("shadowsocks packet from {src} rejected: allow-lan is off");

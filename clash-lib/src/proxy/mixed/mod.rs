@@ -2,7 +2,7 @@ use crate::{
     Dispatcher,
     app::net::SocketMark,
     common::auth::ThreadSafeAuthenticator,
-    proxy::utils::TcpAcceptor,
+    proxy::utils::{AllowLan, TcpAcceptor},
     session::{Network, Session},
 };
 
@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 
 pub struct MixedInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
@@ -37,7 +37,7 @@ impl Drop for MixedInbound {
 impl MixedInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         authenticator: ThreadSafeAuthenticator,
         fw_mark: Option<SocketMark>,
@@ -63,7 +63,8 @@ impl InboundHandlerTrait for MixedInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "mixed")?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "mixed")?;
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
         loop {

@@ -11,7 +11,10 @@ pub use user::build_user_map;
 use crate::{
     Dispatcher,
     config::internal::listener::InboundUser,
-    proxy::{inbound::InboundHandlerTrait, utils::TcpAcceptor},
+    proxy::{
+        inbound::InboundHandlerTrait,
+        utils::{AllowLan, TcpAcceptor},
+    },
 };
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
@@ -31,7 +34,7 @@ pub struct InboundOptions {
     /// File path or inline PEM private key (detected by `-----BEGIN`).
     /// When `None`, an ephemeral self-signed certificate is generated.
     pub private_key: Option<String>,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
     pub fw_mark: Option<SocketMark>,
     /// Optional fallback address (`host:port`) for unauthenticated connections.
@@ -42,7 +45,7 @@ pub struct InboundOptions {
 
 pub struct AnytlsInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     tls_acceptor: TlsAcceptor,
@@ -87,7 +90,8 @@ impl InboundHandlerTrait for AnytlsInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "anytls")?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "anytls")?;
 
         let mut users_rx = self.users_rx.clone();
         let mut user_map =
