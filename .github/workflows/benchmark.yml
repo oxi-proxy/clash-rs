@@ -9,6 +9,7 @@ on:
       - 'bench/**'
       - '.github/workflows/benchmark.yml'
   pull_request:
+    types: [opened, reopened, synchronize, labeled]
     branches: ["master"]
     paths:
       - 'clash-lib/src/proxy/tun/**'
@@ -21,10 +22,6 @@ permissions:
   contents: read
   pull-requests: write  # Required to post comments
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   TUN_BENCHMARK_GIST_ID: ${{ vars.TUN_BENCHMARK_GIST_ID }}
   RUST_TOOLCHAIN: "stable"
@@ -33,6 +30,13 @@ env:
 jobs:
   benchmark:
     name: TUN Throughput Benchmark
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:tun') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:tun'))
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
 
     steps:

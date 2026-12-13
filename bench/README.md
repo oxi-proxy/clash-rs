@@ -125,15 +125,16 @@ There should be room for the performance improve.
 
 ### Overview
 
-The project includes automated TUN throughput benchmarking that runs on every PR affecting TUN-related code. The benchmark results are automatically posted as comments on the PR.
+For PRs targeting `master`, add `ci:tun` for the
+[TUN benchmark](../.github/workflows/benchmark.yml), `ci:proxy` for
+[proxy throughput](../.github/workflows/proxy-throughput.yml), or both.
+Each job runs only if the changed files match its workflow's path filters.
+Both workflows also support manual runs without a label.
 
 ### How It Works
 
-1. **Trigger**: The benchmark workflow runs when PRs modify:
-   - `clash-lib/src/proxy/tun/**`
-   - `clash-netstack/**`
-   - `bench/**`
-   - `.github/workflows/benchmark.yml`
+1. Adding a throughput label starts only the corresponding job. Opening,
+   reopening or pushing commits to a labeled PR runs each matching job.
 
 2. **Baseline comparison**: Successful runs on `master` publish the complete
    benchmark result to a Gist. PRs read the latest result and link to its source
