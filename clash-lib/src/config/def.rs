@@ -11,7 +11,6 @@ use crate::{
 use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_yaml::Value;
 use std::{collections::HashMap, fmt::Display, path::PathBuf, str::FromStr};
 
 const DEFAULT_ROUTE_TABLE: u32 = 2468;
@@ -27,6 +26,7 @@ use super::{
         },
     },
     utils::OneOrMany,
+    yaml,
 };
 
 fn default_tun_device_id() -> String {
@@ -656,21 +656,8 @@ impl FromStr for Config {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut val: Value = serde_yaml::from_str(s).map_err(|e| {
-            Error::InvalidConfig(format!(
-                "couldn't not parse config content {s}: {e}"
-            ))
-        })?;
-
-        val.apply_merge().map_err(|e| {
-            Error::InvalidConfig(format!(
-                "failed to process anchors in config content {s}: {e}"
-            ))
-        })?;
-
-        serde_yaml::from_value(val).map_err(|e| {
-            Error::InvalidConfig(format!("could not parse config content: {e}"))
-        })
+        let value = yaml::parse(s)?;
+        Config::deserialize(&value).map_err(|e| yaml::value_error(s, &value, e))
     }
 }
 
@@ -679,22 +666,12 @@ impl FromStr for Config {
 /// config structs no longer use `deny_unknown_fields`; `--strict-config` routes
 /// through here to opt into rejection.
 pub(crate) fn check_unknown_fields(s: &str) -> crate::Result<Config> {
-    let mut val: Value = serde_yaml::from_str(s).map_err(|e| {
-        Error::InvalidConfig(format!("couldn't parse config content: {e}"))
-    })?;
-    val.apply_merge().map_err(|e| {
-        Error::InvalidConfig(format!(
-            "failed to process anchors in config content: {e}"
-        ))
-    })?;
-
+    let value = yaml::parse(s)?;
     let mut unknown: Vec<String> = Vec::new();
-    let cfg = serde_ignored::deserialize::<_, _, Config>(val, |path| {
+    let cfg = serde_ignored::deserialize::<_, _, Config>(&value, |path| {
         unknown.push(path.to_string());
     })
-    .map_err(|e| {
-        Error::InvalidConfig(format!("could not parse config content: {e}"))
-    })?;
+    .map_err(|e| yaml::value_error(s, &value, e))?;
 
     if unknown.is_empty() {
         Ok(cfg)
