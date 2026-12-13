@@ -1,6 +1,9 @@
 //! Expand shorthand in the parsed definition before runtime conversion.
 
-use super::{def, tunnel::Tunnel};
+use super::def;
+use tunnel::TopLevelTunnelsToListeners;
+
+mod tunnel;
 
 /// One rewrite of a configuration definition. Applying it twice should have
 /// the same effect as applying it once.
@@ -12,6 +15,6 @@ impl def::Config {
     /// Run the desugaring rules in order, leaving a definition that can
     /// still be inspected before conversion to [`super::RuntimeConfig`].
     pub fn desugar(&mut self) -> crate::Result<()> {
-        Tunnel::desugar(self)
+        TopLevelTunnelsToListeners::desugar(self)
     }
 }
