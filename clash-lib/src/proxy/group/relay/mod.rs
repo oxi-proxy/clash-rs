@@ -97,16 +97,19 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
+        // From the last hop back, until one carries UDP inside a TCP stream.
         let proxies = self.get_proxies(false).await;
-        for proxy in &proxies {
-            if !proxy.support_udp().await
-                || (proxies.len() > 1
-                    && !matches!(
-                        proxy.support_connector().await,
-                        ConnectorType::All
-                    ))
-            {
+        for proxy in proxies.iter().rev() {
+            let usable = proxies.len() == 1
+                || matches!(proxy.support_connector().await, ConnectorType::All);
+            if !usable || !proxy.support_udp().await {
                 return false;
+            }
+            if !matches!(
+                proxy.proto(),
+                OutboundType::Shadowsocks | OutboundType::Socks5
+            ) {
+                return true;
             }
         }
         !proxies.is_empty()
@@ -118,18 +121,15 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedStream> {
         let (last, connector) = self.last_hop().await?;
-        let stream = match connector {
-            Some(connector) => {
-                last.connect_stream_with_connector(
-                    sess,
-                    resolver,
-                    connector.as_ref(),
-                )
-                .await?
-            }
-            None => last.connect_stream(sess, resolver).await?,
+        let Some(connector) = connector else {
+            let stream = last.connect_stream(sess, resolver).await?;
+            stream.append_to_chain(self.name()).await;
+            return Ok(stream);
         };
-        let chained = InstrumentedStreamWrapper::new(stream);
+        let chained = InstrumentedStreamWrapper::new(
+            last.connect_stream_with_connector(sess, resolver, connector.as_ref())
+                .await?,
+        );
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -140,18 +140,15 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
         let (last, connector) = self.last_hop().await?;
-        let datagram = match connector {
-            Some(connector) => {
-                last.connect_datagram_with_connector(
-                    sess,
-                    resolver,
-                    connector.as_ref(),
-                )
-                .await?
-            }
-            None => last.connect_datagram(sess, resolver).await?,
+        let Some(connector) = connector else {
+            let datagram = last.connect_datagram(sess, resolver).await?;
+            datagram.append_to_chain(self.name()).await;
+            return Ok(datagram);
         };
-        let chained = InstrumentedDatagramWrapper::new(datagram);
+        let chained = InstrumentedDatagramWrapper::new(
+            last.connect_datagram_with_connector(sess, resolver, connector.as_ref())
+                .await?,
+        );
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
     }
@@ -187,33 +184,58 @@ impl GroupProxyAPIResponse for Handler {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
-    use crate::proxy::{
-        mocks::MockDummyProxyProvider,
-        utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+    use crate::{
+        config::internal::proxy::{OutboundSocks5, OutboundTrojan},
+        proxy::{
+            mocks::MockDummyProxyProvider,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        },
     };
 
     #[tokio::test]
-    async fn udp_needs_every_hop() {
-        use crate::proxy::direct;
+    async fn udp_support_depends_on_the_hops_that_carry_datagrams()
+    -> anyhow::Result<()> {
+        use crate::proxy::{direct, socks, trojan};
 
-        let relay = |udp: &[bool]| {
-            let hops: Vec<AnyOutboundHandler> = udp
-                .iter()
-                .map(|udp| -> AnyOutboundHandler {
-                    if *udp {
-                        Arc::new(direct::Handler::new("direct"))
-                    } else {
-                        Arc::new(NoopOutboundHandler { name: "a".into() })
-                    }
-                })
-                .collect();
-            let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || hops.clone());
-            Handler::new(HandlerOptions::default(), vec![Arc::new(provider)])
+        let hop = |name: &str| -> anyhow::Result<AnyOutboundHandler> {
+            let options = "name: a, server: a.test, port: 1, udp: true";
+            Ok(match name {
+                "direct" => Arc::new(direct::Handler::new("direct")),
+                "socks" => {
+                    let config: OutboundSocks5 =
+                        serde_yaml::from_str(&format!("{{{options}}}"))?;
+                    Arc::new(socks::outbound::Handler::try_from(config)?)
+                }
+                "trojan" => {
+                    let config: OutboundTrojan = serde_yaml::from_str(&format!(
+                        "{{{options}, password: p}}"
+                    ))?;
+                    Arc::new(trojan::Handler::try_from(config)?)
+                }
+                _ => Arc::new(NoopOutboundHandler { name: name.into() }),
+            })
         };
-        assert!(relay(&[true]).support_udp().await);
-        assert!(!relay(&[false]).support_udp().await);
-        assert!(!relay(&[true, false]).support_udp().await);
+        for (hops, expected) in [
+            (vec![], false),
+            (vec!["direct"], true),
+            (vec!["no-udp"], false),
+            // Trojan sends UDP over TCP, SOCKS5 needs the hop before it.
+            (vec!["no-udp", "trojan"], true),
+            (vec!["no-udp", "socks"], false),
+            (vec!["trojan", "socks"], true),
+            (vec!["trojan", "no-udp"], false),
+        ] {
+            let proxies = hops
+                .iter()
+                .map(|name| hop(name))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || proxies.clone());
+            let relay =
+                Handler::new(HandlerOptions::default(), vec![Arc::new(provider)]);
+            assert_eq!(relay.support_udp().await, expected, "{hops:?}");
+        }
+        Ok(())
     }
 
     /// With one hop's provider still empty, the remaining hops must not be
