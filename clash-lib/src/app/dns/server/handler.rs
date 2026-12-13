@@ -1,9 +1,5 @@
-use super::DEFAULT_DNS_SERVER_TTL;
 use crate::app::dns::{ThreadSafeDNSResolver, helper::build_dns_response_message};
-use hickory_proto::{
-    op::{Message, ResponseCode},
-    rr::{RData, Record, RecordType, rdata::A},
-};
+use hickory_proto::{op::Message, rr::RecordType};
 use tracing::debug;
 
 pub async fn exchange_with_resolver<'a>(
@@ -30,51 +26,13 @@ pub async fn exchange_with_resolver<'a>(
             return Ok(build_dns_response_message(req, true, false));
         }
     }
-    let fake = enhanced && resolver.fake_ip_enabled();
-    if fake
-        && query.query_type() == RecordType::AAAA
-        && let Some(response) = resolver.fake_ip_ipv6_response(req).await
-    {
+    if enhanced && let Some(response) = resolver.fake_ip_response(req).await {
         return Ok(response);
     }
-    if !fake || query.query_type() != RecordType::A {
-        return match resolver.exchange(req).await {
-            Ok(m) => Ok(m),
-            Err(e) => {
-                debug!("dns resolve error: {}", e);
-                Err(watfaq_dns::DNSError::QueryFailed(e.to_string()))
-            }
-        };
-    }
-
-    let name = query.name().clone();
-    let fqdn = name.to_ascii();
-    let host = fqdn.trim_end_matches('.');
-
-    let mut res = build_dns_response_message(req, false, false);
-
-    match resolver.resolve_v4(host, enhanced).await {
-        Ok(resp) => match resp {
-            Some(ip) => {
-                let rdata = RData::A(A(ip));
-
-                let records =
-                    vec![Record::from_rdata(name, DEFAULT_DNS_SERVER_TTL, rdata)];
-
-                res.metadata.response_code = ResponseCode::NoError;
-                res.add_answers(records);
-
-                Ok(res)
-            }
-            // The host exists but has no IPv4 address. NXDOMAIN would make
-            // clients give up on its IPv6 address too.
-            None => Ok(res),
-        },
-        Err(e) => {
-            debug!("dns resolve error: {}", e);
-            Err(watfaq_dns::DNSError::QueryFailed(e.to_string()))
-        }
-    }
+    resolver.exchange(req).await.map_err(|e| {
+        debug!("dns resolve error: {}", e);
+        watfaq_dns::DNSError::QueryFailed(e.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -83,53 +41,50 @@ mod tests {
     use crate::app::dns::MockClashResolver;
     use hickory_proto::{
         op::Query,
-        rr::{Name, RecordType, rdata::TXT},
+        rr::{Name, RData, Record, RecordType, rdata::TXT},
     };
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn fake_ip_listener_passes_excluded_aaaa_to_exchange() {
+    async fn fake_ip_listener_passes_excluded_names_to_exchange()
+    -> anyhow::Result<()> {
         use watfaq_dns::DnsMessageExchanger as _;
 
-        let mut request = Message::query();
-        let name = Name::from_ascii("router.lan.").unwrap();
-        request.add_query(Query::query(name.clone(), RecordType::AAAA));
-        let mut upstream = build_dns_response_message(&request, false, false);
-        upstream.add_answer(Record::from_rdata(
-            name,
-            60,
-            RData::AAAA(hickory_proto::rr::rdata::AAAA("fd00::1".parse().unwrap())),
-        ));
-        let mut resolver = MockClashResolver::new();
-        resolver.expect_ipv6().return_const(false);
-        resolver.expect_fake_ip_enabled().return_const(true);
-        resolver.expect_fake_ip_ipv6_response().return_const(None);
-        let response = upstream.clone();
-        resolver
-            .expect_exchange()
-            .once()
-            .returning(move |_| Ok(response.clone()));
-        let exchanger = crate::app::dns::server::DnsMessageExchanger {
-            resolver: Arc::new(resolver),
-        };
-        assert!(exchanger.ipv6());
-        assert_eq!(exchanger.exchange(&request).await.unwrap(), upstream);
-    }
-
-    #[tokio::test]
-    async fn host_without_ipv4_address_gets_an_empty_answer() {
-        let mut request = Message::query();
-        let name = Name::from_ascii("v6.test.").unwrap();
-        request.add_query(Query::query(name, RecordType::A));
-        let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_enabled().return_const(true);
-        resolver.expect_resolve_v4().returning(|_, _| Ok(None));
-        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-        let response = exchange_with_resolver(&resolver, &request, true)
-            .await
-            .unwrap();
-        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-        assert!(response.answers.is_empty());
+        for (kind, answers) in [
+            (
+                RecordType::A,
+                vec![
+                    RData::A("192.0.2.1".parse()?),
+                    RData::A("192.0.2.2".parse()?),
+                ],
+            ),
+            (RecordType::AAAA, vec![RData::AAAA("fd00::1".parse()?)]),
+        ] {
+            let mut request = Message::query();
+            let name = Name::from_ascii("router.lan.")?;
+            request.add_query(Query::query(name.clone(), kind));
+            let mut upstream = build_dns_response_message(&request, false, false);
+            upstream.add_answers(
+                answers
+                    .into_iter()
+                    .map(|data| Record::from_rdata(name.clone(), 300, data)),
+            );
+            let mut resolver = MockClashResolver::new();
+            resolver.expect_ipv6().return_const(false);
+            resolver.expect_fake_ip_enabled().return_const(true);
+            resolver.expect_fake_ip_response().return_const(None);
+            let response = upstream.clone();
+            resolver
+                .expect_exchange()
+                .once()
+                .returning(move |_| Ok(response.clone()));
+            let exchanger = crate::app::dns::server::DnsMessageExchanger {
+                resolver: Arc::new(resolver),
+            };
+            assert!(exchanger.ipv6());
+            assert_eq!(exchanger.exchange(&request).await?, upstream);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -170,7 +125,7 @@ mod tests {
                     upstream.clone()
                 };
                 let mut resolver = MockClashResolver::new();
-                resolver.expect_fake_ip_enabled().return_const(true);
+                resolver.expect_fake_ip_response().return_const(None);
                 resolver
                     .expect_answers_with_fake_ip()
                     .withf(|host| host == "example.test")
@@ -204,7 +159,7 @@ mod tests {
         upstream.add_answer(answer);
         let expected = upstream.clone();
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver.expect_fake_ip_response().return_const(None);
         resolver
             .expect_exchange()
             .withf(|req| req.queries[0].query_type() == RecordType::TXT)

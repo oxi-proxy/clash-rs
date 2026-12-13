@@ -308,6 +308,19 @@ mod tests {
     }
 
     #[test]
+    fn tls_server_name_accepts_every_host() -> anyhow::Result<()> {
+        for (host, expected) in [
+            ("dns.example", "dns.example"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+        ] {
+            let name = tls_server_name(&url::Host::parse(host)?)?;
+            assert_eq!(name.to_str(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn apply_edns_client_subnet_adds_ipv4_option() {
         let ecs = EdnsClientSubnet {
             ipv4: Some("1.2.3.4/24".parse().unwrap()),
@@ -923,6 +936,17 @@ fn multiplexed_client(
     (client, tokio::spawn(bg))
 }
 
+/// `url::Host` prints an IPv6 address in brackets, which a server name can't
+/// have.
+fn tls_server_name(host: &url::Host<String>) -> Result<ServerName<'static>, Error> {
+    match host {
+        url::Host::Domain(name) => ServerName::try_from(name.clone())
+            .map_err(|e| Error::DNSError(e.to_string())),
+        url::Host::Ipv4(ip) => Ok(IpAddr::V4(*ip).into()),
+        url::Host::Ipv6(ip) => Ok(IpAddr::V6(*ip).into()),
+    }
+}
+
 async fn dns_stream_builder(
     cfg: &DnsConfig,
     iface: Option<OutboundInterface>,
@@ -973,10 +997,7 @@ async fn dns_stream_builder(
             tls_config.alpn_protocols = vec!["dot".into(), "h2".into()];
 
             let addr = *addr;
-            let host = host.clone();
-
-            let server_name = ServerName::try_from(host.to_string())
-                .map_err(|e| Error::DNSError(e.to_string()))?;
+            let server_name = tls_server_name(host)?;
             let (stream_future, sender) = tls_client_connect(
                 addr,
                 server_name,

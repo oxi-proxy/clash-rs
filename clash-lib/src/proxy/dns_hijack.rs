@@ -120,7 +120,7 @@ mod tests {
 
     fn txt_resolver() -> ThreadSafeDNSResolver {
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver.expect_fake_ip_response().return_const(None);
         resolver.expect_exchange().returning(|req| {
             let mut reply =
                 Message::response(req.metadata.id.wrapping_add(1), OpCode::Query);
@@ -150,7 +150,7 @@ mod tests {
     #[tokio::test]
     async fn resolver_failure_answers_servfail() {
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver.expect_fake_ip_response().return_const(None);
         resolver
             .expect_exchange()
             .once()
