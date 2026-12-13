@@ -22,3 +22,6 @@
 
 # Starts 10,000 threads, which takes minutes.
 ^tcp_stream::tests::poll_read_never_loses_tail_bytes_racing_fin$
+
+# No file change events.
+^app::remote_content_manager::providers::fetcher::tests::file_is_watched_once_its_directory_exists$
