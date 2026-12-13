@@ -15,9 +15,9 @@ use crate::common::utils;
 
 use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 
-/// Backoff range for retrying a failed first load.
-const FIRST_LOAD_RETRY_MIN: Duration = Duration::from_secs(5);
-const FIRST_LOAD_RETRY_MAX: Duration = Duration::from_secs(300);
+/// Delay before retrying a failed first load or file watch, doubled each time.
+const RETRY_MIN: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// Longest a download may take, since it keeps startup or other updates
 /// waiting.
@@ -71,6 +71,46 @@ async fn read_vehicle(
             Ok(content.map_err(|_| anyhow::anyhow!("download timed out"))??)
         }
     }
+}
+
+/// Sends to `tx` when `file` changes, for as long as the watcher lives.
+///
+/// Watches the parent directory (not the file itself) so atomic-save editors
+/// that replace the inode (vim, VS Code, `sed -i`) keep working, filtering
+/// events down to the file name.
+fn watch_file(
+    file: &Path,
+    tx: tokio::sync::mpsc::Sender<()>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
+
+    let dir = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(file);
+    let name = file.file_name().map(ToOwned::to_owned);
+    let mut watcher =
+        recommended_watcher(move |result: notify::Result<notify::Event>| {
+            let Ok(event) = result else { return };
+            // Accept any non-access event: macOS/Windows backends report
+            // ordinary writes as `Modify(Any)`/`Modify(Metadata)`, so a
+            // narrow filter would miss them. Over-triggering is harmless: a
+            // same-hash reload is a no-op and no longer touches the mtime.
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            // Filter to our file, but accept directory-scoped events that
+            // carry no path rather than miss a change.
+            if let Some(want) = &name
+                && !event.paths.is_empty()
+                && !event.paths.iter().any(|p| p.file_name() == Some(want))
+            {
+                return;
+            }
+            let _ = tx.try_send(());
+        })?;
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
 }
 
 /// Atomically replaces an http provider's cache file off the async runtime.
@@ -172,15 +212,7 @@ where
             }
         };
         self.start_polling().await;
-        // Best effort: a watch can fail (inotify limits, unsupported
-        // filesystems) while the loaded content is fine.
-        if let Err(e) = self.start_watch().await {
-            warn!(
-                "provider '{}': live file watching unavailable, falling back to \
-                 interval polling: {e}",
-                self.name
-            );
-        }
+        self.start_watch();
         loaded
     }
 
@@ -385,28 +417,16 @@ where
     }
 
     /// Watch the provider's local file and reload its content on change.
+    /// No-op for non-`File` vehicles.
     ///
-    /// Watches the parent directory (not the file itself) so atomic-save
-    /// editors that replace the inode — vim, VS Code, `sed -i` — keep working,
-    /// filtering events down to the target file name. No-op for non-`File`
-    /// vehicles.
-    async fn start_watch(&self) -> anyhow::Result<()> {
-        use notify::{EventKind, RecursiveMode, Watcher, recommended_watcher};
-
+    /// A watch that can't be set up, e.g. because the directory doesn't exist
+    /// yet, is retried in the background.
+    fn start_watch(&self) {
         if self.vehicle_type() != ProviderVehicleType::File {
-            return Ok(());
+            return;
         }
 
         let file_path = PathBuf::from(self.vehicle.path());
-        // Watch the parent dir so the watch survives inode replacement; fall
-        // back to the file itself if it has no parent.
-        let watch_dir = file_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| file_path.clone());
-        let watch_name = file_path.file_name().map(ToOwned::to_owned);
-
         let state = self.state.clone();
         let vehicle = self.vehicle.clone();
         let parser = self.parser.clone();
@@ -415,57 +435,36 @@ where
         let cancel_token = self.cancel_token.clone();
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
-
-        let mut watcher =
-            recommended_watcher(move |result: notify::Result<notify::Event>| {
-                let Ok(event) = result else { return };
-                // Accept any non-access event: macOS/Windows backends report
-                // ordinary writes as `Modify(Any)`/`Modify(Metadata)`, so a
-                // narrow filter would miss them. Over-triggering is harmless —
-                // a same-hash reload is a no-op and no longer touches the
-                // mtime.
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                // Filter to our file, but accept directory-scoped events that
-                // carry no path rather than miss a change.
-                if let Some(want) = &watch_name
-                    && !event.paths.is_empty()
-                    && !event.paths.iter().any(|p| p.file_name() == Some(want))
-                {
-                    return;
-                }
-                let _ = tx.try_send(());
-            })
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to create file watcher for {}: {}",
-                    file_path.display(),
-                    e
-                )
-            })?;
-
-        watcher
-            .watch(&watch_dir, RecursiveMode::NonRecursive)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to watch directory {}: {}",
-                    watch_dir.display(),
-                    e
-                )
-            })?;
+        let mut watcher = watch_file(&file_path, tx.clone());
+        if let Err(e) = &watcher {
+            warn!("provider '{name}': can't watch its file, will retry: {e}");
+        }
 
         tokio::spawn(async move {
-            // Keep the watcher alive in the task so events keep flowing.
-            let _watcher = watcher;
+            let mut delay = RETRY_MIN;
+            // Kept alive in the task so events keep flowing.
+            let _watcher = loop {
+                match watcher {
+                    Ok(watcher) => break watcher,
+                    Err(_) => {
+                        tokio::select! {
+                            _ = cancel_token.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        delay = (delay * 2).min(RETRY_MAX);
+                        watcher = watch_file(&file_path, tx.clone());
+                        // The file may have changed in the meantime.
+                        if watcher.is_ok() {
+                            let _ = tx.try_send(());
+                        }
+                    }
+                }
+            };
 
             loop {
                 tokio::select! {
                     _ = cancel_token.cancelled() => break,
-                    recv = rx.recv() => {
-                        if recv.is_none() {
-                            break;
-                        }
+                    _ = rx.recv() => {
                         // Debounce a burst of writes into a single reload.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         while rx.try_recv().is_ok() {}
@@ -483,8 +482,6 @@ where
                 }
             }
         });
-
-        Ok(())
     }
 
     async fn pull_loop(
@@ -501,9 +498,9 @@ where
         let cancel_token = self.cancel_token.clone();
         let fire_immediately = immediately_update;
         let max_retry_delay = if self.ticker_interval.is_zero() {
-            FIRST_LOAD_RETRY_MAX
+            RETRY_MAX
         } else {
-            self.ticker_interval.min(FIRST_LOAD_RETRY_MAX)
+            self.ticker_interval.min(RETRY_MAX)
         };
 
         tokio::spawn(async move {
@@ -519,7 +516,7 @@ where
             };
 
             if retry_first_load {
-                let mut delay = FIRST_LOAD_RETRY_MIN.min(max_retry_delay);
+                let mut delay = RETRY_MIN.min(max_retry_delay);
                 loop {
                     tokio::select! {
                         _ = cancel_token.cancelled() => return,
@@ -1107,5 +1104,38 @@ mod tests {
             .expect("updated_at blocked by the download");
         release.notify_one();
         update.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_is_watched_once_its_directory_exists() -> anyhow::Result<()> {
+        use crate::app::remote_content_manager::providers::file_vehicle;
+
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("later").join("list");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let f = Fetcher::new(
+            "late".to_owned(),
+            Duration::ZERO,
+            Arc::new(file_vehicle::Vehicle::new(&file.to_string_lossy())),
+            |i: &[u8]| Ok(String::from_utf8(i.to_vec())?),
+            Some(move |content: String| -> BoxFuture<'static, ()> {
+                let _ = tx.send(content);
+                Box::pin(async {})
+            }),
+        );
+        assert!(f.start().await.is_err());
+
+        std::fs::create_dir(dir.path().join("later"))?;
+        std::fs::write(&file, "old")?;
+        assert_eq!(rx.recv().await.as_deref(), Some("old"));
+
+        // Let the watch be retried, then wait for a real file event.
+        sleep(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        std::fs::write(&file, "new")?;
+        let reloaded =
+            tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?;
+        assert_eq!(reloaded.as_deref(), Some("new"));
+        Ok(())
     }
 }
