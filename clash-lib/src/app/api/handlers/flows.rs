@@ -1,14 +1,13 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{Query, State, WebSocketUpgrade, ws::Message},
+    extract::{Query, State},
     response::IntoResponse,
     routing::get,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
 
 use crate::{
     app::{api::AppState, dispatcher::StatisticsManager},
@@ -336,52 +335,6 @@ pub async fn handle(
     let mgr = state.components.read().unwrap().statistics_manager.clone();
     let records = build_flow_records(&mgr, top, include_closed).await;
     Json(records).into_response()
-}
-
-// ---------------------------------------------------------------------------
-// WebSocket handler (used from websocket.rs via AppState)
-// ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-pub struct WsFlowQuery {
-    pub interval: Option<u64>,
-    pub top: Option<usize>,
-    pub include_closed: Option<bool>,
-}
-
-pub async fn ws_handle(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<WsFlowQuery>,
-) -> impl IntoResponse {
-    let top = q.top.unwrap_or(20).clamp(1, 500);
-    let include_closed = q.include_closed.unwrap_or(true);
-    let interval_secs = q.interval.unwrap_or(5).max(1);
-
-    let callback = async move |mut socket: axum::extract::ws::WebSocket| {
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-        loop {
-            ticker.tick().await;
-            let mgr = state.statistics_manager();
-            let records = build_flow_records(&mgr, top, include_closed).await;
-            let body = match serde_json::to_string(&records) {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("failed to serialize flow records: {}", e);
-                    break;
-                }
-            };
-            if let Err(e) = socket.send(Message::Text(body.into())).await {
-                debug!("ws/flows send error: {}", e);
-                break;
-            }
-        }
-    };
-
-    ws.on_failed_upgrade(|e| warn!("ws/flows upgrade error: {}", e))
-        .on_upgrade(async move |socket| {
-            callback(socket).await;
-        })
 }
 
 #[cfg(test)]

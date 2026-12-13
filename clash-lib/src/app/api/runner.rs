@@ -131,8 +131,6 @@ impl Runner for ApiRunner {
         let handle = tokio::spawn(async move {
             let router = Router::new()
                 .route("/", get(handlers::hello::handle))
-                .route("/logs", get(handlers::log::handle))
-                .route("/traffic", get(handlers::traffic::handle))
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
                 .route("/memory", get(handlers::memory::handle))
