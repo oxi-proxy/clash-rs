@@ -111,9 +111,17 @@ impl OutboundHandler for Handler {
             if !connects || (datagrams && !proxy.support_udp().await) {
                 return false;
             }
+            let mut active = proxy.clone();
+            while let Some(group) = active.try_as_group_handler()
+                && let Some(next) = group.get_active_proxy().await
+            {
+                active = next;
+            }
             datagrams &= matches!(
-                proxy.proto(),
-                OutboundType::Shadowsocks | OutboundType::Socks5
+                active.proto(),
+                OutboundType::Direct
+                    | OutboundType::Shadowsocks
+                    | OutboundType::Socks5
             );
         }
         !proxies.is_empty()
@@ -223,10 +231,13 @@ mod chain_tests {
             (vec![], false),
             (vec!["direct"], true),
             (vec!["no-udp"], false),
-            // Trojan sends UDP over TCP, SOCKS5 needs the hop before it. DIRECT
-            // can only forward TCP for another hop.
+            // Trojan sends UDP over TCP. SOCKS5 and DIRECT need the hop before
+            // them to carry datagrams.
             (vec!["direct", "trojan"], true),
-            (vec!["direct", "socks"], false),
+            (vec!["direct", "socks"], true),
+            (vec!["trojan", "direct"], true),
+            (vec!["no-udp", "direct"], false),
+            (vec!["no-udp", "direct", "trojan"], false),
             (vec!["no-udp", "trojan"], false),
             (vec!["trojan", "socks"], true),
             (vec!["trojan", "no-udp"], false),
