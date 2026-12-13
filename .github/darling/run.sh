@@ -9,6 +9,10 @@ state=/var/tmp/darling-home
 HOME=$(<"$state")
 export HOME DPREFIX=$HOME/prefix
 
+# Darling refuses to start for a user without a passwd entry.
+getent passwd "$(id -u)" >/dev/null ||
+  echo "cross:x:$(id -u):$(id -g)::$HOME:/bin/bash" >>/etc/passwd
+
 # Darling mounts the container at /Volumes/SystemRoot. Link the directories the
 # binaries refer to by absolute path.
 links=

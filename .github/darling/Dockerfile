@@ -41,7 +41,13 @@ COPY xcrun.sh /usr/local/bin/xcrun
 COPY run.sh tests.sh skip.txt /opt/darling-runner/
 RUN chmod +x /usr/local/bin/* /opt/darling-runner/*.sh
 
+# cross runs as the host's user, which the image does not know. Drop Ubuntu's
+# uid 1000 so that this behaves the same for every user. run.sh adds the actual
+# user to /etc/passwd.
+RUN userdel ubuntu && mkdir -m 1777 /home/cross && chmod a+w /etc/passwd
+
 ENV PATH=/opt/darling/bin:$PATH \
+    HOME=/home/cross \
     SCCACHE_SERVER_PORT=14266 \
     CC_x86_64_apple_darwin=darwin-cc \
     CXX_x86_64_apple_darwin=darwin-c++ \
