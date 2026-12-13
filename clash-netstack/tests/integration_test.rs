@@ -1172,7 +1172,7 @@ fn test_full_tx_channel_does_not_spin() {
 /// Packets that cannot be parsed are dropped without ending the sink or the
 /// UDP socket.
 #[tokio::test]
-async fn test_malformed_packets_are_skipped() {
+async fn test_malformed_packets_are_skipped() -> std::io::Result<()> {
     init();
 
     let (stack, _tcp_listener, udp_socket) = NetStack::new();
@@ -1196,20 +1196,22 @@ async fn test_malformed_packets_are_skipped() {
         first_fragment,
         last_fragment,
     ] {
-        stack_sink.send(Packet::new(packet)).await.unwrap();
+        stack_sink.send(Packet::new(packet)).await?;
     }
-    stack_sink.send(Packet::new(valid)).await.unwrap();
+    stack_sink.send(Packet::new(valid)).await?;
 
     let packet =
         tokio::time::timeout(std::time::Duration::from_secs(5), udp_read.recv())
-            .await
-            .expect("valid packet never arrived")
-            .expect("UDP socket ended");
-    assert_eq!(packet.local_addr, "1.1.1.1:5000".parse().unwrap());
+            .await?;
+    assert_eq!(
+        packet.map(|p| p.local_addr),
+        Some(std::net::SocketAddr::from(([1, 1, 1, 1], 5000)))
+    );
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), udp_read.recv())
             .await
             .is_err(),
         "a malformed packet was delivered"
     );
+    Ok(())
 }
