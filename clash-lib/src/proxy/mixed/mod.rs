@@ -2,11 +2,11 @@ use crate::{
     Dispatcher,
     app::net::SocketMark,
     common::auth::ThreadSafeAuthenticator,
-    proxy::utils::{ToCanonical, try_create_dualstack_tcplistener},
+    proxy::utils::TcpAcceptor,
     session::{Network, Session},
 };
 
-use super::{http, inbound::InboundHandlerTrait, socks, utils::apply_tcp_options};
+use super::{http, inbound::InboundHandlerTrait, socks};
 use crate::common::errors::new_io_error;
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
@@ -63,44 +63,11 @@ impl InboundHandlerTrait for MixedInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
+        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "mixed")?;
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
         loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("failed to accept socket on {}: {:?}", self.addr, e);
-                    // Back off so a persistent error such as EMFILE does not
-                    // spin the accept loop at 100% CPU.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let src_addr = match socket.peer_addr() {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("failed to get peer address: {:?}", e);
-                    continue;
-                }
-            };
-            if !self.allow_lan {
-                let local_ip = match socket.local_addr() {
-                    Ok(a) => a.ip().to_canonical(),
-                    Err(e) => {
-                        warn!("mixed local_addr failed: {e}");
-                        continue;
-                    }
-                };
-                if src_addr.ip() != local_ip {
-                    warn!("Connection from {} is not allowed", src_addr);
-                    continue;
-                }
-            }
-            if let Err(e) = apply_tcp_options(&socket) {
-                warn!("mixed apply_tcp_options failed: {e}");
-                continue;
-            }
+            let (socket, src_addr) = acceptor.accept().await;
 
             let Ok(sniff_permit) = sniff_slots.clone().try_acquire_owned() else {
                 warn!(

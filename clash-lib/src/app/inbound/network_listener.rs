@@ -104,10 +104,11 @@ fn build_handler(
     #[allow(unused)] dns_resolver: Option<ThreadSafeDNSResolver>,
 ) -> Option<Arc<dyn InboundHandlerTrait>> {
     let fw_mark = listener.common_opts().fw_mark;
+    let allow_lan = listener.common_opts().allow_lan.unwrap_or_default();
     match listener {
         InboundOpts::Http { common_opts, .. } => Some(Arc::new(HttpInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
+            allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
@@ -115,14 +116,14 @@ fn build_handler(
 
         InboundOpts::Socks { common_opts, .. } => Some(Arc::new(SocksInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
+            allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
         ))),
         InboundOpts::Mixed { common_opts, .. } => Some(Arc::new(MixedInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
+            allow_lan,
             dispatcher,
             authenticator,
             fw_mark,
@@ -139,7 +140,7 @@ fn build_handler(
             {
                 Some(Arc::new(TproxyInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
-                    common_opts.allow_lan,
+                    allow_lan,
                     dispatcher,
                     fw_mark,
                     dns_resolver,
@@ -163,7 +164,7 @@ fn build_handler(
             {
                 Some(Arc::new(RedirInbound::new(
                     (common_opts.listen.0, common_opts.port).into(),
-                    common_opts.allow_lan,
+                    allow_lan,
                     dispatcher,
                     fw_mark,
                 )))
@@ -209,7 +210,7 @@ fn build_handler(
                 password: password.clone(),
                 udp: *udp,
                 cipher: cipher.clone(),
-                allow_lan: common_opts.allow_lan,
+                allow_lan,
                 dispatcher,
                 authenticator,
                 fw_mark: common_opts.fw_mark,
@@ -232,7 +233,7 @@ fn build_handler(
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
                 fallback: fallback.clone(),
-                allow_lan: common_opts.allow_lan,
+                allow_lan,
                 dispatcher,
                 fw_mark: common_opts.fw_mark,
                 users_rx: rx,
@@ -258,7 +259,7 @@ fn build_handler(
                 password: password.clone(),
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
-                allow_lan: common_opts.allow_lan,
+                allow_lan,
                 dispatcher,
                 fw_mark: common_opts.fw_mark,
                 users_rx: rx,

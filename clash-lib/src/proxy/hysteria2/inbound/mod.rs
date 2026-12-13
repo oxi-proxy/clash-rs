@@ -36,7 +36,7 @@ use crate::{
         datagram::UdpPacket,
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::InboundHandlerTrait,
-        utils::ToCanonical,
+        utils::{SourceFilter, ToCanonical},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -169,7 +169,7 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     async fn listen_tcp(&self) -> std::io::Result<()> {
         let endpoint = Endpoint::server(self.server_config.clone(), self.addr)?;
         let local_addr = endpoint.local_addr()?;
-        let local_ip = local_addr.ip();
+        let sources = SourceFilter::new(self.allow_lan);
 
         let mut users_rx = self.users_rx.clone();
         let mut user_map =
@@ -188,6 +188,16 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                         }
                     };
 
+                    let src_addr = incoming.remote_address().to_canonical();
+                    if !sources.allows(src_addr.ip()) {
+                        warn!(
+                            "hysteria2 connection from {src_addr} rejected: \
+                             allow-lan is off"
+                        );
+                        incoming.refuse();
+                        continue;
+                    }
+
                     let conn = match incoming.await {
                         Ok(c) => c,
                         Err(e) => {
@@ -195,24 +205,6 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                             continue;
                         }
                     };
-
-                    // Canonicalize so an IPv4-mapped IPv6 client (e.g.
-                    // ::ffff:127.0.0.1 on a dual-stack listener) compares equal
-                    // to the plain IPv4 local address, matching the other
-                    // inbounds' allow_lan handling.
-                    let src_addr = conn.remote_address().to_canonical();
-                    if !self.allow_lan
-                        && !local_ip.is_unspecified()
-                        && src_addr.ip() != local_ip
-                    {
-                        warn!(
-                            "hysteria2 inbound {}: connection from {} rejected \
-                             (not allowed)",
-                            self.addr, src_addr
-                        );
-                        conn.close(0u32.into(), b"not allowed");
-                        continue;
-                    }
 
                     let dispatcher = self.dispatcher.clone();
                     let fw_mark = self.fw_mark;

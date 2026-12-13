@@ -166,6 +166,7 @@ impl InboundManager {
         &self,
         cwd: String,
         providers: HashMap<String, InboundProviderDef>,
+        allow_lan: bool,
         dns_resolver: ThreadSafeDNSResolver,
     ) {
         for (name, def) in providers {
@@ -228,7 +229,8 @@ impl InboundManager {
                         HashMap::new();
                     let mut opts_to_start: Vec<InboundOpts> = Vec::new();
 
-                    for opts in new_opts {
+                    for mut opts in new_opts {
+                        opts.common_opts_mut().allow_lan.get_or_insert(allow_lan);
                         if let Some(entry) = old_handles.remove(&opts) {
                             // Structural key matched (same
                             // port/cipher/password).
@@ -588,7 +590,7 @@ impl InboundManager {
     pub async fn get_allow_lan(&self) -> bool {
         let guard = self.inbound_handlers.read().await;
         if let Some((opts, _)) = guard.iter().next() {
-            opts.common_opts().allow_lan
+            opts.common_opts().allow_lan.unwrap_or_default()
         } else {
             false
         }
@@ -596,8 +598,8 @@ impl InboundManager {
 
     pub async fn set_allow_lan(&self, allow_lan: bool) {
         self.update_static(|opts| {
-            let changed = opts.common_opts().allow_lan != allow_lan;
-            opts.common_opts_mut().allow_lan = allow_lan;
+            let changed = opts.common_opts().allow_lan != Some(allow_lan);
+            opts.common_opts_mut().allow_lan = Some(allow_lan);
             changed
         })
         .await;
@@ -730,7 +732,7 @@ mod tests {
             common_opts: CommonInboundOpts {
                 name: name.into(),
                 listen: BindAddress::default(),
-                allow_lan: false,
+                allow_lan: None,
                 port,
                 fw_mark: None,
             },

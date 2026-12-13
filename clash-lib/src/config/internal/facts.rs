@@ -209,7 +209,7 @@ impl From<&InboundOpts> for ListenerFacts {
             kind: text("type").unwrap_or_default(),
             listen: common.listen.0,
             port: common.port,
-            allow_lan: common.allow_lan,
+            allow_lan: common.allow_lan.unwrap_or_default(),
             uses_proxy_auth: matches!(
                 opts,
                 InboundOpts::Http { .. }

@@ -6,16 +6,13 @@ mod proxy;
 use crate::{
     Dispatcher,
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
-    proxy::{
-        inbound::InboundHandlerTrait,
-        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
-    },
+    proxy::{inbound::InboundHandlerTrait, utils::TcpAcceptor},
 };
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 pub use proxy::handle as handle_http;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// How long a new connection may stay silent before its first request.
 const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -64,42 +61,10 @@ impl InboundHandlerTrait for HttpInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
+        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "http")?;
 
         loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("http accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let src_addr = match socket.peer_addr() {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("http peer_addr failed: {e}");
-                    continue;
-                }
-            };
-            if !self.allow_lan {
-                let local_ip = match socket.local_addr() {
-                    Ok(a) => a.ip().to_canonical(),
-                    Err(e) => {
-                        warn!("http local_addr failed: {e}");
-                        continue;
-                    }
-                };
-                if src_addr.ip() != local_ip {
-                    warn!("Connection from {} is not allowed", src_addr);
-                    continue;
-                }
-            }
-
-            if let Err(e) = apply_tcp_options(&socket) {
-                warn!("http apply_tcp_options failed: {e}");
-                continue;
-            }
+            let (socket, src_addr) = acceptor.accept().await;
 
             let dispatcher = self.dispatcher.clone();
             let author = self.authenticator.clone();

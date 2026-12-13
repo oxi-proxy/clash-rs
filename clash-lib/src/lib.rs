@@ -1016,6 +1016,7 @@ async fn create_components(
             .load_inbound_providers(
                 cwd.to_string_lossy().to_string(),
                 config.inbound_providers,
+                config.general.allow_lan,
                 dns_resolver.clone(),
             )
             .await;

@@ -9,10 +9,7 @@ use crate::{
         datagram::PacketDatagram,
         inbound::InboundHandlerTrait,
         shadowsocks::{inbound::datagram::ShadowsocksInboundIo, map_cipher},
-        utils::{
-            ToCanonical, apply_tcp_options, new_udp_socket,
-            try_create_dualstack_tcplistener,
-        },
+        utils::{SourceFilter, TcpAcceptor, new_udp_socket},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -136,10 +133,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
         let method = map_cipher(&self.cipher)?;
         let server_key_bytes: Arc<Vec<u8>> = Arc::new(config.key().to_vec());
 
-        let raw_listener = try_create_dualstack_tcplistener(self.addr)?;
-        // Extract once so the accept loop body never calls local_addr() with ?.
-        let local_addr = raw_listener.local_addr()?;
-        let local_ip = local_addr.ip();
+        let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan, "shadowsocks")?;
 
         let mut users_rx = self.users_rx.clone();
         let mut user_manager =
@@ -147,29 +141,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
 
         loop {
             tokio::select! {
-                result = raw_listener.accept() => {
-                    let (stream, src_addr) = match result {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("Failed to accept Shadowsocks TCP connection: {}", e);
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
-                        }
-                    };
-
-                    let src_addr = src_addr.to_canonical();
-
-                    if !self.allow_lan
-                        && !local_ip.is_unspecified()
-                        && src_addr.ip() != local_ip
-                    {
-                        warn!(
-                            "Connection from {} is not allowed. Listening at {}",
-                            src_addr, local_addr
-                        );
-                        continue;
-                    }
-
+                (stream, src_addr) = acceptor.accept() => {
                     // Spawn immediately so the accept loop is never blocked by
                     // per-connection I/O (handshake). A stalling client
                     // only affects its own task.
@@ -215,11 +187,6 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                         });
 
                         debug!("Shadowsocks TCP connection target: {:?}", target);
-
-                        if apply_tcp_options(socket.get_ref()).is_err() {
-                            warn!("Failed to apply TCP options to Shadowsocks socket");
-                            return;
-                        }
 
                         let sess = Session {
                             network: Network::Tcp,
@@ -290,7 +257,10 @@ impl ShadowsocksInbound {
                 socket.into(),
             );
         let wrapped_socket =
-            Box::new(PacketDatagram::new(ShadowsocksInboundIo::new(proxy_socket)));
+            Box::new(PacketDatagram::new(ShadowsocksInboundIo::new(
+                proxy_socket,
+                SourceFilter::new(self.allow_lan),
+            )));
         let sess = Session {
             network: Network::Udp,
             typ: Type::Shadowsocks,
