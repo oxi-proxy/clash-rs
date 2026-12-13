@@ -20,9 +20,9 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
-use quinn::{Connection, Endpoint, Incoming, ServerConfig};
+use quinn::{Connection, Endpoint, ServerConfig};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -177,6 +177,10 @@ impl InboundHandlerTrait for Hysteria2Inbound {
 
         info!("Hysteria2 QUIC listening at: {}", local_addr);
 
+        // Side by side, so a stalled client does not hold up the others. They
+        // end with the listener and release its port.
+        let mut handshakes = FuturesUnordered::new();
+
         loop {
             tokio::select! {
                 incoming = endpoint.accept() => {
@@ -198,16 +202,24 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                         continue;
                     }
 
-                    let dispatcher = self.dispatcher.clone();
-                    let fw_mark = self.fw_mark;
-                    let user_map = Arc::clone(&user_map);
+                    handshakes.push(async move { (src_addr, incoming.await) });
+                }
 
-                    tokio::spawn(async move {
-                        handle_connection(
-                            incoming, src_addr, dispatcher, fw_mark, user_map,
-                        )
-                        .await;
-                    });
+                Some((src_addr, result)) = handshakes.next() => {
+                    let conn = match result {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            warn!("hysteria2 handshake with {src_addr} failed: {e}");
+                            continue;
+                        }
+                    };
+                    tokio::spawn(handle_connection(
+                        conn,
+                        src_addr,
+                        self.dispatcher.clone(),
+                        self.fw_mark,
+                        Arc::clone(&user_map),
+                    ));
                 }
 
                 Ok(()) = users_rx.changed() => {
@@ -230,22 +242,15 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     }
 }
 
-/// Handle a single QUIC connection: finish the handshake, authenticate, then
-/// relay TCP streams and UDP datagrams until the connection closes.
+/// Handle a single QUIC connection: authenticate, then relay TCP streams and
+/// UDP datagrams until the connection closes.
 async fn handle_connection(
-    incoming: Incoming,
+    conn: Connection,
     src_addr: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     user_map: Arc<HashMap<String, String>>,
 ) {
-    let conn = match incoming.await {
-        Ok(conn) => conn,
-        Err(e) => {
-            warn!("hysteria2 handshake with {src_addr} failed: {e}");
-            return;
-        }
-    };
     let (inbound_user, _h3_conn) = match authenticate(&conn, &user_map).await {
         Ok(u) => u,
         Err(e) => {
