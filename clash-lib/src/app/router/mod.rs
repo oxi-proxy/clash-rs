@@ -543,30 +543,14 @@ pub fn map_rule_type(
             expression,
             target,
             ..
-        } => {
-            match rules::composite::CompositeRule::new(
-                &operator,
-                &expression,
-                &target,
-                mmdb,
-                geodata,
-                rule_provider_registry,
-            ) {
-                Ok(rule) => Box::new(rule),
-                // A match-all fallback would make the whole provider match.
-                Err(e) if rule_provider_registry.is_none() => return Err(e),
-                Err(e) => {
-                    error!(
-                        "failed to create composite rule: {}, expression: {}. \
-                         Using REJECT as fallback.",
-                        e, expression
-                    );
-                    Box::new(Final {
-                        target: "REJECT".to_string(),
-                    })
-                }
-            }
-        }
+        } => Box::new(rules::composite::CompositeRule::new(
+            &operator,
+            &expression,
+            &target,
+            mmdb,
+            geodata,
+            rule_provider_registry,
+        )?),
         RuleKind::Match { target, .. } => Box::new(Final { target }),
     };
 
