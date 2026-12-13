@@ -4,11 +4,13 @@ use super::def;
 use cors::LegacyCorsToControllerCors;
 use dns::DnsListenToMultiple;
 use port::TopLevelPortsToListeners;
+use provider::ProviderKeysToNames;
 use tunnel::TopLevelTunnelsToListeners;
 
 mod cors;
 mod dns;
 mod port;
+mod provider;
 mod tunnel;
 
 /// One rewrite of a configuration definition. Applying it twice should have
@@ -24,6 +26,7 @@ impl def::Config {
         TopLevelTunnelsToListeners::desugar(self)?;
         TopLevelPortsToListeners::desugar(self)?;
         LegacyCorsToControllerCors::desugar(self)?;
-        DnsListenToMultiple::desugar(self)
+        DnsListenToMultiple::desugar(self)?;
+        ProviderKeysToNames::desugar(self)
     }
 }

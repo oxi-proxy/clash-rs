@@ -167,29 +167,9 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
         )?,
         proxy_groups: proxy_group::convert(c.proxy_group.take(), &mut proxy_names)?,
         proxy_names,
-        proxy_providers: c
-            .proxy_provider
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, mut provider)| {
-                // `name` is `#[serde(skip)]` so it defaults to ""; populate
-                // from the map key.
-                provider.set_name(name.clone());
-                (name, provider)
-            })
-            .collect(),
+        proxy_providers: c.proxy_provider.take().unwrap_or_default(),
         listeners: listener::convert(c.listeners.take()),
-        inbound_providers: c
-            .inbound_provider
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, mut provider)| {
-                provider.set_name(name.clone());
-                (name, provider)
-            })
-            .collect(),
+        inbound_providers: c.inbound_provider.take().unwrap_or_default(),
         plugins: c.plugins.take().unwrap_or_default(),
     }
     .validate()
