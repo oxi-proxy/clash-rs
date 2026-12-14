@@ -701,7 +701,6 @@ impl OutboundManager {
                                     connector: None,
                                 },
                                 strategy: proto.strategy.unwrap_or_default(),
-                                ..Default::default()
                             },
                             providers,
                             proxy_manager.clone(),
@@ -1019,7 +1018,7 @@ mod tests {
             Arc::new(MockClashResolver::new()),
             ThreadSafeCacheFile::new("", false),
             dir.path().to_string_lossy().into_owned(),
-            None,
+            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
             Default::default(),
             Default::default(),
         )

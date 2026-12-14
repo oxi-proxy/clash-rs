@@ -412,7 +412,7 @@ mod tests {
                 "http://localhost".into(),
                 0,
                 true,
-                ProxyManager::new(Arc::new(MockClashResolver::new()), None),
+                ProxyManager::for_test(Arc::new(MockClashResolver::new())),
             );
             let provider = ProxySetProvider::new(
                 "test".into(),
