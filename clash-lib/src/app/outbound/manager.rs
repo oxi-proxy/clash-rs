@@ -111,6 +111,18 @@ impl OutboundManager {
         let provider_registry = HashMap::new();
         let selector_control = HashMap::new();
 
+        // Before the providers load, which writes their caches.
+        if let Some(group) = groups.iter().find(|group| {
+            group.proxies().is_some_and(|x| !x.is_empty())
+                && proxy_providers.contains_key(group.name())
+        }) {
+            return Err(Error::InvalidConfig(format!(
+                "proxy group `{}` lists `proxies`, so it can't have the same name \
+                 as a proxy provider: rename one of them",
+                group.name()
+            )));
+        }
+
         let mut m = Self {
             registry: outbound_registry,
             proxy_health,
@@ -615,12 +627,6 @@ impl OutboundManager {
             if name == PROXY_DIRECT || name == PROXY_REJECT {
                 return Err(Error::InvalidConfig(format!(
                     "proxy group name `{name}` is reserved"
-                )));
-            }
-            if self.proxy_providers.contains_key(name) {
-                return Err(Error::InvalidConfig(format!(
-                    "proxy group `{name}` lists `proxies`, so it can't have the \
-                     same name as a proxy provider: rename one of them"
                 )));
             }
             let proxies = proxies
