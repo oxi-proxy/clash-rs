@@ -23,11 +23,15 @@ use crate::{
         geo_update::{Database, GeoDatabases},
         http::{HttpClient, new_http_client},
     },
-    config::{InternalConfig, def, internal::proxy::OutboundProxy},
+    config::{
+        InternalConfig, def, internal::proxy::OutboundProxy,
+        listener::InboundProviderDef,
+    },
     runner::Runner,
 };
 
 use std::{
+    collections::HashMap,
     io,
     path::PathBuf,
     sync::{Arc, OnceLock, RwLock},
@@ -491,7 +495,7 @@ async fn start_with_overrides(
             )
             .await;
             // Finished even when shutting down: it may already have started
-            // provider listeners, which only stopping the components ends.
+            // background tasks, which only stopping the components ends.
             let new_components = match create_components(
                 cwd_clone.clone(),
                 cache_name,
@@ -651,6 +655,9 @@ pub struct RuntimeComponents {
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
     pub inbound_manager: Arc<InboundManager>,
+    /// Loaded once the listeners start, with the directory of their files.
+    inbound_providers:
+        std::sync::Mutex<Option<(String, HashMap<String, InboundProviderDef>)>>,
     pub dns_listen: DNSListenAddr,
     pub dns_enabled: bool,
     /// Summary of the loaded config, for config and leak checks.
@@ -702,6 +709,24 @@ impl RuntimeComponents {
     fn start_listeners(&self) {
         self.dns_listener.run_async();
         self.inbound_manager.run_async();
+        let pending = self
+            .inbound_providers
+            .lock()
+            .ok()
+            .and_then(|mut p| p.take());
+        if let Some((cwd, providers)) = pending {
+            let manager = self.inbound_manager.clone();
+            let resolver = self.dns_resolver.clone();
+            tokio::spawn(async move {
+                // Listeners in the config come first: wait until they are up.
+                if let Err(e) = manager.restart().await {
+                    warn!("{e}");
+                }
+                manager
+                    .load_inbound_providers(cwd, providers, resolver)
+                    .await;
+            });
+        }
     }
 
     async fn stop_listeners(&self) {
@@ -1010,16 +1035,6 @@ async fn create_components(
         )
         .await,
     );
-    if !config.inbound_providers.is_empty() {
-        debug!("loading inbound providers");
-        inbound_manager
-            .load_inbound_providers(
-                cwd.to_string_lossy().to_string(),
-                config.inbound_providers,
-                dns_resolver.clone(),
-            )
-            .await;
-    }
 
     #[cfg(feature = "tun")]
     debug!("initializing tun runner");
@@ -1054,6 +1069,10 @@ async fn create_components(
         dispatcher,
         statistics_manager,
         inbound_manager,
+        inbound_providers: std::sync::Mutex::new(Some((
+            cwd.to_string_lossy().to_string(),
+            config.inbound_providers,
+        ))),
         #[cfg(feature = "tun")]
         tun_runner,
         experimental: config.experimental.unwrap_or_default(),
@@ -1162,18 +1181,6 @@ mod tests {
             super::create_components(cwd.path().into(), "cache.db", config, None)
                 .await
                 .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match TcpListener::bind(addr) {
-                    Ok(probe) => drop(probe),
-                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => break,
-                    Err(e) => panic!("could not probe candidate listener: {e}"),
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the candidate provider never bound its port");
         let statistics = std::sync::Arc::downgrade(&components.statistics_manager);
         let activation = components.tun_runner.start().await;
         assert!(
@@ -1182,10 +1189,11 @@ mod tests {
                 .await
                 .is_err()
         );
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(crate::proxy::anytls::duplex_buffer_size(), old);
         assert!(
             TcpListener::bind(addr).is_ok(),
-            "the discarded provider listener still owns its port"
+            "a provider listener of the discarded config was started"
         );
 
         drop(components);
@@ -1198,11 +1206,10 @@ mod tests {
         .expect("the discarded statistics manager still has an owner");
     }
 
-    /// A reload stuck downloading a provider outlives a timed-out shutdown. A
-    /// listener another provider already started is released once the
-    /// download ends, while the host runtime keeps running.
+    /// A stuck inbound provider download holds up neither a reload nor the
+    /// shutdown, which releases the listener another provider started.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn timed_out_shutdown_stops_a_stalled_reload_later() {
+    async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
         use std::net::TcpListener;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1314,20 +1321,12 @@ mod tests {
             .await
             .expect("start did not return after its shutdown timeout")
             .unwrap();
-        assert!(
-            matches!(&result, Err(crate::Error::Operation(m)) if m.contains("shutdown did not finish")),
-            "{result:?}"
-        );
-        assert!(bound(candidate), "the reload should still be downloading");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!bound(candidate), "the candidate listener was left running");
 
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while bound(candidate) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the candidate listener was left running");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!bound(candidate), "a listener started after the shutdown");
     }
 
     #[test]

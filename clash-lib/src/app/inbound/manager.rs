@@ -160,8 +160,8 @@ impl InboundManager {
     }
 
     /// Load and initialise inbound providers (http/file), analogous to
-    /// `OutboundManager::load_proxy_providers`. Should be called once after
-    /// `new()`, before `run_async()`.
+    /// `OutboundManager::load_proxy_providers`. Their listeners start at once,
+    /// so this should be called once, when the configuration is in use.
     pub async fn load_inbound_providers(
         &self,
         cwd: String,
@@ -169,6 +169,9 @@ impl InboundManager {
         dns_resolver: ThreadSafeDNSResolver,
     ) {
         for (name, def) in providers {
+            if self.cancellation_token.is_cancelled() {
+                return;
+            }
             let (vehicle, interval): (
                 Arc<dyn crate::app::remote_content_manager::providers::ProviderVehicle + Send + Sync>,
                 Duration,

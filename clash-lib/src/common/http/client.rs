@@ -262,6 +262,11 @@ impl HttpClient {
                 anyhow::ensure!(redirects < MAX_REDIRECTS, "too many redirects");
                 redirects += 1;
                 let next = url.join(location)?;
+                anyhow::ensure!(
+                    url.scheme() != "https" || next.scheme() == "https",
+                    "redirected from HTTPS to {}",
+                    next.scheme()
+                );
                 if next.origin() != url.origin() {
                     let agent = headers.remove(header::USER_AGENT);
                     headers =
