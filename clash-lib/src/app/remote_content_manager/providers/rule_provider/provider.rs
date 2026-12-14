@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use super::cidr_trie::CidrTrie;
 use crate::{
     Error,
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, normalize_domain},
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
@@ -544,7 +544,16 @@ fn make_rules(
 fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error> {
     let mut trie = trie::StringTrie::new();
     for rule in rules {
-        trie.insert(&rule, Arc::new(true));
+        let mut domain = normalize_domain(&rule);
+        if !domain.is_ascii() {
+            // Connections carry such names in Punycode.
+            let Ok(url::Host::Domain(ascii)) = url::Host::parse(&domain) else {
+                warn!("ignoring invalid domain in rule set: {rule}");
+                continue;
+            };
+            domain = ascii;
+        }
+        trie.insert(&domain, Arc::new(true));
     }
     Ok(trie)
 }
@@ -693,6 +702,35 @@ mod tests {
             ..Default::default()
         };
         assert!(provider.search(&sess));
+    }
+
+    #[test]
+    fn domain_rules_ignore_case_and_accept_unicode() -> anyhow::Result<()> {
+        let rules = [
+            "Example.COM",
+            "+.Suffix.org.",
+            "+.例子.中国",
+            ".点.cn",
+            "*.星.cn",
+            "bad host例",
+        ];
+        let set = crate::common::succinct_set::DomainSet::from(
+            super::make_domain_rules(rules.map(str::to_owned).to_vec())?,
+        );
+        for host in [
+            "example.com",
+            "EXAMPLE.com",
+            "a.suffix.org",
+            "xn--fsqu00a.xn--fiqs8s",
+            "www.xn--fsqu00a.xn--fiqs8s",
+            "a.b.xn--3px.cn",
+            "a.xn--kiv.cn",
+        ] {
+            assert!(set.has(host), "{host}");
+        }
+        assert!(!set.has("xn--3px.cn"));
+        assert!(!set.has("a.b.xn--kiv.cn"));
+        Ok(())
     }
 
     #[tokio::test]
