@@ -245,27 +245,6 @@ fn main() -> anyhow::Result<()> {
     clash::config::safe_paths::SafePaths::install(&directory, cli.compatibility)?;
     let file = directory.join(cli.config).to_string_lossy().to_string();
 
-    if !Path::new(&file).exists() {
-        let default_config = "port: 7890";
-        let mut config_file = match std::fs::File::create(&file) {
-            Ok(config_file) => config_file,
-            _ => {
-                eprintln!("default profile cannot be created: {file}");
-                exit(1);
-            }
-        };
-
-        if config_file.write_all(default_config.as_bytes()).is_err() {
-            eprintln!("default profile cannot be written: {file}");
-            exit(1);
-        };
-
-        println!(
-            "the configuration file cannot be found, the template has been created \
-             and used: {file}"
-        );
-    }
-
     let parse_config = || {
         let cfg = clash::Config::File(file.clone());
         if cli.strict_config {
@@ -286,6 +265,27 @@ fn main() -> anyhow::Result<()> {
                 exit(1);
             }
         }
+    }
+
+    if !Path::new(&file).exists() {
+        let default_config = "port: 7890";
+        let mut config_file = match std::fs::File::create(&file) {
+            Ok(config_file) => config_file,
+            _ => {
+                eprintln!("default profile cannot be created: {file}");
+                exit(1);
+            }
+        };
+
+        if config_file.write_all(default_config.as_bytes()).is_err() {
+            eprintln!("default profile cannot be written: {file}");
+            exit(1);
+        };
+
+        println!(
+            "the configuration file cannot be found, the template has been created \
+             and used: {file}"
+        );
     }
 
     // NOTE: set this up before Sentry

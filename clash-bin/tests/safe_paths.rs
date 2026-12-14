@@ -1,4 +1,39 @@
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
+
+fn check_command(home: &Path, profile: &Path) -> Command {
+    let binary = env!("CARGO_BIN_EXE_clash-rs");
+    let runner = std::env::var("CROSS_TARGET_RUNNER").unwrap_or_default();
+    let mut args = runner.split_ascii_whitespace();
+    let mut command = if let Some(program) = args.next() {
+        let mut command = Command::new(program);
+        command.args(args).arg(binary);
+        command
+    } else {
+        Command::new(binary)
+    };
+    command
+        .arg("-d")
+        .arg(home)
+        .arg("-f")
+        .arg(profile)
+        .arg("-t")
+        .env_remove("SAFE_PATHS")
+        .env_remove("SKIP_SAFE_PATH_CHECK")
+        .env_remove("CLASH_RS_COMPATIBILITY_MODE");
+    command
+}
+
+#[test]
+fn checking_a_missing_profile_fails_without_creating_it() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let profile = home.path().join("missing.yaml");
+    let output = check_command(home.path(), &profile).output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing.yaml"), "{stderr}");
+    assert!(!profile.exists());
+    Ok(())
+}
 
 #[test]
 fn cli_checks_profile_assets_without_a_mode_flag() -> anyhow::Result<()> {
@@ -14,28 +49,7 @@ fn cli_checks_profile_assets_without_a_mode_flag() -> anyhow::Result<()> {
         "proxy-providers: {p: {type: file, path: '../shared files/nodes.yaml'}}",
     )?;
 
-    let check = || {
-        let binary = env!("CARGO_BIN_EXE_clash-rs");
-        let runner = std::env::var("CROSS_TARGET_RUNNER").unwrap_or_default();
-        let mut args = runner.split_ascii_whitespace();
-        let mut command = if let Some(program) = args.next() {
-            let mut command = Command::new(program);
-            command.args(args).arg(binary);
-            command
-        } else {
-            Command::new(binary)
-        };
-        command
-            .arg("-d")
-            .arg(&home)
-            .arg("-f")
-            .arg(&profile)
-            .arg("-t")
-            .env_remove("SAFE_PATHS")
-            .env_remove("SKIP_SAFE_PATH_CHECK")
-            .env_remove("CLASH_RS_COMPATIBILITY_MODE");
-        command
-    };
+    let check = || check_command(&home, &profile);
     let denied = check().output()?;
     assert!(!denied.status.success());
     let stderr = String::from_utf8_lossy(&denied.stderr);
