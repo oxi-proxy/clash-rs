@@ -10,10 +10,10 @@
 //! ```
 //!
 //! When any loop ends or the runner is cancelled, the runner drops the other
-//! loops, including the UDP forwarding session. Accepted TCP streams run in
-//! separate tasks until their own I/O ends. When the outbound interface
-//! changes, the netstack is rebuilt over the same device and the TCP streams
-//! the old one accepted are closed.
+//! loops, including the UDP forwarding session, and closes the accepted TCP
+//! streams, which run in separate tasks. When the outbound interface changes,
+//! the netstack is rebuilt over the same device and the TCP streams the old one
+//! accepted are closed as well.
 //!
 //! A disabled runner does nothing. A stopped runner opens and configures the
 //! device before spawning forwarding. Stop signals and joins the task, then
@@ -406,6 +406,7 @@ async fn run(
     let res = loop {
         let iface = default_interface.read().await.clone();
         let generation = CancellationToken::new();
+        let _close_streams = generation.clone().drop_guard();
         let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
         let framed = tun_rs::async_framed::DeviceFramed::new(
             device.clone(),
@@ -444,7 +445,6 @@ async fn run(
             Some(res) => break res,
             None => {
                 info!("restarting the TUN stack for the new outbound interface");
-                generation.cancel();
             }
         }
     };
