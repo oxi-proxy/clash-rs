@@ -3,9 +3,7 @@ use std::time::Duration;
 
 pub mod chunked;
 mod copy;
-#[cfg(any(feature = "wireguard", feature = "plugin"))]
 mod guarded;
-#[cfg(any(feature = "wireguard", feature = "plugin"))]
 pub use guarded::Guarded;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 mod splice;
