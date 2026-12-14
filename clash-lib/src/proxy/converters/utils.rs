@@ -26,23 +26,22 @@ pub struct Network<'a> {
 impl Network<'_> {
     /// The server name and ALPN that TLS below this network needs.
     pub fn tls_options(&self, common: &CommonConfigOptions) -> TLSOptions {
-        let ws_host = || host_header(&self.ws?.headers);
-        let xhttp_host = || {
-            let opts = self.xhttp?;
-            opts.host.as_ref().or_else(|| host_header(&opts.headers))
-        };
-        let alpn = match self.kind {
-            Some("ws") => vec!["http/1.1".to_owned()],
-            Some("h2" | "grpc" | "xhttp" | "splithttp") => vec!["h2".to_owned()],
-            _ => vec![],
+        let (host, alpn) = match self.kind {
+            Some("ws") => (
+                self.ws.and_then(|opts| host_header(&opts.headers)),
+                vec!["http/1.1".to_owned()],
+            ),
+            Some("xhttp" | "splithttp") => (
+                self.xhttp.and_then(|opts| {
+                    opts.host.as_ref().or_else(|| host_header(&opts.headers))
+                }),
+                vec!["h2".to_owned()],
+            ),
+            Some("h2" | "grpc") => (None, vec!["h2".to_owned()]),
+            _ => (None, vec![]),
         };
         TLSOptions {
-            sni: self
-                .sni
-                .or_else(ws_host)
-                .or_else(xhttp_host)
-                .unwrap_or(&common.server)
-                .clone(),
+            sni: self.sni.or(host).unwrap_or(&common.server).clone(),
             alpn,
             ..Default::default()
         }
@@ -253,31 +252,21 @@ mod tests {
                 ..Default::default()
             },
         );
-        for (network, expected) in [
-            (Network::default(), "server"),
-            (
-                Network {
-                    xhttp: Some(&xhttp),
-                    ..Default::default()
-                },
-                "xhttp",
-            ),
-            (
-                Network {
-                    ws: Some(&ws),
-                    ..Default::default()
-                },
-                "ws",
-            ),
-            (
-                Network {
-                    sni: Some(&sni),
-                    ws: Some(&ws),
-                    ..Default::default()
-                },
-                "sni",
-            ),
+        // The options of a network that is not in use do not count.
+        for (kind, sni, expected) in [
+            (None, None, "server"),
+            (Some("tcp"), None, "server"),
+            (Some("ws"), None, "ws"),
+            (Some("xhttp"), None, "xhttp"),
+            (Some("ws"), Some(&sni), "sni"),
         ] {
+            let network = Network {
+                kind,
+                sni,
+                ws: Some(&ws),
+                xhttp: Some(&xhttp),
+                ..Default::default()
+            };
             assert_eq!(network.tls_options(&common).sni, expected);
         }
     }
