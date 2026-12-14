@@ -624,6 +624,27 @@ impl Handler {
     }
 
     /// Record failed connection metrics
+    /// [`Self::pick_smart`] among the members that carry UDP, or that can
+    /// connect through another proxy.
+    async fn pick_capable(
+        &self,
+        sess: &Session,
+        udp: bool,
+    ) -> Option<AnyOutboundHandler> {
+        let mut excluded = HashSet::new();
+        for proxy in self.get_proxies(false).await {
+            let capable = if udp {
+                proxy.support_udp().await
+            } else {
+                !matches!(proxy.support_connector().await, ConnectorType::None)
+            };
+            if !capable {
+                excluded.insert(proxy.name().to_owned());
+            }
+        }
+        self.pick_smart(sess, &excluded).await
+    }
+
     /// For the paths without retries and statistics: the next pick must not
     /// prefer a proxy that just failed.
     async fn forget_on_error<T>(
@@ -700,7 +721,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         // For UDP we use the best proxy without retries for simplicity
-        if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
+        if let Some(proxy) = self.pick_capable(sess, true).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
             let res = proxy.connect_datagram(sess, resolver).await;
             let s = self.forget_on_error(res, proxy.name(), sess).await?;
@@ -721,7 +742,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
+        if let Some(proxy) = self.pick_capable(sess, false).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
             let res = proxy
                 .connect_stream_with_connector(sess, resolver, connector)
@@ -765,24 +786,42 @@ mod selection_tests {
     use crate::{
         app::profile::ThreadSafeCacheFile,
         proxy::{
-            mocks::MockDummyProxyProvider,
-            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+            mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+            utils::test_utils::noop::NoopResolver,
         },
         session::SocksAddr,
     };
 
     const SITE: &str = "site.test";
 
+    /// A member that carries UDP and connects through other proxies, or
+    /// neither of them.
+    fn member(name: &'static str, capable: bool) -> AnyOutboundHandler {
+        let mut proxy = MockDummyOutboundHandler::new();
+        proxy.expect_name().return_const(name.to_owned());
+        proxy.expect_support_udp().return_const(capable);
+        proxy.expect_support_connector().returning(move || {
+            if capable {
+                ConnectorType::All
+            } else {
+                ConnectorType::None
+            }
+        });
+        proxy
+            .expect_connect_datagram()
+            .returning(|_, _| Err(io::Error::other("refused")));
+        Arc::new(proxy)
+    }
+
     async fn group(site_stickiness: Option<f64>) -> Handler {
+        group_of(site_stickiness, true).await
+    }
+
+    async fn group_of(site_stickiness: Option<f64>, slow_capable: bool) -> Handler {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider.expect_proxies().returning(|| {
-            ["slow", "fast"]
-                .map(|name| {
-                    Arc::new(NoopOutboundHandler { name: name.into() })
-                        as AnyOutboundHandler
-                })
-                .to_vec()
+        provider.expect_proxies().returning(move || {
+            vec![member("slow", slow_capable), member("fast", true)]
         });
         let health = ProxyHealth::for_test(Arc::new(NoopResolver));
         for (name, delay) in [("slow", 100), ("fast", 50)] {
@@ -799,12 +838,15 @@ mod selection_tests {
         Handler::new(opts, vec![Arc::new(provider)], health, cache).await
     }
 
-    async fn pick(group: &Handler) -> anyhow::Result<String> {
-        let sess = Session {
+    fn session() -> Session {
+        Session {
             destination: SocksAddr::Domain(SITE.to_owned(), 443),
             ..Default::default()
-        };
-        let proxy = group.pick_smart(&sess, &HashSet::new()).await;
+        }
+    }
+
+    async fn pick(group: &Handler) -> anyhow::Result<String> {
+        let proxy = group.pick_smart(&session(), &HashSet::new()).await;
         let proxy = proxy.ok_or_else(|| anyhow::anyhow!("no proxy"))?;
         Ok(proxy.name().to_owned())
     }
@@ -860,13 +902,27 @@ mod selection_tests {
     async fn a_failed_udp_session_ends_the_preference() -> anyhow::Result<()> {
         let group = group(Some(1.0)).await;
         group.record_success("slow", SITE, None, 100.0).await;
-        let sess = Session {
-            destination: SocksAddr::Domain(SITE.to_owned(), 443),
-            ..Default::default()
-        };
-        let res = group.connect_datagram(&sess, Arc::new(NoopResolver)).await;
+        let res = group
+            .connect_datagram(&session(), Arc::new(NoopResolver))
+            .await;
         assert!(res.is_err());
         assert_eq!(pick(&group).await?, "fast");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn members_that_cannot_carry_the_session_are_skipped() -> anyhow::Result<()>
+    {
+        for (slow_capable, expected) in [(true, "slow"), (false, "fast")] {
+            let group = group_of(Some(1.0), slow_capable).await;
+            group.record_success("slow", SITE, None, 100.0).await;
+            assert_eq!(pick(&group).await?, "slow");
+            for udp in [true, false] {
+                let proxy = group.pick_capable(&session(), udp).await;
+                let name = proxy.as_ref().map(|proxy| proxy.name());
+                assert_eq!(name, Some(expected), "udp: {udp}");
+            }
+        }
         Ok(())
     }
 }
