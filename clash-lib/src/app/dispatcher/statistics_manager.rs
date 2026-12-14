@@ -367,7 +367,7 @@ impl Manager {
     }
 
     /// Inject the DNS resolver so caches can be cleared under memory pressure.
-    /// Called once during startup after both the resolver and manager exist.
+    /// Called whenever a configuration is activated.
     pub async fn set_dns_resolver(&self, r: ThreadSafeDNSResolver) {
         let mut guard = self.dns_resolver.write().await;
         *guard = Some(Arc::downgrade(&r));
