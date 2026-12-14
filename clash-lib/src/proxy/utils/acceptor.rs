@@ -45,6 +45,11 @@ impl TcpAcceptor {
         ))
     }
 
+    #[cfg(all(feature = "redir", target_os = "linux"))]
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
     /// The next allowed connection and its canonical source. Cancel safe.
     pub async fn accept(&self) -> (TcpStream, SocketAddr) {
         let inbound = self.inbound;
