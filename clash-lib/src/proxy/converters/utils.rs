@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::uri::InvalidUri;
 
@@ -24,10 +26,10 @@ pub struct Network<'a> {
 impl Network<'_> {
     /// The server name and ALPN that TLS below this network needs.
     pub fn tls_options(&self, common: &CommonConfigOptions) -> TLSOptions {
-        let ws_host = || self.ws?.headers.as_ref()?.get("Host");
+        let ws_host = || host_header(&self.ws?.headers);
         let xhttp_host = || {
             let opts = self.xhttp?;
-            opts.host.as_ref().or_else(|| host_header(opts))
+            opts.host.as_ref().or_else(|| host_header(&opts.headers))
         };
         let alpn = match self.kind {
             Some("ws") => vec!["http/1.1".to_owned()],
@@ -47,8 +49,8 @@ impl Network<'_> {
     }
 }
 
-fn host_header(opts: &XhttpOpt) -> Option<&String> {
-    opts.headers
+fn host_header(headers: &Option<HashMap<String, String>>) -> Option<&String> {
+    headers
         .as_ref()?
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
@@ -73,7 +75,9 @@ pub fn build_transport(
 
     Ok(Some(match kind {
         "tcp" => return Ok(None),
-        "ws" => TransportLayer::Ws((required(network.ws, kind)?, common).into()),
+        "ws" => TransportLayer::Ws(
+            (network.sni, required(network.ws, kind)?, common).into(),
+        ),
         "h2" => TransportLayer::H2(
             (required(network.h2, kind)?, common)
                 .try_into()
@@ -97,11 +101,15 @@ pub fn build_transport(
     }))
 }
 
-impl From<(&WsOpt, &CommonConfigOptions)> for WsClient {
-    fn from(pair: (&WsOpt, &CommonConfigOptions)) -> Self {
-        let (x, common) = pair;
+impl From<(Option<&String>, &WsOpt, &CommonConfigOptions)> for WsClient {
+    fn from(opt: (Option<&String>, &WsOpt, &CommonConfigOptions)) -> Self {
+        let (sni, x, common) = opt;
         let path = x.path.as_ref().map(|x| x.to_owned()).unwrap_or_default();
-        let headers = x.headers.as_ref().map(|x| x.to_owned()).unwrap_or_default();
+        let mut headers = x.headers.clone().unwrap_or_default();
+        if host_header(&x.headers).is_none() {
+            let host = sni.unwrap_or(&common.server).clone();
+            headers.insert("Host".to_owned(), host);
+        }
         let max_early_data = x.max_early_data.unwrap_or_default() as usize;
         let early_data_header_name = x
             .early_data_header_name
@@ -151,7 +159,7 @@ impl TryFrom<(&H2Opt, &CommonConfigOptions)> for H2Client {
 
         Ok(H2Client::new(
             host,
-            std::collections::HashMap::new(),
+            HashMap::new(),
             http::Method::GET,
             path.try_into()?,
         ))
@@ -168,7 +176,7 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
         let host = x
             .host
             .as_ref()
-            .or_else(|| host_header(x))
+            .or_else(|| host_header(&x.headers))
             .unwrap_or(&common.server)
             .clone();
         let path_str = x.path.as_deref().unwrap_or("/");
@@ -222,7 +230,10 @@ pub fn decode_short_id(hex_short_id: &str) -> Result<Vec<u8>, Error> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
+    use crate::proxy::transport::Transport;
 
     #[test]
     fn tls_server_name_falls_back_to_the_host_header() {
@@ -269,6 +280,45 @@ mod tests {
         ] {
             assert_eq!(network.tls_options(&common).sni, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn websocket_requests_always_have_one_host() -> anyhow::Result<()> {
+        let common = CommonConfigOptions {
+            server: "server".into(),
+            port: 443,
+            ..Default::default()
+        };
+        let sni = "sni".to_owned();
+        let host = |name: &str| Some([(name.into(), "header".into())].into());
+        for (sni, headers, expected) in [
+            (None, None, "server"),
+            (Some(&sni), None, "sni"),
+            (Some(&sni), host("Host"), "header"),
+            (Some(&sni), host("host"), "header"),
+        ] {
+            let ws = WsOpt {
+                headers,
+                ..Default::default()
+            };
+            let client = WsClient::from((sni, &ws, &common));
+            let (stream, mut server) = tokio::io::duplex(4096);
+            let client = tokio::spawn(async move {
+                client.proxy_stream(Box::new(stream)).await.map(drop)
+            });
+            let mut request = vec![0; 4096];
+            let n = server.read(&mut request).await?;
+            let request = String::from_utf8(request[..n].to_vec())?;
+            let hosts: Vec<_> = request
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .map(|(_, value)| value)
+                .collect();
+            assert_eq!(hosts, [expected]);
+            client.abort();
+        }
+        Ok(())
     }
 
     #[test]
