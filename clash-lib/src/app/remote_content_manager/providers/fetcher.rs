@@ -120,10 +120,15 @@ async fn save_cache(
     content: Vec<u8>,
     cancel_token: &CancellationToken,
 ) -> std::io::Result<()> {
-    if cancel_token.is_cancelled() {
-        return Err(std::io::Error::other("provider stopped"));
-    }
+    // One at a time, so that a write which began before the stop ends before
+    // the successor's.
+    static SAVING: Mutex<()> = Mutex::const_new(());
+    let cancel_token = cancel_token.clone();
     tokio::task::spawn_blocking(move || {
+        let _saving = SAVING.blocking_lock();
+        if cancel_token.is_cancelled() {
+            return Err(std::io::Error::other("provider stopped"));
+        }
         let path = Path::new(&path);
         if let Some(prefix) = path.parent()
             && !prefix.as_os_str().is_empty()

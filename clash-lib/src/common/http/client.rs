@@ -300,11 +300,11 @@ impl HttpClient {
     }
 }
 
-/// Value of `key` in the `#key=value&...` options of a download URL.
+/// Last value of `key` in the `#key=value&...` options of a download URL.
 pub(crate) fn fragment_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     let (_, fragment) = url.rsplit_once('#')?;
     fragment
-        .split('&')
+        .rsplit('&')
         .filter_map(|kv| kv.split_once('='))
         .find_map(|(k, v)| (k == key).then_some(v))
 }
