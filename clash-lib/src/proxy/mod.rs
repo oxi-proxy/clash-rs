@@ -277,6 +277,12 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     /// whether the outbound handler support UDP
     async fn support_udp(&self) -> bool;
 
+    /// Whether a datagram from `connect_datagram` can only reach the session's
+    /// destination, because the protocol does not address each packet.
+    fn single_udp_destination(&self) -> bool {
+        false
+    }
+
     /// connect to remote target via TCP
     async fn connect_stream(
         &self,

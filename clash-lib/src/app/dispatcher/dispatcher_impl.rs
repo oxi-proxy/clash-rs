@@ -11,7 +11,8 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
-        AnyInboundDatagram, AnyOutboundHandler, OutboundHandler, ProxyStream,
+        AnyInboundDatagram, AnyOutboundHandler, OutboundHandler, OutboundType,
+        ProxyStream,
         datagram::{UdpPacket, is_sink_closed},
         utils::ToCanonical,
     },
@@ -369,6 +370,7 @@ impl Dispatcher {
                 let key = OutboundHandleKey {
                     outbound_name: route.outbound_name.clone(),
                     src_addr,
+                    destination: None,
                 };
                 let handlers =
                     UdpSessionHandlers::new(&handler, active_proxy.as_ref());
@@ -381,6 +383,7 @@ impl Dispatcher {
                         key,
                         handlers,
                         (packet, dest),
+                        single_udp_destination(&handler),
                         |forwarder, activity| {
                             tokio::spawn(connect_udp_association(
                                 handler.clone(),
@@ -491,6 +494,30 @@ async fn outbound_handler(
             mgr.get_outbound(PROXY_DIRECT).await
         }
     }
+}
+
+/// Whether a UDP association through `handler` may only reach the destination
+/// it was opened for. A group that picks its member on connect counts as
+/// limited when any member is.
+async fn single_udp_destination(handler: &AnyOutboundHandler) -> bool {
+    let mut pending = vec![handler.clone()];
+    while let Some(handler) = pending.pop() {
+        let Some(group) = handler.try_as_group_handler() else {
+            if handler.single_udp_destination() {
+                return true;
+            }
+            continue;
+        };
+        match group.get_active_proxy().await {
+            Some(active) => pending.push(active),
+            // Only the last hop of a relay sees the destination.
+            None if matches!(handler.proto(), OutboundType::Relay) => {
+                pending.extend(group.get_proxies().await.pop());
+            }
+            None => pending.extend(group.get_proxies().await),
+        }
+    }
+    false
 }
 
 /// Builds the session for a new UDP flow and routes it. `dest` is the
@@ -937,25 +964,45 @@ impl TimeoutUdpSessionManager {
         }
     }
 
-    /// Queues `item` on the association for `key`, starting one with `start`
-    /// when there is none. Never waits for the outbound: `start` must spawn
-    /// the connect, packets queue while it runs, and a full queue drops the
-    /// packet.
+    /// Queues `item` on the client's shared association (`shared_key`) or on
+    /// its own one for this destination, starting one with `start` when there
+    /// is neither. `single_destination` says which kind to start. Never waits
+    /// for the outbound: `start` must spawn the connect, packets queue while it
+    /// runs, and a full queue drops the packet.
     async fn dispatch(
         &self,
-        key: OutboundHandleKey,
+        shared_key: OutboundHandleKey,
         handlers: UdpSessionHandlers,
         item: (UdpPacket, SocksAddr),
+        single_destination: impl Future<Output = bool>,
         start: impl FnOnce(PacketReceiver, Activity) -> JoinHandle<()>,
     ) {
-        let live = self.map.read().await.get_live_sender(&key, &handlers);
+        let own_key = || OutboundHandleKey {
+            destination: Some(item.1.clone()),
+            ..shared_key.clone()
+        };
+        let live = {
+            let map = self.map.read().await;
+            map.get_live_sender(&shared_key, &handlers)
+                .or_else(|| map.get_live_sender(&own_key(), &handlers))
+        };
         let sender = if let Some(sender) = live {
             sender
         } else {
+            let own_key = own_key();
+            let single_destination = single_destination.await;
             let mut map = self.map.write().await;
-            match map.get_outbound_sender_mut(&key, &handlers) {
+            match map
+                .get_outbound_sender_mut(&shared_key, &handlers)
+                .or_else(|| map.get_outbound_sender_mut(&own_key, &handlers))
+            {
                 Some(sender) => sender,
                 None => {
+                    let key = if single_destination {
+                        own_key
+                    } else {
+                        shared_key
+                    };
                     let (sender, forwarder) =
                         tokio::sync::mpsc::channel(UDP_SESSION_QUEUE);
                     let activity = Activity::new();
@@ -982,10 +1029,13 @@ impl TimeoutUdpSessionManager {
 
 /// Key identifying a unique UDP NAT session.
 /// Scoped to (outbound, client source) — one socket per client, full cone NAT.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct OutboundHandleKey {
     outbound_name: String,
     src_addr: SocketAddr,
+    /// Set when the outbound's associations reach a single destination, so
+    /// each destination gets its own.
+    destination: Option<SocksAddr>,
 }
 
 // A provider refresh can replace an outbound or a group's active member under
@@ -1104,6 +1154,7 @@ mod tests {
         OutboundHandleKey {
             outbound_name: "proxy".to_owned(),
             src_addr: src(),
+            destination: None,
         }
     }
 
@@ -1292,14 +1343,20 @@ mod tests {
             source: src(),
             ..Default::default()
         };
-        mgr.dispatch(udp_key(), route(), packet(), |forwarder, activity| {
-            let sink = futures::sink::drain().sink_map_err(
-                |e: std::convert::Infallible| -> std::io::Error { match e {} },
-            );
-            tokio::spawn(relay_udp_session(
-                sink, reply_rx, forwarder, local_tx, sess, activity,
-            ))
-        })
+        mgr.dispatch(
+            udp_key(),
+            route(),
+            packet(),
+            std::future::ready(false),
+            |forwarder, activity| {
+                let sink = futures::sink::drain().sink_map_err(
+                    |e: std::convert::Infallible| -> std::io::Error { match e {} },
+                );
+                tokio::spawn(relay_udp_session(
+                    sink, reply_rx, forwarder, local_tx, sess, activity,
+                ))
+            },
+        )
         .await;
 
         for _ in 0..10 {
@@ -1379,6 +1436,7 @@ mod tests {
             udp_key(),
             UdpSessionHandlers::new(&handler, None),
             packet(),
+            std::future::ready(false),
             |forwarder, _| {
                 tokio::spawn(async move {
                     let _forwarder = forwarder;
@@ -1392,6 +1450,88 @@ mod tests {
         assert!(mgr.map.read().await.0.is_empty());
     }
 
+    #[tokio::test]
+    async fn groups_are_single_destination_when_the_member_used_may_be() {
+        use crate::{
+            app::{dns::MockClashResolver, remote_content_manager::ProxyManager},
+            proxy::{
+                group::{loadbalance, relay},
+                mocks::MockDummyProxyProvider,
+                vmess,
+            },
+        };
+
+        let direct = outbound("direct");
+        let vmess: AnyOutboundHandler =
+            Arc::new(vmess::Handler::new(vmess::HandlerOptions {
+                name: "vmess".to_owned(),
+                common_opts: Default::default(),
+                server: "a.test".to_owned(),
+                port: 1,
+                uuid: String::new(),
+                alter_id: 0,
+                security: "auto".to_owned(),
+                udp: true,
+                transport: None,
+                tls: None,
+            }));
+        assert!(single_udp_destination(&vmess).await);
+        assert!(!single_udp_destination(&direct).await);
+
+        // (members, balanced, relayed)
+        for (members, balanced, relayed) in [
+            ([&direct, &direct], false, false),
+            ([&direct, &vmess], true, true),
+            ([&vmess, &direct], true, false),
+        ] {
+            let members: Vec<AnyOutboundHandler> =
+                members.into_iter().cloned().collect();
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || members.clone());
+            let provider = Arc::new(provider);
+            let balance: AnyOutboundHandler = Arc::new(loadbalance::Handler::new(
+                loadbalance::HandlerOptions {
+                    common_opts: Default::default(),
+                    name: "balance".to_owned(),
+                    strategy: Default::default(),
+                },
+                vec![provider.clone()],
+                ProxyManager::for_test(Arc::new(MockClashResolver::new())),
+            ));
+            let relay = relay::Handler::new(
+                relay::HandlerOptions::default(),
+                vec![provider],
+            );
+            assert_eq!(single_udp_destination(&balance).await, balanced);
+            assert_eq!(single_udp_destination(&relay).await, relayed);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_destination_outbounds_get_an_association_per_destination() {
+        for (single, expected) in [(true, 2), (false, 1)] {
+            let mgr = TimeoutUdpSessionManager::new();
+            let handler = outbound("proxy");
+            for port in [1, 2, 1, 2] {
+                let dst = SocksAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+                mgr.dispatch(
+                    udp_key(),
+                    UdpSessionHandlers::new(&handler, None),
+                    (UdpPacket::new(vec![], src().into(), dst.clone()), dst),
+                    std::future::ready(single),
+                    |forwarder, _| {
+                        tokio::spawn(async move {
+                            let _forwarder = forwarder;
+                            std::future::pending::<()>().await
+                        })
+                    },
+                )
+                .await;
+            }
+            assert_eq!(mgr.map.read().await.0.len(), expected);
+        }
+    }
+
     /// A connect that hangs must not hold up packets for other flows, and
     /// packets for the hanging flow are queued (then dropped), not waited on.
     #[tokio::test]
@@ -1402,30 +1542,43 @@ mod tests {
         let slow_key = || OutboundHandleKey {
             outbound_name: "slow".to_owned(),
             src_addr: src(),
+            destination: None,
         };
 
         for _ in 0..UDP_SESSION_QUEUE * 2 {
             tokio::time::timeout(
                 Duration::from_secs(1),
-                mgr.dispatch(slow_key(), route(), packet(), |forwarder, _| {
-                    tokio::spawn(async move {
-                        let _forwarder = forwarder;
-                        std::future::pending::<()>().await
-                    })
-                }),
+                mgr.dispatch(
+                    slow_key(),
+                    route(),
+                    packet(),
+                    std::future::ready(false),
+                    |forwarder, _| {
+                        tokio::spawn(async move {
+                            let _forwarder = forwarder;
+                            std::future::pending::<()>().await
+                        })
+                    },
+                ),
             )
             .await
             .expect("dispatch waited on a pending connect");
         }
 
         let (got_tx, mut got_rx) = tokio::sync::mpsc::channel(1);
-        mgr.dispatch(udp_key(), route(), packet(), |mut forwarder, _| {
-            tokio::spawn(async move {
-                if let Some(p) = forwarder.recv().await {
-                    let _ = got_tx.send(p).await;
-                }
-            })
-        })
+        mgr.dispatch(
+            udp_key(),
+            route(),
+            packet(),
+            std::future::ready(false),
+            |mut forwarder, _| {
+                tokio::spawn(async move {
+                    if let Some(p) = forwarder.recv().await {
+                        let _ = got_tx.send(p).await;
+                    }
+                })
+            },
+        )
         .await;
         tokio::time::timeout(Duration::from_secs(1), got_rx.recv())
             .await
