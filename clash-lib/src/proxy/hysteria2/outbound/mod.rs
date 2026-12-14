@@ -950,13 +950,16 @@ mod resolve_tests {
             ("192.0.2.1", "", "192.0.2.1"),
             ("'2001:db8::1'", "", "2001:db8::1"),
             ("192.0.2.1", "sni: other.test,", "other.test"),
+            ("192.0.2.1", "sni: '',", "192.0.2.1"),
         ] {
             let config: crate::config::internal::proxy::OutboundHysteria2 =
                 serde_yaml::from_str(&format!(
                     "{{name: hy2, server: {server}, port: 443, password: p, {sni} \
                      skip-cert-verify: false}}"
                 ))?;
-            assert_eq!(Handler::try_from(config)?.opts.sni, expected);
+            let sni = Handler::try_from(config)?.opts.sni;
+            assert_eq!(sni, expected);
+            rustls::pki_types::ServerName::try_from(sni)?;
         }
         Ok(())
     }
