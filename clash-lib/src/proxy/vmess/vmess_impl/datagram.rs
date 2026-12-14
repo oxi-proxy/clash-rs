@@ -103,7 +103,7 @@ mod tests {
     use super::{
         super::{
             CHUNK_SIZE,
-            stream::tests::{Sec, cipher, codec},
+            stream::tests::{Sec, cipher, codec, encode, header_codec, resp_header},
         },
         *,
     };
@@ -161,11 +161,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn header_packets_and_end_arrive_byte_by_byte() {
+        for aead in [true, false] {
+            let mut wire = resp_header(aead, 42);
+            wire.extend(encode(Sec::Aes, &[b"hello", b"world", b"", b"ignored"]));
+            let mut codec = VmessPacketCodec::new(header_codec(aead), peer());
+            let (mut buf, mut packets, mut end) = (BytesMut::new(), vec![], None);
+            for byte in wire {
+                buf.extend_from_slice(&[byte]);
+                match codec.decode(&mut buf) {
+                    Ok(packet) => packets.extend(packet.map(|p| p.data)),
+                    Err(e) => {
+                        end = Some(e.kind());
+                        break;
+                    }
+                }
+            }
+            assert_eq!(packets, [b"hello", b"world"]);
+            assert_eq!(end, Some(io::ErrorKind::UnexpectedEof));
+        }
+    }
+
     #[tokio::test]
-    async fn another_destination_is_rejected() {
-        let [mut client, _server] = pair(Sec::Aes, 1024);
+    async fn another_destination_is_rejected() -> anyhow::Result<()> {
+        let [mut client, mut server] = pair(Sec::Aes, 1024);
         let mut other = packet(1);
         other.dst_addr = SocksAddr::any_ipv4();
         assert!(client.send(other).await.is_err());
+
+        client.send(packet(2)).await?;
+        let received = server.next().await.map(|p| p.data);
+        assert_eq!(received, Some(packet(2).data));
+        Ok(())
     }
 }

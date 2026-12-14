@@ -118,7 +118,7 @@ impl PacketIo for Socks5InboundIo {
 mod tests {
     use super::*;
     use crate::proxy::datagram::PacketDatagram;
-    use futures::StreamExt;
+    use futures::{SinkExt, StreamExt};
     use std::time::Duration;
 
     fn v4_packet(payload: &[u8]) -> Vec<u8> {
@@ -169,6 +169,26 @@ mod tests {
             pkt.src_addr,
             SocksAddr::Ip(other_port.local_addr().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn replies_go_to_the_client_and_never_to_a_domain() -> anyhow::Result<()> {
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let client_addr = client.local_addr()?;
+        let mut inbound =
+            PacketDatagram::new(Socks5InboundIo::new(server, client_addr.ip()));
+        let remote = SocksAddr::Domain("a.test".to_owned(), 53);
+        let reply = |to| UdpPacket::new(b"reply".to_vec(), remote.clone(), to);
+
+        assert!(inbound.send(reply(remote.clone())).await.is_err());
+        inbound.send(reply(client_addr.into())).await?;
+
+        let mut buf = [0; 64];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
+            .await??;
+        assert_eq!(decode_datagram(&buf[..n])?, (remote, b"reply".to_vec()));
+        Ok(())
     }
 
     #[tokio::test]

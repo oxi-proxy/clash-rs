@@ -471,7 +471,7 @@ pub(super) mod tests {
 
     /// Encode chunks with the RustCrypto reference implementation, so
     /// reading them back also checks wire compatibility of the backend.
-    fn encode(sec: Sec, chunks: &[&[u8]]) -> Vec<u8> {
+    pub(in super::super) fn encode(sec: Sec, chunks: &[&[u8]]) -> Vec<u8> {
         let reference = match sec {
             Sec::None => None,
             Sec::Aes => Some(
@@ -762,7 +762,7 @@ pub(super) mod tests {
     const RESP_KEY: [u8; 16] = [3u8; 16];
     const RESP_IV: [u8; 16] = [4u8; 16];
 
-    fn resp_header(aead: bool, resp_v: u8) -> Vec<u8> {
+    pub(in super::super) fn resp_header(aead: bool, resp_v: u8) -> Vec<u8> {
         let plain = [resp_v, 0, 0, 0];
         if !aead {
             let mut h = plain.to_vec();
@@ -790,11 +790,9 @@ pub(super) mod tests {
         out
     }
 
-    fn header_stream(
-        inner: Scripted,
-        aead: bool,
-    ) -> ChunkedStream<Scripted, VmessCodec> {
-        let codec = VmessCodec {
+    /// Expects a response header with `resp_v` 42 first.
+    pub(in super::super) fn header_codec(aead: bool) -> VmessCodec {
+        VmessCodec {
             read_cipher: cipher(Sec::Aes),
             write_cipher: None,
             phase: if aead {
@@ -805,8 +803,14 @@ pub(super) mod tests {
             resp_body_key: RESP_KEY.to_vec(),
             resp_body_iv: RESP_IV.to_vec(),
             resp_v: 42,
-        };
-        ChunkedStream::new(inner, codec)
+        }
+    }
+
+    fn header_stream(
+        inner: Scripted,
+        aead: bool,
+    ) -> ChunkedStream<Scripted, VmessCodec> {
+        ChunkedStream::new(inner, header_codec(aead))
     }
 
     #[tokio::test]
