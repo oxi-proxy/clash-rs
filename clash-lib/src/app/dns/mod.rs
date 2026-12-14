@@ -210,10 +210,12 @@ pub(crate) fn punycode(domain: &str) -> Option<String> {
     Some(labels.collect::<Option<Vec<_>>>()?.join("."))
 }
 
-/// `domain` as people read it, for rules that hold a part of a name: Punycode
-/// only covers whole labels.
-pub(crate) fn unicode_domain(domain: &str) -> String {
-    idna::domain_to_unicode(domain).0
+/// A normalized `domain` as people read it, if that differs. For rules that
+/// hold a part of a name: Punycode only covers whole labels.
+pub(crate) fn unicode_domain(domain: &str) -> Option<String> {
+    domain
+        .contains("xn--")
+        .then(|| idna::domain_to_unicode(domain).0)
 }
 
 #[cfg(test)]

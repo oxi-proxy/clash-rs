@@ -11,7 +11,7 @@ use super::cidr_trie::CidrTrie;
 use crate::{
     Error,
     app::{
-        dns::{ThreadSafeDNSResolver, normalize_domain, punycode},
+        dns::{ThreadSafeDNSResolver, normalize_domain, punycode, unicode_domain},
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
@@ -119,7 +119,9 @@ impl FastClassicalRules {
                 return true;
             }
             if let Some(ref ac) = self.domain_keywords_ac
-                && ac.is_match(domain)
+                && (ac.is_match(domain)
+                    || unicode_domain(domain)
+                        .is_some_and(|domain| ac.is_match(&domain)))
             {
                 return true;
             }
@@ -611,9 +613,7 @@ fn make_classical_rules(
                 domain_suffix_trie.insert(domain_suffix, ());
                 true
             }
-            RuleKind::DomainKeyword { domain_keyword, .. }
-                if domain_keyword.is_ascii() =>
-            {
+            RuleKind::DomainKeyword { domain_keyword, .. } => {
                 keywords.push(domain_keyword.clone());
                 true
             }

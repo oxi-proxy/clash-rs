@@ -405,7 +405,7 @@ impl RuleType {
                 target: target.to_string(),
             }),
             "DOMAIN-KEYWORD" => Ok(RuleKind::DomainKeyword {
-                domain_keyword: payload.to_string(),
+                domain_keyword: payload.to_lowercase(),
                 target: target.to_string(),
             }),
             "GEOSITE" => Ok(RuleKind::GeoSite {
@@ -790,12 +790,16 @@ mod tests {
                 RuleKind::DomainSuffix { domain_suffix, .. } => {
                     domain_suffix.clone()
                 }
+                RuleKind::DomainKeyword { domain_keyword, .. } => {
+                    domain_keyword.clone()
+                }
                 _ => String::new(),
             })
         };
         for kind in ["DOMAIN", "DOMAIN-SUFFIX"] {
             assert_eq!(payload(kind, "B\u{fc}cher.test.")?, "xn--bcher-kva.test");
         }
+        assert_eq!(payload("DOMAIN-KEYWORD", "B\u{dc}CHER.")?, "b\u{fc}cher.");
         Ok(())
     }
 }

@@ -21,8 +21,8 @@ impl RuleMatcher for DomainRegex {
             SocksAddr::Ip(_) => false,
             SocksAddr::Domain(domain, _) => {
                 self.regex.is_match(domain)
-                    || !self.regex.as_str().is_ascii()
-                        && self.regex.is_match(&unicode_domain(domain))
+                    || unicode_domain(domain)
+                        .is_some_and(|domain| self.regex.is_match(&domain))
             }
         }
     }
@@ -49,6 +49,7 @@ mod tests {
         for (regex, expected) in [
             ("^mein.*\u{fc}cher\\.test$", true),
             ("^xn--.*\\.test$", true),
+            (r"^meinb\x{fc}cher\.", true),
             ("\u{e4}", false),
         ] {
             let rule = DomainRegex {

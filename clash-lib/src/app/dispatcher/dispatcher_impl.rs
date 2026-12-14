@@ -761,8 +761,11 @@ async fn relay_udp_session<W, R>(
                             sole_orig.as_ref().or(last_orig.as_ref())
                         }
                         SocksAddr::Ip(_) if orig_map.is_empty() => None,
-                        // Proxy didn't echo dst_addr as src.
-                        SocksAddr::Ip(_) => sole_orig.as_ref(),
+                        // Proxy didn't echo dst_addr as src. A client that
+                        // sent to a domain can use the real address.
+                        SocksAddr::Ip(_) => {
+                            sole_orig.as_ref().filter(|orig| !orig.is_domain())
+                        }
                     }
                 });
                 if let Some(orig) = orig {
@@ -818,13 +821,13 @@ pub(crate) async fn reverse_lookup(
             let Some(host) = host else {
                 return Some(dst.clone());
             };
-            (host, addr.port())
+            (normalize_domain(&host), addr.port())
         }
-        SocksAddr::Domain(host, port) => (host.clone(), *port),
+        SocksAddr::Domain(host, port) => (normalize_domain(host), *port),
     };
-    (normalize_domain(&host), port)
+    (host, port)
         .try_into()
-        .inspect_err(|e| error!("invalid destination domain {host}: {e}"))
+        .inspect_err(|e| error!("invalid destination domain in {dst}: {e}"))
         .ok()
 }
 
@@ -1482,6 +1485,13 @@ mod tests {
         let plain = [("b.example:443", ""), ("198.18.0.1:443", "a.example")];
         let domain: SocksAddr = "b.example:443".parse().unwrap();
         assert_eq!(reply_src(&plain, domain.clone()).await, domain);
+        // A domain in another form is mapped back, but not a real address.
+        let mixed_case = [("B.Example:443", "b.example")];
+        assert_eq!(reply_src(&mixed_case, real.clone()).await, real);
+        assert_eq!(
+            reply_src(&mixed_case, domain).await,
+            "B.Example:443".parse().unwrap()
+        );
         // Also without a fake IP.
         assert_eq!(
             reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))

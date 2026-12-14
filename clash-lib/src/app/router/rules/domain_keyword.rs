@@ -21,17 +21,16 @@ impl RuleMatcher for DomainKeyword {
         match &sess.destination {
             session::SocksAddr::Ip(_) => false,
             session::SocksAddr::Domain(domain, _) => {
-                if !self.keyword.is_ascii() {
-                    let keyword = unicode_domain(&self.keyword);
-                    return !keyword.is_empty()
-                        && unicode_domain(domain).contains(&keyword);
-                }
                 let k = self.keyword.as_bytes();
-                k.is_empty()
-                    || domain
-                        .as_bytes()
-                        .windows(k.len())
-                        .any(|w| w.eq_ignore_ascii_case(k))
+                let matches = |domain: &str| {
+                    k.is_empty()
+                        || domain
+                            .as_bytes()
+                            .windows(k.len())
+                            .any(|w| w.eq_ignore_ascii_case(k))
+                };
+                matches(domain)
+                    || unicode_domain(domain).is_some_and(|domain| matches(&domain))
             }
         }
     }
@@ -87,11 +86,12 @@ mod tests {
     }
 
     #[test]
-    fn a_unicode_keyword_matches_inside_a_punycode_label() {
+    fn keywords_match_the_unicode_form() {
         for (keyword, domain, expected) in [
-            ("B\u{dc}CHER", "xn--meinbcher-u9a.test", true),
+            ("b\u{fc}cher", "xn--meinbcher-u9a.test", true),
+            (".MEIN", "www.xn--meinbcher-u9a.test", true),
             ("b\u{fc}cher", "buecher.test", false),
-            ("\u{ad}", "example.test", false),
+            ("\u{3002}", "example.test", false),
         ] {
             let rule = DomainKeyword {
                 keyword: keyword.to_owned(),
