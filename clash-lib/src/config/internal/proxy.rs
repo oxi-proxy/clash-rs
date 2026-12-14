@@ -922,7 +922,8 @@ pub struct OutboundGroupSmart {
     pub lazy: Option<bool>,
     pub icon: Option<String>,
     pub url: Option<String>,
-    /// Seconds between latency tests (default: 300, 0 turns them off)
+    /// Seconds between latency tests of `proxies` (default: 300, 0 turns them
+    /// off). The providers in `use` have their own `health-check`.
     #[serde(
         default = "default_smart_interval",
         deserialize_with = "utils::deserialize_u64"

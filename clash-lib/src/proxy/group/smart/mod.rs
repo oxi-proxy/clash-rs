@@ -185,6 +185,38 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
+    /// [`Self::best_of`] the members that were not `tried` yet
+    async fn pick_smart(
+        &self,
+        sess: &Session,
+        tried: &HashSet<String>,
+    ) -> Option<AnyOutboundHandler> {
+        let mut proxies = self.get_proxies(true).await;
+        proxies.retain(|proxy| !tried.contains(proxy.name()));
+        self.best_of(sess, proxies).await
+    }
+
+    /// [`Self::best_of`] the members that carry UDP, or that can connect
+    /// through another proxy
+    async fn pick_capable(
+        &self,
+        sess: &Session,
+        udp: bool,
+    ) -> Option<AnyOutboundHandler> {
+        let mut proxies = Vec::new();
+        for proxy in self.get_proxies(true).await {
+            let capable = if udp {
+                proxy.support_udp().await
+            } else {
+                !matches!(proxy.support_connector().await, ConnectorType::None)
+            };
+            if capable {
+                proxies.push(proxy);
+            }
+        }
+        self.best_of(sess, proxies).await
+    }
+
     /// Smart proxy selection considering all available metrics
     ///
     /// Implements comprehensive proxy selection algorithm that considers:
@@ -196,16 +228,15 @@ impl Handler {
     ///
     /// # Arguments
     /// * `sess` - Session information for the connection
-    /// * `excluded` - Set of proxy names to skip (already tried in this round)
+    /// * `proxies` - The candidates
     ///
     /// # Returns
     /// Selected proxy handler, or None if no suitable proxy available
-    async fn pick_smart(
+    async fn best_of(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        proxies: Vec<AnyOutboundHandler>,
     ) -> Option<AnyOutboundHandler> {
-        let proxies = self.get_proxies(true).await;
         if proxies.is_empty() {
             debug!("{} no proxies available", self.name());
             return None;
@@ -215,11 +246,10 @@ impl Handler {
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
 
         debug!(
-            "{} selecting proxy for site: {}, ip: {:?}, excluded: {:?}",
+            "{} selecting proxy for site: {}, ip: {:?}",
             self.name(),
             site,
-            dest_ip,
-            excluded
+            dest_ip
         );
 
         // Phase 1: Batch-fetch all proxy metrics from proxy_health WITHOUT
@@ -237,10 +267,6 @@ impl Handler {
         let mut metrics_list: Vec<ProxyMetrics> = Vec::new();
         for proxy in proxies {
             let name = proxy.name().to_string();
-            if excluded.contains(&name) {
-                continue;
-            }
-
             let health = self.proxy_health.health_metrics(&name).await;
             let delay = health
                 .last_delay
@@ -269,11 +295,6 @@ impl Handler {
                 rtt,
                 alive,
             });
-        }
-
-        if metrics_list.is_empty() {
-            debug!("{} no candidates after exclusion filter", self.name());
-            return None;
         }
 
         let site_tuning = self.proxy_health.get_site_tuning(sess);
@@ -623,28 +644,6 @@ impl Handler {
         state_guard.record_connection_result(proxy_name, site, dest_ip, delay, true);
     }
 
-    /// Record failed connection metrics
-    /// [`Self::pick_smart`] among the members that carry UDP, or that can
-    /// connect through another proxy.
-    async fn pick_capable(
-        &self,
-        sess: &Session,
-        udp: bool,
-    ) -> Option<AnyOutboundHandler> {
-        let mut excluded = HashSet::new();
-        for proxy in self.get_proxies(false).await {
-            let capable = if udp {
-                proxy.support_udp().await
-            } else {
-                !matches!(proxy.support_connector().await, ConnectorType::None)
-            };
-            if !capable {
-                excluded.insert(proxy.name().to_owned());
-            }
-        }
-        self.pick_smart(sess, &excluded).await
-    }
-
     /// For the paths without retries and statistics: the next pick must not
     /// prefer a proxy that just failed.
     async fn forget_on_error<T>(
@@ -662,6 +661,7 @@ impl Handler {
         res
     }
 
+    /// Record failed connection metrics
     async fn record_failure(
         &self,
         proxy_name: &str,
