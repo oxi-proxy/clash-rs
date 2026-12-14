@@ -12,7 +12,10 @@ use opentelemetry_semantic_conventions::{
 use serde::Serialize;
 use std::{io::IsTerminal, sync::OnceLock};
 use tokio::sync::broadcast::Sender;
-use tracing::{Level, event_enabled, level_filters::LevelFilter};
+use tracing::{
+    Level, dispatcher, event_enabled, level_filters::LevelFilter,
+    subscriber::NoSubscriber,
+};
 use tracing_log::LogTracer;
 #[cfg(feature = "telemetry")]
 use tracing_opentelemetry::OpenTelemetryLayer;
@@ -156,6 +159,11 @@ fn setup_logging_inner(
     cwd: &str,
     log_file: Option<String>,
 ) -> anyhow::Result<LoggingGuard> {
+    // Checked first: dropping a rejected telemetry subscriber can deadlock.
+    if !dispatcher::get_default(|current| current.is::<NoSubscriber>()) {
+        return Err(anyhow!("a tracing subscriber is already installed"));
+    }
+
     let default_log_level = format!("warn,clash={level}");
     let (filter, runtime_base) = match std::env::var(EnvFilter::DEFAULT_ENV) {
         Ok(directives) => parse_log_filters(&directives)
