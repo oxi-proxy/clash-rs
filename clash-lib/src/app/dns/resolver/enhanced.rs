@@ -946,8 +946,7 @@ impl ClashResolver for EnhancedResolver {
         self.fake_dns.is_some()
     }
 
-    async fn fake_ip_response(&self, request: &op::Message) -> Option<op::Message> {
-        let pool = self.fake_dns.as_ref()?;
+    async fn local_response(&self, request: &op::Message) -> Option<op::Message> {
         let query = request.queries.first()?;
         let kind = query.query_type();
         if !matches!(kind, rr::RecordType::A | rr::RecordType::AAAA) {
@@ -955,18 +954,21 @@ impl ClashResolver for EnhancedResolver {
         }
         let fqdn = query.name().to_ascii();
         let host = fqdn.trim_end_matches('.');
-        let hosts = self.hosts_entry(host);
-        if hosts.is_none() && self.fake_dns_for(host).is_none() {
-            return None;
-        }
-        let data = match (kind, hosts) {
-            (rr::RecordType::A, Some(ips)) => pick_v4(ips).map(rr::RData::from),
-            (rr::RecordType::A, None) => {
-                pool.lookup_v4(host).await.map(rr::RData::from)
+        let wants_v4 = kind == rr::RecordType::A;
+        let data = match self.hosts_entry(host) {
+            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
+            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
+            Some(_) => None,
+            None => {
+                let pool = self.fake_dns_for(host)?;
+                if wants_v4 {
+                    pool.lookup_v4(host).await.map(rr::RData::from)
+                } else if self.ipv6() {
+                    pool.lookup_v6(host).await.map(rr::RData::from)
+                } else {
+                    None
+                }
             }
-            _ if !self.ipv6() => None,
-            (_, Some(ips)) => pick_v6(ips).map(rr::RData::from),
-            (_, None) => pool.lookup_v6(host).await.map(rr::RData::from),
         };
         let mut response = build_dns_response_message(request, true);
         response.add_answers(data.map(|data| {
@@ -1196,7 +1198,7 @@ mod tests {
         );
         assert!(
             resolver
-                .fake_ip_response(&query("router.lan.", rr::RecordType::AAAA))
+                .local_response(&query("router.lan.", rr::RecordType::AAAA))
                 .await
                 .is_none()
         );
@@ -1279,7 +1281,7 @@ dns:
             }
             assert!(
                 resolver
-                    .fake_ip_response(&query("router.lan", RecordType::AAAA))
+                    .local_response(&query("router.lan", RecordType::AAAA))
                     .await
                     .is_none()
             );
@@ -1287,7 +1289,7 @@ dns:
             assert!(!resolver.answers_with_fake_ip("Router.LAN").await);
             assert!(
                 resolver
-                    .fake_ip_response(&query("Router.LAN", RecordType::AAAA))
+                    .local_response(&query("Router.LAN", RecordType::AAAA))
                     .await
                     .is_none()
             );
@@ -1958,7 +1960,7 @@ dns:
         ] {
             assert!(
                 resolver
-                    .fake_ip_response(&query("PROXY.example.com.", ty))
+                    .local_response(&query("PROXY.example.com.", ty))
                     .await
                     .is_none()
             );
@@ -2034,6 +2036,27 @@ dns:
                 Some(ip.parse().unwrap())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dns_clients_get_hosts_entries_without_fake_ip() -> anyhow::Result<()> {
+        let mut hosts = crate::common::trie::StringTrie::new();
+        hosts.insert("v4.test", Arc::new(vec!["192.0.2.1".parse()?]));
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.hosts = Some(hosts);
+
+        for (kind, expected) in [
+            (rr::RecordType::A, vec![rr::RData::A("192.0.2.1".parse()?)]),
+            (rr::RecordType::AAAA, vec![]),
+        ] {
+            let reply = resolver.local_response(&query("V4.test.", kind)).await;
+            let answers = reply
+                .map(|r| r.answers.into_iter().map(|x| x.data).collect::<Vec<_>>());
+            assert_eq!(answers, Some(expected));
+        }
+        let other = query("other.test.", rr::RecordType::A);
+        assert!(resolver.local_response(&other).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]

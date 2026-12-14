@@ -143,9 +143,9 @@ pub trait ClashResolver: Sync + Send {
         false
     }
 
-    /// The local reply to an A or AAAA query from a fake-IP client. `None`
+    /// The reply to an A or AAAA query from `hosts` or the fake-IP pool. `None`
     /// means the query has to be forwarded upstream.
-    async fn fake_ip_response(&self, _request: &op::Message) -> Option<op::Message> {
+    async fn local_response(&self, _request: &op::Message) -> Option<op::Message> {
         None
     }
 

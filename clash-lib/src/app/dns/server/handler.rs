@@ -24,7 +24,7 @@ pub async fn exchange_with_resolver<'a>(
             return Ok(build_dns_response_message(req, true));
         }
     }
-    if let Some(response) = resolver.fake_ip_response(req).await {
+    if let Some(response) = resolver.local_response(req).await {
         return Ok(response);
     }
     resolver.exchange(req).await.map_err(|e| {
@@ -70,7 +70,7 @@ mod tests {
             let mut resolver = MockClashResolver::new();
             resolver.expect_ipv6().return_const(false);
             resolver.expect_fake_ip_enabled().return_const(true);
-            resolver.expect_fake_ip_response().return_const(None);
+            resolver.expect_local_response().return_const(None);
             let response = upstream.clone();
             resolver
                 .expect_exchange()
@@ -121,7 +121,7 @@ mod tests {
                     upstream.clone()
                 };
                 let mut resolver = MockClashResolver::new();
-                resolver.expect_fake_ip_response().return_const(None);
+                resolver.expect_local_response().return_const(None);
                 resolver
                     .expect_answers_with_fake_ip()
                     .withf(|host| host == "example.test")
@@ -154,7 +154,7 @@ mod tests {
         upstream.add_answer(answer);
         let expected = upstream.clone();
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_response().return_const(None);
+        resolver.expect_local_response().return_const(None);
         resolver
             .expect_exchange()
             .withf(|req| req.queries[0].query_type() == RecordType::TXT)

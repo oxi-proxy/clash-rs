@@ -38,7 +38,7 @@ mod tests {
     async fn tcp_dns_exchanges_multiple_frames_on_one_stream() {
         let (mut client, server) = tokio::io::duplex(128);
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_response().return_const(None);
+        resolver.expect_local_response().return_const(None);
         resolver.expect_exchange().times(2).returning(|query| {
             let mut reply = Message::response(0, OpCode::Query);
             reply.add_queries(query.queries.clone());

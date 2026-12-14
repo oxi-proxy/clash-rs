@@ -51,6 +51,22 @@ fn server_failure(query: &Message) -> Message {
     reply
 }
 
+/// Cuts a reply that is larger than the client accepts over UDP, which makes it
+/// ask again over TCP.
+fn fit_udp(query: &[u8], reply: Vec<u8>) -> Vec<u8> {
+    const MIN_PAYLOAD: usize = 512;
+    if reply.len() <= MIN_PAYLOAD
+        || Message::from_vec(query)
+            .is_ok_and(|q| reply.len() <= usize::from(q.max_payload()))
+    {
+        return reply;
+    }
+    Message::from_vec(&reply)
+        .ok()
+        .and_then(|reply| reply.truncate().to_vec().ok())
+        .unwrap_or(reply)
+}
+
 /// Resolves hijacked queries in the background so a slow upstream does not
 /// stall the inbound's packet loop. Dropping it aborts pending queries.
 pub(crate) struct DnsHijacker {
@@ -91,7 +107,7 @@ impl DnsHijacker {
         let resolver = self.resolver.clone();
         self.tasks.spawn(async move {
             match exchange(&resolver, &query).await {
-                Ok(data) => reply(data).await,
+                Ok(data) => reply(fit_udp(&query, data)).await,
                 Err(e) => warn!("dropping hijacked dns query: {e}"),
             }
         });
@@ -120,7 +136,7 @@ mod tests {
 
     fn txt_resolver() -> ThreadSafeDNSResolver {
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_response().return_const(None);
+        resolver.expect_local_response().return_const(None);
         resolver.expect_exchange().returning(|req| {
             let mut reply =
                 Message::response(req.metadata.id.wrapping_add(1), OpCode::Query);
@@ -150,7 +166,7 @@ mod tests {
     #[tokio::test]
     async fn resolver_failure_answers_servfail() {
         let mut resolver = MockClashResolver::new();
-        resolver.expect_fake_ip_response().return_const(None);
+        resolver.expect_local_response().return_const(None);
         resolver
             .expect_exchange()
             .once()
@@ -181,6 +197,30 @@ mod tests {
         );
         let reply = Message::from_vec(&rx.await.unwrap()).unwrap();
         assert_eq!(reply.answers[0].record_type(), RecordType::TXT);
+    }
+
+    #[test]
+    fn replies_larger_than_the_client_accepts_are_cut() -> anyhow::Result<()> {
+        let mut query = txt_query();
+        let mut reply = Message::response(query.metadata.id, OpCode::Query);
+        for _ in 0..10 {
+            reply.add_answer(Record::from_rdata(
+                Name::from_ascii("example.test.")?,
+                60,
+                RData::TXT(TXT::try_new(std::iter::once([b'x'; 100].as_slice()))?),
+            ));
+        }
+        let reply = reply.to_vec()?;
+
+        let cut = Message::from_vec(&fit_udp(&query.to_vec()?, reply.clone()))?;
+        assert!(cut.metadata.truncation && cut.answers.is_empty());
+        assert_eq!(cut.metadata.id, query.metadata.id);
+
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(4096);
+        query.set_edns(edns);
+        assert_eq!(fit_udp(&query.to_vec()?, reply.clone()), reply);
+        Ok(())
     }
 
     #[tokio::test]
