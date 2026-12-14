@@ -106,9 +106,10 @@ impl ThreadSafeCacheFile {
 
     /// Writes unsaved changes to the file. This also happens every 10 seconds.
     pub(crate) async fn flush(&self) {
-        // One at a time, so that this also waits for a write under way.
-        let flushing = self.0.read().await.flushing.clone();
-        let _flushing = flushing.lock().await;
+        // One at a time, so that this also waits for a write under way. During
+        // a reload, two profiles may write the same file.
+        static FLUSHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let flushing = FLUSHING.lock().await;
         let (path, persist, mut db) = {
             let mut w = self.0.write().await;
             let Persistence {
@@ -123,6 +124,7 @@ impl ThreadSafeCacheFile {
             (w.path.clone(), w.persist, w.db.clone())
         };
         let written = tokio::task::spawn_blocking(move || {
+            let _flushing = flushing;
             // What this profile doesn't keep may have changed since it was
             // read.
             if let Ok(s) = std::fs::read_to_string(&path)
@@ -297,7 +299,6 @@ struct CacheFile {
     db: Db,
     /// Changed since the last flush.
     dirty: bool,
-    flushing: Arc<tokio::sync::Mutex<()>>,
     path: String,
 
     persist: Persistence,
@@ -331,7 +332,6 @@ impl CacheFile {
         Self {
             db,
             dirty,
-            flushing: Default::default(),
             path: path.to_owned(),
             persist,
         }
