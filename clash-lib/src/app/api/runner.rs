@@ -11,7 +11,6 @@ use axum::{
 use futures::future::OptionFuture;
 use http::{Method, header};
 use tokio::sync::{Mutex, broadcast::Sender};
-use tower::ServiceBuilder;
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 use tracing::{debug, error, info};
 
@@ -163,7 +162,16 @@ impl Runner for ApiRunner {
                 ))
                 .route_layer(cors)
                 .with_state(app_state)
-                .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
+                .layer(TraceLayer::new_for_http().make_span_with(
+                    // No query: it may hold the secret as `token`.
+                    |req: &axum::extract::Request| {
+                        tracing::debug_span!(
+                            "request",
+                            method = %req.method(),
+                            path = req.uri().path(),
+                        )
+                    },
+                ));
 
             #[cfg(feature = "mcp")]
             if let Some(shared) = mcp_state {
