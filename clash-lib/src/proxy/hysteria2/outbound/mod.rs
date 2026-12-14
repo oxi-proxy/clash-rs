@@ -9,7 +9,7 @@ use crate::{
         net::{OutboundInterface, PerBinding},
     },
     common::{
-        io::join_prefixed,
+        io::{Guarded, join_prefixed},
         singleflight::SingleFlight,
         tls::{DefaultTlsVerifier, build_tls_client_config},
     },
@@ -46,9 +46,9 @@ use std::{
     num::ParseIntError,
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, RwLock, atomic::AtomicU32},
+    sync::{Arc, RwLock, Weak, atomic::AtomicU32},
 };
-use tokio::sync::{Mutex, mpsc::error::TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, warn};
 
 #[derive(Clone)]
@@ -119,8 +119,6 @@ pub struct Handler {
     /// The dial in flight for each binding, shared by its callers.
     dials: SingleFlight<BindingKey, Result<Arc<HysteriaConnection>, String>>,
     next_session_id: AtomicU32,
-    // a send request guard to keep the connection alive
-    guard: Mutex<Option<H3ClientGuard>>,
     // support udp is decided by server
     support_udp: RwLock<bool>,
 }
@@ -186,7 +184,6 @@ impl Handler {
             next_session_id: AtomicU32::new(0),
             conn: Default::default(),
             dials: Default::default(),
-            guard: Mutex::new(None),
             support_udp: RwLock::new(true),
         })
     }
@@ -416,14 +413,12 @@ impl Handler {
                         format!("connect to {} failed: {}", self.opts.addr, e)
                     })?;
                 let session = Arc::new(session);
-                let hyst_conn = HysteriaConnection::new(
+                Ok(HysteriaConnection::new(
                     session,
                     self.opts.udp_mtu,
                     Some(driver),
                     Some(guard),
-                );
-                *self.guard.lock().await = None;
-                Ok(hyst_conn)
+                ))
             },
         )
         .await
@@ -577,6 +572,7 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
+/// Closed once the handler and every stream and UDP session let go of it.
 pub struct HysteriaConnection {
     pub conn: Arc<quinn::Connection>,
     pub udp_sessions: Arc<tokio::sync::Mutex<HashMap<u32, UdpSession>>>,
@@ -602,33 +598,30 @@ impl HysteriaConnection {
             _h3_conn: tokio::sync::Mutex::new(h3_conn),
             _h3_guard: tokio::sync::Mutex::new(h3_guard),
         });
-        tokio::spawn(Self::spawn_tasks(s.clone()));
+        tokio::spawn(Self::receive_datagrams(s.conn.clone(), Arc::downgrade(&s)));
 
         s
     }
 
-    async fn spawn_tasks(self: Arc<Self>) {
-        tracing::trace!("hysteria2 spawn_tasks: starting datagram receive loop");
+    /// Holds no strong reference, which would keep the connection open.
+    async fn receive_datagrams(conn: Arc<Connection>, this: Weak<Self>) {
         let err = loop {
-            tokio::select! {
-                res = self.conn.read_datagram() => {
-                    match res {
-                        Ok(pkt) => {
-                            tracing::trace!("hysteria2 received datagram: {} bytes", pkt.len());
-                            self.clone().recv_packet(pkt).await
-                        },
-                        Err(e) => {
-                            tracing::error!("hysteria2 read datagram error: {}", e);
-                            break e;
-                        }
-                    }
+            match conn.read_datagram().await {
+                Ok(pkt) => {
+                    let Some(this) = this.upgrade() else { return };
+                    this.recv_packet(pkt).await;
                 }
+                Err(quinn::ConnectionError::LocallyClosed) => return,
+                Err(e) => break e,
             }
         };
-        tracing::warn!("hysteria2 connection error: {:?}", err);
+        warn!("hysteria2 connection error: {err}");
     }
 
-    pub async fn connect_tcp(&self, sess: &Session) -> std::io::Result<AnyStream> {
+    pub async fn connect_tcp(
+        self: Arc<Self>,
+        sess: &Session,
+    ) -> std::io::Result<AnyStream> {
         let (mut tx, rx) = self.conn.open_bi().await?;
         tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination)
@@ -664,7 +657,8 @@ impl HysteriaConnection {
 
         // Keep payload bytes read in the same chunk as the response.
         let parts = framed_rx.into_parts();
-        Ok(join_prefixed(&parts.read_buf, parts.io, tx))
+        let stream = join_prefixed(&parts.read_buf, parts.io, tx);
+        Ok(Box::new(Guarded::new(stream, self)))
     }
 
     pub async fn connect_udp(
@@ -735,7 +729,7 @@ impl HysteriaConnection {
         Ok(())
     }
 
-    pub async fn recv_packet(self: Arc<Self>, pkt: Bytes) {
+    pub async fn recv_packet(&self, pkt: Bytes) {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
         let mut buf: BytesMut = pkt.into();
         let pkt = match codec::HysUdpPacket::decode(&mut buf) {
@@ -796,6 +790,12 @@ impl HysteriaConnection {
                 tracing::warn!("hysteria2 udp session not found: {}", session_id);
             }
         }
+    }
+}
+
+impl Drop for HysteriaConnection {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"");
     }
 }
 
@@ -1107,5 +1107,77 @@ mod dial_tests {
         let second = f.get(None, Ok(())).await.unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(f.runs.load(SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use std::time::Duration;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    use super::*;
+    use crate::{
+        app::dns::MockClashResolver,
+        proxy::hysteria2::inbound::{authenticate, build_quic_server_config},
+    };
+
+    /// A reload drops the handler. What it opened keeps working, and the
+    /// connection ends with the last of that.
+    #[tokio::test]
+    async fn connection_ends_with_its_last_user() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let server = quinn::Endpoint::server(
+            build_quic_server_config(None, None)?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let config: crate::config::internal::proxy::OutboundHysteria2 =
+            serde_yaml::from_str(&format!(
+                "{{name: hy2, server: 127.0.0.1, port: {}, password: p, \
+                 skip-cert-verify: true}}",
+                server.local_addr()?.port()
+            ))?;
+        let handler = Handler::try_from(config)?;
+        let sess = Session::default();
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+
+        let accept = async {
+            let incoming = server.accept().await;
+            let conn = incoming.ok_or_else(|| anyhow!("closed"))?.await?;
+            let users = HashMap::from([("p".to_owned(), String::new())]);
+            let (_, h3) = authenticate(&conn, &users).await?;
+            let (mut tx, mut rx) = conn.accept_bi().await?;
+            rx.read_chunk(usize::MAX, true).await?;
+            tx.write_all(&[0, 0, 0]).await?;
+            anyhow::Ok((conn, h3, tx, rx))
+        };
+        let connect = async {
+            let stream = handler.connect_stream(&sess, resolver.clone()).await?;
+            let datagram = handler.connect_datagram(&sess, resolver.clone()).await?;
+            anyhow::Ok((stream.io, datagram.io))
+        };
+        let ((conn, _h3, mut tx, mut rx), (mut stream, datagram)) =
+            timeout(Duration::from_secs(10), async {
+                tokio::try_join!(accept, connect)
+            })
+            .await??;
+
+        drop(handler);
+        stream.write_all(b"ping").await?;
+        let mut buf = [0; 4];
+        rx.read_exact(&mut buf).await?;
+        tx.write_all(&buf).await?;
+        stream.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"ping");
+
+        drop(stream);
+        let closed = timeout(Duration::from_millis(200), conn.closed()).await;
+        assert!(closed.is_err(), "the UDP session still uses it");
+        drop(datagram);
+        timeout(Duration::from_secs(5), conn.closed()).await?;
+        Ok(())
     }
 }
