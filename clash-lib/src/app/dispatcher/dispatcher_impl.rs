@@ -361,19 +361,13 @@ impl Dispatcher {
                 else {
                     continue;
                 };
-                let active_proxy =
-                    if let Some(group) = handler.try_as_group_handler() {
-                        group.get_active_proxy().await
-                    } else {
-                        None
-                    };
                 let key = OutboundHandleKey {
                     outbound_name: route.outbound_name.clone(),
                     src_addr,
                     destination: None,
                 };
                 let handlers =
-                    UdpSessionHandlers::new(&handler, active_proxy.as_ref());
+                    UdpSessionHandlers::new(&active_chain(&handler).await);
                 let dest = route.dest.clone();
 
                 // Never waits on the outbound: a slow connect or a congested
@@ -496,33 +490,53 @@ async fn outbound_handler(
     }
 }
 
+/// `handler` and the members selected below it. Ends at a plain outbound or at
+/// a group that picks its member on connect.
+async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
+    let mut chain = vec![];
+    let mut next = Some(handler.clone());
+    while let Some(handler) = next {
+        next = match handler.try_as_group_handler() {
+            Some(group) => group.get_active_proxy().await,
+            None => None,
+        };
+        chain.push(handler);
+    }
+    chain
+}
+
 /// Whether a UDP association through `handler` may only reach the destination
 /// it was opened for. A group that picks its member on connect counts as
 /// limited when any member is.
 async fn single_udp_destination(handler: &AnyOutboundHandler) -> bool {
     let mut pending = vec![handler.clone()];
     while let Some(handler) = pending.pop() {
+        let Some(handler) = active_chain(&handler).await.pop() else {
+            continue;
+        };
         let Some(group) = handler.try_as_group_handler() else {
             if handler.single_udp_destination() {
                 return true;
             }
             continue;
         };
-        match group.get_active_proxy().await {
-            Some(active) => pending.push(active),
-            // Only the last hop of a relay sees the destination, but DIRECT
-            // passes it on to the hop before.
-            None if matches!(handler.proto(), OutboundType::Relay) => {
-                for hop in group.get_proxies().await.into_iter().rev() {
-                    let may_be_direct = matches!(hop.proto(), OutboundType::Direct)
-                        || hop.try_as_group_handler().is_some();
-                    pending.push(hop);
-                    if !may_be_direct {
-                        break;
-                    }
-                }
+        let members = group.get_proxies().await;
+        if !matches!(handler.proto(), OutboundType::Relay) {
+            pending.extend(members);
+            continue;
+        }
+        // Only the last hop of a relay sees the destination, but DIRECT passes
+        // it on to the hop before.
+        for hop in members.into_iter().rev() {
+            let Some(hop) = active_chain(&hop).await.pop() else {
+                continue;
+            };
+            let may_be_direct = matches!(hop.proto(), OutboundType::Direct)
+                || hop.try_as_group_handler().is_some();
+            pending.push(hop);
+            if !may_be_direct {
+                break;
             }
-            None => pending.extend(group.get_proxies().await),
         }
     }
     false
@@ -627,6 +641,10 @@ async fn connect_udp_association(
 // or look for cached IP
 // if the destination is a domain name, don't resolve
 
+/// Bounds the tables that map replies back, for long-lived sessions with many
+/// destinations.
+const ORIG_MAP_MAX: usize = 256;
+
 /// Per-session relay task: owns orig_map and all dst_addr substitution logic.
 /// The local -> remote arm rewrites dst_addr to the logical destination (from
 /// reverse_lookup) and saves the original for src_addr restoration. Returns
@@ -643,9 +661,6 @@ async fn relay_udp_session<W, R>(
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
 {
-    // Bound the reverse-mapping table to prevent unbounded memory growth on
-    // long-lived sessions with many dests.
-    const ORIG_MAP_MAX: usize = 256;
     let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
@@ -720,19 +735,16 @@ async fn relay_udp_session<W, R>(
                 // receives (server push, a download over QUIC) is not idle.
                 activity.touch();
                 let orig = orig_map.get(&packet.src_addr).or_else(|| {
-                    if plain_dests.contains(&packet.src_addr)
-                        || plain_dests.len() >= ORIG_MAP_MAX
-                    {
-                        None
-                    } else if packet.src_addr.is_domain() {
-                        sole_orig.as_ref().or(last_orig.as_ref())
-                    } else if orig_map.is_empty() {
-                        None
-                    } else {
+                    match &packet.src_addr {
+                        src if plain_dests.contains(src) => None,
+                        SocksAddr::Domain(..) => {
+                            sole_orig.as_ref().or(last_orig.as_ref())
+                        }
+                        SocksAddr::Ip(_) if orig_map.is_empty() => None,
                         // Proxy didn't echo dst_addr as src.
-                        sole_orig.as_ref().or_else(|| {
-                            sole_orig_on_port(&orig_map, packet.src_addr.port())
-                        })
+                        SocksAddr::Ip(src) => sole_orig.as_ref().or_else(|| {
+                            sole_orig_on_port(&orig_map, &plain_dests, src.port())
+                        }),
                     }
                 });
                 if let Some(orig) = orig {
@@ -763,11 +775,21 @@ async fn relay_udp_session<W, R>(
     });
 }
 
-/// The rewritten destination on `port`, if there is exactly one.
-fn sole_orig_on_port(
-    orig_map: &HashMap<SocksAddr, SocksAddr>,
+/// The rewritten destination on `port`, if no other destination explains a
+/// reply from an unknown IP. Full tables may have forgotten one.
+fn sole_orig_on_port<'a>(
+    orig_map: &'a HashMap<SocksAddr, SocksAddr>,
+    plain_dests: &HashSet<SocksAddr>,
     port: u16,
-) -> Option<&SocksAddr> {
+) -> Option<&'a SocksAddr> {
+    if orig_map.len() >= ORIG_MAP_MAX
+        || plain_dests.len() >= ORIG_MAP_MAX
+        || plain_dests
+            .iter()
+            .any(|d| d.is_domain() && d.port() == port)
+    {
+        return None;
+    }
     let mut origs = orig_map.iter().filter(|(dest, _)| dest.port() == port);
     match (origs.next(), origs.next()) {
         (Some((_, orig)), None) => Some(orig),
@@ -1085,29 +1107,16 @@ impl OutboundHandleKey {
 // A provider refresh can replace an outbound or a group's active member under
 // the same name. Weak references identify those instances without keeping them
 // alive.
-struct UdpSessionHandlers {
-    outbound: Weak<dyn OutboundHandler>,
-    active_proxy: Option<Weak<dyn OutboundHandler>>,
-}
+struct UdpSessionHandlers(Vec<Weak<dyn OutboundHandler>>);
 
 impl UdpSessionHandlers {
-    fn new(
-        outbound: &AnyOutboundHandler,
-        active_proxy: Option<&AnyOutboundHandler>,
-    ) -> Self {
-        Self {
-            outbound: Arc::downgrade(outbound),
-            active_proxy: active_proxy.map(Arc::downgrade),
-        }
+    fn new(active_chain: &[AnyOutboundHandler]) -> Self {
+        Self(active_chain.iter().map(Arc::downgrade).collect())
     }
 
     fn matches(&self, other: &Self) -> bool {
-        self.outbound.ptr_eq(&other.outbound)
-            && match (&self.active_proxy, &other.active_proxy) {
-                (Some(a), Some(b)) => a.ptr_eq(b),
-                (None, None) => true,
-                _ => false,
-            }
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|(a, b)| a.ptr_eq(b))
     }
 }
 
@@ -1230,7 +1239,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(4);
         let handle = tokio::spawn(async {});
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None);
+        let route = || UdpSessionHandlers::new(std::slice::from_ref(&handler));
         map.insert(udp_key(), route(), handle, tx, Activity::new());
 
         // Receiver alive: the cached sender is reused.
@@ -1253,7 +1262,7 @@ mod tests {
         let group = outbound("group");
         let member = outbound("proxy");
         let route = |member: &AnyOutboundHandler| {
-            UdpSessionHandlers::new(&group, Some(member))
+            UdpSessionHandlers::new(&[group.clone(), member.clone()])
         };
         map.insert(udp_key(), route(&member), handle, tx, Activity::new());
 
@@ -1403,7 +1412,7 @@ mod tests {
     async fn reply_only_udp_session_stays_alive() {
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None);
+        let route = || UdpSessionHandlers::new(std::slice::from_ref(&handler));
         let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
         let (local_tx, mut local_rx) = tokio::sync::mpsc::channel(8);
         let sess = Session {
@@ -1509,6 +1518,9 @@ mod tests {
             plain
         );
         assert_eq!(reply_src(&mixed, peer.clone()).await, peer);
+        // A plain domain on the port may be the sender too.
+        let domain = [("198.18.0.1:443", "a.example"), ("b.example:443", "")];
+        assert_eq!(reply_src(&domain, real.clone()).await, real);
         // A domain source can't be delivered to TUN: use the latest target.
         assert_eq!(
             reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
@@ -1522,7 +1534,7 @@ mod tests {
         let handler = outbound("proxy");
         mgr.dispatch(
             udp_key(),
-            UdpSessionHandlers::new(&handler, None),
+            UdpSessionHandlers::new(std::slice::from_ref(&handler)),
             packet(),
             std::future::ready(false),
             |forwarder, _| {
@@ -1539,11 +1551,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn groups_are_single_destination_when_the_member_used_may_be() {
+    async fn groups_are_single_destination_when_the_member_used_may_be()
+    -> anyhow::Result<()> {
         use crate::{
-            app::{dns::MockClashResolver, remote_content_manager::ProxyManager},
+            app::{
+                dns::MockClashResolver,
+                remote_content_manager::{ProxyManager, providers},
+            },
             proxy::{
-                group::{loadbalance, relay},
+                group::{loadbalance, relay, selector, selector::SelectorControl},
                 mocks::MockDummyProxyProvider,
                 trojan, vmess,
             },
@@ -1606,6 +1622,48 @@ mod tests {
             assert_eq!(single_udp_destination(&balance).await, balanced);
             assert_eq!(single_udp_destination(&relay).await, relayed);
         }
+
+        // A relay ending in a selector follows the selected member.
+        let provider = |members: Vec<AnyOutboundHandler>| {
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || members.clone());
+            Arc::new(provider) as providers::proxy_provider::ArcProxyProvider
+        };
+        let select = async |name: &str, members, selected: &str| {
+            Arc::new(
+                selector::Handler::new(
+                    selector::HandlerOptions {
+                        name: name.to_owned(),
+                        ..Default::default()
+                    },
+                    vec![provider(members)],
+                    Some(selected.to_owned()),
+                )
+                .await,
+            )
+        };
+        let inner =
+            select("inner", vec![trojan.clone(), direct.clone()], "trojan").await;
+        let members = vec![vmess.clone(), inner.clone() as AnyOutboundHandler];
+        let relay = relay::Handler::new(
+            relay::HandlerOptions::default(),
+            vec![provider(members)],
+        );
+        assert!(!single_udp_destination(&relay).await);
+
+        // A switch in a nested group retires the associations made before it.
+        let outer: AnyOutboundHandler =
+            select("outer", vec![inner.clone() as _], "inner").await;
+        let before = UdpSessionHandlers::new(&active_chain(&outer).await);
+        assert!(
+            before.matches(&UdpSessionHandlers::new(&active_chain(&outer).await))
+        );
+        inner.select("direct").await?;
+        assert!(
+            !before.matches(&UdpSessionHandlers::new(&active_chain(&outer).await))
+        );
+        assert!(single_udp_destination(&relay).await);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1617,7 +1675,7 @@ mod tests {
                 let dst = SocksAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
                 mgr.dispatch(
                     udp_key(),
-                    UdpSessionHandlers::new(&handler, None),
+                    UdpSessionHandlers::new(std::slice::from_ref(&handler)),
                     (UdpPacket::new(vec![], src().into(), dst.clone()), dst),
                     std::future::ready(single),
                     |forwarder, _| {
@@ -1649,7 +1707,7 @@ mod tests {
             map.make_room(&key(port));
             map.insert(
                 key(port),
-                UdpSessionHandlers::new(&handler, None),
+                UdpSessionHandlers::new(std::slice::from_ref(&handler)),
                 tokio::spawn(async {}),
                 tx,
                 Activity::new(),
@@ -1666,7 +1724,7 @@ mod tests {
     async fn pending_udp_connect_does_not_block_other_flows() {
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
-        let route = || UdpSessionHandlers::new(&handler, None);
+        let route = || UdpSessionHandlers::new(std::slice::from_ref(&handler));
         let slow_key = || OutboundHandleKey {
             outbound_name: "slow".to_owned(),
             src_addr: src(),
