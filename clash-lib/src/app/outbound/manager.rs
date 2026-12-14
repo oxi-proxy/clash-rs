@@ -878,7 +878,7 @@ mod tests {
             groups: serde_yaml::from_str(
                 "[{name: hops, type: select, proxies: [a]}, {name: auto, type: \
                  select, proxies: [exit]}, {name: chain, type: relay, proxies: [a, \
-                 b]}]",
+                 b]}, {name: nested, type: relay, proxies: [a, hops, b]}]",
             )?,
             ..options()
         })
@@ -891,6 +891,7 @@ mod tests {
         for (group, expected) in [
             ("auto", vec!["exit", "a", "hops", "auto"]),
             ("chain", vec!["b", "a", "chain"]),
+            ("nested", vec!["b", "a", "hops", "a", "nested"]),
         ] {
             let group = mgr
                 .get_outbound(group)

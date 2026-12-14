@@ -597,6 +597,7 @@ impl RemoteConnector for RecordingConnector {
         DirectConnector::new()
             .connect_stream(resolver, address, port, iface, None)
             .await
+            .map(|opened| opened.through("upstream"))
     }
 
     async fn connect_datagram(
@@ -621,7 +622,9 @@ async fn dials_go_through_the_dialer_proxy() {
         so_mark: Some(SocketMark::from(42)),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
+    let opened = h.connect_stream(&sess, resolver()).await.unwrap();
+    assert_eq!(opened.chain, [h.name(), "upstream"]);
+    let mut s = opened.io;
     s.write_all(b"ping").await.unwrap();
     let mut got = [0; 4];
     s.read_exact(&mut got).await.unwrap();

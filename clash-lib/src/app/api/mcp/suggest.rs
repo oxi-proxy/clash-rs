@@ -66,6 +66,7 @@ struct Event<'a> {
 pub fn cluster(
     failures: &[DialFailure],
     closed: &[ClosedFlowInfo],
+    relays: &[String],
     min_count: usize,
 ) -> Vec<Cluster> {
     let dials = failures.iter().map(|f| Event {
@@ -85,7 +86,13 @@ pub fn cluster(
         .map(|c| Event {
             host: &c.host,
             port: c.destination_port,
-            outbound: c.proxy_chain.first().map_or("", String::as_str),
+            // The last hop of a relay may be DIRECT: blame the whole relay.
+            outbound: c
+                .proxy_chain
+                .iter()
+                .find(|name| relays.contains(name))
+                .or(c.proxy_chain.first())
+                .map_or("", String::as_str),
             rule: &c.rule,
             rule_payload: &c.rule_payload,
             signal: Signal::NoResponse,
@@ -182,18 +189,44 @@ mod tests {
             fail("ads.example.net", "REJECT"),
             fail("ads.example.net", "REJECT"),
         ];
-        let c = cluster(&f, &[], 2);
+        let c = cluster(&f, &[], &[], 2);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].key, "example.com");
         assert_eq!(c[0].outbound, "DIRECT");
         assert_eq!(c[0].hosts, vec!["a.example.com", "b.example.com"]);
         assert_eq!(rule_line(&c[0], "proxy"), "DOMAIN-SUFFIX,example.com,proxy");
 
-        let c = cluster(&f, &[], 1);
+        let c = cluster(&f, &[], &[], 1);
         let ip = c.iter().find(|c| c.is_ip).unwrap();
         assert_eq!(
             rule_line(ip, "proxy"),
             "IP-CIDR,1.2.3.4/32,proxy,no-resolve"
         );
+    }
+
+    #[test]
+    fn silent_relays_are_not_direct() {
+        let silent = |chain: &[&str]| ClosedFlowInfo {
+            uuid: uuid::Uuid::new_v4(),
+            upload_total: 1,
+            download_total: 0,
+            start_time: Utc::now(),
+            proxy_chain: chain.iter().map(|name| name.to_string()).collect(),
+            rule: "Match".into(),
+            rule_payload: String::new(),
+            host: "example.com".into(),
+            destination_port: 443,
+            network: "TCP".into(),
+            source_ip: String::new(),
+            inbound: String::new(),
+            country: None,
+            asn: None,
+        };
+        let outbound = |chain: &[&str]| {
+            let c = cluster(&[], &[silent(chain)], &["relay".to_owned()], 1);
+            c.into_iter().map(|c| c.outbound).collect::<Vec<_>>()
+        };
+        assert_eq!(outbound(&["DIRECT", "node", "relay", "auto"]), ["relay"]);
+        assert_eq!(outbound(&["DIRECT", "auto"]), ["DIRECT"]);
     }
 }

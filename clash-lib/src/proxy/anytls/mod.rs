@@ -394,7 +394,9 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        let Connected { io: stream, chain } = connector
+        let Connected {
+            io: stream, chain, ..
+        } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
@@ -414,7 +416,9 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedDatagram> {
-        let Connected { io: stream, chain } = connector
+        let Connected {
+            io: stream, chain, ..
+        } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),

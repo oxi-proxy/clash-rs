@@ -200,7 +200,7 @@ impl OutboundHandler for Handler {
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
 
-        Ok(s.through(self.name()))
+        Ok(s.through_hop(self.name()))
     }
 
     async fn connect_datagram_with_connector(
@@ -218,7 +218,7 @@ impl OutboundHandler for Handler {
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
 
-        Ok(d.through(self.name()))
+        Ok(d.through_hop(self.name()))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {

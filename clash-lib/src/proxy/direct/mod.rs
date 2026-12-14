@@ -120,7 +120,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedStream> {
-        let Connected { io: s, chain } = connector
+        let Connected { io: s, chain, .. } = connector
             .connect_stream(
                 resolver,
                 sess.destination.host().as_str(),
@@ -138,7 +138,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedDatagram> {
-        let Connected { io: d, chain } = connector
+        let Connected { io: d, chain, .. } = connector
             .connect_datagram(
                 resolver,
                 sess.destination.clone(),

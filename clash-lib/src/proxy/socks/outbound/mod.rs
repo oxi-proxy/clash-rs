@@ -85,7 +85,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<Socks5Datagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let mut s = if let Some(tls_client) = self.opts.tls_client.as_ref() {
             tls_client.wrap(s).await?
         } else {
@@ -133,12 +133,13 @@ impl Handler {
             )
             .await?;
 
-        Ok(Socks5Datagram::new(
+        let d = Socks5Datagram::new(
             s,
             (bind_ip, bind_port).into(),
             relay_ip,
             datagram.io,
-        ))
+        );
+        Ok(Connected::via(Box::new(d), self.name(), datagram.chain))
     }
 }
 
@@ -216,7 +217,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedStream> {
-        let Connected { io: s, chain } = connector
+        let Connected { io: s, chain, .. } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
@@ -237,7 +238,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedDatagram> {
-        let Connected { io: s, chain } = connector
+        let s = connector
             .connect_stream(
                 resolver.clone(),
                 self.opts.server.as_str(),
@@ -247,11 +248,8 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let d = self
-            .inner_connect_datagram(s, sess, resolver, connector)
-            .await?;
-
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        self.inner_connect_datagram(s.io, sess, resolver, connector)
+            .await
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

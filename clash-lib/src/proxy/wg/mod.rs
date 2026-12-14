@@ -171,7 +171,7 @@ impl Handler {
             .unwrap_or_default();
 
         let connector = self.connector.read().await.clone();
-        let wg = wireguard::WireguardTunnel::new(
+        let mut wg = wireguard::WireguardTunnel::new(
             Config {
                 private_key: self.opts.private_key.0.into(),
                 endpoint_public_key: self.opts.public_key.0.into(),
@@ -195,7 +195,7 @@ impl Handler {
         .await
         .map_err(map_io_error)?;
 
-        let dialer_chain = wg.dialer_chain.clone();
+        let dialer_chain = std::mem::take(&mut wg.dialer_chain);
         let wg_handle = tokio::spawn(async move {
             wg.start_polling().await;
         });

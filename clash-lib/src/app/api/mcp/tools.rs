@@ -1104,10 +1104,25 @@ impl ClashMcp {
         let c = self.comps();
         let failures = c.statistics_manager.dial_failures();
         let closed = c.statistics_manager.closed_flows_snapshot().await;
-        let clusters =
-            suggest::cluster(&failures, &closed, a.min_failures.unwrap_or(2));
-
         let om = c.outbound_manager.clone();
+        let proxies = to_json(&om.get_proxies().await)?;
+        let of_type = |proxy_type: &str| {
+            let mut names: Vec<_> = proxies
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, p)| p["type"] == proxy_type)
+                .map(|(n, _)| n.clone())
+                .collect();
+            names.sort();
+            names
+        };
+        let clusters = suggest::cluster(
+            &failures,
+            &closed,
+            &of_type("Relay"),
+            a.min_failures.unwrap_or(2),
+        );
         let target = match a.target {
             Some(t) => {
                 om.get_outbound(&t)
@@ -1115,18 +1130,7 @@ impl ClashMcp {
                     .ok_or_else(|| invalid(format!("no proxy named {t}")))?;
                 Some(t)
             }
-            None => {
-                let all = to_json(&om.get_proxies().await)?;
-                all.as_object().and_then(|m| {
-                    let mut names: Vec<_> = m
-                        .iter()
-                        .filter(|(n, p)| *n != "GLOBAL" && p["type"] == "Selector")
-                        .map(|(n, _)| n.clone())
-                        .collect();
-                    names.sort();
-                    names.into_iter().next()
-                })
-            }
+            None => of_type("Selector").into_iter().find(|n| n != "GLOBAL"),
         };
 
         let rules = c.router.get_all_rules();

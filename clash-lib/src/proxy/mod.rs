@@ -191,25 +191,47 @@ pub type AnyOutboundDatagram =
 pub struct Connected<T> {
     pub io: T,
     pub chain: Vec<String>,
+    /// How many names at the end of `chain` belong to the connection that
+    /// carries this one.
+    carrier_len: usize,
 }
 
 impl<T> Connected<T> {
     pub fn new(io: T, proxy: &str) -> Self {
+        Self::via(io, proxy, Vec::new())
+    }
+
+    /// Goes through no proxy.
+    fn direct(io: T) -> Self {
         Self {
             io,
-            chain: vec![proxy.to_owned()],
+            chain: Vec::new(),
+            carrier_len: 0,
         }
     }
 
     /// Opened by `proxy` over a connection that goes through `chain`.
     pub fn via(io: T, proxy: &str, mut chain: Vec<String>) -> Self {
+        let carrier_len = chain.len();
         chain.insert(0, proxy.to_owned());
-        Self { io, chain }
+        Self {
+            io,
+            chain,
+            carrier_len,
+        }
     }
 
     /// Adds the group that chose this connection.
     pub fn through(mut self, group: &str) -> Self {
         self.chain.push(group.to_owned());
+        self
+    }
+
+    /// Adds the group that chose this hop of a relay. The hops that carry it
+    /// stay behind it.
+    pub fn through_hop(mut self, group: &str) -> Self {
+        let carrier = self.chain.len() - self.carrier_len;
+        self.chain.insert(carrier, group.to_owned());
         self
     }
 }

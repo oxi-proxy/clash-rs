@@ -36,7 +36,7 @@ use crate::{
         net::{OutboundInterface, SocketMark},
     },
     proxy::{
-        AnyStream,
+        AnyStream, Connected,
         datagram::{UdpPacket, is_sink_closed},
         transport::{TLSOptions, TlsClient, Transport},
         utils::RemoteConnector,
@@ -251,6 +251,16 @@ pub struct DialerInner {
     /// Cancelled when the app side of the connection goes away; reads the
     /// host does for the connection then end.
     pub closed: CancellationToken,
+    /// The proxies that carry the connection the plugin opened last.
+    pub chain: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl DialerInner {
+    /// Notes the proxies `opened` goes through.
+    fn opened<C>(&self, opened: Connected<C>) -> C {
+        *self.chain.lock().unwrap_or_else(|e| e.into_inner()) = opened.chain;
+        opened.io
+    }
 }
 
 fn check_host(host: &str) -> Result<(), String> {
@@ -431,7 +441,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await
-                .map(|opened| opened.io)
+                .map(|opened| d.opened(opened))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
@@ -471,7 +481,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await?;
-            client.proxy_stream(s.io).await
+            client.proxy_stream(d.opened(s)).await
         }
         .await
         .map_err(|e| e.to_string());
@@ -496,7 +506,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await
-                .map(|opened| opened.io)
+                .map(|opened| d.opened(opened))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };

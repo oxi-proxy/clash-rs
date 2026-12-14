@@ -147,7 +147,7 @@ impl OutboundHandler for Handler {
         let s = proxy
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
-        Ok(s.through(self.name()))
+        Ok(s.through_hop(self.name()))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {

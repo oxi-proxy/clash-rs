@@ -66,9 +66,8 @@ pub async fn copy_bidirectional(
     {
         // splice when both ends are raw TcpStreams: a socks5/http listener on
         // one side, a direct outbound on the other
-        if a.underlying_socket().is_some()
+        if let Some(a) = a.underlying_socket()
             && let Some(b) = b.splice_parts()
-            && let Some(a) = a.underlying_socket()
         {
             tracing::trace!("using zero copy for bidirectional copy");
             return tokio::select! {

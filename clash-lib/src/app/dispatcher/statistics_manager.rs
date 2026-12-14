@@ -454,7 +454,7 @@ impl Manager {
     /// Return `Arc<TrackerInfo>` for every currently-active connection.
     /// Unlike `snapshot()`, this preserves the full `session_holder` so
     /// callers can access destination, source, and network fields directly.
-    pub async fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
+    pub fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
         let conns = self.connections.lock().unwrap();
         conns.values().map(|(info, _)| info.clone()).collect()
     }

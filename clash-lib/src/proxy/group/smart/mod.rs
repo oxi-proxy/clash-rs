@@ -702,7 +702,7 @@ impl OutboundHandler for Handler {
             let s = proxy
                 .connect_stream_with_connector(sess, resolver, connector)
                 .await?;
-            Ok(s.through(self.name()))
+            Ok(s.through_hop(self.name()))
         } else {
             Err(io::Error::other("no available proxy in smart group"))
         }

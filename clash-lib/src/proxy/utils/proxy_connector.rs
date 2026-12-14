@@ -95,10 +95,7 @@ impl RemoteConnector for DirectConnector {
 
         new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
             .await
-            .map(|x| Connected {
-                io: Box::new(x) as _,
-                chain: Vec::new(),
-            })
+            .map(|x| Connected::direct(Box::new(x) as _))
     }
 
     async fn connect_datagram(
@@ -119,10 +116,7 @@ impl RemoteConnector for DirectConnector {
         .await
         .map(|x| PacketDatagram::new(DirectUdpIo::new(x, resolver)))?;
 
-        Ok(Connected {
-            io: Box::new(dgram),
-            chain: Vec::new(),
-        })
+        Ok(Connected::direct(Box::new(dgram)))
     }
 }
 

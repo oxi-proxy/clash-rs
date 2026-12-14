@@ -644,7 +644,7 @@ impl OutboundHandler for Handler {
         {
             Ok(s) => {
                 self.record_success(fastest.name());
-                Ok(s.through(self.name()))
+                Ok(s.through_hop(self.name()))
             }
             Err(e) => {
                 self.record_failure(fastest.name());
@@ -668,7 +668,7 @@ impl OutboundHandler for Handler {
         {
             Ok(d) => {
                 self.record_success(fastest.name());
-                Ok(d.through(self.name()))
+                Ok(d.through_hop(self.name()))
             }
             Err(e) => {
                 self.record_failure(fastest.name());

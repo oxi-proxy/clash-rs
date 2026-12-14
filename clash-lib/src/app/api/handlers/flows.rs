@@ -241,7 +241,7 @@ pub(crate) async fn build_flow_records(
 
     // Active connections — use active_connections_snapshot so session_holder
     // is preserved (snapshot() materialises a reduced view that drops it).
-    let active = mgr.active_connections_snapshot().await;
+    let active = mgr.active_connections_snapshot();
     for info in &active {
         let chains = info.proxy_chain.clone();
         merge_info!(info, chains, true);

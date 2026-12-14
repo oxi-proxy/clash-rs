@@ -179,6 +179,7 @@ impl Handler {
             so_mark: sess.so_mark,
             via_proxy: self.cfg.connect_via.is_some(),
             closed: Default::default(),
+            chain: Default::default(),
         })
     }
 }
@@ -219,12 +220,15 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedStream> {
         let dialer = self.dialer(sess, resolver).await?;
+        let chain = dialer.chain.clone();
         let s = self
             .instance()
             .await?
             .connect_stream(dialer, &sess.destination)
             .await?;
-        Ok(Connected::new(Box::new(s), self.name()))
+        let chain =
+            std::mem::take(&mut *chain.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(Connected::via(Box::new(s), self.name(), chain))
     }
 
     async fn connect_datagram(
@@ -233,6 +237,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
         let dialer = self.dialer(sess, resolver).await?;
+        let chain = dialer.chain.clone();
         let instance = self.instance().await?;
         if !instance.supports_udp() {
             return Err(std::io::Error::other(format!(
@@ -242,7 +247,9 @@ impl OutboundHandler for Handler {
             )));
         }
         let d = instance.connect_datagram(dialer).await?;
-        Ok(Connected::new(Box::new(d), self.name()))
+        let chain =
+            std::mem::take(&mut *chain.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(Connected::via(Box::new(d), self.name(), chain))
     }
 
     async fn support_connector(&self) -> ConnectorType {
