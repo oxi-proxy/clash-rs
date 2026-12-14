@@ -245,15 +245,11 @@ mod tests {
     async fn connect_returns_the_client_stream_and_early_data() -> anyhow::Result<()>
     {
         use anyhow::Context;
-        use tokio::{
-            io::AsyncWriteExt,
-            net::{TcpListener, TcpStream},
-        };
+        use tokio::io::AsyncWriteExt;
 
         for early in ["", "early"] {
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
-            let mut client = TcpStream::connect(listener.local_addr()?).await?;
-            let server: AnyStream = Box::new(listener.accept().await?.0);
+            let (mut client, server) = tokio::io::duplex(4096);
+            let server: AnyStream = Box::new(server);
             let request = format!("CONNECT a.test:443 HTTP/1.1\r\n\r\n{early}");
             client.write_all(request.as_bytes()).await?;
 
