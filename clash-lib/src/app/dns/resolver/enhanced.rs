@@ -2371,7 +2371,7 @@ dns:
         use crate::app::remote_content_manager::providers::{
             Provider,
             rule_provider::{
-                RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
+                RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
                 ThreadSafeRuleProvider,
             },
         };
@@ -2418,17 +2418,10 @@ dns:
         assert_eq!(answer(&resolver, "a.example.com.").await, ip(2));
         assert!(!fake_dns.should_skip("a.example.com"));
 
-        let provider = RuleProviderImpl::new(
-            "set".to_owned(),
-            RuleSetBehavior::Domain,
-            RuleSetFormat::Yaml,
-            None,
-            None,
-            None,
-            None,
-            Some(vec!["a.example.com".to_owned()]),
-            None,
-        );
+        let provider = RuleProviderImpl::new(RuleProviderOptions {
+            inline_rules: Some(vec!["a.example.com".to_owned()]),
+            ..RuleProviderOptions::for_test("set", RuleSetBehavior::Domain)
+        });
         provider.initialize().await.unwrap();
         let providers = HashMap::from([(
             "set".to_owned(),
@@ -2452,7 +2445,8 @@ dns:
     #[tokio::test]
     async fn fallback_filter_rules_pick_the_servers() -> anyhow::Result<()> {
         use crate::app::remote_content_manager::providers::rule_provider::{
-            RuleProviderImpl, RuleSetBehavior, RuleSetFormat, ThreadSafeRuleProvider,
+            RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
+            ThreadSafeRuleProvider,
         };
         use std::sync::atomic::Ordering;
 
@@ -2496,17 +2490,11 @@ dns:
         // The rule set has not been loaded yet.
         assert_eq!(ask(r, "a.test.", ok).await?, (ip(FALLBACK), 1, 1));
 
-        let provider: ThreadSafeRuleProvider = Arc::new(RuleProviderImpl::new(
-            "trusted".to_owned(),
-            RuleSetBehavior::Ipcidr,
-            RuleSetFormat::Yaml,
-            None,
-            None,
-            None,
-            None,
-            Some(vec!["192.0.2.0/24".to_owned()]),
-            None,
-        ));
+        let provider: ThreadSafeRuleProvider =
+            Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+                inline_rules: Some(vec!["192.0.2.0/24".to_owned()]),
+                ..RuleProviderOptions::for_test("trusted", RuleSetBehavior::Ipcidr)
+            }));
         provider.initialize().await?;
         let providers =
             std::collections::HashMap::from([("trusted".to_owned(), provider)]);

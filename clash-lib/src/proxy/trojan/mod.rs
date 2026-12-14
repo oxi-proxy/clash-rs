@@ -209,11 +209,7 @@ impl OutboundHandler for Handler {
 
         let stream = self.inner_proxy_stream(stream, sess, true).await?;
 
-        let d = FramedDatagram::new(
-            stream,
-            TrojanUdpCodec::new(sess.destination.clone()),
-            "trojan",
-        );
+        let d = FramedDatagram::new(stream, TrojanUdpCodec, "trojan");
 
         let chained = InstrumentedDatagramWrapper::new(d);
         chained.append_to_chain(self.name()).await;

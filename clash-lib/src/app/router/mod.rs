@@ -2,7 +2,9 @@ use super::{
     dns::ThreadSafeDNSResolver,
     remote_content_manager::providers::{
         file_vehicle, http_vehicle,
-        rule_provider::{RuleProviderImpl, ThreadSafeRuleProvider},
+        rule_provider::{
+            RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+        },
     },
 };
 use crate::{
@@ -245,7 +247,18 @@ impl Router {
         let mut rule_provider_registry: HashMap<String, ThreadSafeRuleProvider> =
             HashMap::new();
         for (name, provider) in rule_providers.into_iter() {
-            match provider {
+            let base = |behavior| RuleProviderOptions {
+                name: name.clone(),
+                behavior,
+                format: Default::default(),
+                interval: None,
+                vehicle: None,
+                mmdb: mmdb.clone(),
+                geodata: geodata.clone(),
+                inline_rules: None,
+                resolver: Some(resolver.clone()),
+            };
+            let opts = match provider {
                 RuleProviderDef::Http(http) => {
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().map_err(|e| {
@@ -259,22 +272,13 @@ impl Router {
                         http.header,
                         resolver.clone(),
                     );
-
-                    // Default to yaml if not specified
-                    let format = http.format.unwrap_or_default();
-                    let provider = RuleProviderImpl::new(
-                        name.clone(),
-                        http.behavior,
-                        format,
-                        Some(Duration::from_secs(http.interval)),
-                        Some(Arc::new(vehicle)),
-                        mmdb.clone(),
-                        geodata.clone(),
-                        http.inline_rules,
-                        Some(resolver.clone()),
-                    );
-
-                    rule_provider_registry.insert(name, Arc::new(provider));
+                    RuleProviderOptions {
+                        format: http.format.unwrap_or_default(),
+                        interval: Some(Duration::from_secs(http.interval)),
+                        vehicle: Some(Arc::new(vehicle)),
+                        inline_rules: http.inline_rules,
+                        ..base(http.behavior)
+                    }
                 }
                 RuleProviderDef::File(file) => {
                     let vehicle = file_vehicle::Vehicle::new(
@@ -283,44 +287,22 @@ impl Router {
                             .to_str()
                             .unwrap(),
                     );
-
-                    // Default to yaml if not specified
-                    let format = file.format.unwrap_or_default();
-                    // `interval` is optional for file providers: content is
-                    // loaded at startup and live-reloaded via an OS file
-                    // watcher, so polling is only an occasional fallback.
-                    let interval = file.interval.map(Duration::from_secs);
-                    let provider = RuleProviderImpl::new(
-                        name.clone(),
-                        file.behavior,
-                        format,
-                        interval,
-                        Some(Arc::new(vehicle)),
-                        mmdb.clone(),
-                        geodata.clone(),
-                        file.inline_rules,
-                        Some(resolver.clone()),
-                    );
-
-                    rule_provider_registry.insert(name, Arc::new(provider));
+                    RuleProviderOptions {
+                        format: file.format.unwrap_or_default(),
+                        // Optional: the file is also watched for changes.
+                        interval: file.interval.map(Duration::from_secs),
+                        vehicle: Some(Arc::new(vehicle)),
+                        inline_rules: file.inline_rules,
+                        ..base(file.behavior)
+                    }
                 }
-                RuleProviderDef::Inline(inline) => {
-                    let provider = RuleProviderImpl::new(
-                        name.clone(),
-                        inline.behavior,
-                        Default::default(), /* format really doesn't matter for
-                                             * inline rules */
-                        None,
-                        None,
-                        mmdb.clone(),
-                        geodata.clone(),
-                        Some(inline.inline_rules),
-                        Some(resolver.clone()),
-                    );
-
-                    rule_provider_registry.insert(name, Arc::new(provider));
-                }
-            }
+                RuleProviderDef::Inline(inline) => RuleProviderOptions {
+                    inline_rules: Some(inline.inline_rules),
+                    ..base(inline.behavior)
+                },
+            };
+            rule_provider_registry
+                .insert(name, Arc::new(RuleProviderImpl::new(opts)));
         }
 
         Ok(rule_provider_registry)
@@ -588,7 +570,8 @@ mod tests {
     #[test]
     fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
         use crate::app::remote_content_manager::providers::rule_provider::{
-            RuleProviderImpl, RuleSetBehavior, RuleSetFormat, ThreadSafeRuleProvider,
+            RuleProviderImpl, RuleProviderOptions, RuleSetBehavior, RuleSetFormat,
+            ThreadSafeRuleProvider,
         };
         use std::collections::HashMap;
 
@@ -600,17 +583,11 @@ mod tests {
         ] {
             registry.insert(
                 name.to_owned(),
-                Arc::new(RuleProviderImpl::new(
-                    name.to_owned(),
-                    behavior,
-                    RuleSetFormat::Text,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(vec![]),
-                    None,
-                )),
+                Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+                    format: RuleSetFormat::Text,
+                    inline_rules: Some(vec![]),
+                    ..RuleProviderOptions::for_test(name, behavior)
+                })),
             );
         }
 

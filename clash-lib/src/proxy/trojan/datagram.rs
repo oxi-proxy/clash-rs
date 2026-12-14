@@ -5,20 +5,12 @@ use tokio_util::codec::{Decoder, Encoder};
 use tracing::debug;
 
 use crate::{
-    proxy::datagram::UdpPacket,
+    proxy::{datagram::UdpPacket, utils::ToCanonical},
     session::{SocksAddr, SocksAddrType},
 };
 
 /// Trojan UDP frame: `addr | u16 len | CRLF | payload`.
-pub(crate) struct TrojanUdpCodec {
-    remote_addr: SocksAddr,
-}
-
-impl TrojanUdpCodec {
-    pub(crate) fn new(remote_addr: SocksAddr) -> Self {
-        Self { remote_addr }
-    }
-}
+pub(crate) struct TrojanUdpCodec;
 
 impl Encoder<UdpPacket> for TrojanUdpCodec {
     type Error = io::Error;
@@ -57,8 +49,12 @@ impl Decoder for TrojanUdpCodec {
                 src.advance(frame.data_len);
                 Ok(Some(UdpPacket {
                     data,
-                    src_addr: self.remote_addr.clone(),
-                    dst_addr: frame.addr,
+                    // Dual-stack servers report IPv4 sources as mapped IPv6.
+                    src_addr: match frame.addr {
+                        SocksAddr::Ip(addr) => addr.to_canonical().into(),
+                        domain => domain,
+                    },
+                    dst_addr: SocksAddr::any_ipv4(),
                     inbound_user: None,
                 }))
             }
@@ -144,11 +140,8 @@ mod tests {
     use std::io;
     use tokio::io::AsyncReadExt;
 
-    fn new_datagram(
-        io: AnyStream,
-        remote_addr: SocksAddr,
-    ) -> FramedDatagram<TrojanUdpCodec> {
-        FramedDatagram::new(io, TrojanUdpCodec::new(remote_addr), "trojan")
+    fn new_datagram(io: AnyStream) -> FramedDatagram<TrojanUdpCodec> {
+        FramedDatagram::new(io, TrojanUdpCodec, "trojan")
     }
 
     struct ChunkedStream {
@@ -201,7 +194,7 @@ mod tests {
             chunk_size: 3,
         });
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut sink = new_datagram(stream, remote_addr.clone());
+        let mut sink = new_datagram(stream);
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let payload = b"hello trojan udp payload with enough length";
@@ -235,22 +228,27 @@ mod tests {
         data.extend(frame(&v6, b""));
         data.extend(frame(&domain, b"third packet"));
 
-        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut stream = new_datagram(
-            Box::new(SplitStream::new(
-                &data,
-                &(1..data.len()).collect::<Vec<_>>(),
-            )),
-            remote_addr,
-        );
+        let mut stream = new_datagram(Box::new(SplitStream::new(
+            &data,
+            &(1..data.len()).collect::<Vec<_>>(),
+        )));
 
         let p = stream.next().await.unwrap();
-        assert_eq!((p.dst_addr, p.data), (domain.clone(), b"first".to_vec()));
+        assert_eq!((p.src_addr, p.data), (domain.clone(), b"first".to_vec()));
         let p = stream.next().await.unwrap();
-        assert_eq!((p.dst_addr, p.data), (v6, Vec::new()));
+        assert_eq!((p.src_addr, p.data), (v6, Vec::new()));
         let p = stream.next().await.unwrap();
-        assert_eq!((p.dst_addr, p.data), (domain, b"third packet".to_vec()));
+        assert_eq!((p.src_addr, p.data), (domain, b"third packet".to_vec()));
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn mapped_ipv4_sources_are_canonical() -> anyhow::Result<()> {
+        let mapped: SocksAddr = "[::ffff:8.8.8.8]:53".parse()?;
+        let mut buf = BytesMut::from(&frame(&mapped, b"x")[..]);
+        let packet = TrojanUdpCodec.decode(&mut buf)?;
+        assert_eq!(packet.map(|p| p.src_addr), Some("8.8.8.8:53".parse()?));
+        Ok(())
     }
 
     #[tokio::test]
@@ -258,7 +256,7 @@ mod tests {
         let (client_io, mut server_io) = tokio::io::duplex(1 << 17);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
         let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
-        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        let mut client = new_datagram(Box::new(client_io));
         client
             .send(UdpPacket::new(
                 vec![0; u16::MAX as usize + 1],
@@ -283,10 +281,7 @@ mod tests {
         let mut data = frame(&domain, b"first");
         data.extend(frame(&domain, b"second"));
         for split in 0..=data.len() {
-            let mut d = new_datagram(
-                Box::new(SplitStream::new(&data, &[split])),
-                "1.1.1.1:443".parse().unwrap(),
-            );
+            let mut d = new_datagram(Box::new(SplitStream::new(&data, &[split])));
             assert_eq!(d.next().await.unwrap().data, b"first", "split {split}");
             assert_eq!(d.next().await.unwrap().data, b"second", "split {split}");
             assert!(d.next().await.is_none());
@@ -299,10 +294,7 @@ mod tests {
         let mut data = frame(&addr, b"ok");
         data.push(0xff); // invalid address type
         data.extend(frame(&addr, b"never"));
-        let mut d = new_datagram(
-            Box::new(SplitStream::new(&data, &[])),
-            "1.1.1.1:443".parse().unwrap(),
-        );
+        let mut d = new_datagram(Box::new(SplitStream::new(&data, &[])));
         assert_eq!(d.next().await.unwrap().data, b"ok");
         for _ in 0..3 {
             let next =
@@ -312,7 +304,7 @@ mod tests {
             assert!(next.is_none());
         }
 
-        let mut codec = TrojanUdpCodec::new(addr);
+        let mut codec = TrojanUdpCodec;
         let mut buf = BytesMut::from(&[0xffu8, 1, 2, 3][..]);
         assert!(codec.decode(&mut buf).is_err());
         assert!(buf.is_empty(), "bad bytes must be discarded");
@@ -338,7 +330,7 @@ mod tests {
     fn test_trojan_decode_reserves_rest_of_frame() {
         let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let full = frame(&addr, &vec![5u8; u16::MAX as usize]);
-        let mut codec = TrojanUdpCodec::new(addr);
+        let mut codec = TrojanUdpCodec;
         let mut buf = BytesMut::with_capacity(8192);
         buf.extend_from_slice(&full[..8192]);
         assert!(codec.decode(&mut buf).unwrap().is_none());
@@ -354,7 +346,7 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(1 << 17);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
         let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
-        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
+        let mut client = new_datagram(Box::new(client_io));
         let max = vec![6u8; u16::MAX as usize];
         client
             .send(UdpPacket::new(
@@ -372,9 +364,9 @@ mod tests {
 
         let io = SplitStream::new(&wire, &[]);
         let reads = io.reads.clone();
-        let mut server = new_datagram(Box::new(io), remote_addr);
+        let mut server = new_datagram(Box::new(io));
         let p = server.next().await.unwrap();
-        assert_eq!((p.dst_addr, p.data), (dst, max));
+        assert_eq!((p.src_addr, p.data), (dst, max));
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
@@ -382,8 +374,8 @@ mod tests {
     async fn test_trojan_datagram_roundtrip() {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
-        let mut server = new_datagram(Box::new(server_io), remote_addr.clone());
+        let mut client = new_datagram(Box::new(client_io));
+        let mut server = new_datagram(Box::new(server_io));
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let test_payload = b"roundtrip trojan udp packet data";
@@ -398,8 +390,7 @@ mod tests {
 
         let received = server.next().await.expect("should receive packet");
         assert_eq!(received.data, test_payload);
-        assert_eq!(received.dst_addr, dst_addr);
-        assert_eq!(received.src_addr, remote_addr);
+        assert_eq!(received.src_addr, dst_addr);
     }
 
     /// Closing the sink must shut the stream down, so the server sees the
@@ -408,8 +399,8 @@ mod tests {
     async fn test_trojan_datagram_close_shuts_stream_down() {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut client = new_datagram(Box::new(client_io), remote_addr.clone());
-        let mut server = new_datagram(Box::new(server_io), remote_addr.clone());
+        let mut client = new_datagram(Box::new(client_io));
+        let mut server = new_datagram(Box::new(server_io));
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         client

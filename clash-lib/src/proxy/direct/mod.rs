@@ -153,7 +153,6 @@ impl OutboundHandler for Handler {
         let d = connector
             .connect_datagram(
                 resolver,
-                None,
                 sess.destination.clone(),
                 sess.iface.as_ref(),
                 sess.so_mark,

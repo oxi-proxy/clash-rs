@@ -182,7 +182,9 @@ async fn update_configs(
         (g.reload_tx.clone(), g.cwd.clone(), g.config_path.clone())
     };
 
-    let cfg = match (req.path.as_deref(), req.payload) {
+    // Dashboards send both fields empty to reload the current config file.
+    let payload = req.payload.filter(|p| !p.trim().is_empty());
+    let cfg = match (req.path.as_deref(), payload) {
         (_, Some(payload)) => crate::Config::Str(payload),
 
         // Non-empty explicit path: validate and reload from that file.

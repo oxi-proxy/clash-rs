@@ -406,6 +406,41 @@ proxies:
     );
 }
 
+/// Dashboards send both fields empty to reload the current config file.
+#[tokio::test(flavor = "current_thread")]
+async fn empty_path_and_payload_reload_the_config_file() -> anyhow::Result<()> {
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let port_base = alloc_ports(7);
+    let config = make_client_config_str(port_base);
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        file.path(),
+        config.replace("allow-lan: true", "allow-lan: false"),
+    )?;
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: Some(file.path().to_string_lossy().into_owned()),
+        },
+        client_ports_without_dns(port_base),
+    )?;
+    assert!(get_allow_lan(port_base).await);
+
+    let url = format!("http://127.0.0.1:{port_base}/configs");
+    let req = hyper::Request::put(&url)
+        .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(serde_json::json!({ "path": "", "payload": "" }).to_string())?;
+    let res = send_http_request::<String>(url.parse()?, req).await?;
+    assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
+    assert!(!get_allow_lan(port_base).await);
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_config_reload_same_controller_hot_swap_immediately_available() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();

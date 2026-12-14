@@ -12,10 +12,12 @@ fn main() -> anyhow::Result<()> {
     // instead of repeating the long target predicate.
     println!("cargo::rustc-check-cfg=cfg(qemu_emulated)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     // Android VpnService builds without TPROXY use the system's socket marks.
     // Only the privileged Android backend opts into setting SO_MARK itself.
+    // OpenHarmony apps lack the permission to.
     println!("cargo::rustc-check-cfg=cfg(socket_mark)");
-    if target_os == "linux"
+    if (target_os == "linux" && target_env != "ohos")
         || (target_os == "android"
             && std::env::var_os("CARGO_FEATURE_TPROXY").is_some())
     {

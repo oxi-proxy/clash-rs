@@ -994,7 +994,11 @@ impl VirtualIpDevice {
 
                 match packet_receiver.recv().instrument(span).await {
                     Some((proto, data)) => {
-                        inner_packet_sender.send((proto, data)).await.unwrap();
+                        // The device is dropped with packets still queued when
+                        // the tunnel closes.
+                        if inner_packet_sender.send((proto, data)).await.is_err() {
+                            break;
+                        }
                         let _ = packet_notifier.try_send(());
                     }
                     _ => {

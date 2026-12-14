@@ -340,6 +340,10 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
+    fn single_udp_destination(&self) -> bool {
+        true
+    }
+
     async fn connect_stream(
         &self,
         sess: &Session,

@@ -148,11 +148,13 @@ impl DomainSet {
 }
 
 impl DomainSet {
+    /// `None` when the parts do not describe a trie. `has` indexes by them
+    /// without further checks.
     pub(crate) fn from_mrs_parts(
         leaves: Vec<u64>,
         label_bit_map: Vec<u64>,
         labels: Vec<u8>,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut set = Self {
             leaves,
             label_bit_map,
@@ -160,8 +162,45 @@ impl DomainSet {
             ranks: Vec::new(),
             selects: Vec::new(),
         };
+        if !set.is_well_formed() {
+            return None;
+        }
         set.init();
-        set
+        Some(set)
+    }
+
+    /// The bitmap lists the nodes breadth first, each as one `0` per label and
+    /// a closing `1`. Every label leads to one node, plus the root. The last
+    /// node is always a leaf, so both bitmaps have a fixed size.
+    fn is_well_formed(&self) -> bool {
+        if self.label_bit_map.is_empty() {
+            return self.labels.is_empty();
+        }
+        let nodes = self.labels.len() + 1;
+        let bits = self.labels.len() + nodes;
+        if self.label_bit_map.len() != bits.div_ceil(64)
+            || self.leaves.len() != nodes.div_ceil(64)
+        {
+            return false;
+        }
+        let (mut zeros, mut ones) = (0, 0);
+        for i in 0..bits {
+            if get_bit(&self.label_bit_map, i as isize) {
+                ones += 1;
+                // No label leads to the next node, so this must be the last.
+                if zeros < ones {
+                    break;
+                }
+            } else {
+                zeros += 1;
+            }
+        }
+        let total_ones: usize = self
+            .label_bit_map
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum();
+        ones == nodes && ones == total_ones
     }
 
     fn init(&mut self) {
@@ -281,6 +320,9 @@ impl<T> From<StringTrie<T>> for DomainSet {
         keys.sort();
 
         let mut rv = DomainSet::default();
+        if keys.is_empty() {
+            return rv;
+        }
 
         let mut l_idx = 0;
 
@@ -416,6 +458,64 @@ mod tests {
         assert!(!set.has("www.baidu.com"));
 
         test_dump(&key_src, &set);
+    }
+
+    #[test]
+    fn empty_set_matches_nothing() {
+        let set = super::DomainSet::from(super::StringTrie::<()>::new());
+        assert!(!set.has("example.com"));
+        assert!(!set.has(""));
+    }
+
+    #[test]
+    fn mrs_parts_must_describe_a_trie() {
+        let mut tree = super::StringTrie::new();
+        for d in ["+.example.com", "*.test.org", "a.b.net"] {
+            tree.insert(d, Arc::new(()));
+        }
+        let valid = super::DomainSet::from(tree);
+        let parts = || {
+            (
+                valid.leaves.clone(),
+                valid.label_bit_map.clone(),
+                valid.labels.clone(),
+            )
+        };
+        let build = |(l, b, s): (Vec<u64>, Vec<u64>, Vec<u8>)| {
+            super::DomainSet::from_mrs_parts(l, b, s)
+        };
+        assert!(build(parts()).is_some_and(|s| s.has("www.example.com")));
+        assert!(build((vec![], vec![], vec![])).is_some_and(|s| !s.has("a.com")));
+
+        let mut truncated_labels = parts();
+        truncated_labels.2.pop();
+        assert!(build(truncated_labels).is_none());
+        let mut truncated_bitmap = parts();
+        truncated_bitmap.1.pop();
+        assert!(build(truncated_bitmap).is_none());
+        let mut padded_bitmap = parts();
+        padded_bitmap.1.push(0);
+        assert!(build(padded_bitmap).is_none());
+        let mut all_zero = parts();
+        all_zero.1.fill(0);
+        assert!(build(all_zero).is_none());
+
+        let mut no_leaves = parts();
+        no_leaves.0.clear();
+        assert!(build(no_leaves).is_none());
+
+        // Every accepted bitmap of this size must be safe to search.
+        let mut accepted = 0;
+        for bits in 0..1 << 11 {
+            for labels in [b"+.*a*", b"*.*.*", b"*****", b"aaaaa"] {
+                let set = build((vec![bits], vec![bits], labels.to_vec()));
+                accepted += set.is_some() as usize;
+                for key in ["a", "a.a", "a.a.a.a", "..", ""] {
+                    set.as_ref().map(|s| s.has(key));
+                }
+            }
+        }
+        assert!(accepted > 0);
     }
 
     #[test]

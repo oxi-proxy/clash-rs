@@ -599,9 +599,7 @@ impl ProxyHealth {
             });
 
             let sess = Session {
-                destination: (host.to_owned(), port)
-                    .try_into()
-                    .expect("must be valid destination"),
+                destination: (host.to_owned(), port).try_into()?,
                 iface: self.default_interface.read().await.clone(),
                 so_mark: self.fw_mark,
                 ..Default::default()
@@ -806,6 +804,16 @@ mod tests {
     use futures::TryFutureExt;
     use httpmock::{Method::GET, MockServer};
     use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn url_test_rejects_an_overlong_host() {
+        let manager = remote_content_manager::ProxyHealth::for_test(Arc::new(
+            MockClashResolver::new(),
+        ));
+        let url = format!("http://{}/", "a".repeat(300));
+        let handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
+        assert!(manager.url_test(handler, &url, None).await.is_err());
+    }
 
     #[tokio::test]
     async fn test_proxy_health_alive() {

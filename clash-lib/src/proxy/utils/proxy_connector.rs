@@ -45,7 +45,6 @@ pub trait RemoteConnector: Send + Sync + Debug {
     async fn connect_datagram(
         &self,
         resolver: ThreadSafeDNSResolver,
-        src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
@@ -109,13 +108,12 @@ impl RemoteConnector for DirectConnector {
     async fn connect_datagram(
         &self,
         resolver: ThreadSafeDNSResolver,
-        src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
         let dgram = new_udp_socket(
-            src,
+            None,
             iface,
             so_mark,
             destination
@@ -214,7 +212,6 @@ impl RemoteConnector for ProxyConnector {
     async fn connect_datagram(
         &self,
         resolver: ThreadSafeDNSResolver,
-        _src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
@@ -367,7 +364,6 @@ impl RemoteConnector for DialerConnector {
     async fn connect_datagram(
         &self,
         resolver: ThreadSafeDNSResolver,
-        _src: Option<SocketAddr>,
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
