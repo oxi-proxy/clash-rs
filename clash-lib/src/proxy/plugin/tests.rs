@@ -20,8 +20,8 @@ use crate::{
         internal::proxy::{OutboundProxyProtocol, builtin_types},
     },
     proxy::{
-        ConnectedDatagram, ConnectedStream, DialWithConnector, OutboundHandler,
-        Plugins,
+        Connected, ConnectedDatagram, ConnectedStream, DialWithConnector,
+        OutboundHandler, Plugins,
         datagram::UdpPacket,
         utils::{DirectConnector, RemoteConnector},
     },
@@ -637,6 +637,25 @@ async fn dials_go_through_the_dialer_proxy() {
             Some(SocketMark::from(42))
         )]
     );
+}
+
+#[tokio::test]
+async fn dials_over_different_proxies_name_none() -> std::io::Result<()> {
+    let dialer = handler("").dialer(&Session::default(), resolver()).await?;
+    let chain = || {
+        dialer
+            .chain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+    dialer.opened(Connected::new((), "a"));
+    dialer.opened(Connected::new((), "a"));
+    assert_eq!(chain(), Some(vec!["a".to_owned()]));
+    dialer.opened(Connected::new((), "b"));
+    dialer.opened(Connected::new((), "b"));
+    assert_eq!(chain(), Some(vec![]));
+    Ok(())
 }
 
 #[tokio::test]

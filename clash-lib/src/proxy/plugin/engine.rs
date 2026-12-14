@@ -251,14 +251,20 @@ pub struct DialerInner {
     /// Cancelled when the app side of the connection goes away; reads the
     /// host does for the connection then end.
     pub closed: CancellationToken,
-    /// The proxies that carry the connection the plugin opened last.
-    pub chain: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The proxies that carry the plugin's connections. Empty if those differ:
+    /// the host can't tell which one the plugin uses.
+    pub chain: Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl DialerInner {
     /// Notes the proxies `opened` goes through.
-    fn opened<C>(&self, opened: Connected<C>) -> C {
-        *self.chain.lock().unwrap_or_else(|e| e.into_inner()) = opened.chain;
+    pub fn opened<C>(&self, opened: Connected<C>) -> C {
+        let mut chain = self.chain.lock().unwrap_or_else(|e| e.into_inner());
+        match chain.as_mut() {
+            Some(known) if *known != opened.chain => known.clear(),
+            Some(_) => {}
+            None => *chain = Some(opened.chain),
+        }
         opened.io
     }
 }

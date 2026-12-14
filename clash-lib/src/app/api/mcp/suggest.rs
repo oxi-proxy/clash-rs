@@ -86,10 +86,12 @@ pub fn cluster(
         .map(|c| Event {
             host: &c.host,
             port: c.destination_port,
-            // The last hop of a relay may be DIRECT: blame the whole relay.
+            // The last hop of a relay may be DIRECT: blame the whole relay, the
+            // outer one if they are nested.
             outbound: c
                 .proxy_chain
                 .iter()
+                .rev()
                 .find(|name| relays.contains(name))
                 .or(c.proxy_chain.first())
                 .map_or("", String::as_str),
@@ -223,10 +225,16 @@ mod tests {
             asn: None,
         };
         let outbound = |chain: &[&str]| {
-            let c = cluster(&[], &[silent(chain)], &["relay".to_owned()], 1);
+            let c = cluster(
+                &[],
+                &[silent(chain)],
+                &["inner".to_owned(), "relay".to_owned()],
+                1,
+            );
             c.into_iter().map(|c| c.outbound).collect::<Vec<_>>()
         };
         assert_eq!(outbound(&["DIRECT", "node", "relay", "auto"]), ["relay"]);
+        assert_eq!(outbound(&["b", "a", "inner", "relay"]), ["relay"]);
         assert_eq!(outbound(&["DIRECT", "auto"]), ["DIRECT"]);
     }
 }

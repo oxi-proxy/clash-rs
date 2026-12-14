@@ -1105,22 +1105,16 @@ impl ClashMcp {
         let failures = c.statistics_manager.dial_failures();
         let closed = c.statistics_manager.closed_flows_snapshot().await;
         let om = c.outbound_manager.clone();
-        let proxies = to_json(&om.get_proxies().await)?;
-        let of_type = |proxy_type: &str| {
-            let mut names: Vec<_> = proxies
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(_, p)| p["type"] == proxy_type)
-                .map(|(n, _)| n.clone())
-                .collect();
-            names.sort();
-            names
-        };
+        let groups = om.get_groups().await;
+        let relays: Vec<_> = groups
+            .iter()
+            .filter(|g| matches!(g.proto(), OutboundType::Relay))
+            .map(|g| g.name().to_owned())
+            .collect();
         let clusters = suggest::cluster(
             &failures,
             &closed,
-            &of_type("Relay"),
+            &relays,
             a.min_failures.unwrap_or(2),
         );
         let target = match a.target {
@@ -1130,7 +1124,12 @@ impl ClashMcp {
                     .ok_or_else(|| invalid(format!("no proxy named {t}")))?;
                 Some(t)
             }
-            None => of_type("Selector").into_iter().find(|n| n != "GLOBAL"),
+            None => groups
+                .iter()
+                .filter(|g| matches!(g.proto(), OutboundType::Selector))
+                .map(|g| g.name().to_owned())
+                .filter(|name| name != "GLOBAL")
+                .min(),
         };
 
         let rules = c.router.get_all_rules();
