@@ -537,7 +537,7 @@ mod tests {
 }"#;
 
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
-        use crate::proxy::transport::{TlsClient, TransportLayer};
+        use crate::proxy::transport::{TLSOptions, TlsClient, TransportLayer};
         Handler::new(HandlerOptions {
             name: "test".to_owned(),
             common_opts: Default::default(),
@@ -547,14 +547,12 @@ mod tests {
             udp,
             tls: if with_tls {
                 Some(TransportLayer::Tls(
-                    TlsClient::new(
-                        true,
-                        "example.org".to_owned(),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
+                    TlsClient::new(TLSOptions {
+                        skip_cert_verify: true,
+                        sni: "example.org".to_owned(),
+
+                        ..Default::default()
+                    })
                     .expect("failed to create TLS client"),
                 ))
             } else {
@@ -876,14 +874,12 @@ mod tests {
         initialize();
         let host_port = alloc_docker_port();
 
-        let tls = transport::TlsClient::new(
-            true,
-            "example.org".to_owned(),
-            Some(vec!["http/1.1".to_owned(), "h2".to_owned()]),
-            None,
-            None,
-            None,
-        )
+        let tls = transport::TlsClient::new(transport::TLSOptions {
+            skip_cert_verify: true,
+            sni: "example.org".to_owned(),
+            alpn: vec!["http/1.1".to_owned(), "h2".to_owned()],
+            ..Default::default()
+        })
         .expect("failed to create TLS client");
 
         let runner = get_runner(host_port).await?;

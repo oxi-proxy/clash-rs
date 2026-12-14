@@ -11,6 +11,7 @@ use crate::{
 pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
     Ok(General {
         authentication: c.authentication.clone(),
+        allow_lan: c.allow_lan.unwrap_or_default(),
         controller: Controller {
             #[cfg(windows)]
             pipe_sddl: None,

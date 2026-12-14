@@ -357,7 +357,7 @@ mod tests {
             "http://localhost".into(),
             0,
             true,
-            ProxyManager::new(Arc::new(MockClashResolver::new()), None),
+            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
         );
         let provider = ProxySetProvider::new(
             "test".into(),
@@ -464,7 +464,7 @@ proxies:
 
         let mock_resolver = MockClashResolver::new();
 
-        let latency_manager = ProxyManager::new(Arc::new(mock_resolver), None);
+        let latency_manager = ProxyManager::for_test(Arc::new(mock_resolver));
         let hc = HealthCheck::new(
             vec![],
             "http://www.google.com".to_owned(),

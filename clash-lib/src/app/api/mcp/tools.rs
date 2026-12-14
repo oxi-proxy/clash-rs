@@ -28,7 +28,10 @@ use crate::{
     app::{api::handlers::flows::build_flow_records, dispatcher::DialFailure},
     config::{
         def::RunMode,
-        internal::{facts::ConfigFacts, rule::composite_leaves},
+        internal::{
+            facts::{ConfigFacts, ListenerFacts},
+            rule::composite_leaves,
+        },
     },
     proxy::OutboundType,
     session::{Network, Session, SocksAddr, Type},
@@ -1290,12 +1293,11 @@ fn rule_views(c: &RuntimeComponents) -> Vec<audit::RuleView> {
 /// /configs` changes them, and inbound providers add listeners.
 async fn live_facts(c: &RuntimeComponents) -> ConfigFacts {
     let mut f = (*c.config_facts).clone();
-    f.listeners = c
-        .inbound_manager
-        .listener_opts()
-        .await
+    let listeners = c.inbound_manager.listener_opts().await;
+    let allow_lan = c.inbound_manager.get_allow_lan();
+    f.listeners = listeners
         .iter()
-        .map(Into::into)
+        .map(|opts| ListenerFacts::new(opts, allow_lan))
         .collect();
     f.ipv6 = c.dns_resolver.ipv6();
     f

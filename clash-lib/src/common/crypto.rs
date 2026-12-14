@@ -417,7 +417,7 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
 #[cfg(test)]
 mod tests {
 
-    use crate::common::{crypto::aes_gcm_decrypt, utils};
+    use crate::common::crypto::aes_gcm_decrypt;
 
     use super::{aes_cfb_encrypt, aes_gcm_encrypt};
 
@@ -429,17 +429,17 @@ mod tests {
         let plain = "6bc1bee22e409f96e93d7e117393172a";
         let expect = "3b3fd92eb72dad20333449f8e83cfb4a";
 
-        let mut binding = utils::decode_hex(plain).expect("plain");
+        let mut binding = hex::decode(plain).expect("plain");
         let data = binding.as_mut();
 
         aes_cfb_encrypt(
-            utils::decode_hex(key).expect("key").as_slice(),
-            utils::decode_hex(iv).expect("iv").as_slice(),
+            hex::decode(key).expect("key").as_slice(),
+            hex::decode(iv).expect("iv").as_slice(),
             data,
         )
         .expect("encryption");
 
-        assert_eq!(data, &mut utils::decode_hex(expect).expect("ciphered"));
+        assert_eq!(data, &mut hex::decode(expect).expect("ciphered"));
     }
 
     #[test]

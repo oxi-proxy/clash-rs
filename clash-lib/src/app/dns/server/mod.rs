@@ -27,7 +27,7 @@ impl watfaq_dns::DnsMessageExchanger for DnsMessageExchanger {
         &self,
         message: &Message,
     ) -> Result<Message, watfaq_dns::DNSError> {
-        exchange_with_resolver(&self.resolver, message, true).await
+        exchange_with_resolver(&self.resolver, message).await
     }
 }
 

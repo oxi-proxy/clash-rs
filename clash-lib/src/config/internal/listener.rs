@@ -461,8 +461,8 @@ impl TryFrom<HashMap<String, Value>> for InboundProviderDef {
 pub struct CommonInboundOpts {
     pub name: String,
     pub listen: BindAddress,
-    #[serde(default)]
-    pub allow_lan: bool,
+    /// Unset follows the top-level `allow-lan`.
+    pub allow_lan: Option<bool>,
     pub port: u16,
     /// Linux routing mark
     pub fw_mark: Option<SocketMark>,

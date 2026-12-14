@@ -17,8 +17,7 @@ use crate::{
         dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
-            ProxyManager, get_global_traffic_rate,
-            providers::proxy_provider::ArcProxyProvider,
+            ProxyManager, providers::proxy_provider::ArcProxyProvider,
         },
     },
     proxy::{
@@ -132,10 +131,6 @@ const ADAPTIVE_DIFF_THRESHOLD_MS: u64 = 20;
 /// Downgraded tolerance (ms)
 const ADAPTIVE_LOW_TOLERANCE: u16 = 20;
 
-/// Traffic skip threshold: global traffic (including direct) > this value
-/// (bytes/sec) skips switching round 250 KB/s = 256000 bytes/sec
-const TRAFFIC_SKIP_THRESHOLD_BPS: u64 = 250 * 1024;
-
 // ============================================================================
 // Adaptive Tolerance State
 // ============================================================================
@@ -218,7 +213,6 @@ impl AdaptiveState {
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
-    pub udp: bool,
 }
 
 pub struct Handler {
@@ -462,11 +456,6 @@ impl Handler {
 
         let (fastest_index, fastest_delay) = fastest.unwrap_or((0, Duration::MAX));
 
-        // --- Check global traffic rate to determine whether to skip switching
-        // round ---
-        let traffic_rate = get_global_traffic_rate();
-        let traffic_skip = traffic_rate > TRAFFIC_SKIP_THRESHOLD_BPS;
-
         // --- Get current tolerance (may be reduced by adaptive logic) ---
         let effective_tolerance = if let Ok(state) = self.adaptive_state.lock() {
             state.current_tolerance
@@ -475,13 +464,10 @@ impl Handler {
         };
 
         // --- Detect whether this is a new round of healthcheck ---
-        // Do not update last_seen_round when traffic is high; process this
-        // round after traffic drops (avoids permanent loss of adaptive
-        // data due to traffic skip)
         let current_round = proxy_manager
             .last_test_round_for(proxies.iter().map(|p| p.name()))
             .await;
-        let is_new_round = if !traffic_skip && current_round > 0 {
+        let is_new_round = if current_round > 0 {
             if let Ok(mut state) = self.adaptive_state.lock() {
                 if current_round != state.last_seen_round {
                     state.last_seen_round = current_round;
@@ -509,15 +495,7 @@ impl Handler {
         let should_switch_by_tolerance =
             !current_effective_alive || current_delay > switch_threshold;
 
-        // Skip switching when traffic is high (unless current node is dead or
-        // tripped)
-        let selected_index = if traffic_skip {
-            if !current_effective_alive {
-                fastest_index
-            } else {
-                current_fastest_index
-            }
-        } else if should_switch_by_tolerance {
+        let selected_index = if should_switch_by_tolerance {
             fastest_index
         } else {
             current_fastest_index
@@ -526,19 +504,15 @@ impl Handler {
         // --- Detect if switch occurred ---
         let switched = selected_index != current_fastest_index || current_missing;
 
-        // --- Reset adaptive state on switch (regardless of traffic_skip) ---
-        // Emergency switch when traffic_skip + current dead/tripped also needs
-        // reset, otherwise rounds_since_switch does not reset, causing
-        // premature tolerance downgrade later.
+        // --- Reset adaptive state on switch ---
         if switched && let Ok(mut state) = self.adaptive_state.lock() {
             state.rounds_since_switch = 0;
             state.delay_diffs.clear();
             state.current_tolerance = self.base_tolerance;
         }
 
-        // --- Record adaptive state (only on new healthcheck round and not
-        // skipped by traffic) ---
-        if is_new_round && !traffic_skip {
+        // --- Record adaptive state (only on new healthcheck round) ---
+        if is_new_round {
             // Compute difference between current delay and lowest delay (ms)
             let diff_ms = if current_delay != Duration::MAX
                 && fastest_delay != Duration::MAX
@@ -561,28 +535,12 @@ impl Handler {
             current_delay
         };
 
-        if traffic_skip && switched {
-            // High traffic but current node died or tripped, emergency switch
-            // to fastest node
-            debug!(
-                from = %proxies[current_fastest_index].name(),
-                to = %selected.name(),
-                delay = ?selected_delay,
-                traffic_rate_kibps = traffic_rate / 1024,
-                "traffic skip but current died or tripped, emergency switch to fastest"
-            );
-        } else if current_tripped && switched {
+        if current_tripped && switched {
             warn!(
                 from = %proxies[current_fastest_index].name(),
                 to = %selected.name(),
                 delay = ?selected_delay,
                 "circuit breaker: current node tripped, bypassing to fastest available node"
-            );
-        } else if traffic_skip {
-            trace!(
-                traffic_rate_kibps = traffic_rate / 1024,
-                current = %selected.name(),
-                "traffic skip: >250KB/s, keeping current node"
             );
         } else if switched {
             debug!(
@@ -598,7 +556,6 @@ impl Handler {
             fastest = %selected.name(),
             delay = ?selected_delay,
             tolerance_ms = effective_tolerance,
-            traffic_kibps = traffic_rate / 1024,
             "`{}` fastest",
             self.name(),
         );
@@ -620,9 +577,6 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        if self.opts.udp {
-            return true;
-        }
         match self.fastest(false).await {
             Some(fastest) => fastest.support_udp().await,
             None => false,
@@ -826,11 +780,10 @@ mod tests {
         provider.expect_name().return_const("provider1".to_owned());
         provider.expect_proxies().returning(Vec::new);
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         let handler = super::Handler::new(
             super::HandlerOptions {
                 name: "test".to_owned(),
-                udp: true,
                 ..Default::default()
             },
             0,
@@ -853,7 +806,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         proxy_manager
             .report_delay("a", true, Duration::from_millis(100))
             .await;
@@ -918,7 +871,7 @@ mod tests {
             }
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         proxy_manager
             .report_delay("a", true, Duration::from_millis(50))
             .await;
@@ -963,7 +916,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         // a=100ms, b=110ms, tolerance=50ms -> normal: no switch, pick a
         proxy_manager
             .report_delay("a", true, Duration::from_millis(100))
@@ -1009,7 +962,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         // a=100ms, b=50ms -> b is faster
         proxy_manager
             .report_delay("a", true, Duration::from_millis(100))
@@ -1055,7 +1008,7 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
         // a=20ms, b=50ms -> a is faster
         proxy_manager
             .report_delay("a", true, Duration::from_millis(20))

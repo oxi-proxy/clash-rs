@@ -31,7 +31,7 @@ allow-lan: false        # Accept connections from other LAN hosts
 #   "*" or "0.0.0.0"   — all IPv4 interfaces
 #   "::"               — all IPv6 interfaces
 #   "127.0.0.1"        — loopback only (default)
-# Setting a non-loopback address automatically enables allow-lan.
+# Other hosts also need allow-lan: true.
 bind-address: "127.0.0.1"
 
 # ── Run Mode ──────────────────────────────────────────────────────────────────
@@ -288,7 +288,7 @@ listeners:
     type: http
     listen: 127.0.0.1
     port: 7890
-    # allow-lan: false              # Accept connections beyond loopback (overrides global allow-lan)
+    # allow-lan: false              # Accept connections from other hosts (overrides global allow-lan)
     # fw-mark: 0                    # fwmark for accepted packets on Linux (CAP_NET_ADMIN)
 
   - name: socks-in                  # SOCKS5 proxy
@@ -329,6 +329,7 @@ listeners:
     type: shadowsocks
     listen: 0.0.0.0
     port: 8388
+    allow-lan: true                 # servers need it to accept remote clients
     cipher: 2022-blake3-aes-256-gcm
     password: "base64-encoded-32-byte-key-here="
     udp: true
@@ -348,6 +349,7 @@ listeners:
     type: anytls
     listen: 0.0.0.0
     port: 8443
+    allow-lan: true                 # servers need it to accept remote clients
     udp: true
     password: "your-password-here"          # single-user shorthand
     # certificate: /path/to/cert.pem        # or "-----BEGIN CERTIFICATE-----\n…"

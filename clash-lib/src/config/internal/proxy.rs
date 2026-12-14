@@ -714,6 +714,7 @@ pub struct OutboundHysteria2 {
     /// receive_bps: send by auth request. Same format as `up`
     pub down: Option<utils::Bandwidth>,
     pub sni: Option<String>,
+    #[serde(default)]
     pub skip_cert_verify: bool,
     pub ca: Option<String>,
     pub ca_str: Option<String>,

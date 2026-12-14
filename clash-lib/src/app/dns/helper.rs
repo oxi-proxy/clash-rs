@@ -72,13 +72,11 @@ pub async fn make_clients(
 pub fn build_dns_response_message(
     req: &hickory_proto::op::Message,
     recursive_available: bool,
-    authoritative: bool,
 ) -> hickory_proto::op::Message {
     let mut res =
         hickory_proto::op::Message::response(req.metadata.id, req.metadata.op_code);
 
     res.metadata.recursion_available = recursive_available;
-    res.metadata.authoritative = authoritative;
     res.metadata.recursion_desired = req.metadata.recursion_desired;
     res.metadata.checking_disabled = req.metadata.checking_disabled;
 

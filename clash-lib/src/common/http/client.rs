@@ -234,12 +234,3 @@ impl HttpClient {
             .map_err(|e| std::io::Error::other(format!("HTTP request failed: {e}")))
     }
 }
-
-/// Creates a new HTTP client with the given DNS resolver and optional bootstrap
-/// outbounds, that is used by clash to send outgoing HTTP requests.
-pub fn new_http_client(
-    dns_resolver: ThreadSafeDNSResolver,
-    bootstrap_outbounds: Option<OutboundHandlerRegistry>,
-) -> std::io::Result<HttpClient> {
-    HttpClient::new(dns_resolver, bootstrap_outbounds, None)
-}

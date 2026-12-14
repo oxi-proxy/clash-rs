@@ -196,7 +196,7 @@ mod tests {
             "http://example.com".into(),
             INTERVAL.as_secs(),
             lazy,
-            ProxyManager::new(Arc::new(NoopResolver), None),
+            ProxyManager::for_test(Arc::new(NoopResolver)),
         )
     }
 

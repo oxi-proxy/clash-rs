@@ -523,7 +523,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };
@@ -576,7 +575,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };
@@ -679,7 +677,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };
@@ -746,7 +743,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };
@@ -804,7 +800,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };
@@ -885,7 +880,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };
@@ -946,7 +940,6 @@ mod tests {
             country: None,
             asn: None,
             asn_number: None,
-            traffic_stats: None,
             inbound_user: None,
             process: Default::default(),
         };

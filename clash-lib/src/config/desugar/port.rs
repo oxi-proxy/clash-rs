@@ -18,18 +18,24 @@ impl DesugarAction for TopLevelPortsToListeners {
                 let Some(Port(port)) = port else {
                     return;
                 };
-                let listener = build(CommonInboundOpts {
-                    name: format!("{protocol}-IN"),
-                    listen,
-                    port,
-                    allow_lan: config.allow_lan.unwrap_or_default(),
-                    fw_mark: config.routing_mark,
-                });
+                let listener = |allow_lan| {
+                    build(CommonInboundOpts {
+                        name: format!("{protocol}-IN"),
+                        listen,
+                        port,
+                        allow_lan,
+                        fw_mark: config.routing_mark,
+                    })
+                };
                 let listeners = config.listeners.get_or_insert_default();
-                if listeners.contains(&listener) {
+                // The same listener with its own allow-lan takes precedence.
+                if [None, Some(true), Some(false)]
+                    .into_iter()
+                    .any(|allow_lan| listeners.contains(&listener(allow_lan)))
+                {
                     warn!("Duplicate {protocol} inbound listener found: {port}");
                 } else {
-                    listeners.push(listener);
+                    listeners.push(listener(None));
                 }
             };
 
@@ -109,7 +115,8 @@ routing-mark: 2097152
             assert_eq!(opts.name, name);
             assert_eq!(opts.port, port);
             assert_eq!(opts.listen, BindAddress::dual_stack());
-            assert!(opts.allow_lan);
+            // Follows the top-level setting.
+            assert_eq!(opts.allow_lan, None);
             assert_eq!(opts.fw_mark, config.routing_mark);
         }
         assert!(matches!(listeners[0], InboundOpts::Http { .. }));
@@ -155,7 +162,23 @@ listeners:
         let socks = listeners[2].common_opts();
         assert_eq!(socks.name, "SOCKS-IN");
         assert_eq!(socks.listen, BindAddress::local());
-        assert!(!socks.allow_lan);
+        assert_eq!(socks.allow_lan, None);
+        Ok(())
+    }
+
+    #[test]
+    fn listener_with_its_own_allow_lan_replaces_the_shortcut() -> anyhow::Result<()>
+    {
+        for allow_lan in ["", ", allow-lan: true", ", allow-lan: false"] {
+            let mut config = format!(
+                "{{port: 7890, bind-address: 0.0.0.0, listeners: [{{name: HTTP-IN, \
+                 type: http, listen: 0.0.0.0, port: 7890{allow_lan}}}]}}"
+            )
+            .parse::<Config>()?;
+            let explicit = config.listeners.clone();
+            config.desugar()?;
+            assert_eq!(config.listeners, explicit, "{allow_lan}");
+        }
         Ok(())
     }
 
