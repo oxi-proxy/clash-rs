@@ -544,16 +544,22 @@ fn make_rules(
 fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error> {
     let mut trie = trie::StringTrie::new();
     for rule in rules {
-        let mut domain = normalize_domain(&rule);
-        if !domain.is_ascii() {
-            // Connections carry such names in Punycode.
-            let Ok(url::Host::Domain(ascii)) = url::Host::parse(&domain) else {
-                warn!("ignoring invalid domain in rule set: {rule}");
-                continue;
-            };
-            domain = ascii;
+        // Connections carry other names in Punycode. Each label on its own:
+        // a wildcard is not valid next to a right-to-left label.
+        let labels = rule.split('.').map(|label| {
+            if label.is_ascii() {
+                return Some(label.to_owned());
+            }
+            let ascii = url::Host::parse(label).ok()?.to_string();
+            // Escaped and full-width symbols must not become wildcards.
+            (!ascii.contains(['*', '+'])).then_some(ascii)
+        });
+        let domain = labels.collect::<Option<Vec<_>>>();
+        if !domain.is_some_and(|labels| {
+            trie.insert(&normalize_domain(&labels.join(".")), Arc::new(true))
+        }) {
+            warn!("ignoring invalid domain in rule set: {rule}");
         }
-        trie.insert(&domain, Arc::new(true));
     }
     Ok(trie)
 }
@@ -712,6 +718,10 @@ mod tests {
             "+.例子.中国",
             ".点.cn",
             "*.星.cn",
+            "+.مثال.مصر",
+            "星.中国。",
+            "＋.星.org",
+            "%2a。星.org",
             "bad host例",
         ];
         let set = crate::common::succinct_set::DomainSet::from(
@@ -725,11 +735,14 @@ mod tests {
             "www.xn--fsqu00a.xn--fiqs8s",
             "a.b.xn--3px.cn",
             "a.xn--kiv.cn",
+            "www.xn--mgbh0fb.xn--wgbh1c",
+            "xn--kiv.xn--fiqs8s",
         ] {
             assert!(set.has(host), "{host}");
         }
         assert!(!set.has("xn--3px.cn"));
         assert!(!set.has("a.b.xn--kiv.cn"));
+        assert!(!set.has("a.xn--kiv.org"));
         Ok(())
     }
 

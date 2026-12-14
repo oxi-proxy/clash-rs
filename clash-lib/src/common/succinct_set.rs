@@ -54,7 +54,7 @@ impl DomainSet {
                 let label = self.labels[bm_idx - node_id];
                 let matched = if label == COMPLEX_WILDCARD {
                     return true;
-                } else if label == WILDCARD {
+                } else if label == WILDCARD && key_at(matched) != DOMAIN_STEP {
                     (matched..key.len())
                         .find(|i| key_at(*i) == DOMAIN_STEP)
                         .unwrap_or(key.len())
@@ -63,9 +63,8 @@ impl DomainSet {
                 } else {
                     continue;
                 };
-                let child =
-                    count_zeros(&self.label_bit_map, &self.ranks, bm_idx + 1);
-                pending.push((child, matched));
+                // Labels lead to the nodes after the root in order.
+                pending.push((bm_idx - node_id + 1, matched));
             }
         }
         false
@@ -202,11 +201,7 @@ impl DomainSet {
 
                 let next_label = this.labels[(bm_idx - node_id) as usize];
                 current_key.push(next_label as char);
-                let next_node_id = count_zeros(
-                    &this.label_bit_map,
-                    &this.ranks,
-                    bm_idx as usize + 1,
-                );
+                let next_node_id = (bm_idx - node_id) as usize + 1;
                 let next_bm_idx = select_ith_one(
                     &this.label_bit_map,
                     &this.ranks,
@@ -323,11 +318,6 @@ fn set_bit(bm: &mut Vec<u64>, i: usize, v: bool) {
         bm.push(0);
     }
     bm[i >> 6] |= (v as u64) << (i & 63);
-}
-
-fn count_zeros(bm: &[u64], ranks: &[i32], i: usize) -> usize {
-    i - ranks[i >> 6] as usize
-        - (bm[i >> 6] & ((1 << (i & 63)) - 1)).count_ones() as usize
 }
 
 fn select_ith_one(bm: &[u64], ranks: &[i32], selects: &[i32], i: usize) -> usize {
@@ -542,6 +532,8 @@ mod tests {
         assert!(!set.has("a.www.google.com"));
         assert!(!set.has("test.qq.com"));
         assert!(!set.has("test.test.test.qq.com"));
+        assert!(!set.has("test..baidu.com"));
+        assert!(!set.has("www.baidu."));
 
         test_dump(&key_src, &set);
     }
