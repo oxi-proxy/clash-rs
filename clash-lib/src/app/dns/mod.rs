@@ -176,15 +176,30 @@ pub(crate) fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
     host.parse().ok()
 }
 
-/// Canonical form for every domain key the DNS module matches on (hosts,
-/// nameserver-policy, fallback-filter domains, fake-ip filters): ASCII
-/// lowercase with one trailing root dot removed. DNS names are
-/// case-insensitive and clients may randomize case (0x20 encoding).
+/// Canonical form for destinations, routing rules and every domain key the DNS
+/// module matches on (hosts, nameserver-policy, fallback-filter domains,
+/// fake-ip filters): Punycode in lowercase with one trailing root dot removed.
+/// DNS names are case-insensitive and clients may randomize case (0x20
+/// encoding).
 pub(crate) fn normalize_domain(domain: &str) -> String {
+    let mut domain = punycode(domain);
+    if domain.ends_with('.') {
+        domain.pop();
+    }
     domain
-        .strip_suffix('.')
-        .unwrap_or(domain)
-        .to_ascii_lowercase()
+}
+
+/// `domain`, or a part of one, in lowercase Punycode. A name that has no such
+/// form only has its ASCII letters lowered.
+pub(crate) fn punycode(domain: &str) -> String {
+    if !domain.is_ascii()
+        && let Ok(ascii) =
+            idna::domain_to_ascii_cow(domain.as_bytes(), idna::AsciiDenyList::URL)
+        && !ascii.is_empty()
+    {
+        return ascii.into_owned();
+    }
+    domain.to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -196,5 +211,20 @@ mod normalize_domain_tests {
         assert_eq!(normalize_domain("WwW.Example.COM."), "www.example.com");
         assert_eq!(normalize_domain("+.Example.com"), "+.example.com");
         assert_eq!(normalize_domain("example.com"), "example.com");
+    }
+
+    #[test]
+    fn converts_to_punycode() {
+        for (domain, expected) in [
+            ("\u{4f8b}\u{5b50}.Test.", "xn--fsqu00a.test"),
+            ("+.B\u{dc}CHER.test", "+.xn--bcher-kva.test"),
+            ("_dns.b\u{fc}cher.test", "_dns.xn--bcher-kva.test"),
+            ("XN--bcher-KVA.test", "xn--bcher-kva.test"),
+            // A full-width slash, and nothing but an invisible character
+            ("a\u{ff0f}b.test", "a\u{ff0f}b.test"),
+            ("\u{ad}", "\u{ad}"),
+        ] {
+            assert_eq!(normalize_domain(domain), expected);
+        }
     }
 }

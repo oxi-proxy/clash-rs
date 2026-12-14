@@ -33,7 +33,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle, time::Instant};
 use tracing::{Instrument, debug, error, info, info_span, instrument, trace, warn};
 
-use crate::app::dns::ThreadSafeDNSResolver;
+use crate::app::dns::{ThreadSafeDNSResolver, normalize_domain};
 
 use super::statistics_manager::Manager;
 
@@ -797,56 +797,35 @@ pub(crate) async fn reverse_lookup(
     resolver: &Arc<dyn ClashResolver>,
     dst: &SocksAddr,
 ) -> Option<SocksAddr> {
-    let dst = match dst {
-        crate::session::SocksAddr::Ip(socket_addr) => {
-            if resolver.fake_ip_enabled() {
-                let ip = socket_addr.ip();
-                if resolver.is_fake_ip_range(ip).await {
-                    trace!("looking up fake ip: {}", socket_addr.ip());
-                    let host = resolver.reverse_lookup(ip).await;
-                    match host {
-                        Some(host) => match (host, socket_addr.port()).try_into() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                error!("invalid domain from reverse lookup: {e}");
-                                return None;
-                            }
-                        },
-                        None => {
-                            debug!("failed to reverse lookup fake ip: {}", ip);
-                            return None;
-                        }
-                    }
-                } else {
-                    (*socket_addr).into()
+    let (host, port) = match dst {
+        SocksAddr::Ip(addr) => {
+            let ip = addr.ip();
+            let host = if resolver.fake_ip_enabled() {
+                if !resolver.is_fake_ip_range(ip).await {
+                    return Some(dst.clone());
                 }
-            } else {
-                trace!("looking up resolve cache ip: {}", socket_addr.ip());
-                match resolver.cached_for(socket_addr.ip()).await {
-                    Some(resolved) => {
-                        match (resolved, socket_addr.port()).try_into() {
-                            Ok(d) => d,
-                            Err(e) => {
-                                error!("invalid domain from resolver cache: {e}");
-                                return None;
-                            }
-                        }
-                    }
-                    _ => (*socket_addr).into(),
-                }
-            }
-        }
-        crate::session::SocksAddr::Domain(host, port) => {
-            match (host.to_owned(), *port).try_into() {
-                Ok(d) => d,
-                Err(e) => {
-                    error!("invalid domain in SocksAddr: {e}");
+                trace!("looking up fake ip: {ip}");
+                let host = resolver.reverse_lookup(ip).await;
+                if host.is_none() {
+                    debug!("failed to reverse lookup fake ip: {ip}");
                     return None;
                 }
-            }
+                host
+            } else {
+                trace!("looking up resolve cache ip: {ip}");
+                resolver.cached_for(ip).await
+            };
+            let Some(host) = host else {
+                return Some(dst.clone());
+            };
+            (host, addr.port())
         }
+        SocksAddr::Domain(host, port) => (host.clone(), *port),
     };
-    Some(dst)
+    (normalize_domain(&host), port)
+        .try_into()
+        .inspect_err(|e| error!("invalid destination domain {host}: {e}"))
+        .ok()
 }
 
 /// How long a UDP association may go without a packet in either direction
@@ -1842,5 +1821,26 @@ mod tests {
         let direct =
             reverse_lookup(&resolver, &SocketAddr::new(real_ip, 443).into()).await;
         assert_eq!(direct, Some(SocketAddr::new(real_ip, 443).into()));
+    }
+
+    #[tokio::test]
+    async fn destination_names_have_one_form() {
+        let mut mock = crate::app::dns::MockClashResolver::new();
+        mock.expect_fake_ip_enabled().return_const(false);
+        mock.expect_cached_for()
+            .returning(|_| Some("B\u{fc}cher.test".to_owned()));
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock);
+        let name = |name: &str| SocksAddr::Domain(name.to_owned(), 443);
+        for (dst, expected) in [
+            (name("Example.test."), name("example.test")),
+            (name("b\u{fc}cher.test"), name("xn--bcher-kva.test")),
+            (
+                SocketAddr::from(([192, 0, 2, 1], 443)).into(),
+                name("xn--bcher-kva.test"),
+            ),
+            (name("\u{0}"), name("\u{0}")),
+        ] {
+            assert_eq!(reverse_lookup(&resolver, &dst).await, Some(expected));
+        }
     }
 }

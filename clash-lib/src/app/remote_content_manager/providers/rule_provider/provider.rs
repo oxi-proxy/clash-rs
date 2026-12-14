@@ -619,7 +619,7 @@ fn make_classical_rules(
         let options = rule_type.options();
         let indexed = match rule_type.kind() {
             RuleKind::Domain { domain, .. } => {
-                exact_domains.insert(domain.to_ascii_lowercase());
+                exact_domains.insert(domain.clone());
                 true
             }
             RuleKind::DomainSuffix { domain_suffix, .. } => {

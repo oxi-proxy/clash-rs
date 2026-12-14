@@ -1,4 +1,10 @@
-use crate::{Error, app::router::rules::port::PortRange};
+use crate::{
+    Error,
+    app::{
+        dns::{normalize_domain, punycode},
+        router::rules::port::PortRange,
+    },
+};
 use std::{fmt::Display, str::FromStr};
 
 #[derive(Clone, Default)]
@@ -387,7 +393,7 @@ impl RuleType {
 
         let kind = match proto {
             "DOMAIN" => Ok(RuleKind::Domain {
-                domain: payload.to_string(),
+                domain: normalize_domain(payload),
                 target: target.to_string(),
             }),
             "DOMAIN-REGEX" => Ok(RuleKind::DomainRegex {
@@ -398,11 +404,11 @@ impl RuleType {
                 target: target.to_string(),
             }),
             "DOMAIN-SUFFIX" => Ok(RuleKind::DomainSuffix {
-                domain_suffix: payload.to_string(),
+                domain_suffix: normalize_domain(payload),
                 target: target.to_string(),
             }),
             "DOMAIN-KEYWORD" => Ok(RuleKind::DomainKeyword {
-                domain_keyword: payload.to_string(),
+                domain_keyword: punycode(payload),
                 target: target.to_string(),
             }),
             "GEOSITE" => Ok(RuleKind::GeoSite {
@@ -777,5 +783,27 @@ mod tests {
         assert!(parse_ports("").is_err());
         assert!(RuleType::try_from("DST-PORT,70000,DIRECT".to_string()).is_err());
         assert!(RuleType::try_from("DST-PORT,100-50,DIRECT".to_string()).is_err());
+    }
+
+    #[test]
+    fn domain_rules_have_one_form() -> Result<(), crate::Error> {
+        let payload = |kind, payload| -> Result<String, crate::Error> {
+            Ok(match RuleType::new(kind, payload, "DIRECT", None)?.kind() {
+                RuleKind::Domain { domain, .. } => domain.clone(),
+                RuleKind::DomainSuffix { domain_suffix, .. } => {
+                    domain_suffix.clone()
+                }
+                RuleKind::DomainKeyword { domain_keyword, .. } => {
+                    domain_keyword.clone()
+                }
+                _ => String::new(),
+            })
+        };
+        for kind in ["DOMAIN", "DOMAIN-SUFFIX"] {
+            assert_eq!(payload(kind, "B\u{fc}cher.test.")?, "xn--bcher-kva.test");
+        }
+        // A keyword can end in the middle of a name.
+        assert_eq!(payload("DOMAIN-KEYWORD", "Mail.")?, "mail.");
+        Ok(())
     }
 }
