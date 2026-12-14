@@ -227,11 +227,9 @@ impl RemoteConnector for ProxyConnector {
     }
 }
 
-/// How many outbounds may dial through each other.
-const MAX_DIALERS: usize = 8;
-
 tokio::task_local! {
-    static DIALERS: usize;
+    /// The outbounds that wait for their dialer.
+    static DIALLING: Vec<String>;
 }
 
 /// Connects through the outbound `name`, with that outbound's own dialer.
@@ -240,6 +238,8 @@ tokio::task_local! {
 /// proxies. Without it, nothing is dialled.
 pub struct DialerConnector {
     name: String,
+    /// The proxy that dials through `name`.
+    owner: String,
     /// Weak: the registry owns the handlers that own this connector.
     registry: Weak<RwLock<HashMap<String, AnyOutboundHandler>>>,
     /// The proxies of the provider that the dialling proxy is from.
@@ -257,6 +257,7 @@ impl DialerConnector {
             handler
                 .register_connector(Arc::new(Self {
                     name: name.to_owned(),
+                    owner: handler.name().to_owned(),
                     registry,
                     siblings,
                 }))
@@ -299,17 +300,29 @@ impl DialerConnector {
         &self,
         connect: impl FnOnce(AnyOutboundHandler) -> BoxFuture<'a, std::io::Result<T>>,
     ) -> std::io::Result<T> {
-        let dialers = DIALERS.try_with(|n| *n).unwrap_or_default();
-        if dialers >= MAX_DIALERS {
-            return Err(new_io_error(format!(
-                "dialer-proxy {} is part of a loop",
-                self.name
-            )));
-        }
+        let mut dialling = DIALLING.try_with(Vec::clone).unwrap_or_default();
+        let mut looped = dialling.contains(&self.owner);
+        dialling.push(self.owner.clone());
+
         let proxy = self.find().await.ok_or_else(|| {
             new_io_error(format!("dialer-proxy {} not found", self.name))
         })?;
-        DIALERS.scope(dialers + 1, connect(proxy)).await
+        // Checked before connecting: a proxy may hold a lock while it dials.
+        let mut next = Some(proxy.clone());
+        while let Some(active) = next {
+            looped |= dialling.iter().any(|name| name == active.name());
+            next = match active.try_as_group_handler() {
+                Some(group) => group.get_active_proxy().await,
+                None => None,
+            };
+        }
+        if looped {
+            return Err(new_io_error(format!(
+                "dialer-proxy {} of {} is part of a loop",
+                self.name, self.owner
+            )));
+        }
+        DIALLING.scope(dialling, connect(proxy)).await
     }
 }
 

@@ -1059,12 +1059,14 @@ mod tests {
         std::fs::write(
             dir.path().join("nodes"),
             format!(
-                "proxies:\n{}{}{}{}",
+                "proxies:\n{}{}{}{}{}{}",
                 node("found", "hop"),
                 node("lost", "removed"),
                 // Its dialer can't connect either.
                 node("nested", "lost"),
-                node("looped", "looped")
+                node("looped", "looped"),
+                node("ping", "pong"),
+                node("pong", "ping")
             ),
         )?;
         let nodes = mgr
