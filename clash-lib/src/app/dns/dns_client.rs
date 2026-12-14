@@ -37,7 +37,7 @@ use tracing::{info, instrument, warn};
 use crate::{
     Error,
     app::{
-        dns::{self, RuleDispatch},
+        dns::{self, RuleDispatch, helper::is_server_failure},
         net::{OutboundInterface, SharedOutboundInterface},
     },
     common::tls::{self, GLOBAL_ROOT_STORE},
@@ -234,23 +234,35 @@ mod tests {
         client.opts.port = addr.port();
         let query = build_message(RecordType::A);
 
-        let full_reply = async {
-            let (mut socket, _) = tcp.accept().await?;
-            let len = socket.read_u16().await?;
-            let mut bytes = vec![0; usize::from(len)];
-            socket.read_exact(&mut bytes).await?;
-            let mut reply = Message::from_vec(&bytes)?;
-            reply.metadata.message_type = op::MessageType::Response;
-            let bytes = reply.to_vec()?;
-            socket.write_u16(u16::try_from(bytes.len())?).await?;
-            socket.write_all(&bytes).await?;
-            anyhow::Ok(())
+        let tcp_reply = |rcode| {
+            let tcp = &tcp;
+            async move {
+                let (mut socket, _) = tcp.accept().await?;
+                let len = socket.read_u16().await?;
+                let mut bytes = vec![0; usize::from(len)];
+                socket.read_exact(&mut bytes).await?;
+                let mut reply = Message::from_vec(&bytes)?;
+                reply.metadata.message_type = op::MessageType::Response;
+                reply.metadata.response_code = rcode;
+                let bytes = reply.to_vec()?;
+                socket.write_u16(u16::try_from(bytes.len())?).await?;
+                socket.write_all(&bytes).await?;
+                anyhow::Ok(())
+            }
         };
-        let (reply, served) = tokio::join!(client.exchange(&query), full_reply);
-        served?;
-        assert!(!reply?.metadata.truncation);
+        // Without a TCP answer the cut reply is still better than none.
+        for (rcode, truncated) in [
+            (op::ResponseCode::NoError, false),
+            (op::ResponseCode::Refused, true),
+        ] {
+            let (reply, served) =
+                tokio::join!(client.exchange(&query), tcp_reply(rcode));
+            served?;
+            let reply = reply?;
+            assert_eq!(reply.metadata.truncation, truncated);
+            assert_eq!(reply.metadata.response_code, op::ResponseCode::NoError);
+        }
 
-        // Without TCP the cut reply is still better than none.
         drop(tcp);
         assert!(client.exchange(&query).await?.metadata.truncation);
         Ok(())
@@ -813,7 +825,12 @@ impl Client for DnsClient {
             .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
-                Ok(Ok(full)) => return Ok(full),
+                Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),
+                Ok(Ok(full)) => warn!(
+                    "{}: retry over TCP failed: {}",
+                    self.id(),
+                    full.metadata.response_code
+                ),
                 Ok(Err(e)) => warn!("{}: retry over TCP failed: {e:#}", self.id()),
                 Err(_) => warn!("{}: retry over TCP timed out", self.id()),
             }

@@ -1,7 +1,8 @@
 use crate::{
     Error,
     app::{
-        dns::helper::build_dns_response_message, net::SharedOutboundInterface,
+        dns::helper::{build_dns_response_message, is_server_failure},
+        net::SharedOutboundInterface,
         profile::ThreadSafeCacheFile,
     },
     common::{singleflight::SingleFlight, trie},
@@ -404,7 +405,7 @@ impl EnhancedResolver {
             let mut last_err = None;
             while let Some((c, res)) = queries.next().await {
                 match res {
-                    Ok(msg) if Self::is_server_failure(&msg) => {
+                    Ok(msg) if is_server_failure(&msg) => {
                         debug!(
                             client = c.id(),
                             rcode = ?msg.metadata.response_code,
@@ -434,15 +435,6 @@ impl EnhancedResolver {
             result = race => result,
             _ = timeout => Err(Error::DNSError("DNS query timeout".into()).into())
         }
-    }
-
-    /// Upstream replies that mean "this server could not answer", as opposed
-    /// to a real answer such as NOERROR or NXDOMAIN.
-    fn is_server_failure(msg: &op::Message) -> bool {
-        matches!(
-            msg.metadata.response_code,
-            op::ResponseCode::ServFail | op::ResponseCode::Refused
-        )
     }
 
     /// guaranteed to return at least 1 IP address when Ok
@@ -559,7 +551,7 @@ impl EnhancedResolver {
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && msg.metadata.response_code != op::ResponseCode::NXDomain
-            && !EnhancedResolver::is_server_failure(msg)
+            && !is_server_failure(msg)
             && !msg.metadata.truncation
             && {
                 let ips = EnhancedResolver::ip_list_of_message(msg);
@@ -957,9 +949,19 @@ impl ClashResolver for EnhancedResolver {
         let host = fqdn.trim_end_matches('.');
         let wants_v4 = kind == rr::RecordType::A;
         let data = match self.hosts_entry(host) {
-            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
-            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
-            Some(_) => None,
+            Some(ips) => {
+                let ip = if wants_v4 {
+                    pick_v4(ips).map(net::IpAddr::from)
+                } else if self.ipv6() {
+                    pick_v6(ips).map(net::IpAddr::from)
+                } else {
+                    None
+                };
+                if let Some(ip) = ip {
+                    self.save_reverse_lookup(ip, host.to_owned()).await;
+                }
+                ip.map(rr::RData::from)
+            }
             None => {
                 let pool = self.fake_dns_for(host)?;
                 if wants_v4 {
@@ -2045,6 +2047,9 @@ dns:
         hosts.insert("v4.test", Arc::new(vec!["192.0.2.1".parse()?]));
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.hosts = Some(hosts);
+        resolver.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
+            lru_time_cache::LruCache::with_capacity(16),
+        )));
 
         for (kind, expected) in [
             (rr::RecordType::A, vec![rr::RData::A("192.0.2.1".parse()?)]),
@@ -2055,6 +2060,9 @@ dns:
                 .map(|r| r.answers.into_iter().map(|x| x.data).collect::<Vec<_>>());
             assert_eq!(answers, Some(expected));
         }
+        // Lets domain rules match a connection to the address.
+        let host = resolver.cached_for("192.0.2.1".parse()?).await;
+        assert_eq!(host.as_deref(), Some("v4.test"));
         let other = query("other.test.", rr::RecordType::A);
         assert!(resolver.local_response(&other).await.is_none());
         Ok(())

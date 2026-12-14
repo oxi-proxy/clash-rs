@@ -93,3 +93,13 @@ pub fn build_dns_response_message(
 
     res
 }
+
+/// Upstream replies that mean "this server could not answer", as opposed to a
+/// real answer such as NOERROR or NXDOMAIN.
+pub fn is_server_failure(msg: &hickory_proto::op::Message) -> bool {
+    use hickory_proto::op::ResponseCode;
+    matches!(
+        msg.metadata.response_code,
+        ResponseCode::ServFail | ResponseCode::Refused
+    )
+}
