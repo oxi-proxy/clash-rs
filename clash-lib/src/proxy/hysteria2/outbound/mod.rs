@@ -518,7 +518,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_connector(&self) -> ConnectorType {
-        ConnectorType::Tcp
+        ConnectorType::None
     }
 
     async fn connect_stream(

@@ -8,7 +8,7 @@ use crate::{
         tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
     },
-    proxy::{AnyOutboundHandler, OutboundType},
+    proxy::{AnyOutboundHandler, AnyStream, OutboundType},
     session::Session,
 };
 use anyhow::Context;
@@ -1184,28 +1184,9 @@ impl ProxyManager {
             };
 
             let mut tls_handshake_delay = None;
-            let mut sender = match uri.scheme() {
-                Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
-                    let io = TokioIo::new(stream);
-                    let (sender, conn) = tokio::time::timeout(
-                        timeout,
-                        hyper::client::conn::http1::handshake(io),
-                    )
-                    .await
-                    .map_err(|_| new_io_error("HTTP handshake timed out"))?
-                    .map_err(|e| {
-                        new_io_error(format!("failed to handshake: {e}"))
-                    })?;
-
-                    tokio::task::spawn(async move {
-                        if let Err(err) = conn.await {
-                            warn!("HTTP connection error: {}", err);
-                        }
-                    });
-
-                    sender
-                }
-                Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
+            let stream: AnyStream = match uri.scheme_str() {
+                Some("http") => Box::new(stream),
+                Some("https") => {
                     let mut tls_config = rustls::ClientConfig::builder()
                         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                         .with_no_client_auth();
@@ -1226,30 +1207,8 @@ impl ProxyManager {
                         )),
                     )
                     .await?;
-
-                    let stream = stream?;
-
-                    let io = TokioIo::new(stream);
-
-                    let (sender, conn) = tokio::time::timeout(
-                        timeout,
-                        hyper::client::conn::http1::handshake(io),
-                    )
-                    .await
-                    .map_err(|_| new_io_error("HTTPS handshake timed out"))?
-                    .map_err(|e| {
-                        new_io_error(format!("failed to handshake: {e}"))
-                    })?;
-
-                    tokio::task::spawn(async move {
-                        if let Err(err) = conn.await {
-                            warn!("HTTP connection error: {}", err);
-                        }
-                    });
-
                     tls_handshake_delay = Some(delay);
-
-                    sender
+                    Box::new(stream?)
                 }
                 _ => {
                     return Err(new_io_error(format!(
@@ -1257,6 +1216,19 @@ impl ProxyManager {
                     )));
                 }
             };
+
+            let (mut sender, conn) = tokio::time::timeout(
+                timeout,
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+            )
+            .await
+            .map_err(|_| new_io_error("HTTP handshake timed out"))?
+            .map_err(|e| new_io_error(format!("failed to handshake: {e}")))?;
+            tokio::task::spawn(async move {
+                if let Err(err) = conn.await {
+                    warn!("HTTP connection error: {}", err);
+                }
+            });
 
             let deadline = tokio::time::Instant::now() + timeout;
             let (first, first_delay) = tokio::time::timeout_at(
