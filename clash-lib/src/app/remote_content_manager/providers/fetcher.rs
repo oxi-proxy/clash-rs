@@ -25,7 +25,10 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct Inner {
     updated_at: SystemTime,
-    hash: [u8; 16],
+    /// Of the installed content. `None` while other content replaces it, so
+    /// that an update dropped meanwhile, e.g. because an API client
+    /// disconnects, is followed by a full one.
+    hash: Option<[u8; 16]>,
     /// The content loaded by `initial()` came from a cache older than the
     /// interval, so polling should refresh right away.
     stale: bool,
@@ -161,7 +164,7 @@ where
             state: Arc::new(State {
                 inner: RwLock::new(Inner {
                     updated_at: SystemTime::UNIX_EPOCH,
-                    hash: [0; 16],
+                    hash: None,
                     stale: false,
                     loaded: false,
                 }),
@@ -292,7 +295,7 @@ where
         // Commit only once the cache write succeeded.
         let mut inner = self.state.inner.write().await;
         inner.updated_at = updated_at;
-        inner.hash = hash;
+        inner.hash = Some(hash);
         inner.stale = immediately_update;
         inner.loaded = true;
 
@@ -356,7 +359,7 @@ where
             .expect("md5 must be 16 bytes");
 
         let mut this = state.inner.write().await;
-        if hash == this.hash {
+        if this.hash == Some(hash) {
             this.updated_at = now;
             // Only bump the mtime of an http cache file (for the staleness
             // check). Doing it to a watched `File` vehicle would re-trigger the
@@ -374,6 +377,7 @@ where
             this.loaded = true;
             return Ok(false);
         }
+        this.hash = None;
         drop(this);
 
         if vehicle.typ() != ProviderVehicleType::File {
@@ -384,10 +388,8 @@ where
             on_update(proxies).await;
         }
 
-        // Last: an update dropped before this, e.g. by an API client that
-        // disconnects, must run again.
         let mut this = state.inner.write().await;
-        this.hash = hash;
+        this.hash = Some(hash);
         this.updated_at = now;
         this.loaded = true;
         Ok(true)
@@ -1004,33 +1006,45 @@ mod tests {
         assert_eq!(*installed.lock().unwrap(), ["v1", "v2"]);
     }
 
-    /// The next update must not take the content for installed.
+    /// Whether the source still has the same content or is back at the old one.
     #[tokio::test(start_paused = true)]
-    async fn dropped_update_is_installed_by_the_next() -> anyhow::Result<()> {
-        let mut vehicle = MockProviderVehicle::new();
-        vehicle.expect_path().return_const("unused".to_owned());
-        vehicle.expect_typ().return_const(ProviderVehicleType::File);
-        vehicle.expect_read().returning(|| Ok(b"v1".to_vec()));
-        let (tx, mut installed) = tokio::sync::mpsc::unbounded_channel();
-        let f = Fetcher::new(
-            "dropped".to_string(),
-            Duration::ZERO,
-            Arc::new(vehicle),
-            parse,
-            Some(move |input: String| -> BoxFuture<'static, ()> {
-                let tx = tx.clone();
-                Box::pin(async move {
-                    sleep(Duration::from_secs(1)).await;
+    async fn dropped_update_is_followed_by_a_full_one() -> anyhow::Result<()> {
+        for next in ["v2", "v1"] {
+            let dir = tempfile::tempdir()?;
+            let cache = dir.path().join("cache.yaml");
+            let mut vehicle = MockProviderVehicle::new();
+            vehicle
+                .expect_path()
+                .return_const(cache.to_string_lossy().into_owned());
+            vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+            let mut contents = ["v1", "v2", next].into_iter();
+            vehicle.expect_read().returning(move || {
+                Ok(contents.next().unwrap_or_default().as_bytes().to_vec())
+            });
+            let (tx, mut installing) = tokio::sync::mpsc::unbounded_channel();
+            let f = Fetcher::new(
+                "dropped".to_string(),
+                Duration::ZERO,
+                Arc::new(vehicle),
+                parse,
+                Some(move |input: String| -> BoxFuture<'static, ()> {
                     let _ = tx.send(input);
-                })
-            }),
-        );
+                    Box::pin(sleep(Duration::from_secs(1)))
+                }),
+            );
 
-        let dropped = tokio::time::timeout(Duration::from_millis(1), f.update());
-        assert!(dropped.await.is_err());
-        assert!(f.update().await?);
-        assert_eq!(installed.try_recv()?, "v1");
-        assert!(!f.update().await?);
+            assert!(f.update().await?);
+            assert_eq!(installing.recv().await.as_deref(), Some("v1"));
+            tokio::select! {
+                _ = f.update() => anyhow::bail!("not dropped"),
+                content = installing.recv() => {
+                    assert_eq!(content.as_deref(), Some("v2"));
+                }
+            }
+            assert!(f.update().await?, "{next} not installed");
+            assert_eq!(installing.recv().await.as_deref(), Some(next));
+            assert_eq!(std::fs::read_to_string(&cache)?, next);
+        }
         Ok(())
     }
 

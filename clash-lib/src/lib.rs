@@ -980,7 +980,6 @@ async fn create_components(
         geo_databases.sites(),
         cwd.to_string_lossy().to_string(),
     )?;
-    stop_on_error.disarm();
     let router = Arc::new(router);
     dns_rule_sets.bind(router.get_rule_providers());
     // Some providers may have loaded before they were bound.
@@ -1054,6 +1053,7 @@ async fn create_components(
         Some(cancellation_token.child_token()),
     ));
 
+    stop_on_error.disarm();
     info!("all components initialized");
     Ok(RuntimeComponents {
         default_interface,
