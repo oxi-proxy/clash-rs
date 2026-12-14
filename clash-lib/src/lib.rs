@@ -1131,6 +1131,32 @@ mod tests {
         assert!(!provider.search(&sess));
     }
 
+    #[tokio::test]
+    async fn stopped_components_do_not_listen_again() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let config = Config::Str(
+            "listeners: [{name: a, type: http, listen: 127.0.0.1, port: 0}]".into(),
+        )
+        .try_parse()?;
+        let components =
+            super::create_components(cwd.path().into(), "cache.db", config, None)
+                .await?;
+        let manager = &components.inbound_manager;
+        for stopped in [false, true] {
+            if stopped {
+                components.stop_listeners().await;
+            }
+            // Looks right after the listener task is spawned.
+            let (restarted, listeners) =
+                tokio::join!(manager.restart(), manager.get_listeners());
+            restarted?;
+            assert_eq!(listeners.len(), 1);
+            assert_ne!(listeners[0].active, stopped);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "tun")]
     #[tokio::test(start_paused = true)]
     async fn failed_tun_activation_preserves_settings_and_releases_resources() {

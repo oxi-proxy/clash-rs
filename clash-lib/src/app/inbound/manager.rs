@@ -410,7 +410,12 @@ impl InboundManager {
         allow_lan: AllowLan,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
         let failures = Arc::new(std::sync::Mutex::new(Vec::new()));
-        for (opts, entry) in inbound_handlers.write().await.iter_mut() {
+        let mut inbound_handlers = inbound_handlers.write().await;
+        // Checked under the lock: the listeners may have been joined already.
+        if cancellation_token.is_cancelled() {
+            return failures;
+        }
+        for (opts, entry) in inbound_handlers.iter_mut() {
             if entry.handle.is_some() {
                 continue;
             }
