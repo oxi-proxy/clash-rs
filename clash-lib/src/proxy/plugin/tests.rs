@@ -601,7 +601,6 @@ impl RemoteConnector for RecordingConnector {
     async fn connect_datagram(
         &self,
         _: ThreadSafeDNSResolver,
-        _: Option<std::net::SocketAddr>,
         _: SocksAddr,
         _: Option<&OutboundInterface>,
         _: Option<SocketMark>,

@@ -133,7 +133,6 @@ impl Handler {
         let datagram = connector
             .connect_datagram(
                 resolver,
-                None,
                 SocksAddr::Ip((bind_ip, bind_port).into()),
                 sess.iface.as_ref(),
                 sess.so_mark,

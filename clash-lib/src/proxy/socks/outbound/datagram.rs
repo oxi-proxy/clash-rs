@@ -243,7 +243,6 @@ mod tests {
         async fn connect_datagram(
             &self,
             _: ThreadSafeDNSResolver,
-            _: Option<SocketAddr>,
             destination: SocksAddr,
             _: Option<&OutboundInterface>,
             _: Option<SocketMark>,

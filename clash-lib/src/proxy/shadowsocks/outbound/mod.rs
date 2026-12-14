@@ -204,7 +204,6 @@ impl OutboundHandler for Handler {
         let socket = connector
             .connect_datagram(
                 resolver.clone(),
-                None,
                 (self.opts.server.clone(), self.opts.port).try_into()?,
                 sess.iface.as_ref(),
                 sess.so_mark,

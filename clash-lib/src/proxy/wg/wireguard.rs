@@ -99,7 +99,6 @@ impl WireguardTunnel {
         let udp = connector
             .connect_datagram(
                 resolver,
-                None,
                 remote_endpoint.into(),
                 sess.iface.as_ref(),
                 sess.so_mark,

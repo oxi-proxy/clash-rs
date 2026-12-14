@@ -490,7 +490,6 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                 .connector
                 .connect_datagram(
                     d.resolver.clone(),
-                    None,
                     to_socks_addr(&remote),
                     d.iface.as_ref(),
                     d.so_mark,
