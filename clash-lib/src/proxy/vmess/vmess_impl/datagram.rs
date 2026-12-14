@@ -2,7 +2,6 @@ use std::io;
 
 use bytes::BytesMut;
 use tokio_util::codec::{Decoder, Encoder};
-use tracing::debug;
 
 use super::stream::VmessCodec;
 use crate::{
@@ -86,11 +85,13 @@ impl Encoder<UdpPacket> for VmessPacketCodec {
         }
         // An empty chunk ends the stream, and a split one is two packets.
         if item.data.is_empty() || item.data.len() > self.inner.max_packet() {
-            debug!(
-                "vmess can't carry a udp packet of {} bytes",
-                item.data.len()
-            );
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "vmess can't carry a udp packet of {} bytes",
+                    item.data.len()
+                ),
+            ));
         }
         self.inner.encode(&item.data, dst)
     }
@@ -132,7 +133,7 @@ mod tests {
     }
 
     /// Packets keep their boundaries whatever the sizes of the reads. One that
-    /// is empty or does not fit a chunk is dropped, not sent as something else.
+    /// is empty or does not fit a chunk is refused, and later ones still go.
     #[tokio::test]
     async fn packets_arrive_whole() -> anyhow::Result<()> {
         for (sec, tag) in [(Sec::None, 0), (Sec::Aes, 16), (Sec::ChaCha, 16)] {
@@ -141,7 +142,8 @@ mod tests {
                 let [mut client, mut server] = pair(sec, room);
                 let send = async {
                     for len in [1, 5000, 0, max, max + 1, 65507, 3] {
-                        client.send(packet(len)).await?;
+                        let sent = client.send(packet(len)).await;
+                        assert_eq!(sent.is_ok(), (1..=max).contains(&len), "{len}");
                     }
                     client.close().await
                 };
