@@ -129,7 +129,8 @@ fn parse_domain_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let labels_len = read_u64_length(reader, "Labels")?;
     let labels = read_byte_vec(reader, labels_len, "Labels")?;
 
-    let domain_set = DomainSet::from_mrs_parts(leaves, label_bitmap, labels);
+    let domain_set = DomainSet::from_mrs_parts(leaves, label_bitmap, labels)
+        .context("Corrupt MRS domain set")?;
     Ok(RuleContent::Domain(domain_set))
 }
 
@@ -212,14 +213,13 @@ fn read_u64_vec<R: Read>(
     count: usize,
     field_name: &str,
 ) -> Result<Vec<u64>> {
-    let mut vec = Vec::with_capacity(count);
-    for i in 0..count {
-        let val = reader.read_u64::<BigEndian>().with_context(|| {
-            format!("Failed to read {field_name} data element #{i}")
-        })?;
-        vec.push(val);
-    }
-    Ok(vec)
+    let bytes = read_byte_vec(reader, count.saturating_mul(8), field_name)?;
+    Ok(bytes
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| u64::from_be_bytes(*b))
+        .collect())
 }
 
 fn read_byte_vec<R: Read>(
@@ -380,6 +380,17 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+    #[test]
+    fn huge_length_is_an_error() {
+        let mut file = MRS_MAGIC_BYTES.to_vec();
+        file.push(BEHAVIOR_DOMAIN);
+        file.extend([0; 16]); // rule count, extra length
+        file.push(DOMAIN_SET_VERSION);
+        file.extend(i64::MAX.to_be_bytes());
+        let parsed = zstd::encode_all(&file[..], 0)
+            .map(|buf| rules_mrs_parse(&buf, RuleSetBehavior::Domain));
+        assert!(matches!(parsed, Ok(Err(_))));
+    }
     #[test]
     fn test_range_to_cidrs_single_ip_v4() {
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));

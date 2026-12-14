@@ -231,7 +231,7 @@ impl Auth for PublicKeyAuth {
                 username,
                 PrivateKeyWithHashAlg::new(
                     Arc::new(self.private_key.clone()),
-                    client.best_supported_rsa_hash().await.unwrap().flatten(),
+                    client.best_supported_rsa_hash().await?.flatten(),
                 ),
             )
             .await
@@ -312,5 +312,56 @@ where
                 Err(e) => return Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha::rand_core::SeedableRng;
+    use russh::server;
+
+    struct Server;
+    impl server::Handler for Server {
+        type Error = russh::Error;
+    }
+
+    #[tokio::test]
+    async fn publickey_auth_on_a_closed_connection_is_an_error() -> anyhow::Result<()>
+    {
+        let mut rng = rand_chacha::ChaCha12Rng::from_seed([7; 32]);
+        let private_key =
+            PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519)?;
+        let config = server::Config {
+            keys: vec![private_key.clone()],
+            ..Default::default()
+        };
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            server::run_stream(Arc::new(config), server_io, Server)
+                .await?
+                .await
+        });
+        let mut client = russh::client::connect_stream(
+            Default::default(),
+            client_io,
+            Client {
+                server_public_key: None,
+            },
+        )
+        .await?;
+
+        client
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let auth = PublicKeyAuth { private_key };
+        assert!(auth.auth(&mut client, "user").await.is_err());
+        Ok(())
     }
 }
