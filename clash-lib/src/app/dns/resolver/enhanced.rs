@@ -186,7 +186,7 @@ impl EnhancedResolver {
                     edns_client_subnet.clone(),
                     cfg.fw_mark,
                     // default-nameserver is the bootstrap path used to resolve
-                    // DoH/DoT hostnames — it MUST NOT go through the rule engine.
+                    // DoH/DoT hostnames: it MUST NOT go through the rules.
                     None,
                     interface.clone(),
                 )
