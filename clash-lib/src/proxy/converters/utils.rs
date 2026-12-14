@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, net::Ipv6Addr};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::uri::{Authority, InvalidUri};
@@ -56,6 +56,14 @@ impl Network<'_> {
 fn without_port(host: &str) -> String {
     match host.parse::<Authority>() {
         Ok(authority) => authority.host().trim_matches(['[', ']']).to_owned(),
+        Err(_) => host.to_owned(),
+    }
+}
+
+/// `host` as URIs and `Host` headers write it: an IPv6 address in brackets.
+fn uri_host(host: &str) -> String {
+    match host.parse::<Ipv6Addr>() {
+        Ok(ip) => format!("[{ip}]"),
         Err(_) => host.to_owned(),
     }
 }
@@ -118,8 +126,8 @@ impl From<(Option<&String>, &WsOpt, &CommonConfigOptions)> for WsClient {
         let path = x.path.as_ref().map(|x| x.to_owned()).unwrap_or_default();
         let mut headers = x.headers.clone().unwrap_or_default();
         if host_header(&x.headers).is_none() {
-            let host = sni.unwrap_or(&common.server).clone();
-            headers.insert("Host".to_owned(), host);
+            let host = sni.unwrap_or(&common.server);
+            headers.insert("Host".to_owned(), uri_host(host));
         }
         let max_early_data = x.max_early_data.unwrap_or_default() as usize;
         let early_data_header_name = x
@@ -129,7 +137,7 @@ impl From<(Option<&String>, &WsOpt, &CommonConfigOptions)> for WsClient {
             .unwrap_or_default();
 
         transport::WsClient::new(
-            common.server.to_owned(),
+            uri_host(&common.server),
             common.port,
             path,
             headers,
@@ -285,19 +293,20 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_requests_always_have_one_host() -> anyhow::Result<()> {
-        let common = CommonConfigOptions {
-            server: "server".into(),
-            port: 443,
-            ..Default::default()
-        };
         let sni = "sni".to_owned();
         let host = |name: &str| Some([(name.into(), "header".into())].into());
-        for (sni, headers, expected) in [
-            (None, None, "server"),
-            (Some(&sni), None, "sni"),
-            (Some(&sni), host("Host"), "header"),
-            (Some(&sni), host("host"), "header"),
+        for (server, sni, headers, expected) in [
+            ("server", None, None, "server"),
+            ("server", Some(&sni), None, "sni"),
+            ("server", Some(&sni), host("Host"), "header"),
+            ("server", Some(&sni), host("host"), "header"),
+            ("2001:db8::1", None, None, "[2001:db8::1]"),
         ] {
+            let common = CommonConfigOptions {
+                server: server.into(),
+                port: 443,
+                ..Default::default()
+            };
             let ws = WsOpt {
                 headers,
                 ..Default::default()
