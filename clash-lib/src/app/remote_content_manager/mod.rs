@@ -144,7 +144,7 @@ fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
 }
 
 impl ProxyHealth {
-    /// A manager without a routing mark, on the default interface.
+    /// Without a routing mark, on the default interface.
     #[cfg(test)]
     pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
         Self::new(

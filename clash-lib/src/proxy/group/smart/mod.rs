@@ -89,7 +89,7 @@ pub struct Handler {
     opts: HandlerOptions,
     /// Proxy providers for obtaining available proxies
     providers: Vec<ArcProxyProvider>,
-    /// Proxy manager for health checks and metrics
+    /// Health checks and metrics
     proxy_health: ProxyHealth,
     /// Centralized state management
     smart_state: Arc<tokio::sync::Mutex<SmartState>>,

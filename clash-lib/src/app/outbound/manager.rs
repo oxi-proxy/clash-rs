@@ -276,8 +276,7 @@ impl OutboundManager {
         );
     }
 
-    /// a wrapper of proxy_health.url_test so that proxy_health is not
-    /// exposed.
+    /// Wraps [`ProxyHealth::check`] so that `proxy_health` is not exposed.
     ///
     /// `force` is forwarded to [`ProxyHealth::check`]: `true` for manual
     /// user-triggered latency tests (bypass backoff, test every node),
