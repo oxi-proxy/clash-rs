@@ -51,11 +51,12 @@ fn server_failure(query: &Message) -> Message {
     reply
 }
 
-/// Cuts a reply that is larger than the client accepts over UDP, which makes it
-/// ask again over TCP.
+/// Cuts a reply that is too large for UDP, which makes the client ask again
+/// over TCP. That query may not be hijacked, so a reply is not cut at the 512
+/// bytes that clients without EDNS are only guaranteed to accept.
 fn fit_udp(query: &[u8], reply: Vec<u8>) -> Vec<u8> {
-    const MIN_PAYLOAD: usize = 512;
-    if reply.len() <= MIN_PAYLOAD
+    const COMMON_PAYLOAD: usize = 1232;
+    if reply.len() <= COMMON_PAYLOAD
         || Message::from_vec(query)
             .is_ok_and(|q| reply.len() <= usize::from(q.max_payload()))
     {
@@ -203,7 +204,7 @@ mod tests {
     fn replies_larger_than_the_client_accepts_are_cut() -> anyhow::Result<()> {
         let mut query = txt_query();
         let mut reply = Message::response(query.metadata.id, OpCode::Query);
-        for _ in 0..10 {
+        for _ in 0..20 {
             reply.add_answer(Record::from_rdata(
                 Name::from_ascii("example.test.")?,
                 60,

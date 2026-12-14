@@ -29,7 +29,9 @@ use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
     sync::{OnceCell, RwLock, Semaphore},
     task::JoinHandle,
+    time::timeout,
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, instrument, warn};
 
 use crate::{
@@ -502,6 +504,9 @@ struct Inner {
 
 const STREAM_QUERY_LIMIT: usize = 32;
 
+/// Leaves time to pass on the truncated reply before the client gives up.
+const TCP_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// DnsClient
 pub struct DnsClient {
     stream_slots: Option<Semaphore>,
@@ -679,9 +684,8 @@ impl DnsClient {
             self.effective_iface().await,
         )
         .await?;
-        let response = client.send(req).first_answer().await;
-        bg.abort();
-        Ok(response?.into_message())
+        let _bg = AbortOnDropHandle::new(bg);
+        Ok(client.send(req).first_answer().await?.into_message())
     }
 
     fn apply_edns_client_subnet(&self, message: &mut Message) {
@@ -808,9 +812,10 @@ impl Client for DnsClient {
             .map_err(|err| Error::DNSError(err.to_string()))?
             .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
-            match self.exchange_over_tcp(req).await {
-                Ok(full) => return Ok(full),
-                Err(e) => warn!("{}: retry over TCP failed: {e:#}", self.id()),
+            match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
+                Ok(Ok(full)) => return Ok(full),
+                Ok(Err(e)) => warn!("{}: retry over TCP failed: {e:#}", self.id()),
+                Err(_) => warn!("{}: retry over TCP timed out", self.id()),
             }
         }
         Ok(response)

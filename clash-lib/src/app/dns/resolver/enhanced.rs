@@ -560,6 +560,7 @@ impl EnhancedResolver {
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && msg.metadata.response_code != op::ResponseCode::NXDomain
             && !EnhancedResolver::is_server_failure(msg)
+            && !msg.metadata.truncation
             && {
                 let ips = EnhancedResolver::ip_list_of_message(msg);
                 ips.is_empty() || ips.iter().any(|ip| !ip.is_unspecified())
@@ -2189,6 +2190,7 @@ dns:
     struct FakeUpstream {
         /// `None` = transport error
         reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
+        truncated: bool,
         delay: std::time::Duration,
         calls: std::sync::atomic::AtomicUsize,
         /// When set, the number of calls `watch` had received by the time
@@ -2204,6 +2206,7 @@ dns:
         ) -> Self {
             Self {
                 reply,
+                truncated: false,
                 delay: std::time::Duration::from_millis(delay_ms),
                 calls: Default::default(),
                 watch: None,
@@ -2243,6 +2246,7 @@ dns:
             let mut response =
                 op::Message::response(msg.metadata.id, op::OpCode::Query);
             response.metadata.response_code = rcode;
+            response.metadata.truncation = self.truncated;
             if let Some(ip) = ip {
                 response.add_answer(rr::Record::from_rdata(
                     msg.queries[0].name().clone(),
@@ -2261,6 +2265,29 @@ dns:
         q.set_query_type(rr::RecordType::A);
         m.add_query(q);
         m
+    }
+
+    #[tokio::test]
+    async fn truncated_replies_are_not_cached() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        for (truncated, calls) in [(true, 2), (false, 1)] {
+            let reply = (op::ResponseCode::NoError, Some(Ipv4Addr::LOCALHOST));
+            let upstream = Arc::new(FakeUpstream {
+                truncated,
+                ..FakeUpstream::new(Some(reply), 0)
+            });
+            let mut resolver = EnhancedResolver::new_default().await;
+            resolver.main = vec![upstream.clone()];
+            resolver.lru_cache =
+                Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+            for _ in 0..2 {
+                let reply = resolver.exchange(&a_query("big.test.")).await?;
+                assert_eq!(reply.metadata.truncation, truncated);
+            }
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+        }
+        Ok(())
     }
 
     #[tokio::test]
