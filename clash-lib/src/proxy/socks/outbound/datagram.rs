@@ -4,16 +4,15 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::BytesMut;
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use tokio::net::UdpSocket;
-use tokio_util::udp::UdpFramed;
-use tracing::trace;
+use tokio_util::codec::{Decoder, Encoder};
+use tracing::{debug, trace};
 
 use crate::{
     proxy::{
-        AnyStream,
-        datagram::UdpPacket,
-        socks::inbound::{Socks5UDPCodec, skip_recv_error},
+        AnyOutboundDatagram, AnyStream, datagram::UdpPacket,
+        socks::inbound::Socks5UDPCodec,
     },
     session::SocksAddr,
 };
@@ -25,8 +24,7 @@ pub(crate) struct Socks5Datagram {
     // None: the server returned an unspecified BND.ADDR, so only the port is
     // checked.
     relay_ip: Option<IpAddr>,
-    inner: UdpFramed<Socks5UDPCodec>,
-    resets: u8,
+    inner: AnyOutboundDatagram,
 }
 
 impl Socks5Datagram {
@@ -34,22 +32,21 @@ impl Socks5Datagram {
         socket: AnyStream,
         remote: SocketAddr,
         relay_ip: Option<IpAddr>,
-        udp_socket: UdpSocket,
+        inner: AnyOutboundDatagram,
     ) -> Self {
-        let framed = UdpFramed::new(udp_socket, Socks5UDPCodec);
-
         Self {
             _socket: socket,
             remote,
             relay_ip: relay_ip.map(|ip| ip.to_canonical()),
-            inner: framed,
-            resets: 0,
+            inner,
         }
     }
 
-    fn is_from_relay(&self, src: SocketAddr) -> bool {
+    fn is_from_relay(&self, src: &SocksAddr) -> bool {
         src.port() == self.remote.port()
-            && self.relay_ip.is_none_or(|ip| ip == src.ip().to_canonical())
+            && self.relay_ip.is_none_or(|ip| {
+                src.ip().is_some_and(|src| ip == src.to_canonical())
+            })
     }
 }
 
@@ -84,8 +81,13 @@ impl Sink<UdpPacket> for Socks5Datagram {
             remote, item.dst_addr
         );
         let pin = self.get_mut();
-        pin.inner
-            .start_send_unpin(((item.data.into(), item.dst_addr), remote))
+        let mut data = BytesMut::new();
+        Socks5UDPCodec.encode((item.data.into(), item.dst_addr), &mut data)?;
+        pin.inner.start_send_unpin(UdpPacket::new(
+            data.into(),
+            SocksAddr::any_ipv4(),
+            remote.into(),
+        ))
     }
 
     fn poll_flush(
@@ -113,87 +115,186 @@ impl Stream for Socks5Datagram {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
-        loop {
-            match std::task::ready!(pin.inner.poll_next_unpin(cx)) {
-                None => return Poll::Ready(None),
-                Some(Ok(((src, data), dst))) => {
-                    pin.resets = 0;
-                    if !pin.is_from_relay(dst) {
-                        trace!("dropping UDP packet from {dst}: not the relay");
-                        continue;
-                    }
-                    trace!("received UDP packet from {} to {}", src, dst,);
-                    return Poll::Ready(Some(UdpPacket {
-                        src_addr: src,
-                        dst_addr: SocksAddr::Ip(dst),
-                        data,
-                        inbound_user: None,
-                    }));
+        while let Some(packet) = std::task::ready!(pin.inner.poll_next_unpin(cx)) {
+            let from = packet.src_addr;
+            if !pin.is_from_relay(&from) {
+                trace!("dropping UDP packet from {from}: not the relay");
+                continue;
+            }
+            match Socks5UDPCodec.decode(&mut packet.data.as_slice().into()) {
+                Ok(Some((src, data))) => {
+                    trace!("received UDP packet from {src} to {from}");
+                    return Poll::Ready(Some(UdpPacket::new(data, src, from)));
                 }
-                Some(Err(e)) => {
-                    if !skip_recv_error(&e, &mut pin.resets) {
-                        return Poll::Ready(None);
-                    }
-                }
+                Ok(None) => {}
+                Err(e) => debug!("dropping SOCKS5 UDP packet: {e}"),
             }
         }
+        Poll::Ready(None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::{
+        app::{
+            dns::ThreadSafeDNSResolver,
+            net::{OutboundInterface, SocketMark},
+        },
+        proxy::{
+            OutboundHandler,
+            datagram::PacketDatagram,
+            direct::datagram::DirectUdpIo,
+            socks::outbound::{Handler, HandlerOptions},
+            utils::{RemoteConnector, test_utils::noop::NoopResolver},
+        },
+        session::Session,
+    };
+    use std::{io, sync::Arc, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UdpSocket,
+    };
 
-    #[tokio::test]
-    async fn skips_bad_and_non_relay_packets() {
-        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = local.local_addr().unwrap();
-
-        let relay_addr = relay.local_addr().unwrap();
-        let mut d = Socks5Datagram::new(
+    async fn datagram(
+        remote: SocketAddr,
+        relay_ip: Option<IpAddr>,
+    ) -> io::Result<(Socks5Datagram, SocketAddr)> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let local = socket.local_addr()?;
+        let io = DirectUdpIo::new(socket, Arc::new(NoopResolver));
+        let datagram = Socks5Datagram::new(
             Box::new(tokio::io::duplex(1).0),
-            relay_addr,
-            Some(relay_addr.ip()),
-            local,
+            remote,
+            relay_ip,
+            Box::new(PacketDatagram::new(io)),
         );
-
-        let good = [0u8, 0, 0, 0x01, 1, 2, 3, 4, 0, 53, b'o', b'k'];
-        other.send_to(&good, local_addr).await.unwrap();
-        relay.send_to(&[0, 0, 1], local_addr).await.unwrap();
-        relay.send_to(&good, local_addr).await.unwrap();
-
-        let pkt = tokio::time::timeout(Duration::from_secs(5), d.next())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(pkt.data, b"ok");
-        assert_eq!(pkt.src_addr, SocksAddr::Ip("1.2.3.4:53".parse().unwrap()));
+        Ok((datagram, local))
     }
 
     #[tokio::test]
-    async fn relay_check_ignores_scope_and_unspecified_ip() {
-        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let d = Socks5Datagram::new(
-            Box::new(tokio::io::duplex(1).0),
-            "[fe80::1]:1080".parse().unwrap(),
-            Some("fe80::1".parse().unwrap()),
-            local,
-        );
-        assert!(d.is_from_relay("[fe80::1%3]:1080".parse().unwrap()));
-        assert!(!d.is_from_relay("[fe80::1%3]:1081".parse().unwrap()));
-        assert!(!d.is_from_relay("[fe80::2]:1080".parse().unwrap()));
+    async fn skips_bad_and_non_relay_packets() -> anyhow::Result<()> {
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
+        let relay_addr = relay.local_addr()?;
+        let (mut d, local) = datagram(relay_addr, Some(relay_addr.ip())).await?;
 
-        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let d = Socks5Datagram::new(
-            Box::new(tokio::io::duplex(1).0),
-            "1.2.3.4:1080".parse().unwrap(),
-            None,
-            local,
+        let good = [0u8, 0, 0, 0x01, 1, 2, 3, 4, 0, 53, b'o', b'k'];
+        other.send_to(&good, local).await?;
+        relay.send_to(&[0, 0, 1], local).await?;
+        relay.send_to(&good, local).await?;
+
+        let pkt = tokio::time::timeout(Duration::from_secs(5), d.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("closed"))?;
+        assert_eq!(pkt.data, b"ok");
+        assert_eq!(pkt.src_addr, SocksAddr::Ip("1.2.3.4:53".parse()?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_check_ignores_scope_and_unspecified_ip() -> anyhow::Result<()> {
+        let from = |addr: &str| addr.parse().map(SocksAddr::Ip);
+
+        let (d, _) =
+            datagram("[fe80::1]:1080".parse()?, Some("fe80::1".parse()?)).await?;
+        assert!(d.is_from_relay(&from("[fe80::1%3]:1080")?));
+        assert!(!d.is_from_relay(&from("[fe80::1%3]:1081")?));
+        assert!(!d.is_from_relay(&from("[fe80::2]:1080")?));
+
+        let (d, _) = datagram("1.2.3.4:1080".parse()?, None).await?;
+        assert!(d.is_from_relay(&from("5.6.7.8:1080")?));
+        assert!(!d.is_from_relay(&from("1.2.3.4:1081")?));
+        Ok(())
+    }
+
+    /// Connects to a SOCKS5 server whose UDP relay is at `relay`.
+    #[derive(Debug)]
+    struct Hop {
+        relay: SocketAddr,
+        carries_udp: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteConnector for Hop {
+        async fn connect_stream(
+            &self,
+            _: ThreadSafeDNSResolver,
+            _: &str,
+            _: u16,
+            _: Option<&OutboundInterface>,
+            _: Option<SocketMark>,
+        ) -> io::Result<AnyStream> {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let port = self.relay.port().to_be_bytes();
+            tokio::spawn(async move {
+                server.read_exact(&mut [0; 3]).await?;
+                server.write_all(&[5, 0]).await?;
+                server.read_exact(&mut [0; 10]).await?;
+                server
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, port[0], port[1]])
+                    .await?;
+                server.read_u8().await
+            });
+            Ok(Box::new(client))
+        }
+
+        async fn connect_datagram(
+            &self,
+            _: ThreadSafeDNSResolver,
+            _: Option<SocketAddr>,
+            destination: SocksAddr,
+            _: Option<&OutboundInterface>,
+            _: Option<SocketMark>,
+        ) -> io::Result<AnyOutboundDatagram> {
+            assert_eq!(destination, SocksAddr::Ip(self.relay));
+            if !self.carries_udp {
+                return Err(io::Error::other("no udp"));
+            }
+            let socket = UdpSocket::bind("127.0.0.1:0").await?;
+            let io = DirectUdpIo::new(socket, Arc::new(NoopResolver));
+            Ok(Box::new(PacketDatagram::new(io)))
+        }
+    }
+
+    #[tokio::test]
+    async fn datagrams_use_the_hop_before() -> anyhow::Result<()> {
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        let handler = Handler::new(HandlerOptions::default());
+        let session = Session {
+            destination: SocksAddr::Ip("1.2.3.4:53".parse()?),
+            ..Default::default()
+        };
+        let mut hop = Hop {
+            relay: relay.local_addr()?,
+            carries_udp: true,
+        };
+        let mut d = handler
+            .connect_datagram_with_connector(&session, Arc::new(NoopResolver), &hop)
+            .await?;
+        d.send(UdpPacket::new(
+            b"hi".to_vec(),
+            SocksAddr::any_ipv4(),
+            session.destination.clone(),
+        ))
+        .await?;
+        let mut buf = [0; 32];
+        let n = tokio::time::timeout(Duration::from_secs(5), relay.recv(&mut buf))
+            .await??;
+        assert_eq!(buf[..n], [0, 0, 0, 1, 1, 2, 3, 4, 0, 53, b'h', b'i']);
+
+        hop.carries_udp = false;
+        assert!(
+            handler
+                .connect_datagram_with_connector(
+                    &session,
+                    Arc::new(NoopResolver),
+                    &hop
+                )
+                .await
+                .is_err()
         );
-        assert!(d.is_from_relay("5.6.7.8:1080".parse().unwrap()));
-        assert!(!d.is_from_relay("1.2.3.4:1081".parse().unwrap()));
+        Ok(())
     }
 }

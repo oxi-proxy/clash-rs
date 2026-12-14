@@ -16,9 +16,9 @@ use crate::{
         AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType, PlainProxyAPIResponse,
         transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector, new_udp_socket},
+        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::Session,
+    session::{Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
@@ -90,6 +90,7 @@ impl Handler {
         s: AnyStream,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
     ) -> std::io::Result<Socks5Datagram> {
         let mut s = if let Some(tls_client) = self.opts.tls_client.as_ref() {
             tls_client.wrap(s).await?
@@ -129,19 +130,21 @@ impl Handler {
         let bind_port = bind_addr.port();
         trace!("bind address resolved to {}:{}", bind_ip, bind_port);
 
-        let udp_socket = new_udp_socket(
-            None,
-            sess.iface.as_ref(),
-            sess.so_mark,
-            Some((bind_ip, bind_port).into()),
-        )
-        .await?;
+        let datagram = connector
+            .connect_datagram(
+                resolver,
+                None,
+                SocksAddr::Ip((bind_ip, bind_port).into()),
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
 
         Ok(Socks5Datagram::new(
             s,
             (bind_ip, bind_port).into(),
             relay_ip,
-            udp_socket,
+            datagram,
         ))
     }
 }
@@ -253,7 +256,9 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let d = self.inner_connect_datagram(s, sess, resolver).await?;
+        let d = self
+            .inner_connect_datagram(s, sess, resolver, connector)
+            .await?;
 
         let d = InstrumentedDatagramWrapper::new(d);
         d.append_to_chain(self.name()).await;

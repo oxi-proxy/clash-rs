@@ -136,7 +136,9 @@ impl OutboundHandler for Handler {
             }
             datagrams &= matches!(
                 active.proto(),
-                OutboundType::Direct | OutboundType::Shadowsocks
+                OutboundType::Direct
+                    | OutboundType::Shadowsocks
+                    | OutboundType::Socks5
             );
         }
         !proxies.is_empty()
@@ -277,14 +279,15 @@ mod chain_tests {
             (vec![], false),
             (vec!["direct"], true),
             (vec!["no-udp"], false),
-            // Trojan and SOCKS5 only dial TCP through the hop before them,
-            // DIRECT also sends datagrams through it.
+            // Trojan only dials TCP through the hop before it, SOCKS5 and
+            // DIRECT also send datagrams through it.
             (vec!["direct", "trojan"], true),
             (vec!["direct", "socks"], true),
             (vec!["trojan", "direct"], true),
             (vec!["no-udp", "direct"], false),
             (vec!["no-udp", "direct", "trojan"], true),
             (vec!["no-udp", "trojan"], true),
+            (vec!["no-udp", "socks"], false),
             (vec!["trojan", "socks"], true),
             (vec!["trojan", "no-udp"], false),
             // Hysteria2 can't connect through another hop, but works first.

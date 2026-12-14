@@ -80,7 +80,7 @@ const MAX_CONSECUTIVE_RESETS: u8 = 8;
 /// Whether a SOCKS5 UDP stream should keep reading after `err`. Malformed
 /// datagrams are skipped, and so are a few consecutive ICMP-triggered resets
 /// (Windows); any other socket error ends the stream.
-pub(crate) fn skip_recv_error(err: &Socks5UdpError, resets: &mut u8) -> bool {
+fn skip_recv_error(err: &Socks5UdpError, resets: &mut u8) -> bool {
     match err {
         Socks5UdpError::Malformed(_) => {
             debug!("dropping SOCKS5 UDP packet: {err}");
