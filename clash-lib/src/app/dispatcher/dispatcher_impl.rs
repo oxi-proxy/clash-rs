@@ -18,7 +18,7 @@ use crate::{
     },
     session::{Session, SocksAddr},
 };
-use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
 // of the crate.
 use portable_atomic::AtomicU64;
@@ -355,17 +355,21 @@ impl Dispatcher {
 
             // Routing runs once per flow; later packets reuse the decision.
             let mut routes = RouteCache::default();
-            // Rules can wait for DNS, so flows are routed side by side. The
-            // packets of a flow wait here for its route.
+            // Flows whose rules wait for DNS are routed side by side, while
+            // their packets wait here. A new mode or destination (a reassigned
+            // fake IP) is routed anew.
             let mut routing = FuturesUnordered::new();
-            let mut waiting: HashMap<RouteKey, Vec<UdpPacket>> = HashMap::new();
+            let mut waiting: HashMap<(RouteKey, SocksAddr, RunMode), Vec<_>> =
+                HashMap::new();
             loop {
                 let packet = tokio::select! {
-                    Some((key, route)) = routing.next() => {
-                        for packet in waiting.remove(&key).unwrap_or_default() {
+                    Some(routed) = routing.next() => {
+                        let (key, route): (RouteKey, CachedRoute) = routed;
+                        let flow = (key, route.dest.clone(), route.mode);
+                        for packet in waiting.remove(&flow).unwrap_or_default() {
                             send(&route, packet).await;
                         }
-                        routes.insert(key, route);
+                        routes.insert(flow.0, route);
                         continue;
                     }
                     packet = local_r.next() => packet,
@@ -385,12 +389,6 @@ impl Dispatcher {
                     dst_addr: packet.dst_addr.clone(),
                     inbound_user: packet.inbound_user.clone(),
                 };
-                if let Some(packets) = waiting.get_mut(&key) {
-                    if packets.len() < ROUTING_QUEUE {
-                        packets.push(packet);
-                    }
-                    continue;
-                }
                 // Resolved on every packet: a fake IP can be reassigned to
                 // another domain while a flow is cached.
                 let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
@@ -400,17 +398,32 @@ impl Dispatcher {
                 };
                 if let Some(route) = routes.get(&key, mode, &dest) {
                     send(route, packet).await;
+                    continue;
+                }
+                let flow = (key, dest, mode);
+                if let Some(packets) = waiting.get_mut(&flow) {
+                    if packets.len() < ROUTING_QUEUE {
+                        packets.push(packet);
+                    }
+                    continue;
+                }
+                let (key, dest, _) = flow.clone();
+                let mut route = Box::pin(route_udp_flow(
+                    &sess,
+                    key,
+                    dest,
+                    mode,
+                    &router,
+                    &resolver,
+                    proxy.as_deref(),
+                ));
+                // Most rules need no lookup, so they never take a place here.
+                if let Some((key, route)) = route.as_mut().now_or_never() {
+                    send(&route, packet).await;
+                    routes.insert(key, route);
                 } else if waiting.len() < ROUTING_MAX {
-                    waiting.insert(key.clone(), vec![packet]);
-                    routing.push(route_udp_flow(
-                        &sess,
-                        key,
-                        dest,
-                        mode,
-                        &router,
-                        &resolver,
-                        proxy.as_deref(),
-                    ));
+                    waiting.insert(flow, vec![packet]);
+                    routing.push(route);
                 } else {
                     debug!("too many udp flows wait for a route, dropping packet");
                 }
@@ -890,7 +903,7 @@ const UDP_SESSION_QUEUE: usize = 256;
 /// Associations one client socket may have through an outbound that needs one
 /// per destination: each can be a TCP connection of its own.
 const UDP_SESSION_MAX_DESTINATIONS: usize = 256;
-/// New flows of an inbound session that may wait for a route at a time.
+/// New flows of an inbound session that may wait for DNS at a time.
 const ROUTING_MAX: usize = 256;
 /// Packets kept per flow while it waits for its route.
 const ROUTING_QUEUE: usize = 32;
@@ -1957,11 +1970,14 @@ mod tests {
         let target = UdpSocket::bind("127.0.0.1:0").await?;
         let address = target.local_addr()?;
         let slow = SocksAddr::Domain("slow.test".into(), address.port());
-        for (data, dst) in [
-            ("slow 1", slow.clone()),
-            ("slow 2", slow),
-            ("other", address.into()),
-        ] {
+        // As many as may wait, and never answered
+        let stuck = (1..=ROUTING_MAX as u16)
+            .map(|port| ("stuck", SocksAddr::Domain("never.test".into(), port)));
+        let packets = [("slow 1", slow.clone()), ("slow 2", slow)]
+            .into_iter()
+            .chain(stuck)
+            .chain([("other", address.into())]);
+        for (data, dst) in packets {
             client
                 .send(UdpPacket::new(data.into(), src().into(), dst))
                 .await?;
@@ -1978,7 +1994,10 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0; 512];
             while let Ok((n, from)) = dns.recv_from(&mut buf).await {
-                // The question ends 5 bytes after the labels start to end.
+                if !buf[..n].windows(4).any(|label| label == b"slow") {
+                    continue;
+                }
+                // The question ends 4 bytes after the root label.
                 let name = buf[12..n].iter().position(|b| *b == 0).unwrap_or(0);
                 let mut reply = buf[..12 + name + 5].to_vec();
                 reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
