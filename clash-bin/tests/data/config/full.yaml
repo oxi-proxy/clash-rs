@@ -770,6 +770,7 @@ proxy-groups:
       - vmess-tcp
       - DIRECT
     url: "http://www.gstatic.com/generate_204"
+    interval: 300                   # seconds between latency tests (0 = off)
     lazy: true
     max-retries: 3                  # max connection retries before marking failed
     site-stickiness: 0.8            # 0.0-1.0; higher = same proxy per site more often

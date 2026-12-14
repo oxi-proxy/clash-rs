@@ -78,6 +78,8 @@ pub struct HandlerOptions {
     pub udp: bool,
     /// Maximum retries for failed connections
     pub max_retries: Option<u32>,
+    /// How strongly a site keeps its proxy, from 0 to 1
+    pub site_stickiness: Option<f64>,
     /// Bandwidth consideration weight
     pub bandwidth_weight: Option<f64>,
 }
@@ -296,6 +298,8 @@ impl Handler {
         // Phase 2: Lock smart_state for pure in-memory scoring computation.
         let mut state_guard = self.smart_state.lock().await;
         state_guard.cleanup_stale_if_due();
+        let stickiness = self.opts.site_stickiness.unwrap_or(0.8).clamp(0.0, 1.0);
+        let last_used = state_guard.last_used_for(&site);
 
         let mut candidates: Vec<(f64, AnyOutboundHandler, String)> = Vec::new();
 
@@ -414,7 +418,11 @@ impl Handler {
             }
 
             // TODO: custom weight multiplier
-            let final_score = base_score;
+            let final_score = if m.alive && last_used == Some(name.as_str()) {
+                base_score * (1.0 - stickiness)
+            } else {
+                base_score
+            };
 
             debug!(
                 "{} proxy {} final score: {:.1}",
@@ -732,6 +740,86 @@ impl GroupProxyAPIResponse for Handler {
     }
 }
 
+#[cfg(test)]
+mod selection_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        app::profile::ThreadSafeCacheFile,
+        proxy::{
+            mocks::MockDummyProxyProvider,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        },
+        session::SocksAddr,
+    };
+
+    const SITE: &str = "site.test";
+
+    async fn group(site_stickiness: Option<f64>) -> Handler {
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_touch().returning(|| ());
+        provider.expect_proxies().returning(|| {
+            ["slow", "fast"]
+                .map(|name| {
+                    Arc::new(NoopOutboundHandler { name: name.into() })
+                        as AnyOutboundHandler
+                })
+                .to_vec()
+        });
+        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        for (name, delay) in [("slow", 100), ("fast", 50)] {
+            health
+                .report_delay(name, true, Duration::from_millis(delay))
+                .await;
+        }
+        let opts = HandlerOptions {
+            name: "smart".to_owned(),
+            site_stickiness,
+            ..Default::default()
+        };
+        let cache = ThreadSafeCacheFile::new("", false);
+        Handler::new(opts, vec![Arc::new(provider)], health, cache).await
+    }
+
+    async fn pick(group: &Handler) -> anyhow::Result<String> {
+        let sess = Session {
+            destination: SocksAddr::Domain(SITE.to_owned(), 443),
+            ..Default::default()
+        };
+        let proxy = group.pick_smart(&sess, &HashSet::new()).await;
+        let proxy = proxy.ok_or_else(|| anyhow::anyhow!("no proxy"))?;
+        Ok(proxy.name().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_site_keeps_its_proxy() -> anyhow::Result<()> {
+        for (stickiness, expected) in
+            [(Some(0.0), "fast"), (None, "slow"), (Some(1.0), "slow")]
+        {
+            let group = group(stickiness).await;
+            assert_eq!(pick(&group).await?, "fast");
+            group.record_success("slow", SITE, None, 100.0).await;
+            assert_eq!(pick(&group).await?, expected, "{stickiness:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_dead_proxy_is_not_kept() -> anyhow::Result<()> {
+        let failing = group(Some(1.0)).await;
+        failing.record_success("slow", SITE, None, 100.0).await;
+        failing.record_failure("slow", SITE, None).await;
+        assert_eq!(pick(&failing).await?, "fast");
+
+        let dead = group(Some(1.0)).await;
+        dead.record_success("slow", SITE, None, 100.0).await;
+        dead.proxy_health.report_alive("slow", false, None).await;
+        assert_eq!(pick(&dead).await?, "fast");
+        Ok(())
+    }
+}
+
 #[cfg(feature = "shadowsocks")]
 #[cfg(all(test, docker_test))]
 mod tests {
@@ -807,6 +895,7 @@ mod tests {
             name: "test-smart-group".to_string(),
             udp: true,
             max_retries: Some(3),
+            site_stickiness: None,
             bandwidth_weight: Some(0.1),
         };
 

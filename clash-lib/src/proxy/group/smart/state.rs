@@ -125,6 +125,18 @@ impl SmartState {
             .and_then(|sites| sites.get(site))
     }
 
+    /// The proxy that last connected to `site`, of those whose last attempt
+    /// did not fail
+    pub fn last_used_for(&self, site: &str) -> Option<&str> {
+        self.site_stats
+            .iter()
+            .filter_map(|(proxy, sites)| {
+                Some((sites.get(site)?.last_success()?, proxy.as_str()))
+            })
+            .max()
+            .map(|(_, proxy)| proxy)
+    }
+
     /// Record a connection result for penalty and statistics tracking
     ///
     /// # Arguments
