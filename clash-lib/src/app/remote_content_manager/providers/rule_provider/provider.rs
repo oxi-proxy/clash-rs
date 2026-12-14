@@ -554,7 +554,8 @@ fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error
             // wildcard.
             let deny = idna::AsciiDenyList::STD3;
             let ascii = idna::domain_to_ascii_cow(label.as_bytes(), deny).ok()?;
-            Some(ascii.into_owned())
+            // Invisible characters alone convert to nothing.
+            (!ascii.is_empty()).then(|| ascii.into_owned())
         });
         let domain = labels.collect::<Option<Vec<_>>>();
         if !domain.is_some_and(|labels| {
@@ -726,6 +727,7 @@ mod tests {
             "＋.星.org",
             "%2a。星.org",
             "bad host例",
+            "\u{ad}.invisible.org",
         ];
         let set = crate::common::succinct_set::DomainSet::from(
             super::make_domain_rules(rules.map(str::to_owned).to_vec())?,
@@ -747,6 +749,7 @@ mod tests {
         assert!(!set.has("xn--3px.cn"));
         assert!(!set.has("a.b.xn--kiv.cn"));
         assert!(!set.has("a.xn--kiv.org"));
+        assert!(!set.has("a.invisible.org"));
         Ok(())
     }
 
