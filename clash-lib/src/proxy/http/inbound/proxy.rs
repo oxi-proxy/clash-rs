@@ -37,7 +37,8 @@ use super::{auth::authenticate_req, connector::Connector};
 pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     let port = r.port_u16().unwrap_or(
         match r.scheme().map(|s| s.as_str()).unwrap_or("http") {
-            "http" | "ws" => 80 as _,
+            "http" => 80 as _,
+            s if s.eq_ignore_ascii_case("ws") => 80 as _,
             "https" => 443 as _,
             _ => return None,
         },
@@ -234,6 +235,7 @@ mod tests {
             ("192.0.2.1:443", SocksAddr::Ip("192.0.2.1:443".parse()?)),
             ("http://[::1]/path", SocksAddr::Ip("[::1]:80".parse()?)),
             ("ws://192.0.2.1/ws", SocksAddr::Ip("192.0.2.1:80".parse()?)),
+            ("Ws://192.0.2.1/ws", SocksAddr::Ip("192.0.2.1:80".parse()?)),
             ("ws://192.0.2.1:81/", SocksAddr::Ip("192.0.2.1:81".parse()?)),
             ("a.test:443", SocksAddr::Domain("a.test".to_owned(), 443)),
         ] {
