@@ -1,26 +1,23 @@
 use async_trait::async_trait;
-use rustls::{
-    ClientConfig, RootCertStore, client::RealityConfig, pki_types::ServerName,
-};
+use rustls::{ClientConfig, client::RealityConfig, pki_types::ServerName};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use std::{
     io,
     ops::Deref,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
 };
 
-use crate::proxy::{
-    AnyStream,
-    transport::{
-        Transport, VisionOptions,
-        splice_tls::{RecordChunkIo, SplicableTlsStream},
+use crate::{
+    common::tls::GLOBAL_ROOT_STORE,
+    proxy::{
+        AnyStream,
+        transport::{
+            Transport, VisionOptions,
+            splice_tls::{RecordChunkIo, SplicableTlsStream},
+        },
     },
 };
-
-fn init_roots() -> Arc<RootCertStore> {
-    Arc::new(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())
-}
 
 #[derive(Clone)]
 pub struct Client(Arc<ClientInner>);
@@ -31,7 +28,6 @@ impl Client {
             sni,
             public_key,
             short_id,
-            roots: OnceLock::new(),
         }))
     }
 }
@@ -58,7 +54,7 @@ impl Client {
             })?;
 
         let tls_config = ClientConfig::builder()
-            .with_root_certificates(self.roots.get_or_init(init_roots).clone())
+            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
             .with_reality(reality)
             .with_no_client_auth();
 
@@ -141,8 +137,6 @@ pub struct ClientInner {
     sni: String,
     public_key: [u8; 32],
     short_id: Vec<u8>,
-    // cached for performance
-    roots: OnceLock<Arc<RootCertStore>>,
 }
 
 #[cfg(test)]

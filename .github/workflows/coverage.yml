@@ -9,13 +9,14 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compile:
     name: Coverage (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: >-
           ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')

@@ -627,6 +627,16 @@ pub struct PluginDef {
     pub path: String,
 }
 
+impl Config {
+    pub(super) fn effective_bind_address(&self) -> BindAddress {
+        if self.ipv6 && self.bind_address == BindAddress::default() {
+            BindAddress::dual_stack()
+        } else {
+            self.bind_address
+        }
+    }
+}
+
 impl TryFrom<PathBuf> for Config {
     type Error = Error;
 
@@ -754,6 +764,19 @@ pub struct DnsMultipleListenDef {
 pub enum DNSListen {
     Udp(String),
     Multiple(Box<DnsMultipleListenDef>),
+}
+
+impl DNSListen {
+    // Direct DNS config conversions can also receive an unexpanded definition.
+    pub(crate) fn into_multiple(self) -> Box<DnsMultipleListenDef> {
+        match self {
+            Self::Udp(addr) => Box::new(DnsMultipleListenDef {
+                udp: Some(addr),
+                ..Default::default()
+            }),
+            Self::Multiple(listen) => listen,
+        }
+    }
 }
 
 /// DNS client/server settings
