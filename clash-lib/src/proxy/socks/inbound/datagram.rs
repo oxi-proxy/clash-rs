@@ -1,17 +1,17 @@
-use crate::{proxy::datagram::UdpPacket, session::SocksAddr};
-use bytes::{BufMut, Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream, StreamExt};
 use std::{
-    fmt, io,
+    io,
     net::{IpAddr, SocketAddr},
-    pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
-use tokio_util::{
-    codec::{Decoder, Encoder},
-    udp::UdpFramed,
+
+use bytes::{BufMut, BytesMut};
+use tokio::{io::ReadBuf, net::UdpSocket};
+use tracing::trace;
+
+use crate::{
+    proxy::datagram::{PacketIo, UdpPacket, check_sent},
+    session::SocksAddr,
 };
-use tracing::{debug, trace, warn};
 
 // +----+------+------+----------+----------+----------+
 // |RSV | FRAG | ATYP | DST.ADDR | DST.PORT |   DATA   |
@@ -30,97 +30,16 @@ use tracing::{debug, trace, warn};
 // o  DST.ADDR       desired destination address
 // o  DST.PORT       desired destination port
 // o  DATA     user data
-pub struct Socks5UDPCodec;
-
-impl Encoder<(Bytes, SocksAddr)> for Socks5UDPCodec {
-    type Error = std::io::Error;
-
-    fn encode(
-        &mut self,
-        item: (Bytes, SocksAddr),
-        dst: &mut BytesMut,
-    ) -> Result<(), Self::Error> {
-        dst.reserve(3 + item.1.size() + item.0.len());
-        dst.put_slice(&[0x0, 0x0, 0x0]);
-        item.1.write_buf(dst);
-        dst.put_slice(item.0.as_ref());
-
-        Ok(())
-    }
+pub fn encode_datagram(data: &[u8], addr: &SocksAddr) -> Vec<u8> {
+    let mut dst = BytesMut::with_capacity(3 + addr.size() + data.len());
+    dst.put_slice(&[0x0, 0x0, 0x0]);
+    addr.write_buf(&mut dst);
+    dst.put_slice(data);
+    dst.into()
 }
 
-/// Error from receiving a SOCKS5 UDP datagram.
-#[derive(Debug)]
-pub enum Socks5UdpError {
-    /// The socket failed.
-    Io(io::Error),
-    /// The datagram is not a valid SOCKS5 UDP request.
-    Malformed(io::Error),
-}
-
-impl From<io::Error> for Socks5UdpError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl fmt::Display for Socks5UdpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "socket error: {e}"),
-            Self::Malformed(e) => write!(f, "malformed datagram: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for Socks5UdpError {}
-
-const MAX_CONSECUTIVE_RESETS: u8 = 8;
-
-/// Whether a SOCKS5 UDP stream should keep reading after `err`. Malformed
-/// datagrams are skipped, and so are a few consecutive ICMP-triggered resets
-/// (Windows); any other socket error ends the stream.
-fn skip_recv_error(err: &Socks5UdpError, resets: &mut u8) -> bool {
-    match err {
-        Socks5UdpError::Malformed(_) => {
-            debug!("dropping SOCKS5 UDP packet: {err}");
-            true
-        }
-        Socks5UdpError::Io(e)
-            if e.kind() == io::ErrorKind::ConnectionReset
-                && *resets < MAX_CONSECUTIVE_RESETS =>
-        {
-            *resets += 1;
-            debug!("ignoring SOCKS5 UDP {err}");
-            true
-        }
-        Socks5UdpError::Io(_) => {
-            warn!("SOCKS5 UDP {err}, closing");
-            false
-        }
-    }
-}
-
-impl Decoder for Socks5UDPCodec {
-    type Error = Socks5UdpError;
-    type Item = (SocksAddr, Vec<u8>);
-
-    // Each call sees one whole datagram. `src` is cleared on every return so a
-    // malformed datagram is not decoded again by `UdpFramed`.
-    fn decode(
-        &mut self,
-        src: &mut BytesMut,
-    ) -> Result<Option<Self::Item>, Self::Error> {
-        if src.is_empty() {
-            return Ok(None);
-        }
-        let res = decode_datagram(src);
-        src.clear();
-        res.map(Some).map_err(Socks5UdpError::Malformed)
-    }
-}
-
-fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, Vec<u8>)> {
+/// The address and the payload of one datagram.
+pub fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, Vec<u8>)> {
     if src.len() < 3 {
         return Err(std::io::Error::other("short SOCKS5 UDP header"));
     }
@@ -132,25 +51,22 @@ fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, Vec<u8>)> {
     Ok((addr, packet))
 }
 
-pub struct InboundUdp<I> {
-    inner: I,
+/// UDP socket of a SOCKS5 association.
+pub struct Socks5InboundIo {
+    socket: UdpSocket,
     client_ip: IpAddr,
-    resets: u8,
+    buf: Vec<u8>,
 }
 
-impl<I> InboundUdp<I>
-where
-    I: Stream + Unpin,
-    I: Sink<((Bytes, SocksAddr), SocketAddr)>,
-{
+impl Socks5InboundIo {
     /// Only datagrams from `client_ip` are accepted (RFC 1928). The port is
     /// not checked: clients often put the target, or a pre-NAT port, in the
     /// UDP ASSOCIATE request.
-    pub fn new(inner: I, client_ip: IpAddr) -> Self {
+    pub fn new(socket: UdpSocket, client_ip: IpAddr) -> Self {
         Self {
-            inner,
+            socket,
             client_ip: client_ip.to_canonical(),
-            resets: 0,
+            buf: vec![0; 65535],
         }
     }
 
@@ -159,90 +75,51 @@ where
     }
 }
 
-impl std::fmt::Debug for InboundUdp<UdpFramed<Socks5UDPCodec>> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InboundUdp").finish()
-    }
-}
+impl PacketIo for Socks5InboundIo {
+    type Outgoing = (Vec<u8>, SocketAddr);
 
-impl Stream for InboundUdp<UdpFramed<Socks5UDPCodec>> {
-    type Item = UdpPacket;
-
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let pin = self.get_mut();
-
-        loop {
-            match std::task::ready!(pin.inner.poll_next_unpin(cx)) {
-                None => return Poll::Ready(None),
-                Some(Ok(((dst, pkt), src))) => {
-                    pin.resets = 0;
-                    if !pin.is_from_client(src) {
-                        trace!(
-                            "dropping SOCKS5 UDP packet from {src}: not the client"
-                        );
-                        continue;
-                    }
-                    return Poll::Ready(Some(UdpPacket {
-                        data: pkt,
-                        src_addr: SocksAddr::Ip(src),
-                        dst_addr: dst,
-                        inbound_user: None,
-                    }));
-                }
-                Some(Err(e)) => {
-                    if !skip_recv_error(&e, &mut pin.resets) {
-                        return Poll::Ready(None);
-                    }
-                }
+    fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
+        match pkt.dst_addr {
+            SocksAddr::Ip(client) => {
+                Ok((encode_datagram(&pkt.data, &pkt.src_addr), client))
+            }
+            SocksAddr::Domain(..) => {
+                Err(io::Error::other("SOCKS5 client must be an IP address"))
             }
         }
     }
-}
 
-impl Sink<UdpPacket> for InboundUdp<UdpFramed<Socks5UDPCodec>> {
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: Pin<&mut Self>,
+    fn poll_send(
+        &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let pin = self.get_mut();
-        pin.inner.poll_ready_unpin(cx)
+        (data, client): &mut Self::Outgoing,
+    ) -> Poll<io::Result<()>> {
+        let n = ready!(self.socket.poll_send_to(cx, data, *client))?;
+        Poll::Ready(check_sent(n, data.len()))
     }
 
-    fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.inner.start_send_unpin((
-            (item.data.into(), item.src_addr),
-            item.dst_addr.must_into_socket_addr(),
-        ))
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let pin = self.get_mut();
-        pin.inner.poll_flush_unpin(cx)
-    }
-
-    fn poll_close(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let pin = self.get_mut();
-        pin.inner.poll_close_unpin(cx)
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
+        loop {
+            let mut buf = ReadBuf::new(&mut self.buf);
+            let src = ready!(self.socket.poll_recv_from(cx, &mut buf))?;
+            let len = buf.filled().len();
+            if !self.is_from_client(src) {
+                trace!("dropping SOCKS5 UDP packet from {src}: not the client");
+                continue;
+            }
+            let (dst, data) = decode_datagram(&self.buf[..len])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Poll::Ready(Ok(UdpPacket::new(data, src.into(), dst)));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::datagram::PacketDatagram;
+    use futures::StreamExt;
     use std::time::Duration;
-    use tokio::net::UdpSocket;
 
     fn v4_packet(payload: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8, 0, 0, 0x01, 1, 2, 3, 4, 0, 53];
@@ -251,28 +128,19 @@ mod tests {
     }
 
     #[test]
-    fn decode_error_clears_buffer() {
+    fn datagrams_round_trip_and_bad_ones_are_rejected() -> anyhow::Result<()> {
+        let addr = SocksAddr::Domain("a.test".to_owned(), 53);
+        let wire = encode_datagram(b"hello", &addr);
+        assert_eq!(decode_datagram(&wire)?, (addr, b"hello".to_vec()));
         for bad in [
             &[0u8, 0][..],
             &[0, 0, 1, 1, 1, 2, 3, 4, 0, 53],
             &[0, 0, 0, 9],
+            &[0, 0, 0, 3, 3, b'a', b'b', b'c'],
         ] {
-            let mut src = BytesMut::from(bad);
-            assert!(Socks5UDPCodec.decode_eof(&mut src).is_err());
-            assert!(src.is_empty());
-            assert!(Socks5UDPCodec.decode_eof(&mut src).unwrap().is_none());
+            assert!(decode_datagram(bad).is_err());
         }
-    }
-
-    #[test]
-    fn decode_copies_only_payload() {
-        let mut src = BytesMut::with_capacity(64 * 1024);
-        src.extend_from_slice(&v4_packet(b"hello"));
-        let (addr, data) = Socks5UDPCodec.decode(&mut src).unwrap().unwrap();
-        assert_eq!(addr, SocksAddr::Ip("1.2.3.4:53".parse().unwrap()));
-        assert_eq!(data, b"hello");
-        assert_eq!(data.capacity(), data.len());
-        assert!(src.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -282,10 +150,9 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let other_port = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-        let mut inbound = InboundUdp::new(
-            UdpFramed::new(server, Socks5UDPCodec),
-            client.local_addr().unwrap().ip(),
-        );
+        let client_ip = client.local_addr().unwrap().ip();
+        let mut inbound =
+            PacketDatagram::new(Socks5InboundIo::new(server, client_ip));
 
         client.send_to(&[0, 0, 1, 0x01], server_addr).await.unwrap();
         other_port
@@ -307,28 +174,9 @@ mod tests {
     #[tokio::test]
     async fn inbound_accepts_only_the_client_ip() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let inbound = InboundUdp::new(
-            UdpFramed::new(server, Socks5UDPCodec),
-            "10.0.0.1".parse().unwrap(),
-        );
+        let inbound = Socks5InboundIo::new(server, "10.0.0.1".parse().unwrap());
         assert!(inbound.is_from_client("10.0.0.1:1234".parse().unwrap()));
         assert!(inbound.is_from_client("[::ffff:10.0.0.1]:1".parse().unwrap()));
         assert!(!inbound.is_from_client("10.0.0.2:1234".parse().unwrap()));
-    }
-
-    #[test]
-    fn only_malformed_packets_and_few_resets_are_skipped() {
-        let mut resets = 0;
-        let malformed = Socks5UdpError::Malformed(io::Error::other("bad"));
-        assert!(skip_recv_error(&malformed, &mut resets));
-
-        let reset = Socks5UdpError::Io(io::ErrorKind::ConnectionReset.into());
-        for _ in 0..MAX_CONSECUTIVE_RESETS {
-            assert!(skip_recv_error(&reset, &mut resets));
-        }
-        assert!(!skip_recv_error(&reset, &mut resets));
-
-        let fatal = Socks5UdpError::Io(io::Error::other("EBADF"));
-        assert!(!skip_recv_error(&fatal, &mut 0));
     }
 }

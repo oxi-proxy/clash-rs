@@ -1,124 +1,98 @@
-use std::{io, pin::Pin, task::Poll};
+use std::io;
 
 use bytes::BytesMut;
-use futures::{Sink, Stream, ready};
-use tracing::{debug, error, instrument};
+use tokio_util::codec::{Decoder, Encoder};
+use tracing::debug;
 
-use tokio::io::{AsyncRead, ReadBuf};
-
+use super::stream::VmessCodec;
 use crate::{
-    proxy::{
-        AnyStream,
-        datagram::{StreamSendState, UdpPacket},
-    },
+    common::io::chunked::{ChunkDecoder, ChunkEncoder, Frame},
+    proxy::datagram::UdpPacket,
     session::SocksAddr,
 };
 
-pub struct OutboundDatagramVmess {
-    inner: AnyStream,
-    remote_addr: SocksAddr,
-
-    send: StreamSendState,
-    buf: Vec<u8>,
+/// One VMess chunk per packet; every packet is to/from `peer`.
+pub(crate) struct VmessPacketCodec {
+    inner: VmessCodec,
+    peer: SocksAddr,
+    /// Body length of the chunk whose header has arrived.
+    body_len: Option<usize>,
 }
 
-impl OutboundDatagramVmess {
-    pub fn new(inner: AnyStream, remote_addr: SocksAddr) -> Self {
+impl VmessPacketCodec {
+    pub(super) fn new(inner: VmessCodec, peer: SocksAddr) -> Self {
         Self {
             inner,
-            remote_addr,
-            send: StreamSendState::Idle,
-            buf: vec![0u8; 65535],
+            peer,
+            body_len: None,
         }
     }
 }
 
-impl Sink<UdpPacket> for OutboundDatagramVmess {
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.send.poll_send(Pin::new(&mut this.inner), cx)
-    }
-
-    fn start_send(
-        self: std::pin::Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        let this = self.get_mut();
-        // A VMess UDP stream is bound to a single destination; reject the
-        // packet up front so it never occupies the send slot.
-        if item.dst_addr != this.remote_addr {
-            error!(
-                "udp packet dst_addr not match, pkt.dst_addr: {}, remote_addr: {}",
-                item.dst_addr, this.remote_addr
-            );
-            return Err(io::Error::other("udp packet dst_addr not match"));
-        }
-        debug!(
-            "send udp packet to remote vmess server, len: {}, remote_addr: {}",
-            item.data.len(),
-            this.remote_addr
-        );
-        this.send.start(BytesMut::from(&item.data[..]))
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.send.poll_send(Pin::new(&mut this.inner), cx)
-    }
-
-    fn poll_close(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        // The sink owns the stream: shut it down so the server sees the
-        // association end instead of an idle connection.
-        let this = self.get_mut();
-        this.send.poll_close(Pin::new(&mut this.inner), cx)
-    }
-}
-
-impl Stream for OutboundDatagramVmess {
+impl Decoder for VmessPacketCodec {
+    type Error = io::Error;
     type Item = UdpPacket;
 
-    #[instrument(skip(self, cx))]
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let Self {
-            ref mut buf,
-            ref mut inner,
-            ref remote_addr,
-            ..
-        } = *self;
-
-        let inner = Pin::new(inner);
-
-        let mut buf = ReadBuf::new(buf);
-
-        let rv = ready!(inner.poll_read(cx, &mut buf));
-
-        match rv {
-            // A read that fills nothing is EOF: VMess turns the empty
-            // end-of-stream chunk into one. Reporting it as an empty packet
-            // would keep the session reading after the server ended it.
-            Ok(()) if buf.filled().is_empty() => Poll::Ready(None),
-            Ok(()) => Poll::Ready(Some(UdpPacket {
-                data: buf.filled().to_vec(),
-                src_addr: remote_addr.clone(),
-                dst_addr: SocksAddr::any_ipv4(),
-                inbound_user: None,
-            })),
-            Err(_) => Poll::Ready(None),
+    fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<UdpPacket>> {
+        loop {
+            let header_len = self.inner.header_len();
+            if src.len() < header_len {
+                return Ok(None);
+            }
+            let body_len = match self.body_len {
+                Some(n) => n,
+                None => *self
+                    .body_len
+                    .insert(self.inner.body_len(&src[..header_len])?),
+            };
+            let total = header_len + body_len;
+            if src.len() < total {
+                src.reserve(total - src.len());
+                return Ok(None);
+            }
+            self.body_len = None;
+            let mut frame = src.split_to(total);
+            match self.inner.decode(&mut frame)? {
+                // the response header
+                Frame::Data(range) if range.is_empty() => {}
+                Frame::Data(range) | Frame::Last(range) => {
+                    return Ok(Some(UdpPacket {
+                        data: frame[range].to_vec(),
+                        src_addr: self.peer.clone(),
+                        dst_addr: SocksAddr::any_ipv4(),
+                        inbound_user: None,
+                    }));
+                }
+                Frame::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "ended by the server",
+                    ));
+                }
+            }
         }
+    }
+}
+
+impl Encoder<UdpPacket> for VmessPacketCodec {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: UdpPacket, dst: &mut BytesMut) -> io::Result<()> {
+        if item.dst_addr != self.peer {
+            return Err(io::Error::other(format!(
+                "vmess udp session to {} can't send to {}",
+                self.peer, item.dst_addr
+            )));
+        }
+        // An empty chunk ends the stream, and a split one is two packets.
+        if item.data.is_empty() || item.data.len() > self.inner.max_packet() {
+            debug!(
+                "vmess can't carry a udp packet of {} bytes",
+                item.data.len()
+            );
+            return Ok(());
+        }
+        self.inner.encode(&item.data, dst)
     }
 }
 
@@ -126,47 +100,72 @@ impl Stream for OutboundDatagramVmess {
 mod tests {
     use futures::{SinkExt, StreamExt};
 
-    use super::*;
+    use super::{
+        super::{
+            CHUNK_SIZE,
+            stream::tests::{Sec, cipher, codec},
+        },
+        *,
+    };
+    use crate::proxy::datagram::FramedDatagram;
 
-    /// Closing the sink must shut the stream down, so the server sees the
-    /// association end rather than an idle connection.
-    #[tokio::test]
-    async fn test_vmess_datagram_close_shuts_stream_down() {
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        let remote_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
-        let mut client =
-            OutboundDatagramVmess::new(Box::new(client_io), remote_addr.clone());
-        let mut server =
-            OutboundDatagramVmess::new(Box::new(server_io), remote_addr.clone());
-
-        client
-            .send(UdpPacket {
-                data: b"last".to_vec(),
-                src_addr: remote_addr.clone(),
-                dst_addr: remote_addr.clone(),
-                inbound_user: None,
-            })
-            .await
-            .unwrap();
-        client.close().await.expect("close must succeed");
-
-        let first = server.next().await.expect("packet sent before close");
-        assert_eq!(first.data, b"last");
-        let end =
-            tokio::time::timeout(std::time::Duration::from_secs(1), server.next())
-                .await
-                .expect("server must see EOF after the client closed the sink");
-        assert!(end.is_none());
+    fn peer() -> SocksAddr {
+        SocksAddr::Ip(([8, 8, 8, 8], 53).into())
     }
 
-    /// EOF on the stream must end it, not yield empty packets forever.
+    /// A client and a server end that share `sec`.
+    fn pair(sec: Sec, room: usize) -> [FramedDatagram<VmessPacketCodec>; 2] {
+        let (client, server) = tokio::io::duplex(room);
+        [client, server].map(|io| {
+            let codec = codec(cipher(sec), cipher(sec));
+            FramedDatagram::new(
+                Box::new(io),
+                VmessPacketCodec::new(codec, peer()),
+                "vmess",
+            )
+        })
+    }
+
+    fn packet(len: usize) -> UdpPacket {
+        let data = (0..len).map(|i| i as u8).collect();
+        UdpPacket::new(data, peer(), peer())
+    }
+
+    /// Packets keep their boundaries whatever the sizes of the reads. One that
+    /// is empty or does not fit a chunk is dropped, not sent as something else.
     #[tokio::test]
-    async fn test_vmess_datagram_ends_on_eof() {
-        let (client_io, server_io) = tokio::io::duplex(64);
-        drop(server_io);
-        let remote_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
-        let mut client =
-            OutboundDatagramVmess::new(Box::new(client_io), remote_addr);
-        assert!(client.next().await.is_none());
+    async fn packets_arrive_whole() -> anyhow::Result<()> {
+        for (sec, tag) in [(Sec::None, 0), (Sec::Aes, 16), (Sec::ChaCha, 16)] {
+            let max = CHUNK_SIZE - tag;
+            for room in [7, 64 * 1024] {
+                let [mut client, mut server] = pair(sec, room);
+                let send = async {
+                    for len in [1, 5000, 0, max, max + 1, 65507, 3] {
+                        client.send(packet(len)).await?;
+                    }
+                    client.close().await
+                };
+                let receive = async {
+                    let mut lens = Vec::new();
+                    while let Some(p) = server.next().await {
+                        assert_eq!(p.data, packet(p.data.len()).data);
+                        lens.push(p.data.len());
+                    }
+                    lens
+                };
+                let (sent, lens) = tokio::join!(send, receive);
+                sent?;
+                assert_eq!(lens, [1, 5000, max, 3]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn another_destination_is_rejected() {
+        let [mut client, _server] = pair(Sec::Aes, 1024);
+        let mut other = packet(1);
+        other.dst_addr = SocksAddr::any_ipv4();
+        assert!(client.send(other).await.is_err());
     }
 }

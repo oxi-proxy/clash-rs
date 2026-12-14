@@ -644,16 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn socks5_udp_codec_truncated_domain_is_err() {
-        use crate::proxy::socks::inbound::Socks5UDPCodec;
-        use bytes::BytesMut;
-        use tokio_util::codec::Decoder;
-
-        let mut src = BytesMut::from(&[0u8, 0, 0, 0x03, 3, b'a', b'b', b'c'][..]);
-        assert!(Socks5UDPCodec.decode(&mut src).is_err());
-    }
-
-    #[test]
     fn clone_long_domain_does_not_panic() {
         // Clone used to re-validate through `try_from` and unwrap, which
         // panicked for domains over 255 bytes.

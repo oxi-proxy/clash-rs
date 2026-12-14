@@ -18,7 +18,7 @@ pub use stream::handle_tcp;
 use tracing::info;
 
 use crate::common::errors::new_io_error;
-pub use datagram::Socks5UDPCodec;
+pub use datagram::{decode_datagram, encode_datagram};
 
 pub struct SocksInbound {
     addr: SocketAddr,
