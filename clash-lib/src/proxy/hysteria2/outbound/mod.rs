@@ -2,7 +2,6 @@ use super::{
     codec::{self, Fragments, Hy2TcpCodec},
     congestion::{Brutal, DynCongestion, DynController},
     datagram::UdpSession,
-    stream::HystStream,
 };
 use crate::{
     app::{
@@ -10,11 +9,12 @@ use crate::{
         net::{OutboundInterface, PerBinding},
     },
     common::{
+        io::join_prefixed,
         singleflight::SingleFlight,
         tls::{DefaultTlsVerifier, build_tls_client_config},
     },
     proxy::{
-        Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
+        AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
         converters::hysteria2::PortGenerator,
         datagram::{ChannelDatagram, UdpPacket},
@@ -521,7 +521,7 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<ConnectedStream> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        Ok(Connected::new(Box::new(hy_stream), self.name()))
+        Ok(Connected::new(hy_stream, self.name()))
     }
 
     /// connect to remote target via UDP
@@ -628,7 +628,7 @@ impl HysteriaConnection {
         tracing::warn!("hysteria2 connection error: {:?}", err);
     }
 
-    pub async fn connect_tcp(&self, sess: &Session) -> std::io::Result<HystStream> {
+    pub async fn connect_tcp(&self, sess: &Session) -> std::io::Result<AnyStream> {
         let (mut tx, rx) = self.conn.open_bi().await?;
         tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination)
@@ -664,11 +664,7 @@ impl HysteriaConnection {
 
         // Keep payload bytes read in the same chunk as the response.
         let parts = framed_rx.into_parts();
-        Ok(HystStream::with_prefix(
-            tx,
-            parts.io,
-            parts.read_buf.freeze(),
-        ))
+        Ok(join_prefixed(&parts.read_buf, parts.io, tx))
     }
 
     pub async fn connect_udp(

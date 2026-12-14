@@ -10,7 +10,10 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, same_binding},
     },
-    common::errors::{map_io_error, new_io_error},
+    common::{
+        errors::{map_io_error, new_io_error},
+        io::Guarded,
+    },
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
@@ -315,9 +318,9 @@ impl OutboundHandler for Handler {
 
         let remote = (ip, sess.destination.port()).into();
 
-        let mut socket = inner.device_manager.new_tcp_socket(remote).await;
+        let socket = inner.device_manager.new_tcp_socket(remote).await;
         let chain = inner.dialer_chain.clone();
-        socket.keep_alive(inner);
+        let socket = Guarded::new(socket, inner);
         Ok(Connected::via(Box::new(socket), self.name(), chain))
     }
 

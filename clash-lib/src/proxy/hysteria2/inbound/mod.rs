@@ -29,7 +29,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     Dispatcher,
-    common::tls::resolve_server_cert_and_key,
+    common::{io::join_prefixed, tls::resolve_server_cert_and_key},
     config::internal::listener::InboundUser,
     proxy::{
         datagram::{PacketDatagram, PacketIo, UdpPacket},
@@ -40,10 +40,7 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 
-use super::{
-    codec::{Defragger, Fragments, HysUdpPacket, padding},
-    stream::HystStream,
-};
+use super::codec::{Defragger, Fragments, HysUdpPacket, padding};
 
 /// The `h3` server connection type over a Quinn transport. Held for the
 /// lifetime of a QUIC connection so its `Drop` (which closes the connection)
@@ -444,11 +441,7 @@ async fn handle_tcp_stream(
     // the same read as the request frame; `into_inner` would discard them and
     // corrupt the first bytes of the proxied connection.
     let parts = framed_recv.into_parts();
-    let recv = parts.io;
-    let prefix = parts.read_buf.freeze();
-    let send = framed_send.into_inner();
-
-    let stream = HystStream::with_prefix(send, recv, prefix);
+    let stream = join_prefixed(&parts.read_buf, parts.io, framed_send.into_inner());
 
     let sess = Session {
         network: Network::Tcp,
@@ -460,7 +453,7 @@ async fn handle_tcp_stream(
         ..Default::default()
     };
 
-    dispatcher.dispatch_stream(sess, Box::new(stream)).await;
+    dispatcher.dispatch_stream(sess, stream).await;
 }
 
 /// Per-UDP-session state kept by the datagram demultiplexer: the fragment
