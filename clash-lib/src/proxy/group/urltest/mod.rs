@@ -261,7 +261,8 @@ impl Handler {
         providers: Vec<ArcProxyProvider>,
         proxy_health: ProxyHealth,
     ) -> Self {
-        let manual_lock = Mutex::new(opts.selected.take());
+        // Stored as an empty name after a return to automatic.
+        let selected = opts.selected.take().filter(|name| !name.is_empty());
         Self {
             opts,
             base_tolerance: tolerance,
@@ -270,7 +271,7 @@ impl Handler {
             current: Mutex::new(None),
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
             force_switch: AtomicBool::new(false),
-            manual_lock,
+            manual_lock: Mutex::new(selected),
             circuit_breaker: Mutex::new(CircuitBreakerState::new()),
         }
     }
@@ -341,13 +342,9 @@ impl Handler {
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxy_health = self.proxy_health.clone();
 
-        let locked = self
-            .manual_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
         // Checked first, so a load finishing meanwhile keeps the lock.
-        let loading = locked.is_some() && any_provider_empty(&self.providers).await;
+        let loading = self.manual_lock.lock().is_ok_and(|lock| lock.is_some())
+            && any_provider_empty(&self.providers).await;
         let proxies = self.get_proxies(touch).await;
         if proxies.is_empty() {
             return None;
@@ -357,18 +354,15 @@ impl Handler {
         // /proxies/AUTO) --- When locked: return locked node without
         // auto-switching. If locked node was removed, clear lock and
         // resume auto selection.
-        if let Some(locked_name) = locked {
+        if let Ok(mut lock) = self.manual_lock.lock()
+            && let Some(locked_name) = lock.clone()
+        {
             if let Some(proxy) = proxies.iter().find(|p| p.name() == locked_name) {
                 self.set_current(&locked_name);
                 self.force_switch.swap(false, Ordering::Relaxed);
                 return Some(proxy.clone());
-            }
-            // A provider that is still loading may have it.
-            if !loading {
-                self.manual_lock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take_if(|name| *name == locked_name);
+            } else if !loading {
+                *lock = None;
                 warn!(
                     locked_name = locked_name,
                     "manual_lock: node no longer exists, lock cleared"
