@@ -7,6 +7,8 @@ mod copy;
 mod guarded;
 #[cfg(any(feature = "wireguard", feature = "plugin"))]
 pub use guarded::Guarded;
+mod send_header;
+pub use send_header::SendHeader;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 mod splice;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]

@@ -467,6 +467,22 @@ mod tests {
         reader.await.unwrap();
     }
 
+    /// `SendHeader` relies on this.
+    #[tokio::test]
+    async fn an_empty_write_sends_only_the_header() -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut s =
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
+        let header = s.build_handshake_header();
+        assert_eq!(s.write(b"").await?, 0);
+        drop(s);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await?;
+        assert_eq!(sent, header);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_large_first_write_coalesces_bounded_prefix() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

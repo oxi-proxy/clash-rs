@@ -8,7 +8,7 @@ use self::{
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::new_io_error,
+    common::{errors::new_io_error, io::SendHeader},
     impl_default_connector,
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
@@ -86,7 +86,7 @@ impl Handler {
             (sess.destination.host(), sess.destination.port()),
         );
 
-        Ok(Box::new(ShadowSocksStream::new(stream)))
+        Ok(Box::new(SendHeader::new(ShadowSocksStream::new(stream))))
     }
 
     fn server_config(&self) -> Result<ServerConfig, io::Error> {

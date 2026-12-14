@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::io::SendHeader,
     impl_default_connector,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream,
@@ -83,7 +84,7 @@ impl Handler {
             s
         };
 
-        let vless_stream = VlessStream::new(
+        let vless_stream = SendHeader::new(VlessStream::new(
             s,
             &self.opts.uuid,
             &sess.destination,
@@ -93,7 +94,7 @@ impl Handler {
             } else {
                 None
             },
-        )?;
+        )?);
 
         if use_vision {
             Ok(Box::new(new_vision_stream(
