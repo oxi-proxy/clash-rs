@@ -195,20 +195,50 @@ pub struct RuleProviderImpl {
     resolver: Option<ThreadSafeDNSResolver>,
 }
 
+pub struct RuleProviderOptions {
+    pub name: String,
+    pub behavior: RuleSetBehavior,
+    pub format: RuleSetFormat,
+    /// Inline providers have no interval and no vehicle.
+    pub interval: Option<Duration>,
+    pub vehicle: Option<ThreadSafeProviderVehicle>,
+    pub mmdb: Option<MmdbLookup>,
+    pub geodata: Option<GeoDataLookup>,
+    pub inline_rules: Option<Vec<String>>,
+    /// Told whenever new rules are installed.
+    pub resolver: Option<ThreadSafeDNSResolver>,
+}
+
+#[cfg(test)]
+impl RuleProviderOptions {
+    pub fn for_test(name: &str, behavior: RuleSetBehavior) -> Self {
+        Self {
+            name: name.to_owned(),
+            behavior,
+            format: RuleSetFormat::default(),
+            interval: None,
+            vehicle: None,
+            mmdb: None,
+            geodata: None,
+            inline_rules: None,
+            resolver: None,
+        }
+    }
+}
+
 impl RuleProviderImpl {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        name: String,
-        behavior: RuleSetBehavior,
-        format: RuleSetFormat,
-        // InlineRuleProvider doesn't have an interval and vehicle
-        interval: Option<Duration>,
-        vehicle: Option<ThreadSafeProviderVehicle>,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
-        inline_rules: Option<Vec<String>>,
-        // Told whenever new rules are installed
-        resolver: Option<ThreadSafeDNSResolver>,
+        RuleProviderOptions {
+            name,
+            behavior,
+            format,
+            interval,
+            vehicle,
+            mmdb,
+            geodata,
+            inline_rules,
+            resolver,
+        }: RuleProviderOptions,
     ) -> Self {
         let inner = Arc::new(ArcSwap::from_pointee(RuleSet {
             rule_count: 0,
@@ -632,8 +662,8 @@ mod tests {
         app::remote_content_manager::providers::{
             MockProviderVehicle, Provider, ProviderVehicleType,
             rule_provider::{
-                RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
-                provider::RuleProvider,
+                RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
+                RuleSetFormat, provider::RuleProvider,
             },
         },
         common::{geodata::MockGeoDataLookupTrait, mmdb::MockMmdbLookupTrait},
@@ -647,17 +677,13 @@ mod tests {
         let mock_mmdb = MockMmdbLookupTrait::new();
         let mock_geodata = MockGeoDataLookupTrait::new();
 
-        let provider = RuleProviderImpl::new(
-            "test".to_string(),
-            RuleSetBehavior::Classical,
-            RuleSetFormat::Text,
-            None,
-            None,
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
-            Some(vec!["DOMAIN-SUFFIX, google.com".to_owned()]),
-            None,
-        );
+        let provider = RuleProviderImpl::new(RuleProviderOptions {
+            format: RuleSetFormat::Text,
+            mmdb: Some(Arc::new(mock_mmdb)),
+            geodata: Some(Arc::new(mock_geodata)),
+            inline_rules: Some(vec!["DOMAIN-SUFFIX, google.com".to_owned()]),
+            ..RuleProviderOptions::for_test("test", RuleSetBehavior::Classical)
+        });
 
         assert_ok!(provider.initialize().await);
 
@@ -694,17 +720,15 @@ mod tests {
             .expect_typ()
             .return_const(ProviderVehicleType::File);
 
-        let provider = RuleProviderImpl::new(
-            "test".to_string(),
-            RuleSetBehavior::Domain,
-            RuleSetFormat::Text,
-            Some(Duration::from_secs(5)),
-            Some(Arc::new(mock_vehicle)),
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
-            Some(vec!["+.google.com".to_owned()]),
-            None,
-        );
+        let provider = RuleProviderImpl::new(RuleProviderOptions {
+            format: RuleSetFormat::Text,
+            interval: Some(Duration::from_secs(5)),
+            vehicle: Some(Arc::new(mock_vehicle)),
+            mmdb: Some(Arc::new(mock_mmdb)),
+            geodata: Some(Arc::new(mock_geodata)),
+            inline_rules: Some(vec!["+.google.com".to_owned()]),
+            ..RuleProviderOptions::for_test("test", RuleSetBehavior::Domain)
+        });
 
         assert_ok!(provider.initialize().await);
         let metadata = serde_json::to_value(provider.as_map().await).unwrap();
@@ -736,17 +760,11 @@ mod tests {
             .expect_typ()
             .return_const(ProviderVehicleType::File);
 
-        let provider = RuleProviderImpl::new(
-            "retry".to_string(),
-            RuleSetBehavior::Domain,
-            RuleSetFormat::Text,
-            None,
-            Some(Arc::new(mock_vehicle)),
-            None,
-            None,
-            None,
-            None,
-        );
+        let provider = RuleProviderImpl::new(RuleProviderOptions {
+            format: RuleSetFormat::Text,
+            vehicle: Some(Arc::new(mock_vehicle)),
+            ..RuleProviderOptions::for_test("retry", RuleSetBehavior::Domain)
+        });
         assert!(provider.initialize().await.is_err());
 
         let sess = Session {
@@ -783,17 +801,11 @@ mod tests {
             .expect_typ()
             .return_const(ProviderVehicleType::Http);
 
-        let provider = Arc::new(RuleProviderImpl::new(
-            "refresh".to_string(),
-            RuleSetBehavior::Domain,
-            RuleSetFormat::Text,
-            None,
-            Some(Arc::new(mock_vehicle)),
-            None,
-            None,
-            None,
-            None,
-        ));
+        let provider = Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+            format: RuleSetFormat::Text,
+            vehicle: Some(Arc::new(mock_vehicle)),
+            ..RuleProviderOptions::for_test("refresh", RuleSetBehavior::Domain)
+        }));
         assert_ok!(provider.initialize().await);
 
         let updater = provider
@@ -868,17 +880,13 @@ mod tests {
             ),
         );
 
-        let provider = Arc::new(RuleProviderImpl::new(
-            "watch-test".to_string(),
-            RuleSetBehavior::Domain,
-            RuleSetFormat::Yaml,
-            None, // no polling interval — rely purely on file watching
-            Some(vehicle),
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
-            None,
-            Some(Arc::new(resolver)),
-        ));
+        let provider = Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+            vehicle: Some(vehicle),
+            mmdb: Some(Arc::new(mock_mmdb)),
+            geodata: Some(Arc::new(mock_geodata)),
+            resolver: Some(Arc::new(resolver)),
+            ..RuleProviderOptions::for_test("watch-test", RuleSetBehavior::Domain)
+        }));
 
         assert_ok!(provider.initialize().await);
         assert_eq!(loads.try_recv().unwrap(), "watch-test");
@@ -935,23 +943,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipcidr_provider_matches_and_counts_valid_rules() {
-        let provider = RuleProviderImpl::new(
-            "ipcidr-test".to_string(),
-            RuleSetBehavior::Ipcidr,
-            RuleSetFormat::Text,
-            None,
-            None,
-            Some(Arc::new(MockMmdbLookupTrait::new())),
-            Some(Arc::new(MockGeoDataLookupTrait::new())),
-            Some(vec![
+        let provider = RuleProviderImpl::new(RuleProviderOptions {
+            format: RuleSetFormat::Text,
+            mmdb: Some(Arc::new(MockMmdbLookupTrait::new())),
+            geodata: Some(Arc::new(MockGeoDataLookupTrait::new())),
+            inline_rules: Some(vec![
                 "10.0.0.0/8".to_owned(),
                 "not-a-cidr".to_owned(),
                 "0.0.0.0/8".to_owned(),
                 "10.0.0.0/8".to_owned(),
                 "2001:db8::/32".to_owned(),
             ]),
-            None,
-        );
+            ..RuleProviderOptions::for_test("ipcidr-test", RuleSetBehavior::Ipcidr)
+        });
         assert_ok!(provider.initialize().await);
         let metadata = serde_json::to_value(provider.as_map().await).unwrap();
         assert_eq!(metadata["ruleCount"], 4);
@@ -987,17 +991,15 @@ mod tests {
             "IP-ASN,24429".to_string(),
         ];
 
-        let provider = RuleProviderImpl::new(
-            "classical-test".to_string(),
-            RuleSetBehavior::Classical,
-            RuleSetFormat::Yaml,
-            None,
-            None,
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
-            Some(rules),
-            None,
-        );
+        let provider = RuleProviderImpl::new(RuleProviderOptions {
+            mmdb: Some(Arc::new(mock_mmdb)),
+            geodata: Some(Arc::new(mock_geodata)),
+            inline_rules: Some(rules),
+            ..RuleProviderOptions::for_test(
+                "classical-test",
+                RuleSetBehavior::Classical,
+            )
+        });
 
         assert_ok!(provider.initialize().await);
 

@@ -3,6 +3,6 @@ mod mrs;
 mod provider;
 
 pub use provider::{
-    RuleProvider, RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
-    ThreadSafeRuleProvider,
+    RuleProvider, RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
+    RuleSetFormat, ThreadSafeRuleProvider,
 };

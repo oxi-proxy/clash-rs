@@ -1,8 +1,10 @@
 use super::{
     dns::ThreadSafeDNSResolver,
     remote_content_manager::providers::{
-        file_vehicle, http_vehicle,
-        rule_provider::{RuleProviderImpl, ThreadSafeRuleProvider},
+        ThreadSafeProviderVehicle, file_vehicle, http_vehicle,
+        rule_provider::{
+            RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+        },
     },
 };
 use crate::{
@@ -245,7 +247,8 @@ impl Router {
         let mut rule_provider_registry: HashMap<String, ThreadSafeRuleProvider> =
             HashMap::new();
         for (name, provider) in rule_providers.into_iter() {
-            match provider {
+            let (behavior, format, interval, vehicle, inline_rules) = match provider
+            {
                 RuleProviderDef::Http(http) => {
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().map_err(|e| {
@@ -259,22 +262,13 @@ impl Router {
                         http.header,
                         resolver.clone(),
                     );
-
-                    // Default to yaml if not specified
-                    let format = http.format.unwrap_or_default();
-                    let provider = RuleProviderImpl::new(
-                        name.clone(),
+                    (
                         http.behavior,
-                        format,
-                        Some(Duration::from_secs(http.interval)),
-                        Some(Arc::new(vehicle)),
-                        mmdb.clone(),
-                        geodata.clone(),
+                        http.format,
+                        Some(http.interval),
+                        Some(Arc::new(vehicle) as ThreadSafeProviderVehicle),
                         http.inline_rules,
-                        Some(resolver.clone()),
-                    );
-
-                    rule_provider_registry.insert(name, Arc::new(provider));
+                    )
                 }
                 RuleProviderDef::File(file) => {
                     let vehicle = file_vehicle::Vehicle::new(
@@ -283,44 +277,31 @@ impl Router {
                             .to_str()
                             .unwrap(),
                     );
-
-                    // Default to yaml if not specified
-                    let format = file.format.unwrap_or_default();
-                    // `interval` is optional for file providers: content is
-                    // loaded at startup and live-reloaded via an OS file
-                    // watcher, so polling is only an occasional fallback.
-                    let interval = file.interval.map(Duration::from_secs);
-                    let provider = RuleProviderImpl::new(
-                        name.clone(),
+                    (
                         file.behavior,
-                        format,
-                        interval,
-                        Some(Arc::new(vehicle)),
-                        mmdb.clone(),
-                        geodata.clone(),
+                        file.format,
+                        // Optional: the file is also watched for changes.
+                        file.interval,
+                        Some(Arc::new(vehicle) as ThreadSafeProviderVehicle),
                         file.inline_rules,
-                        Some(resolver.clone()),
-                    );
-
-                    rule_provider_registry.insert(name, Arc::new(provider));
+                    )
                 }
                 RuleProviderDef::Inline(inline) => {
-                    let provider = RuleProviderImpl::new(
-                        name.clone(),
-                        inline.behavior,
-                        Default::default(), /* format really doesn't matter for
-                                             * inline rules */
-                        None,
-                        None,
-                        mmdb.clone(),
-                        geodata.clone(),
-                        Some(inline.inline_rules),
-                        Some(resolver.clone()),
-                    );
-
-                    rule_provider_registry.insert(name, Arc::new(provider));
+                    (inline.behavior, None, None, None, Some(inline.inline_rules))
                 }
-            }
+            };
+            let provider = RuleProviderImpl::new(RuleProviderOptions {
+                name: name.clone(),
+                behavior,
+                format: format.unwrap_or_default(),
+                interval: interval.map(Duration::from_secs),
+                vehicle,
+                mmdb: mmdb.clone(),
+                geodata: geodata.clone(),
+                inline_rules,
+                resolver: Some(resolver.clone()),
+            });
+            rule_provider_registry.insert(name, Arc::new(provider));
         }
 
         Ok(rule_provider_registry)
@@ -588,7 +569,8 @@ mod tests {
     #[test]
     fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
         use crate::app::remote_content_manager::providers::rule_provider::{
-            RuleProviderImpl, RuleSetBehavior, RuleSetFormat, ThreadSafeRuleProvider,
+            RuleProviderImpl, RuleProviderOptions, RuleSetBehavior, RuleSetFormat,
+            ThreadSafeRuleProvider,
         };
         use std::collections::HashMap;
 
@@ -600,17 +582,11 @@ mod tests {
         ] {
             registry.insert(
                 name.to_owned(),
-                Arc::new(RuleProviderImpl::new(
-                    name.to_owned(),
-                    behavior,
-                    RuleSetFormat::Text,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(vec![]),
-                    None,
-                )),
+                Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+                    format: RuleSetFormat::Text,
+                    inline_rules: Some(vec![]),
+                    ..RuleProviderOptions::for_test(name, behavior)
+                })),
             );
         }
 
