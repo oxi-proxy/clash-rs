@@ -2,7 +2,7 @@ use super::ProxyProvider;
 use crate::{
     Error,
     app::{
-        dns::ProxyServers,
+        dns::ClashResolver,
         remote_content_manager::{
             healthcheck::HealthCheck,
             providers::{
@@ -23,7 +23,11 @@ use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tracing::{debug, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -54,8 +58,9 @@ pub struct ProxySetProviderOptions {
     pub vehicle: ThreadSafeProviderVehicle,
     pub hc: HealthCheck,
     pub registry: Option<OutboundHandlerRegistry>,
-    /// Told the servers of the proxies on every update.
-    pub proxy_servers: ProxyServers,
+    /// Told the servers of the proxies on every update. Weak, as it holds the
+    /// groups that hold this provider.
+    pub resolver: Weak<dyn ClashResolver>,
     /// Resolves relative paths in the provider's content (Tailscale's
     /// `state-dir`). `None` leaves them as they are.
     pub cwd: Option<std::path::PathBuf>,
@@ -70,7 +75,7 @@ impl ProxySetProvider {
             vehicle,
             hc,
             registry,
-            proxy_servers,
+            resolver,
             cwd,
             plugins,
         }: ProxySetProviderOptions,
@@ -101,8 +106,7 @@ impl ProxySetProvider {
                 let n = n.clone();
                 let inner = inner_clone.clone();
                 let registry = registry.clone();
-                // Before any health check resolves them.
-                proxy_servers.set(Some(&n), &input);
+                let resolver = resolver.clone();
                 Box::pin(async move {
                     for handler in &input {
                         DialerConnector::register(
@@ -111,6 +115,14 @@ impl ProxySetProvider {
                             Arc::downgrade(&inner),
                         )
                         .await;
+                    }
+                    // Before anything uses the new proxies.
+                    if let Some(resolver) = resolver.upgrade() {
+                        let servers = input
+                            .iter()
+                            .filter_map(|x| x.server_name().map(str::to_owned))
+                            .collect();
+                        resolver.set_proxy_servers(&n, servers).await;
                     }
                     {
                         let mut proxies = inner.write().await;
@@ -284,12 +296,15 @@ impl ProxyProvider for ProxySetProvider {
 #[cfg(test)]
 mod tests {
     use crate::proxy::OutboundType;
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Weak},
+        time::Duration,
+    };
 
     use tokio::time::sleep;
 
     use crate::app::{
-        dns::{MockClashResolver, ProxyServers},
+        dns::{ClashResolver, MockClashResolver},
         remote_content_manager::{
             ProxyHealth,
             healthcheck::HealthCheck,
@@ -304,6 +319,10 @@ mod tests {
             },
         },
     };
+
+    fn no_resolver() -> Weak<dyn ClashResolver> {
+        Weak::<MockClashResolver>::new()
+    }
 
     #[cfg(feature = "naive")]
     #[tokio::test]
@@ -357,7 +376,7 @@ mod tests {
             vehicle: Arc::new(vehicle),
             hc,
             registry: None,
-            proxy_servers: Default::default(),
+            resolver: no_resolver(),
             cwd: Some(dir.path().into()),
             plugins: Default::default(),
         })
@@ -413,7 +432,7 @@ mod tests {
                 vehicle: Arc::new(vehicle),
                 hc,
                 registry: None,
-                proxy_servers: Default::default(),
+                resolver: no_resolver(),
                 cwd: None,
                 plugins: Default::default(),
             })?;
@@ -473,7 +492,7 @@ proxies:
             vehicle,
             hc,
             registry: None,
-            proxy_servers: Default::default(),
+            resolver: no_resolver(),
             cwd: None,
             plugins: Default::default(),
         })
@@ -488,10 +507,8 @@ proxies:
         assert_eq!(provider.proxies().await.len(), 1);
     }
 
-    /// The resolver must know the servers of the current proxies only, next to
-    /// those of the config and of other providers.
     #[tokio::test]
-    async fn updates_replace_the_proxy_servers() -> anyhow::Result<()> {
+    async fn updates_tell_the_resolver_the_proxy_servers() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = dir.path().join("provider.yaml");
         let mut vehicle = MockProviderVehicle::new();
@@ -520,27 +537,30 @@ proxies:
                 Default::default(),
             ),
         );
-        let proxy_servers = ProxyServers::default();
+        let mut resolver = MockClashResolver::new();
+        let mut order = mockall::Sequence::new();
+        for server in ["Old.test", "new.test"] {
+            resolver
+                .expect_set_proxy_servers()
+                .withf(move |name, servers| name == "test" && *servers == [server])
+                .once()
+                .in_sequence(&mut order)
+                .return_const(());
+        }
+        let resolver: Arc<dyn ClashResolver> = Arc::new(resolver);
         let provider = ProxySetProvider::new(ProxySetProviderOptions {
             name: "test".to_owned(),
             interval: Duration::ZERO,
             vehicle: Arc::new(vehicle),
             hc,
             registry: None,
-            proxy_servers: proxy_servers.clone(),
+            resolver: Arc::downgrade(&resolver),
             cwd: None,
             plugins: Default::default(),
         })?;
 
         provider.initialize().await?;
-        assert!(proxy_servers.contains("old.test."));
-        proxy_servers.set(Some("other"), &provider.proxies().await);
-
         provider.update().await?;
-        assert!(proxy_servers.contains("new.test"));
-        assert!(proxy_servers.contains("old.test"), "still in `other`");
-        proxy_servers.set(Some("other"), []);
-        assert!(!proxy_servers.contains("old.test"));
         Ok(())
     }
 }

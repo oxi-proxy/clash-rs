@@ -1,33 +1,24 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{PoisonError, RwLock},
 };
 
 use super::normalize_domain;
-use crate::proxy::AnyOutboundHandler;
 
 /// Host names of the proxy servers, by the provider that lists them, or `None`
-/// for the proxies in the config. Providers load after the resolver is built,
-/// and change later.
-#[derive(Clone, Default)]
-pub struct ProxyServers(Arc<RwLock<HashMap<Option<String>, HashSet<String>>>>);
+/// for the proxies in the config.
+#[derive(Default)]
+pub struct ProxyServers(RwLock<HashMap<Option<String>, HashSet<String>>>);
 
 impl ProxyServers {
-    /// Replaces the names from `provider`.
-    pub fn set<'a>(
-        &self,
-        provider: Option<&str>,
-        proxies: impl IntoIterator<Item = &'a AnyOutboundHandler>,
-    ) {
-        let names = proxies
-            .into_iter()
-            .filter_map(|x| x.server_name())
-            .map(normalize_domain)
-            .collect();
-        self.0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(provider.map(str::to_owned), names);
+    /// Replaces the names from `provider`. Returns whether they changed.
+    pub fn set(&self, provider: Option<&str>, names: Vec<String>) -> bool {
+        let names: HashSet<_> = names.iter().map(|x| normalize_domain(x)).collect();
+        let mut servers = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let old = servers.entry(provider.map(str::to_owned)).or_default();
+        let changed = *old != names;
+        *old = names;
+        changed
     }
 
     pub fn contains(&self, host: &str) -> bool {

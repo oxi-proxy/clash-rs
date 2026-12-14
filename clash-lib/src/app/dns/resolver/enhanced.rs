@@ -8,13 +8,14 @@ use crate::{
     common::{singleflight::SingleFlight, trie},
     config::def::DNSMode,
     dns::{
-        ClashResolver, Config, ProxyServers, ResolverKind, RuleDispatch, RuleSets,
+        ClashResolver, Config, ResolverKind, RuleDispatch, RuleSets,
         ThreadSafeDNSClient,
         config::PolicyMatcher,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::{Decision, FallbackFilter, PendingMmdb},
         helper::make_clients,
         normalize_domain, parse_ip_literal,
+        proxy_servers::ProxyServers,
     },
 };
 use anyhow::anyhow;
@@ -227,7 +228,14 @@ impl EnhancedResolver {
             };
 
         // Providers add theirs once they load.
-        cfg.proxy_servers.set(None, outbounds.read().await.values());
+        let proxy_servers = ProxyServers::default();
+        let names = outbounds
+            .read()
+            .await
+            .values()
+            .filter_map(|x| x.server_name().map(str::to_owned))
+            .collect();
+        proxy_servers.set(None, names);
 
         if mmdb.is_none() && cfg.fallback_filter.uses_geoip() {
             warn!(
@@ -348,7 +356,7 @@ impl EnhancedResolver {
             },
 
             proxy_resolver,
-            proxy_servers: cfg.proxy_servers,
+            proxy_servers,
 
             reverse_lookup_cache: Some(Arc::new(RwLock::new(
                 lru_time_cache::LruCache::with_expiry_duration_and_capacity(
@@ -891,6 +899,15 @@ impl ClashResolver for EnhancedResolver {
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
         self.clear_answers();
+    }
+
+    async fn set_proxy_servers(&self, provider: &str, servers: Vec<String>) {
+        // Cached answers may come from the wrong nameserver.
+        if self.proxy_servers.set(Some(provider), servers)
+            && self.proxy_resolver.is_some()
+        {
+            self.clear_answers();
+        }
     }
 
     async fn rule_set_loaded(&self, name: &str) {
@@ -2366,6 +2383,45 @@ dns:
                 .match_policy(&a_query("Policy.EXAMPLE.com."))
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn providers_replace_their_proxy_servers() -> anyhow::Result<()> {
+        const MAIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        const PROXY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![FakeUpstream::answer(MAIN, 0)];
+        resolver.proxy_resolver = Some(vec![FakeUpstream::answer(PROXY, 0)]);
+        resolver.lru_cache =
+            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+        resolver
+            .proxy_servers
+            .set(None, vec!["config.test".to_owned()]);
+        let ask = async |host: &str| {
+            let reply = resolver.exchange(&a_query(host)).await?;
+            let ip = EnhancedResolver::ip_list_of_message(&reply);
+            anyhow::Ok(ip.first().copied())
+        };
+        let (main, proxy) = (Some(MAIN.into()), Some(PROXY.into()));
+
+        assert_eq!(ask("old.test.").await?, main);
+        // Cached answers must not outlive a change.
+        resolver
+            .set_proxy_servers("a", vec!["Old.test".to_owned()])
+            .await;
+        assert_eq!(ask("old.test.").await?, proxy);
+        resolver
+            .set_proxy_servers("b", vec!["other.test".to_owned()])
+            .await;
+        resolver
+            .set_proxy_servers("a", vec!["new.test".to_owned()])
+            .await;
+        assert_eq!(ask("old.test.").await?, main);
+        for host in ["new.test.", "other.test.", "config.test."] {
+            assert_eq!(ask(host).await?, proxy, "{host}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ use super::utils::proxy_groups_dag_sort;
 use crate::{
     Error,
     app::{
-        dns::{ProxyServers, ThreadSafeDNSResolver},
+        dns::ThreadSafeDNSResolver,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyHealth,
@@ -62,8 +62,6 @@ pub(crate) struct OutboundManagerOptions {
     /// Proxies and groups in config order, which GLOBAL lists them in.
     pub proxy_names: Vec<String>,
     pub dns_resolver: ThreadSafeDNSResolver,
-    /// Told the servers of the proxies that providers load.
-    pub proxy_servers: ProxyServers,
     pub cache_store: ThreadSafeCacheFile,
     pub cwd: String,
     pub proxy_health: ProxyHealth,
@@ -100,7 +98,6 @@ impl OutboundManager {
             proxy_providers,
             proxy_names,
             dns_resolver,
-            proxy_servers,
             cache_store,
             cwd,
             proxy_health,
@@ -133,14 +130,8 @@ impl OutboundManager {
         }
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(
-            cwd,
-            proxy_providers,
-            dns_resolver,
-            proxy_servers,
-            plugins,
-        )
-        .await?;
+        m.load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
+            .await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -677,7 +668,6 @@ impl OutboundManager {
         cwd: String,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
-        proxy_servers: ProxyServers,
         plugins: Plugins,
     ) -> Result<(), Error> {
         let proxy_health = &self.proxy_health;
@@ -687,6 +677,7 @@ impl OutboundManager {
         // provider is cheap and keeps Tailscale `state-dir` resolution
         // consistent with plain outbounds.
         let provider_cwd = PathBuf::from(&cwd);
+        let provider_resolver = Arc::downgrade(&resolver);
         let make_proxy_set_provider =
             move |name: &str,
                   vehicle: ThreadSafeProviderVehicle,
@@ -699,7 +690,7 @@ impl OutboundManager {
                     vehicle,
                     hc,
                     registry: Some(registry.clone()),
-                    proxy_servers: proxy_servers.clone(),
+                    resolver: provider_resolver.clone(),
                     cwd: Some(provider_cwd.clone()),
                     plugins: plugins.clone(),
                 })
@@ -803,13 +794,14 @@ mod tests {
     use std::sync::Arc;
 
     fn options() -> OutboundManagerOptions {
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_set_proxy_servers().return_const(());
         OutboundManagerOptions {
             plain_outbounds: vec![],
             groups: vec![],
             proxy_providers: HashMap::new(),
             proxy_names: vec![],
-            dns_resolver: Arc::new(MockClashResolver::new()),
-            proxy_servers: Default::default(),
+            dns_resolver: Arc::new(resolver),
             cache_store: ThreadSafeCacheFile::new("", false),
             cwd: ".".to_owned(),
             proxy_health: ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
