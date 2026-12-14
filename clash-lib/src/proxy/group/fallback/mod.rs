@@ -8,7 +8,7 @@ use crate::{
         dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
-            ProxyManager, providers::proxy_provider::ArcProxyProvider,
+            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
         },
     },
     proxy::{
@@ -29,7 +29,7 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
     providers: Vec<ArcProxyProvider>,
-    proxy_manager: ProxyManager,
+    proxy_health: ProxyHealth,
 }
 
 impl Debug for Handler {
@@ -44,12 +44,12 @@ impl Handler {
     pub fn new(
         opts: HandlerOptions,
         providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        proxy_health: ProxyHealth,
     ) -> Self {
         Self {
             opts,
             providers,
-            proxy_manager,
+            proxy_health,
         }
     }
 
@@ -60,7 +60,7 @@ impl Handler {
     async fn find_alive_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxies = self.get_proxies(touch).await;
         for proxy in proxies.iter() {
-            if self.proxy_manager.alive(proxy.name()).await {
+            if self.proxy_health.alive(proxy.name()).await {
                 debug!("`{}` fallback to `{}`", self.name(), proxy.name());
                 return Some(proxy.clone());
             }

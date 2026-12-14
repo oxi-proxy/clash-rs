@@ -190,7 +190,7 @@ pub struct General {
     pub disable_keep_alive: bool,
     pub ipv6: bool,
     pub interface: Option<Interface>,
-    pub routing_mask: Option<SocketMark>,
+    pub routing_mark: Option<SocketMark>,
     pub mmdb: Option<String>,
     pub mmdb_download_url: Option<String>,
     pub asn_mmdb: Option<String>,

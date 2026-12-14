@@ -197,7 +197,7 @@ impl ProxySetProvider {
         );
 
         // Polling stops with the health check's token, i.e. also when a reload
-        // stops this configuration's ProxyManager.
+        // stops this configuration's ProxyHealth.
         let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
             .with_cancel_token(hc.cancel_token());
         Ok(Self { fetcher, hc, inner })
@@ -276,7 +276,7 @@ mod tests {
     use crate::app::{
         dns::MockClashResolver,
         remote_content_manager::{
-            ProxyManager,
+            ProxyHealth,
             healthcheck::HealthCheck,
             providers::{
                 MockProviderVehicle, Provider, ProviderVehicleType,
@@ -331,7 +331,7 @@ mod tests {
             "http://localhost".into(),
             0,
             true,
-            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
+            ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
         );
         let provider = ProxySetProvider::new(
             "test".into(),
@@ -386,7 +386,7 @@ mod tests {
                 "http://localhost".into(),
                 0,
                 true,
-                ProxyManager::for_test(Arc::new(MockClashResolver::new())),
+                ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
             );
             let provider = ProxySetProvider::new(
                 "test".into(),
@@ -438,7 +438,7 @@ proxies:
 
         let mock_resolver = MockClashResolver::new();
 
-        let latency_manager = ProxyManager::for_test(Arc::new(mock_resolver));
+        let latency_manager = ProxyHealth::for_test(Arc::new(mock_resolver));
         let hc = HealthCheck::new(
             vec![],
             "http://www.google.com".to_owned(),

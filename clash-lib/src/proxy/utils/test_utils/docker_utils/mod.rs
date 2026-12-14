@@ -2,7 +2,7 @@ use self::docker_runner::RunAndCleanup;
 use crate::{
     app::{
         dispatcher::{BoxedInstrumentedDatagram, InstrumentedStream},
-        remote_content_manager::ProxyManager,
+        remote_content_manager::ProxyHealth,
     },
     proxy::{OutboundHandler, datagram::UdpPacket},
     session::{Session, SocksAddr},
@@ -450,10 +450,10 @@ pub async fn latency_test(
     handler: Arc<dyn OutboundHandler>,
 ) -> anyhow::Result<(Duration, Duration)> {
     let resolver = config_helper::build_dns_resolver().await?;
-    let proxy_manager = ProxyManager::for_test(resolver.clone());
+    let proxy_health = ProxyHealth::for_test(resolver.clone());
 
     for attempt in 1..=3 {
-        match proxy_manager
+        match proxy_health
             .url_test(
                 handler.clone(),
                 "https://google.com",

@@ -73,9 +73,9 @@ struct ProxyState {
     last_round_at: Option<tokio::time::Instant>,
 }
 
-/// ProxyManager is the latency registry.
+/// Liveness and latency of every proxy, and the URL tests that measure them.
 #[derive(Clone)]
-pub struct ProxyManager {
+pub struct ProxyHealth {
     pub(crate) unified_delay: Arc<AtomicBool>,
     default_interface: Arc<RwLock<Option<OutboundInterface>>>,
     proxy_state: Arc<RwLock<HashMap<String, ProxyState>>>,
@@ -97,7 +97,7 @@ pub struct ProxyManager {
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
     check_semaphore: Arc<Semaphore>,
-    /// See [`ProxyManager::shutdown_token`].
+    /// See [`ProxyHealth::shutdown_token`].
     shutdown: CancellationToken,
     url_tests: Arc<SingleFlight<UrlTestKey, UrlTestResult>>,
     finished_url_tests: Arc<std::sync::Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
@@ -111,7 +111,7 @@ pub struct SiteTuning {
     pub alive_penalty: Option<f64>,
 }
 
-/// See [`ProxyManager::health_metrics`].
+/// See [`ProxyHealth::health_metrics`].
 #[derive(Default)]
 pub(crate) struct HealthMetrics {
     pub alive: bool,
@@ -143,7 +143,7 @@ fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
     r.map_err(|(kind, msg)| std::io::Error::new(kind, msg))
 }
 
-impl ProxyManager {
+impl ProxyHealth {
     /// A manager without a routing mark, on the default interface.
     #[cfg(test)]
     pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
@@ -808,7 +808,7 @@ mod tests {
     use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
     #[tokio::test]
-    async fn test_proxy_manager_alive() {
+    async fn test_proxy_health_alive() {
         initialize();
 
         let server = MockServer::start();
@@ -829,7 +829,7 @@ mod tests {
         mock_resolver.expect_ipv6().return_const(false);
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(mock_resolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
 
         let mock_handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
 
@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proxy_manager_timeout() {
+    async fn test_proxy_health_timeout() {
         initialize();
 
         let mut mock_resolver = MockClashResolver::new();
@@ -890,7 +890,7 @@ mod tests {
         });
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(mock_resolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
 
         let mut mock_handler = MockDummyOutboundHandler::new();
         mock_handler
@@ -934,7 +934,7 @@ mod tests {
         };
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let backoff = manager.backoff_rounds;
         let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
             name: "dead".into(),
@@ -975,7 +975,7 @@ mod tests {
         };
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let backoff = manager.backoff_rounds;
         let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
             name: "dead".into(),
@@ -1011,7 +1011,7 @@ mod tests {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         manager
             .report_delay("up", true, Duration::from_millis(100))
             .await;
@@ -1034,7 +1034,7 @@ mod tests {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         manager
             .report_delay("p", true, Duration::from_millis(100))
             .await;
@@ -1067,7 +1067,7 @@ mod tests {
             .returning(|_, _| Ok(Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST))));
         mock_resolver.expect_ipv6().return_const(false);
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(mock_resolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
         let handler: crate::proxy::AnyOutboundHandler =
             Arc::new(direct::Handler::new(PROXY_DIRECT));
 
@@ -1115,7 +1115,7 @@ mod tests {
         };
 
         let manager =
-            remote_content_manager::ProxyManager::for_test(Arc::new(NoopResolver));
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let mut handler = MockDummyOutboundHandler::new();
         handler.expect_name().return_const("dead".to_owned());
         handler

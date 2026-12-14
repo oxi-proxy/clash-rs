@@ -227,7 +227,7 @@ mod chain_tests {
     async fn udp_support_depends_on_the_hops_that_carry_datagrams()
     -> anyhow::Result<()> {
         use crate::{
-            app::remote_content_manager::ProxyManager,
+            app::remote_content_manager::ProxyHealth,
             proxy::{direct, group::loadbalance, hysteria2, socks, trojan},
         };
 
@@ -268,7 +268,7 @@ mod chain_tests {
                             strategy: Default::default(),
                         },
                         vec![Arc::new(provider)],
-                        ProxyManager::for_test(Arc::new(NoopResolver)),
+                        ProxyHealth::for_test(Arc::new(NoopResolver)),
                     ))
                 }
                 _ => Arc::new(NoopOutboundHandler { name: name.into() }),

@@ -17,7 +17,7 @@ use crate::{
         dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
-            ProxyManager, providers::proxy_provider::ArcProxyProvider,
+            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
         },
     },
     proxy::{
@@ -90,7 +90,7 @@ pub struct Handler {
     /// Proxy providers for obtaining available proxies
     providers: Vec<ArcProxyProvider>,
     /// Proxy manager for health checks and metrics
-    proxy_manager: ProxyManager,
+    proxy_health: ProxyHealth,
     /// Centralized state management
     smart_state: Arc<tokio::sync::Mutex<SmartState>>,
 }
@@ -110,7 +110,7 @@ impl Handler {
     pub async fn new(
         opts: HandlerOptions,
         providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        proxy_health: ProxyHealth,
         cache_store: crate::app::profile::ThreadSafeCacheFile,
     ) -> Self {
         let group_name = opts.name.clone();
@@ -133,7 +133,7 @@ impl Handler {
         let handler = Self {
             opts,
             providers,
-            proxy_manager,
+            proxy_health,
             smart_state: Arc::new(tokio::sync::Mutex::new(smart_state)),
         };
 
@@ -145,7 +145,7 @@ impl Handler {
         // would keep running and overwrite the new group's stats under the
         // same name.
         let state_weak = Arc::downgrade(&handler.smart_state);
-        let cancel = handler.proxy_manager.shutdown_token().child_token();
+        let cancel = handler.proxy_health.shutdown_token().child_token();
 
         tokio::spawn(async move {
             let mut interval =
@@ -221,9 +221,9 @@ impl Handler {
             excluded
         );
 
-        // Phase 1: Batch-fetch all proxy metrics from proxy_manager WITHOUT
+        // Phase 1: Batch-fetch all proxy metrics from proxy_health WITHOUT
         // holding the smart_state lock.  This avoids blocking other tasks
-        // that need smart_state while we await async proxy_manager calls.
+        // that need smart_state while we await async proxy_health calls.
         struct ProxyMetrics {
             proxy: AnyOutboundHandler,
             name: String,
@@ -240,7 +240,7 @@ impl Handler {
                 continue;
             }
 
-            let health = self.proxy_manager.health_metrics(&name).await;
+            let health = self.proxy_health.health_metrics(&name).await;
             let delay = health
                 .last_delay
                 .map(|d| d.as_millis_f64())
@@ -275,7 +275,7 @@ impl Handler {
             return None;
         }
 
-        let site_tuning = self.proxy_manager.get_site_tuning(sess);
+        let site_tuning = self.proxy_health.get_site_tuning(sess);
 
         let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
         let packet_loss_weight = site_tuning.packet_loss_weight.unwrap_or(1000.0);
@@ -826,12 +826,12 @@ mod tests {
         })?;
         let thread_safe_resolver = Arc::new(resolver);
 
-        let proxy_manager = ProxyManager::for_test(thread_safe_resolver.clone());
+        let proxy_health = ProxyHealth::for_test(thread_safe_resolver.clone());
 
         let smart_handler_instance = super::Handler::new(
             smart_opts,
             vec![thread_safe_provider],
-            proxy_manager,
+            proxy_health,
             cache_store,
         )
         .await;

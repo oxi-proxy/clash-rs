@@ -11,7 +11,7 @@ use crate::{
         dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
-            ProxyManager, providers::proxy_provider::ArcProxyProvider,
+            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
         },
     },
     config::internal::proxy::LoadBalanceStrategy,
@@ -53,15 +53,15 @@ impl Handler {
     pub fn new(
         opts: HandlerOptions,
         providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        proxy_health: ProxyHealth,
     ) -> Self {
         let strategy_fn = match opts.strategy {
             LoadBalanceStrategy::ConsistentHashing => {
-                strategy_consistent_hashring(proxy_manager)
+                strategy_consistent_hashring(proxy_health)
             }
-            LoadBalanceStrategy::RoundRobin => strategy_rr(proxy_manager),
+            LoadBalanceStrategy::RoundRobin => strategy_rr(proxy_health),
             LoadBalanceStrategy::StickySession => {
-                strategy_sticky_session(proxy_manager)
+                strategy_sticky_session(proxy_health)
             }
         };
 

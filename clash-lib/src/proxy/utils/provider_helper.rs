@@ -44,7 +44,7 @@ mod tests {
     use super::get_proxies_from_providers;
     use crate::{
         app::remote_content_manager::{
-            ProxyManager,
+            ProxyHealth,
             healthcheck::HealthCheck,
             providers::proxy_provider::{ArcProxyProvider, PlainProvider},
         },
@@ -65,7 +65,7 @@ mod tests {
                 "http://example.com".into(),
                 0,
                 false,
-                ProxyManager::for_test(Arc::new(NoopResolver)),
+                ProxyHealth::for_test(Arc::new(NoopResolver)),
             );
             Arc::new(PlainProvider::new(name.into(), proxies, hc).unwrap())
         };

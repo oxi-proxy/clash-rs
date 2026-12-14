@@ -13,7 +13,7 @@ use public_suffix::{DEFAULT_PROVIDER, EffectiveTLDProvider};
 use tokio::sync::Mutex;
 
 use crate::{
-    app::remote_content_manager::ProxyManager, proxy::AnyOutboundHandler,
+    app::remote_content_manager::ProxyHealth, proxy::AnyOutboundHandler,
     session::Session,
 };
 
@@ -74,22 +74,22 @@ fn jump_hash(key: u64, buckets: i32) -> i32 {
 
 /// Index of the first alive proxy, if any.
 async fn first_alive(
-    proxy_manager: &ProxyManager,
+    proxy_health: &ProxyHealth,
     proxies: &[AnyOutboundHandler],
 ) -> Option<usize> {
     for (index, proxy) in proxies.iter().enumerate() {
-        if proxy_manager.alive(proxy.name()).await {
+        if proxy_health.alive(proxy.name()).await {
             return Some(index);
         }
     }
     None
 }
 
-pub fn strategy_rr(proxy_manager: ProxyManager) -> StrategyFn {
+pub fn strategy_rr(proxy_health: ProxyHealth) -> StrategyFn {
     let next = Arc::new(AtomicUsize::new(1));
     Box::new(move |proxies: Vec<AnyOutboundHandler>, _: &Session| {
         let next = next.clone();
-        let proxy_manager = proxy_manager.clone();
+        let proxy_health = proxy_health.clone();
         Box::pin(async move {
             let len = proxies.len();
             if len == 0 {
@@ -98,7 +98,7 @@ pub fn strategy_rr(proxy_manager: ProxyManager) -> StrategyFn {
             let start = next.fetch_add(1, Ordering::Relaxed);
             for offset in 0..len {
                 let index = start.wrapping_add(offset) % len;
-                if proxy_manager.alive(proxies[index].name()).await {
+                if proxy_health.alive(proxies[index].name()).await {
                     if offset > 0 {
                         // Continue after the proxy we skipped to.
                         next.store(
@@ -115,10 +115,10 @@ pub fn strategy_rr(proxy_manager: ProxyManager) -> StrategyFn {
     })
 }
 
-pub fn strategy_consistent_hashring(proxy_manager: ProxyManager) -> StrategyFn {
+pub fn strategy_consistent_hashring(proxy_health: ProxyHealth) -> StrategyFn {
     Box::new(move |proxies, sess| {
         let key = hash_key(&get_key(sess));
-        let proxy_manager = proxy_manager.clone();
+        let proxy_health = proxy_health.clone();
         Box::pin(async move {
             if proxies.is_empty() {
                 return Err(no_proxy());
@@ -130,12 +130,12 @@ pub fn strategy_consistent_hashring(proxy_manager: ProxyManager) -> StrategyFn {
             for attempt in 0..MAX_RETRY {
                 let index = jump_hash(key.wrapping_add(attempt), buckets) as usize;
                 if let Some(proxy) = proxies.get(index)
-                    && proxy_manager.alive(proxy.name()).await
+                    && proxy_health.alive(proxy.name()).await
                 {
                     return Ok(proxy.clone());
                 }
             }
-            let index = match first_alive(&proxy_manager, &proxies).await {
+            let index = match first_alive(&proxy_health, &proxies).await {
                 Some(index) => index,
                 // None alive: use the hashed proxy anyway.
                 None => jump_hash(key, buckets) as usize,
@@ -155,7 +155,7 @@ const CACHE_HIT: usize = 1;
 #[cfg(test)]
 const CACHE_UPDATE: usize = 2;
 
-pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
+pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
     // 10 minutes, 1024 entries
     // Proxies are cached by name: a provider may reorder its list.
     let lru_cache: lru_time_cache::LruCache<u64, String> =
@@ -166,7 +166,7 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
     let lru_cache = Arc::new(Mutex::new(lru_cache));
     Box::new(move |proxies, sess| {
         let key = hash_key(&get_key_src_and_dst(sess));
-        let proxy_manager_clone = proxy_manager.clone();
+        let proxy_health_clone = proxy_health.clone();
         let lru_cache_clone = lru_cache.clone();
         let timestamp = || {
             SystemTime::now()
@@ -204,7 +204,7 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
             let mut index = start_index;
             for _ in 0..MAX_RETRY {
                 if let Some(proxy) = proxies.get(index)
-                    && proxy_manager_clone.alive(proxy.name()).await
+                    && proxy_health_clone.alive(proxy.name()).await
                 {
                     // now it's a valid proxy
                     // check if it's the same as the last one(likely)
@@ -231,7 +231,7 @@ pub fn strategy_sticky_session(proxy_manager: ProxyManager) -> StrategyFn {
                 index = jump_hash(key.wrapping_add(timestamp()), buckets) as usize;
             }
 
-            if let Some(index) = first_alive(&proxy_manager_clone, &proxies).await {
+            if let Some(index) = first_alive(&proxy_health_clone, &proxies).await {
                 lru_cache_clone
                     .lock()
                     .await
@@ -268,7 +268,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::ProxyHealth,
         proxy::utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         session::SocksAddr,
     };
@@ -302,7 +302,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_robin_skips_dead_proxies() {
-        let manager = ProxyManager::for_test(Arc::new(NoopResolver));
+        let manager = ProxyHealth::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c"]);
         manager.report_alive("b", false, None).await;
 
@@ -327,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn consistent_hashing_skips_dead_proxies() {
-        let manager = ProxyManager::for_test(Arc::new(NoopResolver));
+        let manager = ProxyHealth::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c", "d"]);
         let strategy_fn = strategy_consistent_hashring(manager.clone());
 
@@ -359,7 +359,7 @@ mod tests {
     async fn test_sticky_session() -> std::io::Result<()> {
         let resolver = Arc::new(NoopResolver);
         let proxies = proxies(&["a", "b", "c"]);
-        let manager = ProxyManager::for_test(resolver);
+        let manager = ProxyHealth::for_test(resolver);
         // if the proxy alive state isn't set, will return true by default
         // so we need to clear the alive states first
         manager.report_alive("a", false, None).await;

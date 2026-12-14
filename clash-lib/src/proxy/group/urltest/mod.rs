@@ -17,7 +17,7 @@ use crate::{
         dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
-            ProxyManager, providers::proxy_provider::ArcProxyProvider,
+            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
         },
     },
     proxy::{
@@ -220,7 +220,7 @@ pub struct Handler {
     /// Base tolerance (configured value, e.g. 30ms), restored upon switching
     base_tolerance: u16,
     providers: Vec<ArcProxyProvider>,
-    proxy_manager: ProxyManager,
+    proxy_health: ProxyHealth,
     /// Name of the proxy currently in use; `None` until the first selection.
     /// Stored by name so a provider refresh that reorders its proxies keeps
     /// the current node.
@@ -255,13 +255,13 @@ impl Handler {
         opts: HandlerOptions,
         tolerance: u16,
         providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        proxy_health: ProxyHealth,
     ) -> Self {
         Self {
             opts,
             base_tolerance: tolerance,
             providers,
-            proxy_manager,
+            proxy_health,
             current: Mutex::new(None),
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
             force_switch: AtomicBool::new(false),
@@ -334,7 +334,7 @@ impl Handler {
     /// 4. **Normal tolerance logic**: Current delay > (fastest delay +
     ///    tolerance) before switching.
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxy_manager = self.proxy_manager.clone();
+        let proxy_health = self.proxy_health.clone();
 
         let proxies = self.get_proxies(touch).await;
         if proxies.is_empty() {
@@ -377,7 +377,7 @@ impl Handler {
         let mut current_alive = false;
         let mut current_tripped = false;
         let mut current_delay = Duration::MAX;
-        let health = proxy_manager
+        let health = proxy_health
             .alive_and_last_delays(proxies.iter().map(|p| p.name()))
             .await;
         let tripped: Vec<bool> = {
@@ -464,7 +464,7 @@ impl Handler {
         };
 
         // --- Detect whether this is a new round of healthcheck ---
-        let current_round = proxy_manager
+        let current_round = proxy_health
             .last_test_round_for(proxies.iter().map(|p| p.name()))
             .await;
         let is_new_round = if current_round > 0 {
@@ -765,7 +765,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::ProxyHealth,
         proxy::{
             AnyOutboundHandler,
             group::GroupProxyAPIResponse,
@@ -780,7 +780,7 @@ mod tests {
         provider.expect_name().return_const("provider1".to_owned());
         provider.expect_proxies().returning(Vec::new);
 
-        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
+        let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         let handler = super::Handler::new(
             super::HandlerOptions {
                 name: "test".to_owned(),
@@ -788,7 +788,7 @@ mod tests {
             },
             0,
             vec![Arc::new(provider)],
-            proxy_manager,
+            proxy_health,
         );
 
         assert!(handler.get_active_proxy().await.is_none());
@@ -806,11 +806,11 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
-        proxy_manager
+        let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        proxy_health
             .report_delay("a", true, Duration::from_millis(100))
             .await;
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
@@ -820,27 +820,27 @@ mod tests {
             },
             20,
             vec![Arc::new(provider)],
-            proxy_manager.clone(),
+            proxy_health.clone(),
         );
 
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
 
-        proxy_manager
+        proxy_health
             .report_delay("a", true, Duration::from_millis(40))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
 
-        proxy_manager
+        proxy_health
             .report_delay("a", true, Duration::from_millis(20))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
-        proxy_manager
+        proxy_health
             .report_delay("a", false, Duration::from_millis(20))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
 
-        proxy_manager
+        proxy_health
             .report_delay("b", false, Duration::from_millis(50))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
@@ -871,14 +871,14 @@ mod tests {
             }
         });
 
-        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
-        proxy_manager
+        let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        proxy_health
             .report_delay("a", true, Duration::from_millis(50))
             .await;
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(60))
             .await;
-        proxy_manager
+        proxy_health
             .report_delay("c", true, Duration::from_millis(100))
             .await;
         let handler = super::Handler::new(
@@ -888,12 +888,12 @@ mod tests {
             },
             30,
             vec![Arc::new(provider)],
-            proxy_manager.clone(),
+            proxy_health.clone(),
         );
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
         // b becomes faster, but not by more than the tolerance: keep a.
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(40))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
@@ -916,12 +916,12 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
+        let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         // a=100ms, b=110ms, tolerance=50ms -> normal: no switch, pick a
-        proxy_manager
+        proxy_health
             .report_delay("a", true, Duration::from_millis(100))
             .await;
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(110))
             .await;
         let handler = super::Handler::new(
@@ -931,14 +931,14 @@ mod tests {
             },
             50,
             vec![Arc::new(provider)],
-            proxy_manager.clone(),
+            proxy_health.clone(),
         );
 
         // Initially select a (lowest latency)
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
         // b becomes 95ms (diff 5ms < tolerance 50ms, normal: no switch)
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(95))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
@@ -962,12 +962,12 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
+        let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         // a=100ms, b=50ms -> b is faster
-        proxy_manager
+        proxy_health
             .report_delay("a", true, Duration::from_millis(100))
             .await;
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
@@ -977,7 +977,7 @@ mod tests {
             },
             20,
             vec![Arc::new(provider)],
-            proxy_manager.clone(),
+            proxy_health.clone(),
         );
 
         // Initially b is chosen
@@ -1008,12 +1008,12 @@ mod tests {
             move || proxies.clone()
         });
 
-        let proxy_manager = ProxyManager::for_test(Arc::new(NoopResolver));
+        let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         // a=20ms, b=50ms -> a is faster
-        proxy_manager
+        proxy_health
             .report_delay("a", true, Duration::from_millis(20))
             .await;
-        proxy_manager
+        proxy_health
             .report_delay("b", true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
@@ -1023,7 +1023,7 @@ mod tests {
             },
             20,
             vec![Arc::new(provider)],
-            proxy_manager.clone(),
+            proxy_health.clone(),
         );
 
         // Initially "a" is chosen because it has lower delay

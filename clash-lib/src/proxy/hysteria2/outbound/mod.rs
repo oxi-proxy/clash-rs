@@ -1,6 +1,6 @@
 use super::{
     codec::{self, Fragments, Hy2TcpCodec},
-    congestion::{Burtal, DynCongestion, DynController},
+    congestion::{Brutal, DynCongestion, DynController},
     datagram::{HysteriaDatagramOutbound, UdpSession},
     stream::HystStream,
 };
@@ -328,7 +328,7 @@ impl Handler {
                         up_bps,
                         down_bps
                     );
-                    any.set_controller(Box::new(Burtal::new(tx_bps)));
+                    any.set_controller(Box::new(Brutal::new(tx_bps)));
                 } else {
                     tracing::info!(
                         "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} B/s, down={} \

@@ -11,7 +11,7 @@ use tracing::debug;
 
 use crate::proxy::AnyOutboundHandler;
 
-use super::ProxyManager;
+use super::ProxyHealth;
 
 struct HealCheckInner {
     proxies: Vec<AnyOutboundHandler>,
@@ -51,11 +51,11 @@ pub struct HealthCheck {
     url: String,
     interval: u64,
     lazy: bool,
-    proxy_manager: ProxyManager,
+    proxy_health: ProxyHealth,
     inner: Arc<tokio::sync::RwLock<HealCheckInner>>,
     last_touch: Arc<LastTouch>,
     /// Stops the background ticker. Cancelled when the `HealthCheck` is
-    /// dropped, or when the [`ProxyManager`] is stopped (config reload).
+    /// dropped, or when the [`ProxyHealth`] is stopped (config reload).
     cancel: CancellationToken,
 }
 
@@ -84,21 +84,21 @@ impl HealthCheck {
         url: String,
         interval: u64,
         lazy: bool,
-        proxy_manager: ProxyManager,
+        proxy_health: ProxyHealth,
     ) -> Self {
         Self {
             url,
             interval,
             lazy,
-            cancel: proxy_manager.shutdown_token().child_token(),
-            proxy_manager,
+            cancel: proxy_health.shutdown_token().child_token(),
+            proxy_health,
             inner: Arc::new(tokio::sync::RwLock::new(HealCheckInner { proxies })),
             last_touch: Arc::new(LastTouch::new()),
         }
     }
 
     /// Token of this health check's background work. Cancelled when it is
-    /// dropped or when its [`ProxyManager`] is stopped.
+    /// dropped or when its [`ProxyHealth`] is stopped.
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
     }
@@ -112,14 +112,14 @@ impl HealthCheck {
         let lazy = self.lazy;
         let inner = self.inner.clone();
         let last_touch = self.last_touch.clone();
-        let proxy_manager = self.proxy_manager.clone();
+        let proxy_health = self.proxy_health.clone();
         let url = self.url.clone();
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
             let run = async {
                 // Initial check, regardless of `lazy`.
                 let proxies = inner.read().await.proxies.clone();
-                proxy_manager.check(&proxies, &url, None, false).await;
+                proxy_health.check(&proxies, &url, None, false).await;
 
                 let mut ticker = tokio::time::interval(interval);
                 ticker.tick().await; // First tick completes immediately.
@@ -130,7 +130,7 @@ impl HealthCheck {
                     {
                         let proxies = inner.read().await.proxies.clone();
                         // Other groups testing the same proxies reuse results.
-                        proxy_manager
+                        proxy_health
                             .check_with_max_age(
                                 &proxies,
                                 &url,
@@ -156,13 +156,13 @@ impl HealthCheck {
 
     /// Run a health check pass.
     ///
-    /// `force` is forwarded to [`ProxyManager::check`]: pass `true` for a
+    /// `force` is forwarded to [`ProxyHealth::check`]: pass `true` for a
     /// user-triggered health check (e.g. via the `/providers/:name/healthcheck`
     /// API) so that proxies currently in backoff are still tested; pass
     /// `false` for automatic post-update checks where backoff should apply.
     pub async fn check(&self, force: bool) {
         let proxies = self.inner.read().await.proxies.clone();
-        self.proxy_manager
+        self.proxy_health
             .check(&proxies, &self.url, None, force)
             .await;
     }
@@ -184,7 +184,7 @@ mod tests {
 
     use super::{HealthCheck, should_check};
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::ProxyHealth,
         proxy::utils::test_utils::noop::NoopResolver,
     };
 
@@ -196,7 +196,7 @@ mod tests {
             "http://example.com".into(),
             INTERVAL.as_secs(),
             lazy,
-            ProxyManager::for_test(Arc::new(NoopResolver)),
+            ProxyHealth::for_test(Arc::new(NoopResolver)),
         )
     }
 
@@ -252,11 +252,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_proxy_manager_stops_ticker() {
+    async fn stopping_proxy_health_stops_ticker() {
         let hc = hc(false);
         hc.kick_off().await;
         assert!(!hc.cancel_token().is_cancelled());
-        hc.proxy_manager.stop();
+        hc.proxy_health.stop();
         assert!(hc.cancel_token().is_cancelled());
     }
 }

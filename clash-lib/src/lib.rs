@@ -15,7 +15,7 @@ use crate::{
         },
         outbound::manager::OutboundManager,
         profile,
-        remote_content_manager::ProxyManager,
+        remote_content_manager::ProxyHealth,
         router::Router,
     },
     common::{
@@ -921,9 +921,9 @@ async fn create_components(
             dns_resolver.clone(),
             cache_store.clone(),
             cwd.to_string_lossy().to_string(),
-            ProxyManager::new(
+            ProxyHealth::new(
                 dns_resolver.clone(),
-                config.general.routing_mask,
+                config.general.routing_mark,
                 config.general.unified_delay,
                 default_interface.clone(),
             ),

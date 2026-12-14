@@ -45,7 +45,7 @@ struct SlotInfo {
 // ~bps / ackRate. The previous port truncated RTT and elapsed time to
 // whole seconds (as_secs()), pinning the window at the 10240-byte
 // initial value; it was also never installed (see outbound/mod.rs).
-pub struct Burtal {
+pub struct Brutal {
     bps: u64,
     ack_rate: f64,
     /// smoothed RTT in fractional seconds
@@ -55,7 +55,7 @@ pub struct Burtal {
     start: Instant,
 }
 
-impl Burtal {
+impl Brutal {
     pub fn new(bps: u64) -> Self {
         Self {
             bps,
@@ -104,7 +104,7 @@ impl Burtal {
     }
 }
 
-impl Controller for Burtal {
+impl Controller for Brutal {
     fn initial_window(&self) -> u64 {
         self.window()
     }
@@ -164,7 +164,7 @@ impl Controller for Burtal {
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(Burtal {
+        Box::new(Brutal {
             bps: self.bps,
             ack_rate: self.ack_rate,
             rtt: self.rtt,
