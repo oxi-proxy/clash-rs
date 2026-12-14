@@ -1,7 +1,7 @@
 use super::{
     codec::{self, Fragments, Hy2TcpCodec},
     congestion::{Brutal, DynCongestion, DynController},
-    datagram::{HysteriaDatagramOutbound, UdpSession},
+    datagram::UdpSession,
     stream::HystStream,
 };
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
         converters::hysteria2::PortGenerator,
-        datagram::UdpPacket,
+        datagram::{ChannelDatagram, UdpPacket},
         quic_offload::{
             Deferral,
             quinn011::{DeferredClientConfig, OffloadSocket},
@@ -675,7 +675,7 @@ impl HysteriaConnection {
         self: Arc<Self>,
         sess: &Session,
         session_id: u32,
-    ) -> HysteriaDatagramOutbound {
+    ) -> ChannelDatagram {
         tracing::trace!(
             "hysteria connect udp, sess: {:?}, session_id: {}",
             sess,

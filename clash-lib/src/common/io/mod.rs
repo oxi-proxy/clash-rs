@@ -59,7 +59,7 @@ impl From<std::io::Error> for CopyBidirectionalError {
 /// Relays between the client `a` and the outbound `b`, counting into `tracker`,
 /// until both end or `closed` resolves.
 pub async fn copy_bidirectional(
-    mut a: Box<dyn ProxyStream>,
+    mut a: AnyStream,
     mut b: AnyStream,
     tracker: Tracker,
     closed: Receiver<()>,
@@ -117,7 +117,7 @@ mod tests {
     /// then closes the connection through the manager.
     async fn count_then_close(
         (mut client, a): (impl ProxyStream, impl ProxyStream + 'static),
-        (b, mut server): (impl ProxyStream + Sync + 'static, impl ProxyStream),
+        (b, mut server): (impl ProxyStream + 'static, impl ProxyStream),
         accepted: u64,
     ) -> anyhow::Result<()> {
         let manager = StatisticsManager::new();

@@ -12,8 +12,7 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
-        AnyInboundDatagram, AnyOutboundHandler, OutboundHandler, OutboundType,
-        ProxyStream,
+        AnyDatagram, AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType,
         datagram::{UdpPacket, is_sink_closed},
         utils::ToCanonical,
     },
@@ -108,14 +107,14 @@ impl Dispatcher {
     }
 
     #[instrument(skip(self, sess, lhs))]
-    pub async fn dispatch_stream(&self, sess: Session, lhs: Box<dyn ProxyStream>) {
+    pub async fn dispatch_stream(&self, sess: Session, lhs: AnyStream) {
         self.dispatch_stream_to(sess, lhs, None).await;
     }
 
     pub(crate) async fn dispatch_stream_to(
         &self,
         mut sess: Session,
-        mut lhs: Box<dyn ProxyStream>,
+        mut lhs: AnyStream,
         proxy: Option<&str>,
     ) {
         let dest: SocksAddr =
@@ -254,12 +253,12 @@ impl Dispatcher {
 
     /// Dispatch a UDP packet to outbound handler
     /// returns the close sender
-    #[instrument]
+    #[instrument(skip(udp_inbound))]
     #[must_use]
     pub async fn dispatch_datagram(
         &self,
         sess: Session,
-        udp_inbound: AnyInboundDatagram,
+        udp_inbound: AnyDatagram,
     ) -> tokio::sync::oneshot::Sender<u8> {
         let forwarding = self.datagram_session(sess, udp_inbound, None);
         let (close_sender, close_receiver) = tokio::sync::oneshot::channel();
@@ -278,7 +277,7 @@ impl Dispatcher {
     pub(crate) fn datagram_session(
         &self,
         sess: Session,
-        udp_inbound: AnyInboundDatagram,
+        udp_inbound: AnyDatagram,
         proxy: Option<String>,
     ) -> impl Future<Output = ()> + Send + use<> {
         let outbound_handle_guard = TimeoutUdpSessionManager::new();

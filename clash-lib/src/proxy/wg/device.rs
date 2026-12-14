@@ -24,17 +24,14 @@ use tokio::sync::{
 use tracing::{Instrument, debug, error, trace, trace_span, warn};
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver, proxy::datagram::UdpPacket, session::SocksAddr,
+    app::dns::ThreadSafeDNSResolver,
+    proxy::datagram::{ChannelDatagram, UdpPacket},
+    session::SocksAddr,
 };
 
-use super::{
-    events::PortProtocol,
-    ports::PortPool,
-    stack::{
-        tcp::SocketPair,
-        udp::{MAX_PACKET, UdpPair},
-    },
-};
+use super::{events::PortProtocol, ports::PortPool, stack::tcp::SocketPair};
+
+const MAX_PACKET: usize = 65536;
 
 #[allow(clippy::large_enum_variant)]
 enum Socket {
@@ -292,7 +289,7 @@ enum NextPoll {
 const CLOSE_TIMEOUT: smoltcp::time::Duration =
     smoltcp::time::Duration::from_secs(60);
 
-async fn new_udp_socket(socket_notifier: &Sender<Socket>) -> UdpPair {
+async fn new_udp_socket(socket_notifier: &Sender<Socket>) -> ChannelDatagram {
     let socket = DeviceManager::new_client_datagram();
     let read_pair = tokio::sync::mpsc::channel(1024);
     let write_pair = tokio::sync::mpsc::channel(1024);
@@ -301,7 +298,7 @@ async fn new_udp_socket(socket_notifier: &Sender<Socket>) -> UdpPair {
     let _ = socket_notifier
         .send(Socket::Udp(socket, read_pair.0, write_pair.1))
         .await;
-    UdpPair::new(write_pair.0, read_pair.1)
+    ChannelDatagram::new(write_pair.0, read_pair.1)
 }
 
 /// Hands a received datagram to the reader. Drops it if the reader is behind;
@@ -328,7 +325,7 @@ struct UdpDns {
 }
 
 impl UdpDns {
-    async fn new_udp_socket(&self) -> UdpPair {
+    async fn new_udp_socket(&self) -> ChannelDatagram {
         new_udp_socket(&self.socket_notifier).await
     }
 
@@ -361,7 +358,7 @@ impl UdpDns {
             rtype: hickory_proto::rr::RecordType,
             host: &str,
             server: SocketAddr,
-            mut socket: UdpPair,
+            mut socket: ChannelDatagram,
         ) -> Option<IpAddr> {
             let mut host = host.to_string();
             'outer: loop {
@@ -553,7 +550,7 @@ impl DeviceManager {
         SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
     }
 
-    pub async fn new_udp_socket(&self) -> UdpPair {
+    pub async fn new_udp_socket(&self) -> ChannelDatagram {
         new_udp_socket(&self.socket_notifier).await
     }
 
@@ -1614,7 +1611,9 @@ mod tests {
         let mut udp = manager.new_udp_socket().await;
         let peer_udp: SocketAddr = "10.0.0.1:53".parse().unwrap();
         let wait = Duration::from_secs(2);
-        let echo = async |tcp: &mut SocketPair, udp: &mut UdpPair, msg: &[u8]| {
+        let echo = async |tcp: &mut SocketPair,
+                          udp: &mut ChannelDatagram,
+                          msg: &[u8]| {
             tcp.write_all(msg).await.unwrap();
             let mut buf = vec![0; msg.len()];
             tokio::time::timeout(wait, tcp.read_exact(&mut buf))

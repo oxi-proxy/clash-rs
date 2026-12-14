@@ -7,10 +7,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite, Interest},
-    net::{TcpStream, UnixStream},
-};
+use tokio::{io::Interest, net::TcpStream};
 
 use super::{
     CopyBidirectionalError,
@@ -175,17 +172,17 @@ impl SplicePipe {
     }
 }
 
-impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
+impl Transfer<TcpStream, TcpStream> for SplicePipe {
     fn poll_fill(
         &mut self,
         cx: &mut Context<'_>,
-        r: Pin<&mut R>,
+        r: Pin<&mut TcpStream>,
     ) -> Poll<io::Result<usize>> {
         let r = &*r;
         loop {
-            ready!(r.poll_read_ready_n(cx))?;
+            ready!(r.poll_read_ready(cx))?;
             let fd_out = self.pipe.write_fd();
-            match r.try_io_n(Interest::READABLE, || {
+            match r.try_io(Interest::READABLE, || {
                 splice_io(r.as_raw_fd(), fd_out, isize::MAX as usize)
             }) {
                 Ok(n) => {
@@ -201,17 +198,17 @@ impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
     fn poll_drain(
         &mut self,
         cx: &mut Context<'_>,
-        w: Pin<&mut W>,
+        w: Pin<&mut TcpStream>,
         max: usize,
     ) -> Poll<io::Result<usize>> {
         let w = &*w;
         loop {
-            ready!(w.poll_write_ready_n(cx))?;
+            ready!(w.poll_write_ready(cx))?;
             let fd_in = self.pipe.read_fd();
             let len = self.len.min(max);
-            match w.try_io_n(Interest::WRITABLE, || {
-                splice_io(fd_in, w.as_raw_fd(), len)
-            }) {
+            match w
+                .try_io(Interest::WRITABLE, || splice_io(fd_in, w.as_raw_fd(), len))
+            {
                 Ok(n) => {
                     self.len -= n;
                     return Poll::Ready(Ok(n));
@@ -227,64 +224,14 @@ impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
     }
 }
 
-/// `AsyncRead` + `AsyncWrite` + `AsRawFd` Wrapper for stream.
-/// This trait is auto implemented for `TcpStream` and `UnixStream`.
-pub trait Stream: AsyncRead + AsyncWrite + AsRawFd + Unpin {
-    fn poll_read_ready_n(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    fn poll_write_ready_n(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    fn try_io_n<R>(
-        &self,
-        interest: Interest,
-        f: impl FnOnce() -> io::Result<R>,
-    ) -> io::Result<R>;
-}
-
-macro_rules! impl_stream_for {
-    ($stream:ident) => {
-        impl Stream for $stream {
-            #[inline]
-            fn poll_read_ready_n(
-                &self,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                self.poll_read_ready(cx)
-            }
-
-            #[inline]
-            fn poll_write_ready_n(
-                &self,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                self.poll_write_ready(cx)
-            }
-
-            #[inline]
-            fn try_io_n<R>(
-                &self,
-                interest: Interest,
-                f: impl FnOnce() -> io::Result<R>,
-            ) -> io::Result<R> {
-                self.try_io(interest, f)
-            }
-        }
-    };
-}
-
-impl_stream_for!(TcpStream);
-impl_stream_for!(UnixStream);
-
 /// Copies data in both directions between `a` and `b` through kernel pipes.
-pub async fn zero_copy_bidirectional<A, B>(
-    a: &mut A,
-    b: &mut B,
+pub async fn zero_copy_bidirectional(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
     tracker: &Tracker,
-) -> std::result::Result<(u64, u64), CopyBidirectionalError>
-where
-    A: Stream,
-    B: Stream,
-{
+) -> std::result::Result<(u64, u64), CopyBidirectionalError> {
     CopyBidirectional::new(
         a,
         b,

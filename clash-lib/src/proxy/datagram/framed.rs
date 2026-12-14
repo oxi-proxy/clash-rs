@@ -307,7 +307,7 @@ pub(crate) mod tests {
     }
 
     fn datagram(
-        io: impl crate::proxy::ProxyStream + Sync + 'static,
+        io: impl crate::proxy::ProxyStream + 'static,
         empty: EmptyPacket,
     ) -> FramedDatagram<LengthPacketCodec> {
         FramedDatagram::new(

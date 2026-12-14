@@ -22,13 +22,11 @@ impl UdpSession {
     }
 }
 
-pub type HysteriaDatagramOutbound = ChannelDatagram;
-
 pub async fn new_datagram(
     session_id: u32,
     conn: Arc<HysteriaConnection>,
     local_addr: SocksAddr,
-) -> HysteriaDatagramOutbound {
+) -> ChannelDatagram {
     tracing::trace!(
         "hysteria2 new datagram: session_id={}, local_addr={:?}",
         session_id,
