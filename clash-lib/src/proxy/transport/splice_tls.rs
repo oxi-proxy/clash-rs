@@ -213,7 +213,10 @@ mod tests {
 
     /// Reads from the TLS side in tiny pieces to prove the chunking is done by
     /// this layer regardless of the caller's buffer size.
-    async fn read_exact_small(io: &mut RecordReads, n: usize) -> Vec<u8> {
+    async fn read_exact_small(
+        io: &mut (impl AsyncRead + Unpin),
+        n: usize,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         while out.len() < n {
             let mut piece = [0u8; 7];
@@ -249,12 +252,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_record_reads_assembles_split_record() {
-        let (mut io, mut server) = make_io();
+        use crate::common::io::chunked::tests::{Scripted, Step};
 
         let rec = tls_record(&[0x42u8; 100]);
-        server.write_all(&rec[..3]).await.unwrap();
-        server.write_all(&rec[3..40]).await.unwrap();
-        server.write_all(&rec[40..]).await.unwrap();
+        let steps = [&rec[..3], &rec[3..40], &rec[40..]]
+            .into_iter()
+            .flat_map(|x| [Step::Data(x.to_vec()), Step::Pending])
+            .collect();
+        let mut io =
+            ChunkedReads(ChunkedStream::new(Scripted::new(steps), RecordCodec));
 
         assert_eq!(read_exact_small(&mut io, rec.len()).await, rec);
     }
