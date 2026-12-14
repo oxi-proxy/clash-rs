@@ -1,9 +1,6 @@
 use crate::{
     Error,
-    app::{
-        dns::{normalize_domain, punycode},
-        router::rules::port::PortRange,
-    },
+    app::{dns::normalize_domain, router::rules::port::PortRange},
 };
 use std::{fmt::Display, str::FromStr};
 
@@ -408,7 +405,7 @@ impl RuleType {
                 target: target.to_string(),
             }),
             "DOMAIN-KEYWORD" => Ok(RuleKind::DomainKeyword {
-                domain_keyword: punycode(payload),
+                domain_keyword: payload.to_string(),
                 target: target.to_string(),
             }),
             "GEOSITE" => Ok(RuleKind::GeoSite {
@@ -793,17 +790,12 @@ mod tests {
                 RuleKind::DomainSuffix { domain_suffix, .. } => {
                     domain_suffix.clone()
                 }
-                RuleKind::DomainKeyword { domain_keyword, .. } => {
-                    domain_keyword.clone()
-                }
                 _ => String::new(),
             })
         };
         for kind in ["DOMAIN", "DOMAIN-SUFFIX"] {
             assert_eq!(payload(kind, "B\u{fc}cher.test.")?, "xn--bcher-kva.test");
         }
-        // A keyword can end in the middle of a name.
-        assert_eq!(payload("DOMAIN-KEYWORD", "Mail.")?, "mail.");
         Ok(())
     }
 }

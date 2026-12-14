@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::session;
+use crate::{app::dns::unicode_domain, session};
 
 use super::RuleMatcher;
 
@@ -21,6 +21,11 @@ impl RuleMatcher for DomainKeyword {
         match &sess.destination {
             session::SocksAddr::Ip(_) => false,
             session::SocksAddr::Domain(domain, _) => {
+                if !self.keyword.is_ascii() {
+                    let keyword = unicode_domain(&self.keyword);
+                    return !keyword.is_empty()
+                        && unicode_domain(domain).contains(&keyword);
+                }
                 let k = self.keyword.as_bytes();
                 k.is_empty()
                     || domain
@@ -79,5 +84,24 @@ mod tests {
             ..Default::default()
         };
         assert!(!rule.apply(&sess_other));
+    }
+
+    #[test]
+    fn a_unicode_keyword_matches_inside_a_punycode_label() {
+        for (keyword, domain, expected) in [
+            ("B\u{dc}CHER", "xn--meinbcher-u9a.test", true),
+            ("b\u{fc}cher", "buecher.test", false),
+            ("\u{ad}", "example.test", false),
+        ] {
+            let rule = DomainKeyword {
+                keyword: keyword.to_owned(),
+                target: "PROXY".to_owned(),
+            };
+            let sess = Session {
+                destination: SocksAddr::Domain(domain.to_owned(), 443),
+                ..Default::default()
+            };
+            assert_eq!(rule.apply(&sess), expected, "{keyword:?}");
+        }
     }
 }
