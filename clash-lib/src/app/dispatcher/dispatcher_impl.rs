@@ -699,7 +699,8 @@ async fn relay_udp_session<W, R>(
                 let orig = packet.dst_addr.clone();
                 packet.dst_addr = dest;
                 if orig != packet.dst_addr {
-                    if orig_map.len() >= ORIG_MAP_MAX
+                    if !orig_map.contains_key(&packet.dst_addr)
+                        && orig_map.len() >= ORIG_MAP_MAX
                         && let Some(k) =
                             orig_map.keys().next().cloned()
                     {
