@@ -364,14 +364,12 @@ mod tests {
             0,
             "".to_owned(),
         );
-        let tls = transport::TlsClient::new(
-            true,
-            "example.org".to_owned(),
-            None,
-            None,
-            None,
-            None,
-        )
+        let tls = transport::TlsClient::new(transport::TLSOptions {
+            skip_cert_verify: true,
+            sni: "example.org".to_owned(),
+
+            ..Default::default()
+        })
         .expect("failed to create TLS client");
 
         let container = get_ws_runner(host_port).await?;
@@ -427,14 +425,12 @@ mod tests {
                 .try_into()
                 .expect("invalid grpc service name"),
         );
-        let tls = transport::TlsClient::new(
-            true,
-            "example.org".to_owned(),
-            Some(vec!["http/1.1".to_owned(), "h2".to_owned()]),
-            None,
-            None,
-            None,
-        )
+        let tls = transport::TlsClient::new(transport::TLSOptions {
+            skip_cert_verify: true,
+            sni: "example.org".to_owned(),
+            alpn: vec!["http/1.1".to_owned(), "h2".to_owned()],
+            ..Default::default()
+        })
         .expect("failed to create TLS client");
 
         let runner = get_grpc_runner(host_port).await?;

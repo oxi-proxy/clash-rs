@@ -8,7 +8,7 @@ use crate::{
     app::{
         dispatcher::{
             BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper,
+            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
             InstrumentedStreamWrapper,
         },
         dns::ThreadSafeDNSResolver,
@@ -423,7 +423,7 @@ impl Handler {
                         format!("connect to {} failed: {}", self.opts.addr, e)
                     })?;
                 let session = Arc::new(session);
-                let hyst_conn = HysteriaConnection::new_with_task_loop(
+                let hyst_conn = HysteriaConnection::new(
                     session,
                     self.opts.udp_mtu,
                     Some(driver),
@@ -518,7 +518,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_connector(&self) -> ConnectorType {
-        ConnectorType::Tcp
+        ConnectorType::None
     }
 
     async fn connect_stream(
@@ -528,9 +528,9 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<BoxedInstrumentedStream> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        Ok(Box::new(InstrumentedStreamWrapper::new(
-            Box::new(hy_stream) as crate::proxy::AnyStream,
-        )))
+        let s = InstrumentedStreamWrapper::new(hy_stream);
+        s.append_to_chain(self.name()).await;
+        Ok(Box::new(s))
     }
 
     /// connect to remote target via UDP
@@ -602,7 +602,7 @@ pub struct HysteriaConnection {
 }
 
 impl HysteriaConnection {
-    pub fn new_with_task_loop(
+    pub fn new(
         conn: Arc<quinn::Connection>,
         udp_mtu: Option<u32>,
         h3_conn: Option<H3ClientConnection>,

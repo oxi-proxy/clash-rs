@@ -65,7 +65,7 @@ mod tests {
                 "http://example.com".into(),
                 0,
                 false,
-                ProxyManager::new(Arc::new(NoopResolver), None),
+                ProxyManager::for_test(Arc::new(NoopResolver)),
             );
             Arc::new(PlainProvider::new(name.into(), proxies, hc).unwrap())
         };

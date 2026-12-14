@@ -450,7 +450,7 @@ pub async fn latency_test(
     handler: Arc<dyn OutboundHandler>,
 ) -> anyhow::Result<(Duration, Duration)> {
     let resolver = config_helper::build_dns_resolver().await?;
-    let proxy_manager = ProxyManager::new(resolver.clone(), None);
+    let proxy_manager = ProxyManager::for_test(resolver.clone());
 
     for attempt in 1..=3 {
         match proxy_manager

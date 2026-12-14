@@ -3,7 +3,7 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::{
         errors::map_io_error,
-        http::{DEFAULT_USER_AGENT, HttpClient, HttpHeaders, new_http_client},
+        http::{DEFAULT_USER_AGENT, HttpClient, HttpHeaders},
     },
 };
 
@@ -33,7 +33,7 @@ impl Vehicle {
         dns_resolver: ThreadSafeDNSResolver,
     ) -> Self {
         // TODO(dev0): support remote content manager via proxy
-        let client = new_http_client(dns_resolver, None)
+        let client = HttpClient::new(dns_resolver, None, None)
             .expect("failed to create http client");
         Self {
             url: url.into(),

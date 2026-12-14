@@ -1,7 +1,6 @@
 //! AnyTLS inbound listener — thin orchestrator.
 
 use crate::app::net::SocketMark;
-mod framing;
 mod handler;
 mod tls;
 mod user;
@@ -13,13 +12,13 @@ use crate::{
     config::internal::listener::InboundUser,
     proxy::{
         inbound::InboundHandlerTrait,
-        utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
+        utils::{AllowLan, TcpAcceptor},
     },
 };
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
 use tokio_rustls::TlsAcceptor;
-use tracing::{info, warn};
+use tracing::info;
 
 use self::{handler::handle_connection, tls::build_tls_acceptor};
 
@@ -34,7 +33,7 @@ pub struct InboundOptions {
     /// File path or inline PEM private key (detected by `-----BEGIN`).
     /// When `None`, an ephemeral self-signed certificate is generated.
     pub private_key: Option<String>,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
     pub fw_mark: Option<SocketMark>,
     /// Optional fallback address (`host:port`) for unauthenticated connections.
@@ -45,7 +44,7 @@ pub struct InboundOptions {
 
 pub struct AnytlsInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     tls_acceptor: TlsAcceptor,
@@ -90,9 +89,8 @@ impl InboundHandlerTrait for AnytlsInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
-        let local_addr = listener.local_addr()?;
-        let local_ip = local_addr.ip();
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "anytls")?;
 
         let mut users_rx = self.users_rx.clone();
         let mut user_map =
@@ -100,37 +98,8 @@ impl InboundHandlerTrait for AnytlsInbound {
 
         loop {
             tokio::select! {
-                result = listener.accept() => {
-                    let (stream, src_addr) = match result {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("anytls inbound {}: accept error: {e}", self.addr);
-                            continue;
-                        }
-                    };
-
-                    let src_addr = src_addr.to_canonical();
-
-                    if !self.allow_lan
-                        && !local_ip.is_unspecified()
-                        && src_addr.ip() != local_ip
-                    {
-                        warn!(
-                            "anytls inbound {}: connection from {} rejected (not allowed)",
-                            self.addr, src_addr
-                        );
-                        continue;
-                    }
-
-                    if let Err(e) = apply_tcp_options(&stream) {
-                        warn!(
-                            "anytls inbound {}: apply_tcp_options failed: {e}",
-                            self.addr
-                        );
-                        continue;
-                    }
-
-                    let acceptor = self.tls_acceptor.clone();
+                (stream, src_addr) = acceptor.accept() => {
+                    let tls_acceptor = self.tls_acceptor.clone();
                     let dispatcher = self.dispatcher.clone();
                     let map = Arc::clone(&user_map);
                     let fw_mark = self.fw_mark;
@@ -138,7 +107,7 @@ impl InboundHandlerTrait for AnytlsInbound {
 
                     tokio::spawn(async move {
                         handle_connection(
-                            stream, src_addr, acceptor, dispatcher, map, fw_mark,
+                            stream, src_addr, tls_acceptor, dispatcher, map, fw_mark,
                             fallback,
                         )
                         .await;

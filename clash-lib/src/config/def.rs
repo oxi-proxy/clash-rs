@@ -458,9 +458,7 @@ pub struct Config {
     /// # Note
     /// - setting this to `*` will listen on all interfaces, which is
     ///   essentially the same as setting it to `0.0.0.0`
-    /// - setting this to non local IP will enable `allow_lan` automatically
-    /// - and if you don't want `allow_lan` to be enabled, you should set this
-    ///   to `localhost` or `127.1`
+    /// - other hosts can connect only when `allow-lan` is also on
     pub bind_address: BindAddress,
     /// Clash router working mode
     /// Either `rule`, `global` or `direct`
@@ -627,6 +625,16 @@ pub struct PluginDef {
     pub path: String,
 }
 
+impl Config {
+    pub(super) fn effective_bind_address(&self) -> BindAddress {
+        if self.ipv6 && self.bind_address == BindAddress::default() {
+            BindAddress::dual_stack()
+        } else {
+            self.bind_address
+        }
+    }
+}
+
 impl TryFrom<PathBuf> for Config {
     type Error = Error;
 
@@ -754,6 +762,19 @@ pub struct DnsMultipleListenDef {
 pub enum DNSListen {
     Udp(String),
     Multiple(Box<DnsMultipleListenDef>),
+}
+
+impl DNSListen {
+    // Direct DNS config conversions can also receive an unexpanded definition.
+    pub(crate) fn into_multiple(self) -> Box<DnsMultipleListenDef> {
+        match self {
+            Self::Udp(addr) => Box::new(DnsMultipleListenDef {
+                udp: Some(addr),
+                ..Default::default()
+            }),
+            Self::Multiple(listen) => listen,
+        }
+    }
 }
 
 /// DNS client/server settings

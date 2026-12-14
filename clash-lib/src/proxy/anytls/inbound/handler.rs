@@ -1,15 +1,18 @@
 //! Connection-handling logic for the AnyTLS inbound listener.
 
-use super::framing::{
-    CMD_ALERT, CMD_FIN, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_WASTE,
-    UDP_OVER_TCP_V2_MAGIC_HOST, read_frame, write_frame,
-};
 use crate::{
     Dispatcher,
     app::net::SocketMark,
     proxy::{
         AnyStream,
-        anytls::{duplex_buffer_size, relay_buffer_size},
+        anytls::{
+            duplex_buffer_size,
+            framing::{
+                CMD_ALERT, CMD_FIN, CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_WASTE,
+                UDP_OVER_TCP_V2_MAGIC_HOST, read_frame, write_frame,
+            },
+            relay_buffer_size,
+        },
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -572,12 +575,12 @@ async fn handle_tcp_relay(
 #[cfg(test)]
 mod tests {
     use crate::{
-        proxy::anytls::inbound::{
+        proxy::anytls::{
             framing::{
                 CMD_PSH, CMD_SETTINGS, CMD_SYN, UDP_OVER_TCP_V2_MAGIC_HOST,
                 read_frame,
             },
-            tls::build_tls_acceptor,
+            inbound::tls::build_tls_acceptor,
         },
         session::SocksAddr,
     };

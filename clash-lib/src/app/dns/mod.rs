@@ -26,7 +26,7 @@ pub use filters::PendingMmdb;
 pub use rule_dispatch::RuleDispatch;
 pub use rule_sets::RuleSets;
 
-pub use resolver::{EnhancedResolver, SystemResolver, new as new_resolver};
+pub use resolver::{EnhancedResolver, SystemResolver};
 
 pub use server::DnsRunner;
 #[cfg(any(

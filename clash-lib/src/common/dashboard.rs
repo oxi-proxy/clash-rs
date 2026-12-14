@@ -276,21 +276,23 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
                 continue;
             }
 
-            let mut comps = path.components();
-            let top = comps.next();
-            // If the entry has only one component (a file directly at archive
-            // root with no subdirectory), there is no common top-level
-            // directory to strip.
-            if comps.next().is_none() {
+            // "./dist/index.html" is the same as "dist/index.html".
+            let mut comps = path.components().filter(|c| *c != Component::CurDir);
+            let Some(top) = comps.next() else {
+                continue;
+            };
+            // A file directly at the archive root means there is no common
+            // top-level directory to strip. The directory itself may be listed.
+            if comps.next().is_none() && !entry.header().entry_type().is_dir() {
                 all_share = false;
                 break;
             }
 
-            let top_str = top.map(|c| c.as_os_str().to_string_lossy().into_owned());
+            let top = top.as_os_str().to_string_lossy().into_owned();
 
-            match (&first, top_str) {
-                (None, Some(t)) => first = Some(t),
-                (Some(f), Some(t)) if f != &t => {
+            match &first {
+                None => first = Some(top),
+                Some(f) if *f != top => {
                     all_share = false;
                     break;
                 }
@@ -343,7 +345,9 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
                 // without going through a string
                 // representation.
                 let prefix_path = Path::new(prefix.trim_end_matches('/'));
-                path.strip_prefix(prefix_path)
+                path.strip_prefix(".")
+                    .unwrap_or(&path)
+                    .strip_prefix(prefix_path)
                     .unwrap_or(&path)
                     .to_path_buf()
             }
@@ -575,6 +579,38 @@ mod tests {
         assert!(tmp.path().join("index.html").exists());
         assert!(tmp.path().join("app.js").exists());
         assert!(!tmp.path().join("dist").exists());
+    }
+
+    /// As written by `tar czf x.tgz dist` and `tar czf x.tgz ./dist`.
+    #[test]
+    fn tgz_strips_a_top_level_dir_with_its_own_entry() -> anyhow::Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+
+        for name in ["dist", "./dist"] {
+            let mut ar = tar::Builder::new(GzEncoder::new(
+                Vec::new(),
+                Compression::default(),
+            ));
+            for (path, kind, data) in [
+                (format!("{name}/"), tar::EntryType::Directory, ""),
+                (format!("{name}/index.html"), tar::EntryType::Regular, "hi"),
+            ] {
+                // `append_data` would remove the "./".
+                let mut header = tar::Header::new_gnu();
+                header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+                header.set_entry_type(kind);
+                header.set_size(data.len().try_into()?);
+                header.set_cksum();
+                ar.append(&header, data.as_bytes())?;
+            }
+            let bytes = ar.into_inner()?.finish()?;
+
+            let target = tempfile::tempdir()?;
+            extract_tgz(&bytes, target.path())?;
+            assert!(target.path().join("index.html").exists(), "{name}");
+            assert!(!target.path().join("dist").exists(), "{name}");
+        }
+        Ok(())
     }
 
     #[test]

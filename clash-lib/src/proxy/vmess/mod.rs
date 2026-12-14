@@ -238,7 +238,10 @@ mod tests {
     use super::*;
     use crate::{
         proxy::{
-            transport::{GrpcClient, H2Client, TlsClient, TransportLayer, WsClient},
+            transport::{
+                GrpcClient, H2Client, TLSOptions, TlsClient, TransportLayer,
+                WsClient,
+            },
             utils::test_utils::{
                 Suite,
                 config_helper::test_config_base_dir,
@@ -371,8 +374,13 @@ mod tests {
 
     fn tls_client(alpn: Option<Vec<String>>) -> Option<TransportLayer> {
         Some(TransportLayer::Tls(
-            TlsClient::new(true, "example.org".to_owned(), alpn, None, None, None)
-                .expect("failed to create TLS client"),
+            TlsClient::new(TLSOptions {
+                skip_cert_verify: true,
+                sni: "example.org".to_owned(),
+                alpn: alpn.unwrap_or_default(),
+                ..Default::default()
+            })
+            .expect("failed to create TLS client"),
         ))
     }
 

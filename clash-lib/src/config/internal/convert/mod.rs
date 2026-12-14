@@ -92,11 +92,6 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
              will not allow any connections from the local network."
         );
     }
-    if let Some(tun) = &mut c.tun
-        && tun.so_mark.is_none()
-    {
-        tun.so_mark = c.routing_mark;
-    }
     let mut dns: dns::Config = (&c).try_into()?;
     if let Some(tun) = &mut c.tun {
         set_fake_ip_gateway(tun, &dns)?;
@@ -122,7 +117,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                     .map_err(|x| Error::InvalidConfig(x.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?,
-        rule_providers: rule_provider::convert(c.rule_provider.take()),
+        rule_providers: rule_provider::convert(c.rule_provider.take())?,
         users: c
             .authentication
             .clone()
@@ -167,29 +162,9 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
         )?,
         proxy_groups: proxy_group::convert(c.proxy_group.take(), &mut proxy_names)?,
         proxy_names,
-        proxy_providers: c
-            .proxy_provider
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, mut provider)| {
-                // `name` is `#[serde(skip)]` so it defaults to ""; populate
-                // from the map key.
-                provider.set_name(name.clone());
-                (name, provider)
-            })
-            .collect(),
-        listeners: listener::convert(c.listeners.take(), &c)?,
-        inbound_providers: c
-            .inbound_provider
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, mut provider)| {
-                provider.set_name(name.clone());
-                (name, provider)
-            })
-            .collect(),
+        proxy_providers: c.proxy_provider.take().unwrap_or_default(),
+        listeners: listener::convert(c.listeners.take()),
+        inbound_providers: c.inbound_provider.take().unwrap_or_default(),
         plugins: c.plugins.take().unwrap_or_default(),
     }
     .validate()

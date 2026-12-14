@@ -1,8 +1,7 @@
 use crate::{
     Error,
     app::{
-        dns::helper::build_dns_response_message,
-        net::{DEFAULT_OUTBOUND_INTERFACE, SharedOutboundInterface},
+        dns::helper::build_dns_response_message, net::SharedOutboundInterface,
         profile::ThreadSafeCacheFile,
     },
     common::{singleflight::SingleFlight, trie},
@@ -156,28 +155,7 @@ impl EnhancedResolver {
         }
     }
 
-    pub async fn new(
-        cfg: Config,
-        store: ThreadSafeCacheFile,
-        mmdb: Option<PendingMmdb>,
-        outbounds: crate::proxy::utils::OutboundHandlerRegistry,
-        rule_dispatch: Option<Arc<RuleDispatch>>,
-    ) -> Self {
-        Self::new_with_interface(
-            cfg,
-            store,
-            mmdb,
-            outbounds,
-            rule_dispatch,
-            // A copy of the process default as it is now, like before.
-            Some(std::sync::Arc::new(tokio::sync::RwLock::new(
-                DEFAULT_OUTBOUND_INTERFACE.read().await.clone(),
-            ))),
-        )
-        .await
-    }
-
-    pub(super) async fn new_with_interface(
+    pub(crate) async fn new(
         cfg: Config,
         store: ThreadSafeCacheFile,
         mmdb: Option<PendingMmdb>,
@@ -530,7 +508,7 @@ impl EnhancedResolver {
                     q = q.to_string(),
                     "cache hit for DNS query, returning cached response",
                 );
-                let mut reply = build_dns_response_message(message, true, false);
+                let mut reply = build_dns_response_message(message, true);
                 reply.add_answers(cached.answers.iter().cloned());
                 return Ok(reply);
             }
@@ -990,7 +968,7 @@ impl ClashResolver for EnhancedResolver {
             (_, Some(ips)) => pick_v6(ips).map(rr::RData::from),
             (_, None) => pool.lookup_v6(host).await.map(rr::RData::from),
         };
-        let mut response = build_dns_response_message(request, true, false);
+        let mut response = build_dns_response_message(request, true);
         response.add_answers(data.map(|data| {
             rr::Record::from_rdata(
                 query.name().clone(),
@@ -1186,7 +1164,7 @@ mod tests {
             rr::RecordType::SVCB,
         ] {
             let req = query("youtubei.googleapis.com.", ty);
-            let ans = exchange_with_resolver(&resolver, &req, true).await.unwrap();
+            let ans = exchange_with_resolver(&resolver, &req).await.unwrap();
             assert_eq!(ans.metadata.id, req.metadata.id);
             assert_eq!(ans.queries, req.queries);
             assert_eq!(ans.metadata.response_code, op::ResponseCode::NoError);
@@ -1196,7 +1174,6 @@ mod tests {
         let ans = exchange_with_resolver(
             &resolver,
             &query("youtubei.googleapis.com.", rr::RecordType::A),
-            true,
         )
         .await
         .unwrap();
@@ -1210,7 +1187,6 @@ mod tests {
         let ans = exchange_with_resolver(
             &resolver,
             &query("local.test.", rr::RecordType::AAAA),
-            true,
         )
         .await
         .unwrap();
@@ -1260,14 +1236,13 @@ dns:
                     None,
                     Default::default(),
                     None,
+                    None,
                 )
                 .await,
             );
             let host = "video.example";
             let aaaa = query(host, RecordType::AAAA);
-            let answer = exchange_with_resolver(&resolver, &aaaa, true)
-                .await
-                .unwrap();
+            let answer = exchange_with_resolver(&resolver, &aaaa).await.unwrap();
             let RData::AAAA(addr) = answer.answers[0].data else {
                 panic!("expected AAAA");
             };
@@ -1277,10 +1252,9 @@ dns:
             assert_eq!(resolver.reverse_lookup(ip).await.as_deref(), Some(host));
             assert_eq!(resolver.resolve_v6(host, true).await.unwrap(), Some(addr.0));
 
-            let a =
-                exchange_with_resolver(&resolver, &query(host, RecordType::A), true)
-                    .await
-                    .unwrap();
+            let a = exchange_with_resolver(&resolver, &query(host, RecordType::A))
+                .await
+                .unwrap();
             if ipv4_range.is_empty() {
                 assert_eq!(a.metadata.response_code, op::ResponseCode::NoError);
                 assert!(a.answers.is_empty());
@@ -1296,7 +1270,7 @@ dns:
             }
             for ty in [RecordType::HTTPS, RecordType::SVCB] {
                 assert!(
-                    exchange_with_resolver(&resolver, &query(host, ty), true)
+                    exchange_with_resolver(&resolver, &query(host, ty))
                         .await
                         .unwrap()
                         .answers
@@ -1318,7 +1292,7 @@ dns:
                     .is_none()
             );
             assert!(
-                exchange_with_resolver(&resolver, &aaaa, true)
+                exchange_with_resolver(&resolver, &aaaa)
                     .await
                     .unwrap()
                     .answers
@@ -1718,6 +1692,7 @@ dns:
             None,
             Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             None,
+            None,
         )
         .await;
 
@@ -1772,6 +1747,7 @@ dns:
             cache_store,
             None,
             Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
             None,
         )
         .await;
@@ -1870,7 +1846,8 @@ dns:
         ]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         assert!(resolver.proxy_resolver.is_some());
         let domains = resolver.proxy_server_domains.as_ref().expect(
@@ -1897,7 +1874,8 @@ dns:
         let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         // Sanity: the trie was built
         assert!(resolver.proxy_server_domains.is_some());
@@ -1939,7 +1917,8 @@ dns:
         let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         assert!(resolver.is_proxy_server_domain("proxy.example.com"));
         assert!(!resolver.is_proxy_server_domain("target.example.com"));
@@ -1964,7 +1943,8 @@ dns:
         let outbounds = make_outbound_registry(&[("proxy", "Proxy.Example.COM.")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         assert!(resolver.fake_ip_enabled());
         assert!(resolver.fake_dns_for("proxy.example.com").is_none());
@@ -2018,7 +1998,8 @@ dns:
         let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
         let resolver =
-            EnhancedResolver::new(config, cache_store, None, outbounds, None).await;
+            EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
+                .await;
 
         let result = tokio::time::timeout(
             Duration::from_millis(500),
@@ -2109,6 +2090,7 @@ dns:
             cache_store,
             None,
             Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            None,
             None,
         )
         .await;

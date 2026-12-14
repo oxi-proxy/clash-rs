@@ -130,7 +130,7 @@ impl Tunnel {
                 name: format!("tunnel-{}-{listen}", network.join("-")),
                 listen: BindAddress(listen.ip()),
                 port: listen.port(),
-                allow_lan: !listen.ip().is_loopback(),
+                allow_lan: Some(!listen.ip().is_loopback()),
                 fw_mark,
             },
             network,

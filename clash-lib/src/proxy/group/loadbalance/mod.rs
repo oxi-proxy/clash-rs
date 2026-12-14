@@ -28,7 +28,6 @@ use crate::{
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
-    pub udp: bool,
     pub strategy: LoadBalanceStrategy,
 }
 
@@ -95,7 +94,12 @@ impl OutboundHandler for Handler {
 
     /// whether the outbound handler support UDP
     async fn support_udp(&self) -> bool {
-        self.opts.udp
+        for proxy in self.get_proxies(false).await {
+            if proxy.support_udp().await {
+                return true;
+            }
+        }
+        false
     }
 
     /// connect to remote target via TCP

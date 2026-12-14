@@ -20,7 +20,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{Sink, SinkExt, Stream, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{Connection, Endpoint, ServerConfig};
 use quinn_proto::crypto::rustls::QuicServerConfig;
@@ -36,7 +36,7 @@ use crate::{
         datagram::UdpPacket,
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::InboundHandlerTrait,
-        utils::ToCanonical,
+        utils::{AllowLan, SourceFilter, ToCanonical},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -116,7 +116,7 @@ pub struct InboundOptions {
     pub password: String,
     pub certificate: Option<String>,
     pub private_key: Option<String>,
-    pub allow_lan: bool,
+    pub allow_lan: AllowLan,
     pub dispatcher: Arc<Dispatcher>,
     pub fw_mark: Option<SocketMark>,
     pub users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
@@ -124,7 +124,7 @@ pub struct InboundOptions {
 
 pub struct Hysteria2Inbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     server_config: ServerConfig,
@@ -169,13 +169,17 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     async fn listen_tcp(&self) -> std::io::Result<()> {
         let endpoint = Endpoint::server(self.server_config.clone(), self.addr)?;
         let local_addr = endpoint.local_addr()?;
-        let local_ip = local_addr.ip();
+        let sources = SourceFilter::new(self.allow_lan.clone());
 
         let mut users_rx = self.users_rx.clone();
         let mut user_map =
             build_user_map(&users_rx.borrow_and_update(), &self.password);
 
         info!("Hysteria2 QUIC listening at: {}", local_addr);
+
+        // Side by side, so a stalled client does not hold up the others. They
+        // end with the listener and release its port.
+        let mut handshakes = FuturesUnordered::new();
 
         loop {
             tokio::select! {
@@ -188,42 +192,34 @@ impl InboundHandlerTrait for Hysteria2Inbound {
                         }
                     };
 
-                    let conn = match incoming.await {
-                        Ok(c) => c,
-                        Err(e) => {
-                            warn!("hysteria2 inbound {}: accept error: {e}", self.addr);
-                            continue;
-                        }
-                    };
-
-                    // Canonicalize so an IPv4-mapped IPv6 client (e.g.
-                    // ::ffff:127.0.0.1 on a dual-stack listener) compares equal
-                    // to the plain IPv4 local address, matching the other
-                    // inbounds' allow_lan handling.
-                    let src_addr = conn.remote_address().to_canonical();
-                    if !self.allow_lan
-                        && !local_ip.is_unspecified()
-                        && src_addr.ip() != local_ip
-                    {
+                    let src_addr = incoming.remote_address().to_canonical();
+                    if !sources.allows(src_addr) {
                         warn!(
-                            "hysteria2 inbound {}: connection from {} rejected \
-                             (not allowed)",
-                            self.addr, src_addr
+                            "hysteria2 connection from {src_addr} rejected: \
+                             allow-lan is off"
                         );
-                        conn.close(0u32.into(), b"not allowed");
+                        incoming.refuse();
                         continue;
                     }
 
-                    let dispatcher = self.dispatcher.clone();
-                    let fw_mark = self.fw_mark;
-                    let user_map = Arc::clone(&user_map);
+                    handshakes.push(async move { (src_addr, incoming.await) });
+                }
 
-                    tokio::spawn(async move {
-                        handle_connection(
-                            conn, src_addr, dispatcher, fw_mark, user_map,
-                        )
-                        .await;
-                    });
+                Some((src_addr, result)) = handshakes.next() => {
+                    let conn = match result {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            warn!("hysteria2 handshake with {src_addr} failed: {e}");
+                            continue;
+                        }
+                    };
+                    tokio::spawn(handle_connection(
+                        conn,
+                        src_addr,
+                        self.dispatcher.clone(),
+                        self.fw_mark,
+                        Arc::clone(&user_map),
+                    ));
                 }
 
                 Ok(()) = users_rx.changed() => {

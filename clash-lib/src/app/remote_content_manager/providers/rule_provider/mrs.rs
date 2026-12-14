@@ -28,15 +28,6 @@ const BEHAVIOR_DOMAIN: u8 = 0x00;
 const BEHAVIOR_IPCIDR: u8 = 0x01;
 
 impl RuleSetBehavior {
-    /// Convert behavior to byte representation used in MRS format
-    pub fn to_mrs_byte(self) -> Option<u8> {
-        match self {
-            RuleSetBehavior::Domain => Some(BEHAVIOR_DOMAIN),
-            RuleSetBehavior::Ipcidr => Some(BEHAVIOR_IPCIDR),
-            RuleSetBehavior::Classical => None, // Classical is not supported by MRS
-        }
-    }
-
     /// Create behavior from MRS byte representation
     pub fn from_mrs_byte(b: u8) -> Result<Self> {
         match b {

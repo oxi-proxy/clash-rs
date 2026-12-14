@@ -17,7 +17,6 @@ use crate::{
     Error,
     app::{
         dns::ThreadSafeDNSResolver,
-        net::SocketMark,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyManager,
@@ -89,35 +88,7 @@ pub type ThreadSafeOutboundManager = Arc<OutboundManager>;
 /// TODO: refactor this giant class
 #[allow(clippy::too_many_arguments)]
 impl OutboundManager {
-    pub async fn new(
-        outbounds: Vec<AnyOutboundHandler>,
-        outbound_groups: Vec<OutboundGroupProtocol>,
-        proxy_providers: HashMap<String, OutboundProxyProviderDef>,
-        proxy_names: Vec<String>,
-        dns_resolver: ThreadSafeDNSResolver,
-        cache_store: ThreadSafeCacheFile,
-        cwd: String,
-        fw_mark: Option<SocketMark>,
-        registry: OutboundHandlerRegistry,
-        plugins: Plugins,
-    ) -> Result<Self, Error> {
-        let proxy_manager = ProxyManager::new(dns_resolver.clone(), fw_mark);
-        Self::new_with_proxy_manager(
-            outbounds,
-            outbound_groups,
-            proxy_providers,
-            proxy_names,
-            dns_resolver,
-            cache_store,
-            cwd,
-            proxy_manager,
-            registry,
-            plugins,
-        )
-        .await
-    }
-
-    pub(crate) async fn new_with_proxy_manager(
+    pub(crate) async fn new(
         outbounds: Vec<AnyOutboundHandler>,
         outbound_groups: Vec<OutboundGroupProtocol>,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
@@ -843,7 +814,6 @@ impl OutboundManager {
                                 url: Some(proto.url.clone()),
                                 connector: None,
                             },
-                            ..Default::default()
                         },
                         proto.tolerance.unwrap_or_default(),
                         providers,
@@ -893,7 +863,6 @@ impl OutboundManager {
                                     url: Some(proto.url.clone()),
                                     connector: None,
                                 },
-                                ..Default::default()
                             },
                             providers,
                             proxy_manager.clone(),
@@ -998,7 +967,7 @@ impl OutboundManager {
                     handlers.insert(
                         proto.name.clone(),
                         Arc::new(
-                            smart::Handler::new_with_cache(
+                            smart::Handler::new(
                                 smart::HandlerOptions {
                                     name: proto.name.clone(),
                                     common_opts:
@@ -1169,7 +1138,7 @@ mod tests {
             Arc::new(MockClashResolver::new()),
             ThreadSafeCacheFile::new("", false),
             ".".to_owned(),
-            None,
+            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
             Default::default(),
             Default::default(),
         )
@@ -1223,7 +1192,7 @@ mod tests {
             Arc::new(MockClashResolver::new()),
             cache_store,
             cwd.path().to_str().unwrap().to_owned(),
-            None,
+            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
             Default::default(),
             Default::default(),
         )
@@ -1291,7 +1260,7 @@ mod tests {
             resolver,
             cache_store,
             ".".to_string(),
-            None,
+            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
             registry,
             Default::default(),
         )
@@ -1346,7 +1315,7 @@ mod tests {
             resolver,
             cache_store,
             ".".to_string(),
-            None,
+            ProxyManager::for_test(Arc::new(MockClashResolver::new())),
             registry,
             Default::default(),
         )
@@ -1385,7 +1354,7 @@ mod tests {
 
         for enable in [true, false] {
             let resolver = Arc::new(MockClashResolver::new());
-            let proxy_manager = ProxyManager::new(resolver.clone(), None);
+            let proxy_manager = ProxyManager::for_test(resolver.clone());
             let provider = serde_yaml::from_str::<HashMap<String, _>>(&format!(
                 "{{name: p, type: file, path: provider.yaml, health-check: \
                  {{enable: {enable}, interval: 300}}}}"
@@ -1393,7 +1362,7 @@ mod tests {
             .unwrap();
             let mut node = MockDummyOutboundHandler::new();
             node.expect_name().return_const("node".to_owned());
-            let _manager = OutboundManager::new_with_proxy_manager(
+            let _manager = OutboundManager::new(
                 vec![Arc::new(node)],
                 vec![],
                 HashMap::from([("p".to_owned(), provider.try_into().unwrap())]),

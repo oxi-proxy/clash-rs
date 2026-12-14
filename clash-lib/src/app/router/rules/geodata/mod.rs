@@ -150,7 +150,7 @@ mod tests {
                 Domain, GeoSite, GeoSiteList,
                 domain::{Attribute, Type},
             },
-            http::new_http_client,
+            http::HttpClient,
         },
         tests::initialize,
     };
@@ -170,7 +170,7 @@ mod tests {
                 .map_err(|x| Error::DNSError(x.to_string()))
                 .unwrap(),
         );
-        let client = new_http_client(system_resolver, None)
+        let client = HttpClient::new(system_resolver, None, None)
             .map_err(|x| Error::DNSError(x.to_string()))
             .unwrap();
         let dir = tempfile::tempdir()?;

@@ -38,7 +38,7 @@ use crate::{
     proxy::{
         AnyStream,
         datagram::{UdpPacket, is_sink_closed},
-        transport::{TlsClient, Transport},
+        transport::{TLSOptions, TlsClient, Transport},
         utils::RemoteConnector,
     },
     session::SocksAddr,
@@ -454,14 +454,12 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
             {
                 return Err(std::io::Error::other("invalid ALPN protocol list"));
             }
-            let client = TlsClient::new(
-                tls.skip_cert_verify,
-                tls.sni.unwrap_or_else(|| addr.host.clone()),
-                (!tls.alpn.is_empty()).then_some(tls.alpn),
-                None,
-                None,
-                None,
-            )?;
+            let client = TlsClient::new(TLSOptions {
+                skip_cert_verify: tls.skip_cert_verify,
+                sni: tls.sni.unwrap_or_else(|| addr.host.clone()),
+                alpn: tls.alpn,
+                ..Default::default()
+            })?;
             let s = d
                 .connector
                 .connect_stream(

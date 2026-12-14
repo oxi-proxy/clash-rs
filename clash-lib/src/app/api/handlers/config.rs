@@ -96,7 +96,7 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let inbound_manager = components.inbound_manager.clone();
 
     let ports = inbound_manager.get_ports().await;
-    let allow_lan = inbound_manager.get_allow_lan().await;
+    let allow_lan = inbound_manager.get_allow_lan();
     let listeners = inbound_manager.get_listeners().await;
     let bind_address = inbound_manager.get_bind_address().await.0.to_string();
 
@@ -349,13 +349,8 @@ async fn patch_configs(
         need_restart |= changed;
     }
 
-    if let Some(allow_lan) = payload.allow_lan
-        && allow_lan != inbound_manager.get_allow_lan().await
-    {
-        inbound_manager.set_allow_lan(allow_lan).await;
-        // TODO: can be done with AtomicBool in each inbound manager, but
-        // requires more changes
-        need_restart = true;
+    if let Some(allow_lan) = payload.allow_lan {
+        inbound_manager.set_allow_lan(allow_lan);
     }
 
     // Apply mode change before restarting listeners so that new connections
