@@ -397,7 +397,12 @@ mod tests {
                 },
             );
             cache.set_selected("group", "server").await;
-            cache.set_ip_to_host("198.18.0.2", "host").await;
+            cache
+                .db_mut()
+                .await
+                .fake_ipv4
+                .ip_to_host
+                .insert("198.18.0.2".into(), "host".into());
             cache.flush().await;
             let selected = ThreadSafeCacheFile::new(&path, true)
                 .get_selected("group")
