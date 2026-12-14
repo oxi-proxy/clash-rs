@@ -1396,6 +1396,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "hyperlocal",
+ "idna",
  "indexmap 2.14.0",
  "ip_network_table-deps-treebitmap",
  "ipnet",

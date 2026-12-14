@@ -550,9 +550,11 @@ fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error
             if label.is_ascii() {
                 return Some(label.to_owned());
             }
-            let ascii = url::Host::parse(label).ok()?.to_string();
-            // Escaped and full-width symbols must not become wildcards.
-            (!ascii.contains(['*', '+'])).then_some(ascii)
+            // STD3 rejects symbols: a full-width one must not become a
+            // wildcard.
+            let deny = idna::AsciiDenyList::STD3;
+            let ascii = idna::domain_to_ascii_cow(label.as_bytes(), deny).ok()?;
+            Some(ascii.into_owned())
         });
         let domain = labels.collect::<Option<Vec<_>>>();
         if !domain.is_some_and(|labels| {
@@ -720,6 +722,7 @@ mod tests {
             "*.星.cn",
             "+.مثال.مصر",
             "星.中国。",
+            "１２.example.org",
             "＋.星.org",
             "%2a。星.org",
             "bad host例",
@@ -737,6 +740,7 @@ mod tests {
             "a.xn--kiv.cn",
             "www.xn--mgbh0fb.xn--wgbh1c",
             "xn--kiv.xn--fiqs8s",
+            "12.example.org",
         ] {
             assert!(set.has(host), "{host}");
         }
