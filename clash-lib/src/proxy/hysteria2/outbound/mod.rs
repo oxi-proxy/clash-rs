@@ -71,7 +71,7 @@ pub struct HystOption {
     pub name: String,
     pub addr: SocksAddr,
     pub ports: Option<PortGenerator>,
-    pub sni: Option<String>,
+    pub sni: String,
     pub passwd: String,
     pub obfs: Option<Obfs>,
     pub skip_cert_verify: bool,
@@ -284,9 +284,7 @@ impl Handler {
         ep.set_default_client_config(client_config);
 
         tracing::trace!("hysteria2 connecting to server: {:?}", server_socket_addr);
-        let session = ep
-            .connect(server_socket_addr, self.opts.sni.as_deref().unwrap_or(""))?
-            .await?;
+        let session = ep.connect(server_socket_addr, &self.opts.sni)?.await?;
         tracing::trace!("hysteria2 QUIC connection established");
         // Hysteria2 bandwidth negotiation, in bytes/sec like the protocol.
         let (up_bps, down_bps) = (
@@ -566,9 +564,7 @@ impl PlainProxyAPIResponse for Handler {
         };
         m.insert("server".to_owned(), Box::new(server) as _);
         m.insert("port".to_owned(), Box::new(port) as _);
-        if let Some(sni) = self.opts.sni.as_ref() {
-            m.insert("sni".to_owned(), Box::new(sni.clone()) as _);
-        }
+        m.insert("sni".to_owned(), Box::new(self.opts.sni.clone()) as _);
         if self.opts.skip_cert_verify {
             m.insert("skip-cert-verify".to_owned(), Box::new(true) as _);
         }
@@ -912,7 +908,7 @@ mod tests {
 
         let opts = HystOption {
             name: "test-hysteria".to_owned(),
-            sni: "example.org".to_owned().into(),
+            sni: "example.org".to_owned(),
             addr: (ip, port).into(),
             alpn: vec![],
             ca: None,
@@ -947,6 +943,25 @@ mod resolve_tests {
     use crate::app::dns::MockClashResolver;
 
     #[test]
+    fn sni_defaults_to_the_server() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        for (server, sni, expected) in [
+            ("hy2.test", "", "hy2.test"),
+            ("192.0.2.1", "", "192.0.2.1"),
+            ("'2001:db8::1'", "", "2001:db8::1"),
+            ("192.0.2.1", "sni: other.test,", "other.test"),
+        ] {
+            let config: crate::config::internal::proxy::OutboundHysteria2 =
+                serde_yaml::from_str(&format!(
+                    "{{name: hy2, server: {server}, port: 443, password: p, {sni} \
+                     skip-cert-verify: false}}"
+                ))?;
+            assert_eq!(Handler::try_from(config)?.opts.sni, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bandwidth_reaches_the_handler_in_bytes() {
         crate::setup_default_crypto_provider();
         let config: crate::config::internal::proxy::OutboundHysteria2 =
@@ -965,7 +980,7 @@ mod resolve_tests {
             name: "hy2".to_owned(),
             addr: SocksAddr::Domain("hy2.test".to_owned(), 443),
             ports: None,
-            sni: None,
+            sni: "hy2.test".to_owned(),
             passwd: String::new(),
             obfs: None,
             skip_cert_verify: true,
