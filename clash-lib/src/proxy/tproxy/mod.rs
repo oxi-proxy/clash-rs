@@ -98,6 +98,10 @@ impl InboundHandlerTrait for TproxyInbound {
                     continue;
                 }
             };
+            if self.sources.is_listener(self.addr, orig_dst) {
+                warn!("tproxy: {src_addr} connected to the listener itself");
+                continue;
+            }
 
             let sess = Session {
                 network: Network::Tcp,
@@ -299,6 +303,10 @@ async fn handle_inbound_datagram(
                             std::net::IpAddr::V6(_) => false,
                         }
                     {
+                        continue;
+                    }
+                    if sources.is_listener(socket.local_addr, orig_dst) {
+                        debug!("tproxy: {} sent to the listener itself", meta.addr);
                         continue;
                     }
 
