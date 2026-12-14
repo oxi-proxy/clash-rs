@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use http::uri::InvalidUri;
+use http::uri::{Authority, InvalidUri};
 
 use crate::{
     Error,
@@ -41,10 +41,22 @@ impl Network<'_> {
             _ => (None, vec![]),
         };
         TLSOptions {
-            sni: self.sni.or(host).unwrap_or(&common.server).clone(),
+            sni: self
+                .sni
+                .cloned()
+                .or_else(|| host.map(|host| without_port(host)))
+                .unwrap_or_else(|| common.server.clone()),
             alpn,
             ..Default::default()
         }
+    }
+}
+
+/// The name or address in a `Host` value. TLS takes no port or brackets.
+fn without_port(host: &str) -> String {
+    match host.parse::<Authority>() {
+        Ok(authority) => authority.host().trim_matches(['[', ']']).to_owned(),
+        Err(_) => host.to_owned(),
     }
 }
 
@@ -308,6 +320,19 @@ mod tests {
             client.abort();
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_server_name_has_no_port() {
+        for (host, expected) in [
+            ("edge.test", "edge.test"),
+            ("edge.test:8443", "edge.test"),
+            ("192.0.2.1:8443", "192.0.2.1"),
+            ("[2001:db8::1]:8443", "2001:db8::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+        ] {
+            assert_eq!(without_port(host), expected);
+        }
     }
 
     #[test]
