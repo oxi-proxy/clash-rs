@@ -367,7 +367,7 @@ impl Dispatcher {
                     destination: None,
                 };
                 let handlers =
-                    UdpSessionHandlers::new(&active_chain(&handler).await);
+                    UdpSessionHandlers::new(&handlers_in_use(&handler).await);
                 let dest = route.dest.clone();
 
                 // Never waits on the outbound: a slow connect or a congested
@@ -503,6 +503,23 @@ async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
         chain.push(handler);
     }
     chain
+}
+
+/// Every handler that is fixed before connecting through `handler`: its active
+/// chain and those of relay hops.
+async fn handlers_in_use(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
+    let mut used = vec![];
+    let mut pending = vec![handler.clone()];
+    while let Some(handler) = pending.pop() {
+        used.extend(active_chain(&handler).await);
+        if let Some(last) = used.last()
+            && matches!(last.proto(), OutboundType::Relay)
+            && let Some(relay) = last.try_as_group_handler()
+        {
+            pending.extend(relay.get_proxies().await);
+        }
+    }
+    used
 }
 
 /// Whether a UDP association through `handler` may only reach the destination
@@ -665,15 +682,14 @@ async fn relay_udp_session<W, R>(
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
     // Only kept while the session has had a single destination: with several,
-    // an unmatched IP reply keeps its real source unless its port fits only
-    // one.
+    // an unmatched IP reply cannot be attributed and keeps its real source.
     let mut sole_orig: Option<SocksAddr> = None;
     let mut many_origs = false;
     // A domain source can't reach IP-only inbounds such as TUN, so it still
     // falls back to the latest destination.
     let mut last_orig: Option<SocksAddr> = None;
-    // Destinations sent to as they are: replies from them need no mapping.
-    let mut plain_dests: HashSet<SocksAddr> = HashSet::new();
+    // Domains sent to as they are: replies from them need no mapping.
+    let mut plain_domains: HashSet<SocksAddr> = HashSet::new();
     loop {
         tokio::select! {
             // local -> remote
@@ -683,16 +699,15 @@ async fn relay_udp_session<W, R>(
                 let orig = packet.dst_addr.clone();
                 packet.dst_addr = dest;
                 if orig != packet.dst_addr {
-                    if !orig_map.contains_key(&packet.dst_addr)
-                        && orig_map.len() >= ORIG_MAP_MAX
+                    if orig_map.len() >= ORIG_MAP_MAX
                         && let Some(k) =
                             orig_map.keys().next().cloned()
                     {
                         orig_map.remove(&k);
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
-                } else if plain_dests.len() < ORIG_MAP_MAX {
-                    plain_dests.insert(orig.clone());
+                } else if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
+                    plain_domains.insert(orig.clone());
                 }
                 match remote_w.send(packet).await {
                     // Only a destination we reached counts.
@@ -737,15 +752,13 @@ async fn relay_udp_session<W, R>(
                 activity.touch();
                 let orig = orig_map.get(&packet.src_addr).or_else(|| {
                     match &packet.src_addr {
-                        src if plain_dests.contains(src) => None,
+                        src if plain_domains.contains(src) => None,
                         SocksAddr::Domain(..) => {
                             sole_orig.as_ref().or(last_orig.as_ref())
                         }
                         SocksAddr::Ip(_) if orig_map.is_empty() => None,
                         // Proxy didn't echo dst_addr as src.
-                        SocksAddr::Ip(src) => sole_orig.as_ref().or_else(|| {
-                            sole_orig_on_port(&orig_map, &plain_dests, src.port())
-                        }),
+                        SocksAddr::Ip(_) => sole_orig.as_ref(),
                     }
                 });
                 if let Some(orig) = orig {
@@ -774,28 +787,6 @@ async fn relay_udp_session<W, R>(
     tokio::spawn(async move {
         let _ = tokio::time::timeout(Duration::from_secs(1), remote_w.close()).await;
     });
-}
-
-/// The rewritten destination on `port`, if no other destination explains a
-/// reply from an unknown IP. Full tables may have forgotten one.
-fn sole_orig_on_port<'a>(
-    orig_map: &'a HashMap<SocksAddr, SocksAddr>,
-    plain_dests: &HashSet<SocksAddr>,
-    port: u16,
-) -> Option<&'a SocksAddr> {
-    if orig_map.len() >= ORIG_MAP_MAX
-        || plain_dests.len() >= ORIG_MAP_MAX
-        || plain_dests
-            .iter()
-            .any(|d| d.is_domain() && d.port() == port)
-    {
-        return None;
-    }
-    let mut origs = orig_map.iter().filter(|(dest, _)| dest.port() == port);
-    match (origs.next(), origs.next()) {
-        (Some((_, orig)), None) => Some(orig),
-        _ => None,
-    }
 }
 
 pub(crate) async fn reverse_lookup(
@@ -1111,8 +1102,8 @@ impl OutboundHandleKey {
 struct UdpSessionHandlers(Vec<Weak<dyn OutboundHandler>>);
 
 impl UdpSessionHandlers {
-    fn new(active_chain: &[AnyOutboundHandler]) -> Self {
-        Self(active_chain.iter().map(Arc::downgrade).collect())
+    fn new(handlers: &[AnyOutboundHandler]) -> Self {
+        Self(handlers.iter().map(Arc::downgrade).collect())
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -1475,7 +1466,7 @@ mod tests {
                 let dest = if domain.is_empty() {
                     fake.clone()
                 } else {
-                    SocksAddr::Domain(domain.to_string(), fake.port())
+                    SocksAddr::Domain(domain.to_string(), 443)
                 };
                 fwd_tx
                     .send((UdpPacket::new(b"q".to_vec(), src().into(), fake), dest))
@@ -1502,34 +1493,18 @@ mod tests {
             "198.18.0.1:443".parse().unwrap()
         );
         assert_eq!(reply_src(&two, real.clone()).await, real);
-        // Plain targets keep their address, and leave the only fake IP on the
-        // reply's port unambiguous.
+        // A plain target may have sent it too.
         let mixed = [("198.18.0.1:443", "a.example"), ("8.8.8.8:443", "")];
-        let plain: SocksAddr = "8.8.8.8:443".parse().unwrap();
-        let peer: SocksAddr = "9.9.9.9:50000".parse().unwrap();
-        assert_eq!(
-            reply_src(&mixed, real.clone()).await,
-            "198.18.0.1:443".parse().unwrap()
-        );
-        assert_eq!(reply_src(&mixed, plain.clone()).await, plain);
-        // Not even without a fake IP, where a domain names the plain target.
+        assert_eq!(reply_src(&mixed, real.clone()).await, real);
+        let plain = [("b.example:443", ""), ("198.18.0.1:443", "a.example")];
+        let domain: SocksAddr = "b.example:443".parse().unwrap();
+        assert_eq!(reply_src(&plain, domain.clone()).await, domain);
+        // Also without a fake IP.
         assert_eq!(
             reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))
                 .await,
-            plain
+            "8.8.8.8:443".parse().unwrap()
         );
-        assert_eq!(reply_src(&mixed, peer.clone()).await, peer);
-        // A plain domain on the port may be the sender too.
-        let domain = [("198.18.0.1:443", "a.example"), ("b.example:443", "")];
-        assert_eq!(reply_src(&domain, real.clone()).await, real);
-        // So may one that a full table forgot. Sending again keeps it full.
-        let fakes: Vec<_> = (0..ORIG_MAP_MAX)
-            .map(|i| format!("198.18.1.1:{}", 443 + i))
-            .collect();
-        let mut full: Vec<_> =
-            fakes.iter().map(|f| (f.as_str(), "a.example")).collect();
-        full.push(full[0]);
-        assert_eq!(reply_src(&full, real.clone()).await, real);
         // A domain source can't be delivered to TUN: use the latest target.
         assert_eq!(
             reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
@@ -1660,17 +1635,18 @@ mod tests {
         );
         assert!(!single_udp_destination(&relay).await);
 
-        // A switch in a nested group retires the associations made before it.
+        // A switch in a nested group or relay hop retires the associations made
+        // before it.
         let outer: AnyOutboundHandler =
             select("outer", vec![inner.clone() as _], "inner").await;
-        let before = UdpSessionHandlers::new(&active_chain(&outer).await);
-        assert!(
-            before.matches(&UdpSessionHandlers::new(&active_chain(&outer).await))
-        );
+        let in_use =
+            async |handler| UdpSessionHandlers::new(&handlers_in_use(handler).await);
+        let before = [in_use(&outer).await, in_use(&relay).await];
+        assert!(before[0].matches(&in_use(&outer).await));
+        assert!(before[1].matches(&in_use(&relay).await));
         inner.select("direct").await?;
-        assert!(
-            !before.matches(&UdpSessionHandlers::new(&active_chain(&outer).await))
-        );
+        assert!(!before[0].matches(&in_use(&outer).await));
+        assert!(!before[1].matches(&in_use(&relay).await));
         assert!(single_udp_destination(&relay).await);
         Ok(())
     }
