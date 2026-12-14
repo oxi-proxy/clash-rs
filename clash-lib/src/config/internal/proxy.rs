@@ -780,6 +780,43 @@ impl OutboundGroupProtocol {
             OutboundGroupProtocol::Select(g) => g.proxies.as_ref(),
         }
     }
+
+    /// Returns the providers the group uses, if any.
+    pub fn use_provider(&self) -> Option<&Vec<String>> {
+        match &self {
+            OutboundGroupProtocol::Relay(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::UrlTest(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::Fallback(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::LoadBalance(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::Smart(g) => g.use_provider.as_ref(),
+            OutboundGroupProtocol::Select(g) => g.use_provider.as_ref(),
+        }
+    }
+
+    /// How the proxies of the group are checked. Without an interval, only on
+    /// request.
+    pub fn health_check(&self) -> HealthCheck {
+        let (url, interval, lazy) = match self {
+            OutboundGroupProtocol::Relay(g) => (g.url.clone(), None, Some(true)),
+            OutboundGroupProtocol::UrlTest(g) => {
+                (Some(g.url.clone()), Some(g.interval), g.lazy)
+            }
+            OutboundGroupProtocol::Fallback(g) => {
+                (Some(g.url.clone()), Some(g.interval), g.lazy)
+            }
+            OutboundGroupProtocol::LoadBalance(g) => {
+                (Some(g.url.clone()), Some(g.interval), g.lazy)
+            }
+            OutboundGroupProtocol::Smart(g) => (g.url.clone(), None, g.lazy),
+            OutboundGroupProtocol::Select(g) => (g.url.clone(), None, Some(true)),
+        };
+        HealthCheck {
+            enable: None,
+            url,
+            interval,
+            lazy,
+        }
+    }
 }
 
 impl Display for OutboundGroupProtocol {
