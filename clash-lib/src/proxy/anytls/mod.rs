@@ -4,7 +4,7 @@ use std::{collections::HashMap, io, sync::Arc};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -26,6 +26,13 @@ use super::{
     OutboundHandler, OutboundType, PlainProxyAPIResponse,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
+use framing::{
+    CMD_ALERT, CMD_FIN, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN,
+    CMD_UPDATE_PADDING_SCHEME, CMD_WASTE, FRAME_HEADER_LEN, encode_frame,
+    read_frame, write_frame,
+};
+
+mod framing;
 pub mod inbound;
 
 /// UoT v2 connect mode: `u16 BE len | payload`; empty packets are valid.
@@ -41,15 +48,6 @@ pub(crate) fn new_datagram(
     )
 }
 
-// AnyTLS frame command bytes (see the anytls protocol spec).
-const CMD_WASTE: u8 = 0;
-const CMD_SYN: u8 = 1;
-const CMD_PSH: u8 = 2;
-const CMD_FIN: u8 = 3;
-const CMD_SETTINGS: u8 = 4;
-const CMD_ALERT: u8 = 5;
-const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
-const CMD_SERVER_SETTINGS: u8 = 10;
 /// Stream ID used for our single-stream multiplexing.
 const STREAM_ID: u32 = 1;
 
@@ -65,8 +63,6 @@ pub(crate) const DEFAULT_DUPLEX_BUFFER_SIZE: usize = 256 * 1024;
 /// Default relay buffer size (32KB). Can be overridden via
 /// `experimental.anytls-relay-buffer-size` in config.
 pub(crate) const DEFAULT_RELAY_BUFFER_SIZE: usize = 32 * 1024;
-/// AnyTLS frame header: command (1), stream id (4), length (2).
-const FRAME_HEADER_LEN: usize = 7;
 
 /// Global buffer size configuration. Uses AtomicUsize so it can be
 /// updated on config reload (unlike OnceLock which is set-once).
@@ -187,14 +183,13 @@ impl Handler {
         let mut handshake = BytesMut::new();
         handshake.put_slice(password.as_slice()); // sha256(password) – 32 B
         handshake.put_u16(0); // padding0 length = 0 (no padding)
-        handshake.extend_from_slice(&Self::encode_frame(
+        handshake.extend_from_slice(&encode_frame(
             CMD_SETTINGS,
             0,
             settings.as_bytes(),
         )?);
-        handshake.extend_from_slice(&Self::encode_frame(CMD_SYN, STREAM_ID, &[])?);
-        handshake
-            .extend_from_slice(&Self::encode_frame(CMD_PSH, STREAM_ID, &addr_buf)?);
+        handshake.extend_from_slice(&encode_frame(CMD_SYN, STREAM_ID, &[])?);
+        handshake.extend_from_slice(&encode_frame(CMD_PSH, STREAM_ID, &addr_buf)?);
 
         stream.write_all(&handshake).await?;
         stream.flush().await?;
@@ -229,7 +224,7 @@ impl Handler {
 
                         if n == 0 {
                             if let Err(err) =
-                                Self::write_frame(&mut remote_write, CMD_FIN, STREAM_ID, &[])
+                                write_frame(&mut remote_write, CMD_FIN, STREAM_ID, &[])
                                     .await
                             {
                                 debug!("anytls {} send FIN failed: {}", name_a, err);
@@ -262,7 +257,7 @@ impl Handler {
                 tokio::select! {
                     biased;
                     _ = cancel_b.cancelled() => break,
-                    result = Self::read_frame(&mut remote_read) => {
+                    result = read_frame(&mut remote_read) => {
                         let (cmd, stream_id, data) = match result {
                             Ok(frame) => frame,
                             Err(err) => {
@@ -317,72 +312,6 @@ impl Handler {
         });
 
         Ok(Box::new(app_stream))
-    }
-
-    /// Encodes a frame into a `BytesMut` without any I/O.
-    fn encode_frame(
-        command: u8,
-        stream_id: u32,
-        data: &[u8],
-    ) -> io::Result<BytesMut> {
-        if data.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "anytls frame payload exceeds 65535 bytes",
-            ));
-        }
-        let mut buf = BytesMut::with_capacity(7 + data.len());
-        buf.put_u8(command);
-        buf.put_u32(stream_id);
-        buf.put_u16(data.len() as u16);
-        buf.put_slice(data);
-        Ok(buf)
-    }
-
-    async fn write_frame(
-        writer: &mut (impl AsyncWrite + Unpin),
-        command: u8,
-        stream_id: u32,
-        data: &[u8],
-    ) -> io::Result<()> {
-        if data.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "anytls frame payload exceeds 65535 bytes",
-            ));
-        }
-
-        // Build the entire frame in a single buffer to minimize syscalls.
-        // Frame format: [cmd:1B][stream_id:4B][len:2B][data:NB]
-        // This reduces 4 write syscalls to 1, which is critical for
-        // high-throughput scenarios on resource-constrained devices.
-        let mut buf = BytesMut::with_capacity(7 + data.len());
-        buf.put_u8(command);
-        buf.put_u32(stream_id);
-        buf.put_u16(data.len() as u16);
-        if !data.is_empty() {
-            buf.put_slice(data);
-        }
-        writer.write_all(&buf).await
-    }
-
-    async fn read_frame(
-        reader: &mut (impl AsyncRead + Unpin),
-    ) -> io::Result<(u8, u32, Vec<u8>)> {
-        // Read the 7-byte header in one syscall instead of 3 separate
-        // reads (read_u8 + read_u32 + read_u16). This halves the number
-        // of read syscalls per frame, improving latency on slow links.
-        let mut header = [0u8; 7];
-        reader.read_exact(&mut header).await?;
-        let command = header[0];
-        let stream_id =
-            u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-        let data_len = u16::from_be_bytes([header[5], header[6]]) as usize;
-        let mut data = vec![0u8; data_len];
-        if data_len > 0 {
-            reader.read_exact(&mut data).await?;
-        }
-        Ok((command, stream_id, data))
     }
 
     fn encode_uot_connect_request(dst_addr: &crate::session::SocksAddr) -> BytesMut {
@@ -709,10 +638,10 @@ mod tests {
     #[tokio::test]
     async fn test_write_read_frame_roundtrip() {
         let (mut a, mut b) = duplex(4096);
-        Handler::write_frame(&mut a, CMD_PSH, STREAM_ID, b"hello")
+        write_frame(&mut a, CMD_PSH, STREAM_ID, b"hello")
             .await
             .unwrap();
-        let (cmd, sid, data) = Handler::read_frame(&mut b).await.unwrap();
+        let (cmd, sid, data) = read_frame(&mut b).await.unwrap();
         assert_eq!(cmd, CMD_PSH);
         assert_eq!(sid, STREAM_ID);
         assert_eq!(data, b"hello");
@@ -721,10 +650,8 @@ mod tests {
     #[tokio::test]
     async fn test_write_frame_empty_payload() {
         let (mut a, mut b) = duplex(4096);
-        Handler::write_frame(&mut a, CMD_SYN, STREAM_ID, &[])
-            .await
-            .unwrap();
-        let (cmd, sid, data) = Handler::read_frame(&mut b).await.unwrap();
+        write_frame(&mut a, CMD_SYN, STREAM_ID, &[]).await.unwrap();
+        let (cmd, sid, data) = read_frame(&mut b).await.unwrap();
         assert_eq!(cmd, CMD_SYN);
         assert_eq!(sid, STREAM_ID);
         assert!(data.is_empty());
@@ -734,7 +661,7 @@ mod tests {
     async fn test_write_frame_rejects_oversized_payload() {
         let (mut a, _b) = duplex(4096);
         let oversized = vec![0u8; u16::MAX as usize + 1];
-        let err = Handler::write_frame(&mut a, CMD_PSH, STREAM_ID, &oversized)
+        let err = write_frame(&mut a, CMD_PSH, STREAM_ID, &oversized)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -813,7 +740,7 @@ mod tests {
 
         // Send a PSH frame from server → client; verify app stream receives it.
         let payload = b"response data";
-        Handler::write_frame(&mut server, CMD_PSH, STREAM_ID, payload)
+        write_frame(&mut server, CMD_PSH, STREAM_ID, payload)
             .await
             .unwrap();
 

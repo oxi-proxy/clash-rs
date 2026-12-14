@@ -49,11 +49,6 @@ pub fn convert(
                 Some(def::DnsHijack::List(entries)) => {
                     dns_targets(&entries, gateway, gateway_v6)?
                 }
-                // A shared profile that leaves dns-hijack unset expects the
-                // port to be hijacked.
-                None if shared_defaults && dns.enable => {
-                    dns_targets(&["any:53".to_owned()], gateway, gateway_v6)?
-                }
                 None => config::TunDnsHijack::Disabled,
             };
             // A system resolver cannot exchange intercepted DNS messages.
@@ -64,20 +59,17 @@ pub fn convert(
             };
             // Auto follows the profile: hijack while the TUN owns routing,
             // which macOS does not support.
-            let dns_mode = t
-                .dns_mode
-                .or(shared_defaults.then_some(def::TunDnsMode::Auto))
-                .map(|mode| match mode {
-                    def::TunDnsMode::Auto
-                        if auto_route
-                            && dns_interception.is_enabled()
-                            && !cfg!(target_os = "macos") =>
-                    {
-                        def::TunDnsMode::Hijack
-                    }
-                    def::TunDnsMode::Auto => def::TunDnsMode::Disabled,
-                    mode => mode,
-                });
+            let dns_mode = t.dns_mode.map(|mode| match mode {
+                def::TunDnsMode::Auto
+                    if auto_route
+                        && dns_interception.is_enabled()
+                        && !cfg!(target_os = "macos") =>
+                {
+                    def::TunDnsMode::Hijack
+                }
+                def::TunDnsMode::Auto => def::TunDnsMode::Disabled,
+                mode => mode,
+            });
             if t.enable
                 && matches!(
                     dns_mode,

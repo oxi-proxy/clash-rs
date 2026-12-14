@@ -184,7 +184,10 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_connector(&self) -> ConnectorType {
-        ConnectorType::Tcp
+        match self.selected_proxy(false).await {
+            Some(selected) => selected.support_connector().await,
+            None => ConnectorType::None,
+        }
     }
 
     async fn connect_stream_with_connector(

@@ -26,7 +26,7 @@ tunnels:
     config.desugar().unwrap();
     assert!(config.tunnels.is_none());
     let listeners = config.listeners.clone().unwrap();
-    assert_eq!(listeners.len(), 3);
+    assert_eq!(listeners.len(), 4);
     assert_eq!(listeners[0], native);
     let InboundOpts::Tunnel {
         common_opts,
@@ -45,8 +45,11 @@ tunnels:
 
     config.desugar().unwrap();
     assert_eq!(config.listeners.as_ref(), Some(&listeners));
-    // The mixed port shortcut is still handled by runtime conversion.
-    assert_eq!(config.mixed_port.unwrap().0, 8000);
+    assert!(config.mixed_port.is_none());
+    assert!(matches!(
+        &listeners[3],
+        InboundOpts::Mixed { common_opts, .. } if common_opts.port == 8000
+    ));
     let runtime = Config::Def(config).try_parse().unwrap();
     assert_eq!(runtime.listeners.len(), 4);
 }
@@ -54,6 +57,7 @@ tunnels:
 #[test]
 fn conflicting_tunnels_leave_the_definition_unchanged() {
     let mut config = r#"
+port: 8000
 tunnels:
   - "tcp/udp,localhost:8002,example.org:80"
   - "udp,127.0.0.1:8002,example.org:53"
@@ -63,6 +67,7 @@ tunnels:
     let error = config.desugar().unwrap_err();
     assert!(error.to_string().contains("duplicate tunnel listener: udp"));
     assert!(config.listeners.is_none());
+    assert_eq!(config.port.map(u16::from), Some(8000));
     assert_eq!(config.tunnels.unwrap().len(), 2);
 }
 
