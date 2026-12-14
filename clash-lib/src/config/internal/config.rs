@@ -119,7 +119,63 @@ impl Config {
                 }
             }
         }
+        self.validate_dns_proxies()?;
         Ok(self)
+    }
+
+    fn validate_dns_proxies(&self) -> Result<(), Error> {
+        if !self.dns.enable {
+            return Ok(());
+        }
+
+        let check_routed =
+            |section: &str, ns: &dns::config::NameServer| -> Result<(), Error> {
+                if let Some(proxy) = ns.proxy.as_deref()
+                    && proxy != super::proxy::PROXY_GLOBAL
+                    && !self.proxies.contains_key(proxy)
+                    && !self.proxy_groups.contains_key(proxy)
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "proxy `{proxy}` referenced in `{section}` was not found"
+                    )));
+                }
+                Ok(())
+            };
+
+        for ns in &self.dns.nameserver {
+            check_routed("dns.nameserver", ns)?;
+        }
+        for ns in &self.dns.fallback {
+            check_routed("dns.fallback", ns)?;
+        }
+        for policy in &self.dns.nameserver_policy {
+            for ns in &policy.nameservers {
+                check_routed("dns.nameserver-policy", ns)?;
+            }
+        }
+
+        let warn_bootstrap = |section: &str, ns: &dns::config::NameServer| {
+            if let Some(proxy) = ns.proxy.as_deref()
+                && proxy != super::proxy::PROXY_DIRECT
+            {
+                tracing::warn!(
+                    "proxy `{proxy}` referenced in `{section}` is not supported; \
+                     bootstrap nameservers always use {}",
+                    super::proxy::PROXY_DIRECT
+                );
+            }
+        };
+
+        for ns in &self.dns.default_nameserver {
+            warn_bootstrap("dns.default-nameserver", ns);
+        }
+        if let Some(servers) = &self.dns.proxy_server_nameserver {
+            for ns in servers {
+                warn_bootstrap("dns.proxy-server-nameserver", ns);
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -378,5 +434,130 @@ mod tests {
             InboundOpts::Mixed { common_opts, .. } => common_opts.port == 9091,
             _ => false,
         }));
+    }
+
+    #[test]
+    fn dns_nameserver_rejects_unknown_proxy() {
+        let cfg = r#"
+        dns:
+          enable: true
+          nameserver:
+            - "8.8.8.8#NO_SUCH_PROXY"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        let err = convert(c).err().expect("unknown proxy should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("NO_SUCH_PROXY"), "{msg}");
+        assert!(msg.contains("dns.nameserver"), "{msg}");
+    }
+
+    #[test]
+    fn dns_fallback_rejects_unknown_proxy() {
+        let cfg = r#"
+        dns:
+          enable: true
+          nameserver:
+            - "1.1.1.1"
+          fallback:
+            - "8.8.8.8#MISSING_FALLBACK"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        let err = convert(c).err().expect("unknown proxy should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("MISSING_FALLBACK"), "{msg}");
+        assert!(msg.contains("dns.fallback"), "{msg}");
+    }
+
+    #[test]
+    fn dns_nameserver_policy_rejects_unknown_proxy() {
+        let cfg = r#"
+        dns:
+          enable: true
+          nameserver:
+            - "1.1.1.1"
+          nameserver-policy:
+            "example.com": "8.8.8.8#MISSING_POLICY"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        let err = convert(c).err().expect("unknown proxy should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("MISSING_POLICY"), "{msg}");
+        assert!(msg.contains("dns.nameserver-policy"), "{msg}");
+    }
+
+    #[test]
+    fn dns_nameserver_accepts_known_proxy_group_and_builtins() {
+        let cfg = r#"
+        proxies:
+          - { name: s1, type: socks5, server: 127.0.0.1, port: 1080 }
+        proxy-groups:
+          - { name: PROXY, type: select, proxies: [s1, DIRECT] }
+        dns:
+          enable: true
+          nameserver:
+            - "8.8.8.8#s1"
+            - "8.8.4.4#PROXY"
+            - "1.1.1.1#DIRECT"
+            - "9.9.9.9#GLOBAL"
+            - "1.0.0.1#REJECT"
+          fallback:
+            - "8.8.8.8#PROXY"
+          nameserver-policy:
+            "example.com": "8.8.8.8#s1"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        assert!(convert(c).is_ok());
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn dns_bootstrap_nameservers_warn_on_proxy() {
+        let cfg = r#"
+        proxies:
+          - { name: s1, type: socks5, server: 127.0.0.1, port: 1080 }
+        dns:
+          enable: true
+          default-nameserver:
+            - "8.8.8.8#s1"
+          proxy-server-nameserver:
+            - "1.1.1.1#s1"
+          nameserver:
+            - "8.8.8.8"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        assert!(convert(c).is_ok());
+        assert!(logs_contain("dns.default-nameserver"));
+        assert!(logs_contain("dns.proxy-server-nameserver"));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn dns_bootstrap_nameservers_do_not_warn_on_direct() {
+        let cfg = r#"
+        dns:
+          enable: true
+          default-nameserver:
+            - "8.8.8.8#DIRECT"
+          proxy-server-nameserver:
+            - "1.1.1.1#DIRECT"
+          nameserver:
+            - "8.8.8.8"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        assert!(convert(c).is_ok());
+        assert!(!logs_contain("dns.default-nameserver"));
+        assert!(!logs_contain("dns.proxy-server-nameserver"));
+    }
+
+    #[test]
+    fn dns_disabled_skips_nameserver_proxy_validation() {
+        let cfg = r#"
+        dns:
+          enable: false
+          nameserver:
+            - "8.8.8.8#NO_SUCH_PROXY"
+        "#;
+        let c = cfg.parse::<def::Config>().expect("should parse");
+        assert!(convert(c).is_ok());
     }
 }

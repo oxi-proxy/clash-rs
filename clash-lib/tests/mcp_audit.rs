@@ -114,7 +114,6 @@ const ROUTED_DNS: &str = r#"  respect-rules: true
     - "udp://9.9.9.9#Chain"
     - "udp://8.8.4.4#LB"
     - "udp://1.0.0.1#DChain"
-    - "udp://8.8.8.4#Missing"
     - "udp://8.8.8.5#UT"
   nameserver-policy:
     "example.com": "udp://4.4.4.4""#;
@@ -170,7 +169,6 @@ async fn audit_and_leaks_follow_runtime_state() {
     assert!(!d.contains("1.1.1.1"), "tcp is routed to s1: {d}");
     assert!(!d.contains("9.9.9.9"), "relay through s1 is proxied: {d}");
     assert!(d.contains("1.0.0.1:53#DChain"), "DIRECT-only relay: {d}");
-    assert!(d.contains("8.8.8.4:53#Missing"), "missing falls back: {d}");
     assert!(!d.contains("8.8.8.5"), "url-test may pick either: {d}");
     let unverified =
         finding(&leaks, "plaintext-dns-unverified").expect("unverified");
