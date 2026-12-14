@@ -56,7 +56,7 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
         None
     }
 
-    /// 手动测速后强制切换到最低延迟节点 (忽略 tolerance)
-    /// 默认空实现, 仅 url-test group 覆盖
+    /// Switches to the node with the lowest delay after a manual test, ignoring
+    /// the tolerance. Only url-test groups do anything here.
     fn force_fastest(&self) {}
 }

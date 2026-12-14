@@ -58,7 +58,6 @@ async fn integration_test() {
         then.status(200).body("Mock response for testing");
     });
 
-    // 使用 reqwest 客户端发送请求
     let client = reqwest::Client::new();
 
     let response = client
@@ -83,7 +82,6 @@ async fn integration_test() {
 
     wait_port_ready(8899).expect("Proxy port is not ready");
 
-    // 使用 reqwest 通过 SOCKS5 代理发送请求
     let proxy = reqwest::Proxy::all("socks5://127.0.0.1:8899")
         .expect("Failed to create proxy");
 

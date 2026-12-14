@@ -498,10 +498,8 @@ impl OutboundManager {
                         self.proxy_health.clone(),
                     );
 
-                    // url-test 也注册 selector_control, 支持手动锁定节点
-                    // (PUT /proxies/AUTO {"name":"JP01"} 会锁定到JP01,
-                    // 不自动切换) url_test_arc 同时实现
-                    // OutboundHandler 和 SelectorControl
+                    // Also selectable: `PUT /proxies/<group>` pins a node and
+                    // stops the automatic switching.
                     let url_test_arc: Arc<urltest::Handler> = Arc::new(url_test);
                     handlers.insert(
                         proto.name.clone(),

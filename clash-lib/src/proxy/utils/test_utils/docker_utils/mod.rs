@@ -50,7 +50,7 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
         networks.refresh(true);
 
         trace!("networks: {:?}", networks);
-        // 收集所有有流量的网卡的 IPv4 地址
+        // Interfaces without a MAC address, such as loopback, are skipped.
         let mut active_interfaces = networks
             .iter()
             .filter(|(_, data)| {
@@ -58,7 +58,7 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
             })
             .collect::<Vec<_>>();
 
-        // 按流量排序：优先按发送流量降序，其次按接收流量降序
+        // Busiest first, by bytes sent and then received.
         active_interfaces.sort_by(|a, b| {
             b.1.total_transmitted()
                 .cmp(&a.1.total_transmitted())
@@ -71,13 +71,10 @@ fn destination_list(gateway_ip: Option<String>) -> Vec<String> {
                 data
             );
 
-            // 获取该网卡的所有 IP 地址
             for ip_network in data.ip_networks() {
                 let addr = ip_network.addr;
-                // 只添加 IPv4 地址，排除 loopback
                 if addr.is_ipv4() && !addr.is_loopback() {
                     let ip_str = addr.to_string();
-                    // 跳过已存在的 IP
                     if !destination_list.contains(&ip_str) {
                         debug!(
                             "Found IPv4 address on {}: {}",
