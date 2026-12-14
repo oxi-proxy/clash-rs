@@ -5,7 +5,7 @@ use tokio_util::codec::{Decoder, Encoder};
 use tracing::debug;
 
 use crate::{
-    proxy::datagram::UdpPacket,
+    proxy::{datagram::UdpPacket, utils::ToCanonical},
     session::{SocksAddr, SocksAddrType},
 };
 
@@ -49,7 +49,11 @@ impl Decoder for TrojanUdpCodec {
                 src.advance(frame.data_len);
                 Ok(Some(UdpPacket {
                     data,
-                    src_addr: frame.addr,
+                    // Dual-stack servers report IPv4 sources as mapped IPv6.
+                    src_addr: match frame.addr {
+                        SocksAddr::Ip(addr) => addr.to_canonical().into(),
+                        domain => domain,
+                    },
                     dst_addr: SocksAddr::any_ipv4(),
                     inbound_user: None,
                 }))
@@ -236,6 +240,15 @@ mod tests {
         let p = stream.next().await.unwrap();
         assert_eq!((p.src_addr, p.data), (domain, b"third packet".to_vec()));
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn mapped_ipv4_sources_are_canonical() -> anyhow::Result<()> {
+        let mapped: SocksAddr = "[::ffff:8.8.8.8]:53".parse()?;
+        let mut buf = BytesMut::from(&frame(&mapped, b"x")[..]);
+        let packet = TrojanUdpCodec.decode(&mut buf)?;
+        assert_eq!(packet.map(|p| p.src_addr), Some("8.8.8.8:53".parse()?));
+        Ok(())
     }
 
     #[tokio::test]

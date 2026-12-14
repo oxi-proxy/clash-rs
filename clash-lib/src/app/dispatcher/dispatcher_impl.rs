@@ -23,7 +23,7 @@ use futures::{SinkExt, StreamExt};
 // of the crate.
 use portable_atomic::AtomicU64;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{Debug, Formatter},
     net::SocketAddr,
     sync::{Arc, Weak, atomic::Ordering},
@@ -510,9 +510,17 @@ async fn single_udp_destination(handler: &AnyOutboundHandler) -> bool {
         };
         match group.get_active_proxy().await {
             Some(active) => pending.push(active),
-            // Only the last hop of a relay sees the destination.
+            // Only the last hop of a relay sees the destination, but DIRECT
+            // passes it on to the hop before.
             None if matches!(handler.proto(), OutboundType::Relay) => {
-                pending.extend(group.get_proxies().await.pop());
+                for hop in group.get_proxies().await.into_iter().rev() {
+                    let may_be_direct = matches!(hop.proto(), OutboundType::Direct)
+                        || hop.try_as_group_handler().is_some();
+                    pending.push(hop);
+                    if !may_be_direct {
+                        break;
+                    }
+                }
             }
             None => pending.extend(group.get_proxies().await),
         }
@@ -642,12 +650,15 @@ async fn relay_udp_session<W, R>(
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
     // Only kept while the session has had a single destination: with several,
-    // an unmatched IP reply cannot be attributed and keeps its real source.
+    // an unmatched IP reply keeps its real source unless its port fits only
+    // one.
     let mut sole_orig: Option<SocksAddr> = None;
     let mut many_origs = false;
     // A domain source can't reach IP-only inbounds such as TUN, so it still
     // falls back to the latest destination.
     let mut last_orig: Option<SocksAddr> = None;
+    // Destinations sent to as they are: replies from them need no mapping.
+    let mut plain_dests: HashSet<SocksAddr> = HashSet::new();
     loop {
         tokio::select! {
             // local -> remote
@@ -664,6 +675,8 @@ async fn relay_udp_session<W, R>(
                         orig_map.remove(&k);
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
+                } else if plain_dests.len() < ORIG_MAP_MAX {
+                    plain_dests.insert(orig.clone());
                 }
                 match remote_w.send(packet).await {
                     // Only a destination we reached counts.
@@ -706,17 +719,24 @@ async fn relay_udp_session<W, R>(
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.
                 activity.touch();
-                if let Some(orig) =
-                    orig_map.get(&packet.src_addr).cloned()
-                {
-                    packet.src_addr = orig;
-                } else if !orig_map.is_empty()
-                    && let Some(fallback) = sole_orig.as_ref().or(last_orig
-                        .as_ref()
-                        .filter(|_| packet.src_addr.is_domain()))
-                {
-                    // Proxy didn't echo dst_addr as src.
-                    packet.src_addr = fallback.clone();
+                let orig = orig_map.get(&packet.src_addr).or_else(|| {
+                    if plain_dests.contains(&packet.src_addr)
+                        || plain_dests.len() >= ORIG_MAP_MAX
+                    {
+                        None
+                    } else if packet.src_addr.is_domain() {
+                        sole_orig.as_ref().or(last_orig.as_ref())
+                    } else if orig_map.is_empty() {
+                        None
+                    } else {
+                        // Proxy didn't echo dst_addr as src.
+                        sole_orig.as_ref().or_else(|| {
+                            sole_orig_on_port(&orig_map, packet.src_addr.port())
+                        })
+                    }
+                });
+                if let Some(orig) = orig {
+                    packet.src_addr = orig.clone();
                 }
                 packet.dst_addr = sess.source.into();
                 trace!(
@@ -741,6 +761,18 @@ async fn relay_udp_session<W, R>(
     tokio::spawn(async move {
         let _ = tokio::time::timeout(Duration::from_secs(1), remote_w.close()).await;
     });
+}
+
+/// The rewritten destination on `port`, if there is exactly one.
+fn sole_orig_on_port(
+    orig_map: &HashMap<SocksAddr, SocksAddr>,
+    port: u16,
+) -> Option<&SocksAddr> {
+    let mut origs = orig_map.iter().filter(|(dest, _)| dest.port() == port);
+    match (origs.next(), origs.next()) {
+        (Some((_, orig)), None) => Some(orig),
+        _ => None,
+    }
 }
 
 pub(crate) async fn reverse_lookup(
@@ -809,6 +841,9 @@ const UDP_SESSION_SWEEP: Duration = Duration::from_secs(10);
 /// Packets queued per association, including while it is still connecting.
 /// A full queue drops the packet rather than wait for the outbound.
 const UDP_SESSION_QUEUE: usize = 256;
+/// Associations one client socket may have through an outbound that needs one
+/// per destination: each can be a TCP connection of its own.
+const UDP_SESSION_MAX_DESTINATIONS: usize = 256;
 /// Routing decisions cached per inbound session.
 const ROUTE_CACHE_MAX: usize = 1024;
 /// How long a routing decision is reused, counted from when it was made.
@@ -940,7 +975,8 @@ impl TimeoutUdpSessionManager {
                 let mut alived = 0;
                 let mut expired = 0;
                 g.0.retain(|k, val| {
-                    let alive = val.activity.idle() < UDP_SESSION_TIMEOUT;
+                    let alive = !val.sender.is_closed()
+                        && val.activity.idle() < UDP_SESSION_TIMEOUT;
                     if !alive {
                         expired += 1;
                         trace!("udp session expired: {:?}", k);
@@ -992,13 +1028,15 @@ impl TimeoutUdpSessionManager {
             let own_key = own_key();
             let single_destination = single_destination.await;
             let mut map = self.map.write().await;
+            map.evict_stale(&shared_key, &handlers);
             match map
-                .get_outbound_sender_mut(&shared_key, &handlers)
-                .or_else(|| map.get_outbound_sender_mut(&own_key, &handlers))
+                .get_live_sender(&shared_key, &handlers)
+                .or_else(|| map.get_live_sender(&own_key, &handlers))
             {
                 Some(sender) => sender,
                 None => {
                     let key = if single_destination {
+                        map.make_room(&own_key);
                         own_key
                     } else {
                         shared_key
@@ -1036,6 +1074,12 @@ struct OutboundHandleKey {
     /// Set when the outbound's associations reach a single destination, so
     /// each destination gets its own.
     destination: Option<SocksAddr>,
+}
+
+impl OutboundHandleKey {
+    fn same_client(&self, other: &Self) -> bool {
+        self.src_addr == other.src_addr && self.outbound_name == other.outbound_name
+    }
 }
 
 // A provider refresh can replace an outbound or a group's active member under
@@ -1114,19 +1158,37 @@ impl OutboundHandleMap {
             .map(|val| val.sender.clone())
     }
 
-    fn get_outbound_sender_mut(
+    /// Ends this client's associations that are closed or were opened through
+    /// handlers no longer in use.
+    fn evict_stale(
         &mut self,
-        key: &OutboundHandleKey,
+        client: &OutboundHandleKey,
         handlers: &UdpSessionHandlers,
-    ) -> Option<OutboundPacketSender> {
-        let val = self.0.get_mut(key)?;
-        if !val.sender.is_closed() && val.handlers.matches(handlers) {
-            return Some(val.sender.clone());
+    ) {
+        self.0.retain(|key, val| {
+            let keep = !key.same_client(client)
+                || (!val.sender.is_closed() && val.handlers.matches(handlers));
+            if !keep {
+                trace!("evicting stale outbound udp session {key:?}");
+                val.rw_handle.abort();
+            }
+            keep
+        });
+    }
+
+    /// Ends this client's longest idle association when it has
+    /// `UDP_SESSION_MAX_DESTINATIONS` of them.
+    fn make_room(&mut self, client: &OutboundHandleKey) {
+        let own = || self.0.iter().filter(|(key, _)| key.same_client(client));
+        if own().count() < UDP_SESSION_MAX_DESTINATIONS {
+            return;
         }
-        trace!("evicting stale outbound udp session {key:?}");
-        val.rw_handle.abort();
-        self.0.remove(key);
-        None
+        let idlest = own()
+            .max_by_key(|(_, val)| val.activity.idle())
+            .map(|(key, _)| key.clone());
+        if let Some(val) = idlest.and_then(|key| self.0.remove(&key)) {
+            val.rw_handle.abort();
+        }
     }
 }
 
@@ -1172,13 +1234,14 @@ mod tests {
         map.insert(udp_key(), route(), handle, tx, Activity::new());
 
         // Receiver alive: the cached sender is reused.
-        assert!(map.get_outbound_sender_mut(&udp_key(), &route()).is_some());
+        map.evict_stale(&udp_key(), &route());
+        assert!(map.get_live_sender(&udp_key(), &route()).is_some());
 
         // Receiver dropped (its rw_handle ended): the entry is evicted so the
         // caller rebuilds the association instead of writing to a dead channel.
         drop(rx);
-        assert!(map.get_outbound_sender_mut(&udp_key(), &route()).is_none());
-        // The entry is removed, not merely skipped.
+        assert!(map.get_live_sender(&udp_key(), &route()).is_none());
+        map.evict_stale(&udp_key(), &route());
         assert!(map.0.is_empty());
     }
 
@@ -1194,15 +1257,19 @@ mod tests {
         };
         map.insert(udp_key(), route(&member), handle, tx, Activity::new());
 
-        assert!(
-            map.get_outbound_sender_mut(&udp_key(), &route(&member))
-                .is_some()
-        );
+        // Also ends the associations for single destinations.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<(UdpPacket, SocksAddr)>(4);
+        let own_key = OutboundHandleKey {
+            destination: Some(packet().1),
+            ..udp_key()
+        };
+        let handle = tokio::spawn(async {});
+        map.insert(own_key, route(&member), handle, tx, Activity::new());
+
+        map.evict_stale(&udp_key(), &route(&member));
+        assert_eq!(map.0.len(), 2);
         let replacement = outbound("proxy");
-        assert!(
-            map.get_outbound_sender_mut(&udp_key(), &route(&replacement))
-                .is_none()
-        );
+        map.evict_stale(&udp_key(), &route(&replacement));
         assert!(map.0.is_empty());
     }
 
@@ -1395,7 +1462,11 @@ mod tests {
             ));
             for (fake, domain) in targets {
                 let fake: SocksAddr = fake.parse().unwrap();
-                let dest = SocksAddr::Domain(domain.to_string(), 443);
+                let dest = if domain.is_empty() {
+                    fake.clone()
+                } else {
+                    SocksAddr::Domain(domain.to_string(), 443)
+                };
                 fwd_tx
                     .send((UdpPacket::new(b"q".to_vec(), src().into(), fake), dest))
                     .await
@@ -1421,6 +1492,23 @@ mod tests {
             "198.18.0.1:443".parse().unwrap()
         );
         assert_eq!(reply_src(&two, real.clone()).await, real);
+        // Plain targets keep their address, and leave the only fake IP on the
+        // reply's port unambiguous.
+        let mixed = [("198.18.0.1:443", "a.example"), ("8.8.8.8:443", "")];
+        let plain: SocksAddr = "8.8.8.8:443".parse().unwrap();
+        let peer: SocksAddr = "9.9.9.9:50000".parse().unwrap();
+        assert_eq!(
+            reply_src(&mixed, real.clone()).await,
+            "198.18.0.1:443".parse().unwrap()
+        );
+        assert_eq!(reply_src(&mixed, plain.clone()).await, plain);
+        // Not even without a fake IP, where a domain names the plain target.
+        assert_eq!(
+            reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))
+                .await,
+            plain
+        );
+        assert_eq!(reply_src(&mixed, peer.clone()).await, peer);
         // A domain source can't be delivered to TUN: use the latest target.
         assert_eq!(
             reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
@@ -1457,7 +1545,7 @@ mod tests {
             proxy::{
                 group::{loadbalance, relay},
                 mocks::MockDummyProxyProvider,
-                vmess,
+                trojan, vmess,
             },
         };
 
@@ -1475,6 +1563,17 @@ mod tests {
                 transport: None,
                 tls: None,
             }));
+        let trojan: AnyOutboundHandler =
+            Arc::new(trojan::Handler::new(trojan::HandlerOptions {
+                name: "trojan".to_owned(),
+                common_opts: Default::default(),
+                server: "a.test".to_owned(),
+                port: 1,
+                password: String::new(),
+                udp: true,
+                tls: None,
+                transport: None,
+            }));
         assert!(single_udp_destination(&vmess).await);
         assert!(!single_udp_destination(&direct).await);
 
@@ -1482,7 +1581,9 @@ mod tests {
         for (members, balanced, relayed) in [
             ([&direct, &direct], false, false),
             ([&direct, &vmess], true, true),
-            ([&vmess, &direct], true, false),
+            // DIRECT passes the destination on to the hop before it.
+            ([&vmess, &direct], true, true),
+            ([&vmess, &trojan], true, false),
         ] {
             let members: Vec<AnyOutboundHandler> =
                 members.into_iter().cloned().collect();
@@ -1530,6 +1631,33 @@ mod tests {
             }
             assert_eq!(mgr.map.read().await.0.len(), expected);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_is_limited_to_a_number_of_single_destination_associations() {
+        let mut map = OutboundHandleMap::new();
+        let handler = outbound("proxy");
+        let key = |port| OutboundHandleKey {
+            destination: Some((std::net::Ipv4Addr::LOCALHOST, port).into()),
+            ..udp_key()
+        };
+        let mut receivers = vec![];
+        for port in 0..UDP_SESSION_MAX_DESTINATIONS as u16 + 1 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            receivers.push(rx);
+            map.make_room(&key(port));
+            map.insert(
+                key(port),
+                UdpSessionHandlers::new(&handler, None),
+                tokio::spawn(async {}),
+                tx,
+                Activity::new(),
+            );
+        }
+        assert_eq!(map.0.len(), UDP_SESSION_MAX_DESTINATIONS);
+        assert!(!map.0.contains_key(&key(0)), "the longest idle one ends");
+        assert!(map.0.contains_key(&key(1)));
     }
 
     /// A connect that hangs must not hold up packets for other flows, and
