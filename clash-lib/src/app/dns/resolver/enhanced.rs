@@ -8,7 +8,7 @@ use crate::{
     common::{singleflight::SingleFlight, trie},
     config::def::DNSMode,
     dns::{
-        ClashResolver, Config, ResolverKind, RuleDispatch, RuleSets,
+        ClashResolver, Config, ProxyServers, ResolverKind, RuleDispatch, RuleSets,
         ThreadSafeDNSClient,
         config::PolicyMatcher,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
@@ -96,7 +96,7 @@ pub struct EnhancedResolver {
 
     proxy_resolver: Option<Vec<ThreadSafeDNSClient>>,
     /// Upstream proxy names must bypass fake-IP resolution.
-    proxy_server_domains: Option<trie::StringTrie<bool>>,
+    proxy_servers: ProxyServers,
 
     fake_dns: Option<FakeDns>,
 
@@ -147,7 +147,7 @@ impl EnhancedResolver {
             rule_sets: Default::default(),
 
             proxy_resolver: None,
-            proxy_server_domains: None,
+            proxy_servers: Default::default(),
 
             fake_dns: None,
 
@@ -190,7 +190,7 @@ impl EnhancedResolver {
             rule_sets: Default::default(),
 
             proxy_resolver: None,
-            proxy_server_domains: None,
+            proxy_servers: Default::default(),
 
             fake_dns: None,
 
@@ -226,24 +226,8 @@ impl EnhancedResolver {
                 None
             };
 
-        // Only plain outbounds are available before the manager finishes
-        // initialization.
-        let plain_outbounds = outbounds.read().await;
-        let proxy_server_domains = plain_outbounds
-            .values()
-            .filter_map(|x| x.server_name())
-            .collect::<Vec<_>>();
-
-        let proxy_server_domains_trie = if !proxy_server_domains.is_empty() {
-            let mut domains = trie::StringTrie::new();
-            for server in proxy_server_domains {
-                domains.insert(&Self::proxy_domain_key(server), Arc::new(true));
-                debug!("added proxy server domain: {}", server);
-            }
-            Some(domains)
-        } else {
-            None
-        };
+        // Providers add theirs once they load.
+        cfg.proxy_servers.set(None, outbounds.read().await.values());
 
         if mmdb.is_none() && cfg.fallback_filter.uses_geoip() {
             warn!(
@@ -364,7 +348,7 @@ impl EnhancedResolver {
             },
 
             proxy_resolver,
-            proxy_server_domains: proxy_server_domains_trie,
+            proxy_servers: cfg.proxy_servers,
 
             reverse_lookup_cache: Some(Arc::new(RwLock::new(
                 lru_time_cache::LruCache::with_expiry_duration_and_capacity(
@@ -582,16 +566,6 @@ impl EnhancedResolver {
         self.pending_lookups.clear();
     }
 
-    fn proxy_domain_key(host: &str) -> String {
-        host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
-    }
-
-    fn is_proxy_server_domain(&self, host: &str) -> bool {
-        self.proxy_server_domains.as_ref().is_some_and(|domains| {
-            domains.search(&Self::proxy_domain_key(host)).is_some()
-        })
-    }
-
     fn hosts_entry(&self, host: &str) -> Option<&[net::IpAddr]> {
         let node = self.hosts.as_ref()?.search(&normalize_domain(host))?;
         node.get_data().map(Vec::as_slice)
@@ -599,7 +573,7 @@ impl EnhancedResolver {
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
         self.fake_dns.as_ref().filter(|pool| {
-            !self.is_proxy_server_domain(host) && !pool.should_skip(host)
+            !self.proxy_servers.contains(host) && !pool.should_skip(host)
         })
     }
 
@@ -625,7 +599,7 @@ impl EnhancedResolver {
         // if configured
         if let Some(proxy_resolver) = &self.proxy_resolver
             && let Some(domain) = EnhancedResolver::domain_name_of_message(message)
-            && self.is_proxy_server_domain(&domain)
+            && self.proxy_servers.contains(&domain)
         {
             debug!(
                 "using proxy-server-nameserver for proxy server domain: {}",
@@ -1693,11 +1667,7 @@ dns:
         )
         .await;
 
-        // proxy_resolver is set from config; proxy_server_domains is None
-        // because no outbound handlers are registered (domains come
-        // from server_name()).
         assert!(resolver.proxy_resolver.is_some());
-        assert!(resolver.proxy_server_domains.is_none());
     }
 
     #[tokio::test]
@@ -1751,7 +1721,6 @@ dns:
 
         // Should not have proxy_resolver when proxy_server_nameserver is empty
         assert!(resolver.proxy_resolver.is_none());
-        assert!(resolver.proxy_server_domains.is_none());
     }
 
     /// Build a test outbound registry containing socks5 handlers whose
@@ -1834,8 +1803,6 @@ dns:
         );
 
         let (config, _) = make_proxy_nameserver_config();
-        // Two domain-based proxies and one IP-based — IP should not appear in
-        // trie.
         let outbounds = make_outbound_registry(&[
             ("proxy-a", "proxy.example.com"),
             ("proxy-b", "vpn.example.net"),
@@ -1847,13 +1814,8 @@ dns:
                 .await;
 
         assert!(resolver.proxy_resolver.is_some());
-        let domains = resolver.proxy_server_domains.as_ref().expect(
-            "proxy_server_domains should be Some when domain-named outbounds exist",
-        );
-        assert!(domains.search("proxy.example.com").is_some());
-        assert!(domains.search("vpn.example.net").is_some());
-        // IP entries are inserted but DNS queries will never match them
-        assert!(domains.search("1.2.3.4").is_some());
+        assert!(resolver.proxy_servers.contains("proxy.example.com"));
+        assert!(resolver.proxy_servers.contains("vpn.example.net"));
     }
 
     #[tokio::test]
@@ -1874,16 +1836,7 @@ dns:
             EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
                 .await;
 
-        // Sanity: the trie was built
-        assert!(resolver.proxy_server_domains.is_some());
-        assert!(
-            resolver
-                .proxy_server_domains
-                .as_ref()
-                .unwrap()
-                .search("one.one.one.one")
-                .is_some()
-        );
+        assert!(resolver.proxy_servers.contains("one.one.one.one"));
 
         // The domain should resolve successfully through the proxy nameserver
         // path.
@@ -1917,8 +1870,8 @@ dns:
             EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
                 .await;
 
-        assert!(resolver.is_proxy_server_domain("proxy.example.com"));
-        assert!(!resolver.is_proxy_server_domain("target.example.com"));
+        assert!(resolver.proxy_servers.contains("proxy.example.com"));
+        assert!(!resolver.proxy_servers.contains("target.example.com"));
     }
 
     #[tokio::test]

@@ -882,6 +882,7 @@ async fn create_components(
     let dns_listen = config.dns.listen.clone();
     let dns_enable = config.dns.enable;
     let dns_rule_sets = config.dns.rule_sets.clone();
+    let proxy_servers = config.dns.proxy_servers.clone();
 
     let pending_country_mmdb: Option<dns::PendingMmdb> = config
         .general
@@ -931,6 +932,7 @@ async fn create_components(
             proxy_providers: config.proxy_providers,
             proxy_names: config.proxy_names,
             dns_resolver: dns_resolver.clone(),
+            proxy_servers,
             cache_store: cache_store.clone(),
             cwd: cwd.to_string_lossy().to_string(),
             proxy_health,

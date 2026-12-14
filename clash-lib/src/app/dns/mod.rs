@@ -14,6 +14,7 @@ mod dns_client;
 mod fakeip;
 mod filters;
 mod helper;
+mod proxy_servers;
 pub mod resolver;
 mod rule_dispatch;
 mod rule_sets;
@@ -23,6 +24,7 @@ mod server;
 pub use config::{Config, EdnsClientSubnet};
 
 pub use filters::PendingMmdb;
+pub use proxy_servers::ProxyServers;
 pub use rule_dispatch::RuleDispatch;
 pub use rule_sets::RuleSets;
 

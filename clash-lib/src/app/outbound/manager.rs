@@ -2,7 +2,7 @@ use super::utils::proxy_groups_dag_sort;
 use crate::{
     Error,
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ProxyServers, ThreadSafeDNSResolver},
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyHealth,
@@ -12,6 +12,7 @@ use crate::{
                 http_vehicle,
                 proxy_provider::{
                     ArcProxyProvider, PlainProvider, ProxySetProvider,
+                    ProxySetProviderOptions,
                 },
             },
         },
@@ -61,6 +62,8 @@ pub(crate) struct OutboundManagerOptions {
     /// Proxies and groups in config order, which GLOBAL lists them in.
     pub proxy_names: Vec<String>,
     pub dns_resolver: ThreadSafeDNSResolver,
+    /// Told the servers of the proxies that providers load.
+    pub proxy_servers: ProxyServers,
     pub cache_store: ThreadSafeCacheFile,
     pub cwd: String,
     pub proxy_health: ProxyHealth,
@@ -97,6 +100,7 @@ impl OutboundManager {
             proxy_providers,
             proxy_names,
             dns_resolver,
+            proxy_servers,
             cache_store,
             cwd,
             proxy_health,
@@ -129,8 +133,14 @@ impl OutboundManager {
         }
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
-            .await?;
+        m.load_proxy_providers(
+            cwd,
+            proxy_providers,
+            dns_resolver,
+            proxy_servers,
+            plugins,
+        )
+        .await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -667,6 +677,7 @@ impl OutboundManager {
         cwd: String,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
+        proxy_servers: ProxyServers,
         plugins: Plugins,
     ) -> Result<(), Error> {
         let proxy_health = &self.proxy_health;
@@ -682,15 +693,16 @@ impl OutboundManager {
                   interval_secs: u64,
                   hc: HealthCheck|
                   -> Result<ArcProxyProvider, Error> {
-                ProxySetProvider::new(
-                    name.to_owned(),
-                    Duration::from_secs(interval_secs),
+                ProxySetProvider::new(ProxySetProviderOptions {
+                    name: name.to_owned(),
+                    interval: Duration::from_secs(interval_secs),
                     vehicle,
                     hc,
-                    Some(registry.clone()),
-                    Some(provider_cwd.clone()),
-                    plugins.clone(),
-                )
+                    registry: Some(registry.clone()),
+                    proxy_servers: proxy_servers.clone(),
+                    cwd: Some(provider_cwd.clone()),
+                    plugins: plugins.clone(),
+                })
                 .map(|p| Arc::new(p) as ArcProxyProvider)
                 .map_err(|x| {
                     Error::InvalidConfig(format!("invalid provider config: {x}"))
@@ -797,6 +809,7 @@ mod tests {
             proxy_providers: HashMap::new(),
             proxy_names: vec![],
             dns_resolver: Arc::new(MockClashResolver::new()),
+            proxy_servers: Default::default(),
             cache_store: ThreadSafeCacheFile::new("", false),
             cwd: ".".to_owned(),
             proxy_health: ProxyHealth::for_test(Arc::new(MockClashResolver::new())),

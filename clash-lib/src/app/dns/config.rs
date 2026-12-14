@@ -178,6 +178,7 @@ pub struct Config {
     pub hosts: Option<trie::StringTrie<Vec<IpAddr>>>,
     pub nameserver_policy: Vec<NameServerPolicy>,
     pub rule_sets: super::RuleSets,
+    pub proxy_servers: super::ProxyServers,
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     pub fw_mark: Option<SocketMark>,
     pub respect_rules: bool,
@@ -673,6 +674,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             fake_ip_filter,
             fake_ip_filter_rule_sets,
             rule_sets: Default::default(),
+            proxy_servers: Default::default(),
             store_fake_ip: c.profile.store_fake_ip,
             hosts: if dc.use_hosts && !c.hosts.is_empty() {
                 Config::parse_hosts(&c.hosts).ok()
