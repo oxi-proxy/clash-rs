@@ -546,7 +546,8 @@ fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error
     for rule in rules {
         // Connections carry other names in Punycode. Each label on its own:
         // a wildcard is not valid next to a right-to-left label.
-        let labels = rule.split('.').map(|label| {
+        let dots = ['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
+        let labels = rule.split(dots).map(|label| {
             if label.is_ascii() {
                 return Some(label.to_owned());
             }
@@ -728,6 +729,9 @@ mod tests {
             "%2a。星.org",
             "bad host例",
             "\u{ad}.invisible.org",
+            "\u{ad}。hidden.org",
+            "⒈\u{ad}.numbered.org",
+            "全。角．点｡org",
         ];
         let set = crate::common::succinct_set::DomainSet::from(
             super::make_domain_rules(rules.map(str::to_owned).to_vec())?,
@@ -743,6 +747,7 @@ mod tests {
             "www.xn--mgbh0fb.xn--wgbh1c",
             "xn--kiv.xn--fiqs8s",
             "12.example.org",
+            "xn--15q.xn--oy2a.xn--3px.org",
         ] {
             assert!(set.has(host), "{host}");
         }
@@ -750,6 +755,8 @@ mod tests {
         assert!(!set.has("a.b.xn--kiv.cn"));
         assert!(!set.has("a.xn--kiv.org"));
         assert!(!set.has("a.invisible.org"));
+        assert!(!set.has("a.hidden.org"));
+        assert!(!set.has("a.numbered.org"));
         Ok(())
     }
 
