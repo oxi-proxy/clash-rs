@@ -202,10 +202,8 @@ fn read_u64_length<R: Read>(reader: &mut R, field_name: &str) -> Result<usize> {
     let len = reader
         .read_i64::<BigEndian>()
         .with_context(|| format!("Failed to read MRS {field_name} length"))?;
-    if len < 0 {
-        bail!("Invalid negative length for {}: {}", field_name, len);
-    }
-    Ok(len as usize)
+    usize::try_from(len)
+        .with_context(|| format!("Invalid length for {field_name}: {len}"))
 }
 
 fn check_field_size(bytes: usize, field_name: &str) -> Result<()> {
@@ -225,15 +223,13 @@ fn read_u64_vec<R: Read>(
     field_name: &str,
 ) -> Result<Vec<u64>> {
     check_field_size(count.saturating_mul(8), field_name)?;
-    // Grows with the data that is really there, not with the claimed length.
-    let mut vec = Vec::new();
+    let mut vec = Vec::with_capacity(count);
     for i in 0..count {
         let val = reader.read_u64::<BigEndian>().with_context(|| {
             format!("Failed to read {field_name} data element #{i}")
         })?;
         vec.push(val);
     }
-    vec.shrink_to_fit();
     Ok(vec)
 }
 

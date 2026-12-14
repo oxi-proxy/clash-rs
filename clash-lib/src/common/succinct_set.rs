@@ -170,13 +170,21 @@ impl DomainSet {
     }
 
     /// The bitmap lists the nodes breadth first, each as one `0` per label and
-    /// a closing `1`. Every label leads to one node, plus the root.
+    /// a closing `1`. Every label leads to one node, plus the root. The last
+    /// node is always a leaf, so both bitmaps have a fixed size.
     fn is_well_formed(&self) -> bool {
         if self.label_bit_map.is_empty() {
             return self.labels.is_empty();
         }
+        let nodes = self.labels.len() + 1;
+        let bits = self.labels.len() + nodes;
+        if self.label_bit_map.len() != bits.div_ceil(64)
+            || self.leaves.len() != nodes.div_ceil(64)
+        {
+            return false;
+        }
         let (mut zeros, mut ones) = (0, 0);
-        for i in 0..self.label_bit_map.len() * 64 {
+        for i in 0..bits {
             if get_bit(&self.label_bit_map, i as isize) {
                 ones += 1;
                 // No label leads to the next node, so this must be the last.
@@ -192,7 +200,7 @@ impl DomainSet {
             .iter()
             .map(|w| w.count_ones() as usize)
             .sum();
-        zeros == self.labels.len() && ones == zeros + 1 && ones == total_ones
+        ones == nodes && ones == total_ones
     }
 
     fn init(&mut self) {
@@ -371,8 +379,10 @@ impl<T> From<StringTrie<T>> for DomainSet {
 }
 
 fn get_bit(bm: &[u64], i: isize) -> bool {
-    bm.get((i >> 6) as usize)
-        .is_some_and(|w| w & (1 << (i & 63) as usize) != 0)
+    if bm.is_empty() {
+        return false;
+    }
+    bm[(i >> 6) as usize] & (1 << (i & 63) as usize) != 0
 }
 
 fn set_bit(bm: &mut Vec<u64>, i: usize, v: bool) {
@@ -483,13 +493,16 @@ mod tests {
         let mut truncated_bitmap = parts();
         truncated_bitmap.1.pop();
         assert!(build(truncated_bitmap).is_none());
+        let mut padded_bitmap = parts();
+        padded_bitmap.1.push(0);
+        assert!(build(padded_bitmap).is_none());
         let mut all_zero = parts();
         all_zero.1.fill(0);
         assert!(build(all_zero).is_none());
 
         let mut no_leaves = parts();
         no_leaves.0.clear();
-        assert!(build(no_leaves).is_some_and(|s| !s.has("a.b.net")));
+        assert!(build(no_leaves).is_none());
 
         // Every accepted bitmap of this size must be safe to search.
         let mut accepted = 0;
