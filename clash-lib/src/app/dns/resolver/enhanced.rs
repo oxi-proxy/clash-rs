@@ -176,20 +176,23 @@ impl EnhancedResolver {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
         let hosts = cfg.hosts.map(Arc::new);
 
-        let default_resolver = Arc::new(Self::with_main(
-            make_clients(
-                cfg.default_nameserver.clone(),
-                None,
-                Arc::new(RwLock::new(std::collections::HashMap::new())),
-                edns_client_subnet.clone(),
-                cfg.fw_mark,
-                // default-nameserver is the bootstrap path used to resolve
-                // DoH/DoT hostnames — it MUST NOT go through the rule engine.
-                None,
-                interface.clone(),
+        let default_resolver = Arc::new(Self {
+            hosts: hosts.clone(),
+            ..Self::with_main(
+                make_clients(
+                    cfg.default_nameserver.clone(),
+                    None,
+                    Arc::new(RwLock::new(std::collections::HashMap::new())),
+                    edns_client_subnet.clone(),
+                    cfg.fw_mark,
+                    // default-nameserver is the bootstrap path used to resolve
+                    // DoH/DoT hostnames — it MUST NOT go through the rule engine.
+                    None,
+                    interface.clone(),
+                )
+                .await,
             )
-            .await,
-        ));
+        });
 
         let ipv6 = Arc::new(AtomicBool::new(cfg.ipv6));
         let proxy_resolver =
@@ -782,12 +785,12 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv4Addr>> {
-        if let Some(v) = self.hosts_entry(host) {
-            return Ok(pick_v4(v));
-        }
-
         if let Ok(ip) = host.parse::<net::Ipv4Addr>() {
             return Ok(Some(ip));
+        }
+
+        if let Some(v) = self.hosts_entry(host) {
+            return Ok(pick_v4(v));
         }
 
         if enhanced && let Some(fake) = self.fake_dns_for(host) {
@@ -1020,7 +1023,7 @@ mod tests {
 
     use crate::{
         app::dns::{
-            ClashResolver, ThreadSafeDNSClient, ThreadSafeDNSResolver,
+            ClashResolver, ThreadSafeDNSClient,
             config::{Config, NameServer},
             dns_client::{DNSNetMode, DnsClient, Opts},
             filters::{DomainFilter, FallbackFilter, FallbackMatcher, FallbackRule},
@@ -2036,9 +2039,13 @@ dns:
     /// Outbounds look names up with `enhanced` off, which leaves out fake IPs
     /// but not `hosts`. The nameservers are never reached.
     #[tokio::test]
-    async fn outbounds_get_hosts_entries() -> anyhow::Result<()> {
+    async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
         let mut hosts = crate::common::trie::StringTrie::new();
-        hosts.insert("+.lan.test", Arc::new(vec!["192.0.2.1".parse()?]));
+        hosts.insert(
+            "+.lan.test",
+            Arc::new(vec!["192.0.2.1".parse()?, "2001:db8::1".parse()?]),
+        );
+        hosts.insert("192.0.2.9", Arc::new(vec!["192.0.2.1".parse()?]));
         let nameserver = || NameServer {
             net: DNSNetMode::Udp,
             host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
@@ -2046,12 +2053,13 @@ dns:
             interface: None,
             proxy: None,
         };
-        let resolver: ThreadSafeDNSResolver = Arc::new(
+        let resolver = Arc::new(
             EnhancedResolver::new(
                 Config {
                     hosts: Some(hosts),
                     nameserver: vec![nameserver()],
                     proxy_server_nameserver: Some(vec![nameserver()]),
+                    ipv6: true,
                     ..Default::default()
                 },
                 ThreadSafeCacheFile::new("", false),
@@ -2062,14 +2070,21 @@ dns:
             )
             .await,
         );
-        let for_servers = resolver
-            .proxy_server_resolver()
-            .ok_or_else(|| anyhow::anyhow!("no resolver for proxy servers"))?;
-        for resolver in [resolver, for_servers] {
-            let ip = resolver.resolve("a.LAN.test", false).await?;
-            assert_eq!(ip, Some("192.0.2.1".parse()?));
-            let ips = resolver.resolve_all("lan.test", false).await?;
-            assert_eq!(ips, ["192.0.2.1".parse::<net::IpAddr>()?]);
+        let (Some(for_proxies), Some(for_nameservers)) =
+            (resolver.proxy_resolver.clone(), resolver.bootstrap.clone())
+        else {
+            anyhow::bail!("a resolver is missing");
+        };
+        for resolver in [resolver, for_proxies, for_nameservers] {
+            let v4 = resolver.resolve_v4("a.LAN.test", false).await?;
+            assert_eq!(v4, Some("192.0.2.1".parse()?));
+            if resolver.ipv6() {
+                let v6 = resolver.resolve_v6("lan.test", false).await?;
+                assert_eq!(v6, Some("2001:db8::1".parse()?));
+            }
+            // An address is not a name.
+            let literal = resolver.resolve_v4("192.0.2.9", false).await?;
+            assert_eq!(literal, Some("192.0.2.9".parse()?));
         }
         Ok(())
     }
