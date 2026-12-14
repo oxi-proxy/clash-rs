@@ -2,10 +2,7 @@ use super::inbound::InboundHandlerTrait;
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{
-        AllowLan, SourceFilter, TcpAcceptor, ToCanonical,
-        try_create_dualstack_tcplistener,
-    },
+    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical},
     session::{Network, Session, Type},
 };
 
@@ -54,12 +51,8 @@ impl InboundHandlerTrait for RedirInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let sources = Arc::new(SourceFilter::new(self.allow_lan.clone()));
-        let acceptor = TcpAcceptor::new(
-            try_create_dualstack_tcplistener(self.addr)?,
-            sources.clone(),
-            "redir",
-        );
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
 
         loop {
             let (socket, src_addr) = acceptor.accept().await;
@@ -72,10 +65,6 @@ impl InboundHandlerTrait for RedirInbound {
                     continue;
                 }
             };
-            if sources.is_listener(self.addr, orig_dst) {
-                warn!("redir: {src_addr} connected to the listener itself");
-                continue;
-            }
 
             let sess = Session {
                 network: Network::Tcp,

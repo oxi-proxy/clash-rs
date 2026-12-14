@@ -479,7 +479,7 @@ async fn http_proxy_forwards_protocol_upgrades() -> anyhow::Result<()> {
     client
         .write_all(
             format!(
-                "GET http://{target}/ws HTTP/1.1\r\nHost: {target}\r\nConnection: \
+                "GET ws://{target}/ws HTTP/1.1\r\nHost: {target}\r\nConnection: \
                  Upgrade\r\nUpgrade: websocket\r\n\r\n"
             )
             .as_bytes(),

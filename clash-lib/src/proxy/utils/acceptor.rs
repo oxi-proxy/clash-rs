@@ -122,38 +122,13 @@ impl SourceFilter {
         self.allows_at(host_addr(src), Instant::now(), list_local_ips)
     }
 
-    /// Whether a transparent inbound on `listen` got a connection meant for
-    /// itself, not a redirected one. Dialing `dst` would come back here.
-    #[cfg(any(
-        all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
-        all(feature = "redir", target_os = "linux")
-    ))]
-    pub fn is_listener(&self, listen: SocketAddr, dst: SocketAddr) -> bool {
-        let (listen, dst) = (listen.to_canonical(), dst.to_canonical());
-        listen.port() == dst.port()
-            && if listen.ip().is_unspecified() {
-                self.is_local_at(host_addr(dst), Instant::now(), list_local_ips)
-            } else {
-                listen.ip() == dst.ip()
-            }
-    }
-
     fn allows_at(
         &self,
         src: HostAddr,
         now: Instant,
         list: impl FnOnce() -> Vec<HostAddr>,
     ) -> bool {
-        self.allow_lan.get() || self.is_local_at(src, now, list)
-    }
-
-    fn is_local_at(
-        &self,
-        addr: HostAddr,
-        now: Instant,
-        list: impl FnOnce() -> Vec<HostAddr>,
-    ) -> bool {
-        if addr.0.is_loopback() {
+        if self.allow_lan.get() || src.0.is_loopback() {
             return true;
         }
         {
@@ -164,16 +139,16 @@ impl SourceFilter {
                 .listed_at
                 .is_some_and(|t| now.saturating_duration_since(t) < LOCAL_ADDRS_TTL)
             {
-                return local.ips.contains(&addr);
+                return local.ips.contains(&src);
             }
         }
         let ips = list();
-        let is_local = ips.contains(&addr);
+        let allowed = ips.contains(&src);
         *self.local.lock().unwrap_or_else(|e| e.into_inner()) = LocalAddrs {
             ips,
             listed_at: Some(now),
         };
-        is_local
+        allowed
     }
 }
 
@@ -276,28 +251,6 @@ mod tests {
         // Loopback never needs a listing.
         let loopback = host_addr(src("127.0.0.1", 0)?);
         assert!(filter.allows_at(loopback, later + LOCAL_ADDRS_TTL * 3, no_list));
-        Ok(())
-    }
-
-    #[cfg(any(
-        all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
-        all(feature = "redir", target_os = "linux")
-    ))]
-    #[test]
-    fn own_listener_is_told_from_redirected_targets() -> anyhow::Result<()> {
-        let filter = SourceFilter::new(true);
-        for (listen, dst, expected) in [
-            ("0.0.0.0:7895", "127.0.0.1:7895", true),
-            ("[::]:7895", "[::ffff:127.0.0.1]:7895", true),
-            ("127.0.0.1:7895", "127.0.0.1:7895", true),
-            // TEST-NET-3 is never a local address.
-            ("0.0.0.0:7895", "203.0.113.7:7895", false),
-            ("0.0.0.0:7895", "127.0.0.1:80", false),
-            ("127.0.0.1:7895", "127.0.0.2:7895", false),
-        ] {
-            let is_listener = filter.is_listener(listen.parse()?, dst.parse()?);
-            assert_eq!(is_listener, expected, "{listen} {dst}");
-        }
         Ok(())
     }
 

@@ -2,6 +2,7 @@ use crate::app::net::SocketMark;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -23,7 +24,10 @@ use tracing::{debug, instrument, warn};
 
 use crate::{
     app::dispatcher::Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::map_io_error},
+    common::{
+        auth::ThreadSafeAuthenticator, errors::map_io_error,
+        io::copy_buf_bidirectional_with_timeout,
+    },
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},
 };
@@ -33,7 +37,7 @@ use super::{auth::authenticate_req, connector::Connector};
 pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     let port = r.port_u16().unwrap_or(
         match r.scheme().map(|s| s.as_str()).unwrap_or("http") {
-            "http" => 80 as _,
+            "http" | "ws" => 80 as _,
             "https" => 443 as _,
             _ => return None,
         },
@@ -137,15 +141,21 @@ async fn tunnel(
     downstream: OnUpgrade,
     upstream: OnUpgrade,
 ) -> Result<(), ProxyError> {
+    const TIMEOUT: Duration = Duration::from_secs(10);
     let upgraded = futures::future::try_join(downstream, upstream);
-    let (downstream, upstream) = upgraded
+    let (downstream, upstream) = tokio::time::timeout(TIMEOUT, upgraded)
         .await
+        .map_err(|_| ProxyError::General("upgrade timed out".to_owned()))?
         .map_err(|e| ProxyError::General(e.to_string()))?;
-    tokio::io::copy_bidirectional(
+    copy_buf_bidirectional_with_timeout(
         &mut TokioIo::new(downstream),
         &mut TokioIo::new(upstream),
+        16 * 1024,
+        TIMEOUT,
+        TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|e| ProxyError::General(format!("{e:?}")))?;
     Ok(())
 }
 
@@ -223,6 +233,8 @@ mod tests {
             ),
             ("192.0.2.1:443", SocksAddr::Ip("192.0.2.1:443".parse()?)),
             ("http://[::1]/path", SocksAddr::Ip("[::1]:80".parse()?)),
+            ("ws://192.0.2.1/ws", SocksAddr::Ip("192.0.2.1:80".parse()?)),
+            ("ws://192.0.2.1:81/", SocksAddr::Ip("192.0.2.1:81".parse()?)),
             ("a.test:443", SocksAddr::Domain("a.test".to_owned(), 443)),
         ] {
             assert_eq!(maybe_socks_addr(&uri.parse()?), Some(expected));
