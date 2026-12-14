@@ -199,8 +199,9 @@ pub struct RuleProviderOptions {
     pub name: String,
     pub behavior: RuleSetBehavior,
     pub format: RuleSetFormat,
-    /// Inline providers have no interval and no vehicle.
+    /// How often to reload. A file is also watched for changes.
     pub interval: Option<Duration>,
+    /// Where the rules come from, unless they are all inline.
     pub vehicle: Option<ThreadSafeProviderVehicle>,
     pub mmdb: Option<MmdbLookup>,
     pub geodata: Option<GeoDataLookup>,
@@ -211,7 +212,7 @@ pub struct RuleProviderOptions {
 
 #[cfg(test)]
 impl RuleProviderOptions {
-    pub fn for_test(name: &str, behavior: RuleSetBehavior) -> Self {
+    pub(crate) fn for_test(name: &str, behavior: RuleSetBehavior) -> Self {
         Self {
             name: name.to_owned(),
             behavior,
@@ -881,6 +882,8 @@ mod tests {
         );
 
         let provider = Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+            format: RuleSetFormat::Yaml,
+            interval: None, // rely purely on file watching
             vehicle: Some(vehicle),
             mmdb: Some(Arc::new(mock_mmdb)),
             geodata: Some(Arc::new(mock_geodata)),

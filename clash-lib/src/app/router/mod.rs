@@ -1,7 +1,7 @@
 use super::{
     dns::ThreadSafeDNSResolver,
     remote_content_manager::providers::{
-        ThreadSafeProviderVehicle, file_vehicle, http_vehicle,
+        file_vehicle, http_vehicle,
         rule_provider::{
             RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
         },
@@ -247,8 +247,18 @@ impl Router {
         let mut rule_provider_registry: HashMap<String, ThreadSafeRuleProvider> =
             HashMap::new();
         for (name, provider) in rule_providers.into_iter() {
-            let (behavior, format, interval, vehicle, inline_rules) = match provider
-            {
+            let base = |behavior| RuleProviderOptions {
+                name: name.clone(),
+                behavior,
+                format: Default::default(),
+                interval: None,
+                vehicle: None,
+                mmdb: mmdb.clone(),
+                geodata: geodata.clone(),
+                inline_rules: None,
+                resolver: Some(resolver.clone()),
+            };
+            let opts = match provider {
                 RuleProviderDef::Http(http) => {
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().map_err(|e| {
@@ -262,13 +272,13 @@ impl Router {
                         http.header,
                         resolver.clone(),
                     );
-                    (
-                        http.behavior,
-                        http.format,
-                        Some(http.interval),
-                        Some(Arc::new(vehicle) as ThreadSafeProviderVehicle),
-                        http.inline_rules,
-                    )
+                    RuleProviderOptions {
+                        format: http.format.unwrap_or_default(),
+                        interval: Some(Duration::from_secs(http.interval)),
+                        vehicle: Some(Arc::new(vehicle)),
+                        inline_rules: http.inline_rules,
+                        ..base(http.behavior)
+                    }
                 }
                 RuleProviderDef::File(file) => {
                     let vehicle = file_vehicle::Vehicle::new(
@@ -277,31 +287,22 @@ impl Router {
                             .to_str()
                             .unwrap(),
                     );
-                    (
-                        file.behavior,
-                        file.format,
+                    RuleProviderOptions {
+                        format: file.format.unwrap_or_default(),
                         // Optional: the file is also watched for changes.
-                        file.interval,
-                        Some(Arc::new(vehicle) as ThreadSafeProviderVehicle),
-                        file.inline_rules,
-                    )
+                        interval: file.interval.map(Duration::from_secs),
+                        vehicle: Some(Arc::new(vehicle)),
+                        inline_rules: file.inline_rules,
+                        ..base(file.behavior)
+                    }
                 }
-                RuleProviderDef::Inline(inline) => {
-                    (inline.behavior, None, None, None, Some(inline.inline_rules))
-                }
+                RuleProviderDef::Inline(inline) => RuleProviderOptions {
+                    inline_rules: Some(inline.inline_rules),
+                    ..base(inline.behavior)
+                },
             };
-            let provider = RuleProviderImpl::new(RuleProviderOptions {
-                name: name.clone(),
-                behavior,
-                format: format.unwrap_or_default(),
-                interval: interval.map(Duration::from_secs),
-                vehicle,
-                mmdb: mmdb.clone(),
-                geodata: geodata.clone(),
-                inline_rules,
-                resolver: Some(resolver.clone()),
-            });
-            rule_provider_registry.insert(name, Arc::new(provider));
+            rule_provider_registry
+                .insert(name, Arc::new(RuleProviderImpl::new(opts)));
         }
 
         Ok(rule_provider_registry)
