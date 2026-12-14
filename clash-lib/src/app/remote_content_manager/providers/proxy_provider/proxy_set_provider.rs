@@ -9,16 +9,10 @@ use crate::{
         },
     },
     common::errors::map_io_error,
-    config::{
-        internal::proxy::{OutboundProxyProtocol, PROXY_GLOBAL},
-        safe_paths::SafePaths,
-    },
+    config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths},
     proxy::{
         AnyOutboundHandler, Plugins, reject,
-        utils::{
-            DirectConnector, OutboundHandlerRegistry, ProxyConnector,
-            RemoteConnector,
-        },
+        utils::{DialerConnector, OutboundHandlerRegistry},
     },
 };
 use async_trait::async_trait;
@@ -26,21 +20,13 @@ use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tracing::{debug, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct ProviderScheme {
     #[serde(rename = "proxies")]
     proxies: Option<Vec<HashMap<String, Value>>>,
-}
-
-struct Inner {
-    proxies: Vec<AnyOutboundHandler>,
 }
 
 type ProxyUpdater = Box<
@@ -56,7 +42,7 @@ type ProxyParser = Box<
 pub struct ProxySetProvider {
     fetcher: Fetcher<ProxyUpdater, ProxyParser>,
     hc: Arc<HealthCheck>,
-    inner: Arc<tokio::sync::RwLock<Inner>>,
+    inner: Arc<tokio::sync::RwLock<Vec<AnyOutboundHandler>>>,
 }
 
 impl ProxySetProvider {
@@ -86,7 +72,7 @@ impl ProxySetProvider {
             });
         }
 
-        let inner = Arc::new(tokio::sync::RwLock::new(Inner { proxies: vec![] }));
+        let inner = Arc::new(tokio::sync::RwLock::new(Vec::new()));
 
         let inner_clone = inner.clone();
 
@@ -95,83 +81,26 @@ impl ProxySetProvider {
         // Weak: the registry holds the groups that hold this provider, so a
         // strong reference would keep the whole old config alive after a
         // reload.
-        let registry = registry.as_ref().map(Arc::downgrade);
+        let registry = registry.as_ref().map(Arc::downgrade).unwrap_or_default();
         let updater: ProxyUpdater = Box::new(
             move |input: Vec<AnyOutboundHandler>| -> BoxFuture<'static, ()> {
                 let hc = hc_updater.clone();
                 let n = n.clone();
-                let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
+                let inner = inner_clone.clone();
                 let registry = registry.clone();
                 Box::pin(async move {
-                    if let Some(registry) = registry.as_ref().and_then(Weak::upgrade)
-                    {
-                        let reg = registry.read().await;
-                        // Still listed by GLOBAL.
-                        let replaced = inner.read().await.proxies.clone();
-                        let mut connectors: HashMap<
-                            String,
-                            Arc<dyn RemoteConnector>,
-                        > = HashMap::new();
-                        for handler in &input {
-                            if let Some(connector_name) = handler.support_dialer() {
-                                let mut outbound =
-                                    reg.get(connector_name).cloned().or_else(|| {
-                                        input
-                                            .iter()
-                                            .find(|p| p.name() == connector_name)
-                                            .cloned()
-                                    });
-                                // GLOBAL also has the proxies of other
-                                // providers. It is there once startup is done.
-                                if outbound.is_none()
-                                    && let Some(global) = reg.get(PROXY_GLOBAL)
-                                    && let Some(global) =
-                                        global.try_as_group_handler()
-                                {
-                                    outbound = global
-                                        .get_proxies()
-                                        .await
-                                        .into_iter()
-                                        .find(|p| {
-                                            p.name() == connector_name
-                                                && !replaced
-                                                    .iter()
-                                                    .any(|old| Arc::ptr_eq(old, p))
-                                        })
-                                        // Never dial without the first hop.
-                                        .or_else(|| {
-                                            Some(Arc::new(reject::Handler::new(
-                                                connector_name,
-                                            )))
-                                        });
-                                }
-                                if let Some(outbound) = outbound {
-                                    let connector = connectors
-                                        .entry(connector_name.to_string())
-                                        .or_insert_with(|| {
-                                            Arc::new(ProxyConnector::new(
-                                                outbound,
-                                                Box::new(DirectConnector::new()),
-                                            ))
-                                        });
-                                    handler
-                                        .register_connector(connector.clone())
-                                        .await;
-                                } else {
-                                    warn!(
-                                        provider = n.as_str(),
-                                        "connector '{connector_name}' for proxy \
-                                         '{}' not found",
-                                        handler.name()
-                                    );
-                                }
-                            }
-                        }
+                    for handler in &input {
+                        DialerConnector::register(
+                            handler,
+                            registry.clone(),
+                            Arc::downgrade(&inner),
+                        )
+                        .await;
                     }
                     {
-                        let mut inner = inner.write().await;
+                        let mut proxies = inner.write().await;
                         debug!("updating {} proxies for: {}", n, input.len());
-                        inner.proxies.clone_from(&input);
+                        proxies.clone_from(&input);
                     }
                     hc.update(input).await;
                     if hc.auto() {
@@ -347,7 +276,7 @@ impl Provider for ProxySetProvider {
 #[async_trait]
 impl ProxyProvider for ProxySetProvider {
     async fn proxies(&self) -> Vec<AnyOutboundHandler> {
-        self.inner.read().await.proxies.to_vec()
+        self.inner.read().await.clone()
     }
 
     async fn touch(&self) {

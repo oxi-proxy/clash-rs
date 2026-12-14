@@ -1,10 +1,14 @@
 use crate::app::net::SocketMark;
 use async_trait::async_trait;
+use futures::{FutureExt, future::BoxFuture};
 use std::{
+    collections::HashMap,
     fmt::Debug,
     net::SocketAddr,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
+    time::Duration,
 };
+use tokio::sync::RwLock;
 use tracing::trace;
 
 use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
@@ -18,6 +22,7 @@ use crate::{
         net::OutboundInterface,
     },
     common::errors::new_io_error,
+    config::internal::proxy::PROXY_GLOBAL,
     proxy::{
         AnyOutboundDatagram, AnyOutboundHandler, AnyStream,
         datagram::PacketDatagram, direct::datagram::DirectUdpIo,
@@ -125,6 +130,26 @@ impl RemoteConnector for DirectConnector {
     }
 }
 
+/// The session in which one proxy reaches the server of the next.
+///
+/// An IP literal has to arrive as `SocksAddr::Ip`, so that the proxy sends
+/// ATYP=IPv4/IPv6 instead of a domain. `SocksAddr::try_from` does that.
+fn hop_session(
+    network: Network,
+    destination: SocksAddr,
+    iface: Option<&OutboundInterface>,
+    so_mark: Option<SocketMark>,
+) -> Session {
+    Session {
+        network,
+        typ: Type::Ignore,
+        destination,
+        iface: iface.cloned(),
+        so_mark,
+        ..Default::default()
+    }
+}
+
 pub struct ProxyConnector {
     proxy: AnyOutboundHandler,
     connector: Box<dyn RemoteConnector>,
@@ -158,16 +183,8 @@ impl RemoteConnector for ProxyConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyStream> {
-        let sess = Session {
-            network: Network::Tcp,
-            typ: Type::Ignore,
-            // `try_from` turns an IP literal into `SocksAddr::Ip`, so the
-            // outer proxy sends ATYP=IPv4/IPv6 instead of a domain.
-            destination: SocksAddr::try_from((address.to_owned(), port))?,
-            iface: iface.cloned(),
-            so_mark,
-            ..Default::default()
-        };
+        let destination = SocksAddr::try_from((address.to_owned(), port))?;
+        let sess = hop_session(Network::Tcp, destination, iface, so_mark);
 
         trace!(
             "proxy connector `{}` connecting to {}:{}",
@@ -194,14 +211,7 @@ impl RemoteConnector for ProxyConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
-        let sess = Session {
-            network: Network::Udp,
-            typ: Type::Ignore,
-            iface: iface.cloned(),
-            destination: destination.clone(),
-            so_mark,
-            ..Default::default()
-        };
+        let sess = hop_session(Network::Udp, destination, iface, so_mark);
         let s = self
             .proxy
             .connect_datagram_with_connector(
@@ -214,5 +224,135 @@ impl RemoteConnector for ProxyConnector {
         let stream = InstrumentedDatagramWrapper::new(s);
         stream.append_to_chain(self.proxy.name()).await;
         Ok(Box::new(stream))
+    }
+}
+
+/// How many outbounds may dial through each other.
+const MAX_DIALERS: usize = 8;
+
+tokio::task_local! {
+    static DIALERS: usize;
+}
+
+/// Connects through the outbound `name`, with that outbound's own dialer.
+///
+/// It is looked up for each connection, because providers replace their
+/// proxies. Without it, nothing is dialled.
+pub struct DialerConnector {
+    name: String,
+    /// Weak: the registry owns the handlers that own this connector.
+    registry: Weak<RwLock<HashMap<String, AnyOutboundHandler>>>,
+    /// The proxies of the provider that the dialling proxy is from.
+    siblings: Weak<RwLock<Vec<AnyOutboundHandler>>>,
+}
+
+impl DialerConnector {
+    /// Makes `handler` use its `dialer-proxy`, if it has one.
+    pub async fn register(
+        handler: &AnyOutboundHandler,
+        registry: Weak<RwLock<HashMap<String, AnyOutboundHandler>>>,
+        siblings: Weak<RwLock<Vec<AnyOutboundHandler>>>,
+    ) {
+        if let Some(name) = handler.support_dialer() {
+            handler
+                .register_connector(Arc::new(Self {
+                    name: name.to_owned(),
+                    registry,
+                    siblings,
+                }))
+                .await;
+        }
+    }
+
+    async fn find(&self) -> Option<AnyOutboundHandler> {
+        let named = |proxies: &[AnyOutboundHandler]| -> Option<AnyOutboundHandler> {
+            proxies.iter().find(|p| p.name() == self.name).cloned()
+        };
+        for _ in 0..50 {
+            let (found, global) = {
+                let registry = self.registry.upgrade()?;
+                let registry = registry.read().await;
+                (
+                    registry.get(&self.name).cloned(),
+                    registry.get(PROXY_GLOBAL).cloned(),
+                )
+            };
+            if found.is_some() {
+                return found;
+            }
+            if let Some(siblings) = self.siblings.upgrade()
+                && let Some(found) = named(&siblings.read().await)
+            {
+                return Some(found);
+            }
+            // GLOBAL has the proxies of every provider. Until it is there,
+            // the config is still loading.
+            if let Some(global) = global {
+                return named(&global.try_as_group_handler()?.get_proxies().await);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    async fn dial<'a, T>(
+        &self,
+        connect: impl FnOnce(AnyOutboundHandler) -> BoxFuture<'a, std::io::Result<T>>,
+    ) -> std::io::Result<T> {
+        let dialers = DIALERS.try_with(|n| *n).unwrap_or_default();
+        if dialers >= MAX_DIALERS {
+            return Err(new_io_error(format!(
+                "dialer-proxy {} is part of a loop",
+                self.name
+            )));
+        }
+        let proxy = self.find().await.ok_or_else(|| {
+            new_io_error(format!("dialer-proxy {} not found", self.name))
+        })?;
+        DIALERS.scope(dialers + 1, connect(proxy)).await
+    }
+}
+
+impl Debug for DialerConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DialerConnector({})", self.name)
+    }
+}
+
+#[async_trait]
+impl RemoteConnector for DialerConnector {
+    async fn connect_stream(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        address: &str,
+        port: u16,
+        iface: Option<&OutboundInterface>,
+        so_mark: Option<SocketMark>,
+    ) -> std::io::Result<AnyStream> {
+        let destination = SocksAddr::try_from((address.to_owned(), port))?;
+        let sess = hop_session(Network::Tcp, destination, iface, so_mark);
+        let stream = self
+            .dial(|proxy| {
+                async move { proxy.connect_stream(&sess, resolver).await }.boxed()
+            })
+            .await?;
+        Ok(Box::new(stream))
+    }
+
+    async fn connect_datagram(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        _src: Option<SocketAddr>,
+        destination: SocksAddr,
+        iface: Option<&OutboundInterface>,
+        so_mark: Option<SocketMark>,
+    ) -> std::io::Result<AnyOutboundDatagram> {
+        let sess = hop_session(Network::Udp, destination, iface, so_mark);
+        let datagram = self
+            .dial(|proxy| {
+                async move { proxy.connect_datagram(&sess, resolver).await }.boxed()
+            })
+            .await?;
+        Ok(Box::new(datagram))
     }
 }

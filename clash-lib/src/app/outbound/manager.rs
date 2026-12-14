@@ -27,14 +27,19 @@ use crate::{
         loadbalance, reject, relay,
         selector::{self, ThreadSafeSelectorControl},
         urltest,
-        utils::{DirectConnector, OutboundHandlerRegistry, ProxyConnector},
+        utils::{DialerConnector, OutboundHandlerRegistry},
     },
 };
 use anyhow::Result;
 use erased_serde::Serialize;
 use hyper::Uri;
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
-use tracing::{debug, error, info, warn};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tracing::{debug, error, info};
 use uuid::Uuid;
 
 static RESERVED_PROVIDER_NAME: &str = "default";
@@ -126,6 +131,16 @@ impl OutboundManager {
             proxy_providers: provider_registry,
         };
 
+        // Before the health checks start.
+        for outbound in &outbounds {
+            DialerConnector::register(
+                outbound,
+                Arc::downgrade(&m.registry),
+                Weak::new(),
+            )
+            .await;
+        }
+
         debug!("initializing proxy providers");
         m.load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
             .await?;
@@ -140,8 +155,7 @@ impl OutboundManager {
         )
         .await?;
 
-        debug!("initializing connectors");
-        m.init_handler_connectors(&handlers).await?;
+        m.check_dialers(&handlers).await?;
 
         // Replace the shared registry with the freshly assembled handler map.
         // Using `clone()` + `*reg = ...` ensures stale entries from previous
@@ -328,55 +342,26 @@ impl OutboundManager {
 
     // API handlers end
 
-    /// Lazy initialization of connectors for each handler.
-    async fn init_handler_connectors(
+    /// Every `dialer-proxy` in the config must exist. One in a provider doesn't
+    /// keep the config from loading: its proxy fails to connect.
+    async fn check_dialers(
         &self,
         handlers: &HashMap<String, AnyOutboundHandler>,
     ) -> Result<(), Error> {
-        // Merge the passed-in handler map with every proxy provider's
-        // handlers.  Healthcheck / url_test hold Arc clones of provider
-        // handlers; if a provider handler declares a `connect-via` /
-        // `dialer-proxy` connector it MUST be registered here too, otherwise
-        // delay tests silently fall back to a direct connection that may be
-        // RST-blocked upstream (e.g. AnyTLS on a filtered port).
-        let mut all_handlers = handlers.clone();
-        for provider in self.proxy_providers.values() {
-            for proxy in provider.proxies().await {
-                all_handlers.entry(proxy.name().to_owned()).or_insert(proxy);
+        for dialer in handlers.values().filter_map(|h| h.support_dialer()) {
+            if handlers.contains_key(dialer) {
+                continue;
+            }
+            let mut found = false;
+            for provider in self.proxy_providers.values() {
+                found |= provider.proxies().await.iter().any(|p| p.name() == dialer);
+            }
+            if !found {
+                return Err(Error::InvalidConfig(format!(
+                    "connector {dialer} not found"
+                )));
             }
         }
-
-        let mut connectors = HashMap::new();
-        for handler in all_handlers.values() {
-            if let Some(connector_name) = handler.support_dialer() {
-                let outbound = match all_handlers.get(connector_name) {
-                    Some(outbound) => outbound.clone(),
-                    None if handlers.contains_key(handler.name()) => {
-                        return Err(Error::InvalidConfig(format!(
-                            "connector {connector_name} not found"
-                        )));
-                    }
-                    // Downloaded content must not keep the config from loading.
-                    None => {
-                        warn!(
-                            "{} rejects all traffic: connector {connector_name} \
-                             not found",
-                            handler.name()
-                        );
-                        Arc::new(reject::Handler::new(connector_name))
-                    }
-                };
-                let connector =
-                    connectors.entry(connector_name).or_insert_with(|| {
-                        Arc::new(ProxyConnector::new(
-                            outbound,
-                            Box::new(DirectConnector::new()),
-                        ))
-                    });
-                handler.register_connector(connector.clone()).await;
-            }
-        }
-
         Ok(())
     }
 
@@ -1074,9 +1059,12 @@ mod tests {
         std::fs::write(
             dir.path().join("nodes"),
             format!(
-                "proxies:\n{}{}",
+                "proxies:\n{}{}{}{}",
                 node("found", "hop"),
-                node("lost", "removed")
+                node("lost", "removed"),
+                // Its dialer can't connect either.
+                node("nested", "lost"),
+                node("looped", "looped")
             ),
         )?;
         let nodes = mgr
@@ -1085,16 +1073,31 @@ mod tests {
         nodes.update().await?;
 
         let sess = Session::default();
-        for proxy in nodes.proxies().await {
-            let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
-            tokio::select! {
-                _ = server.accept() => assert_eq!(proxy.name(), "found"),
-                result = proxy.connect_stream(&sess, resolver) => {
-                    assert_eq!(proxy.name(), "lost");
-                    assert!(result.is_err());
+        let dialled = async || {
+            let mut names = vec![];
+            for proxy in nodes.proxies().await {
+                let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+                tokio::select! {
+                    _ = server.accept() => names.push(proxy.name().to_owned()),
+                    result = proxy.connect_stream(&sess, resolver) => {
+                        assert!(result.is_err());
+                    }
                 }
             }
-        }
+            names
+        };
+        assert_eq!(dialled().await, ["found"]);
+
+        // Only the provider of the dialer changes.
+        std::fs::write(
+            dir.path().join("hops"),
+            "proxies: [{name: other, type: direct}]",
+        )?;
+        mgr.get_proxy_provider("hops")
+            .ok_or_else(|| anyhow::anyhow!("no provider"))?
+            .update()
+            .await?;
+        assert!(dialled().await.is_empty());
         Ok(())
     }
 
