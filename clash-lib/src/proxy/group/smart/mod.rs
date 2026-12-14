@@ -435,9 +435,7 @@ impl Handler {
         }
 
         // Sort by score (lower is better)
-        candidates.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         if candidates.is_empty() {
             debug!("{} no candidates after filtering", self.name());
@@ -626,6 +624,23 @@ impl Handler {
     }
 
     /// Record failed connection metrics
+    /// For the paths without retries and statistics: the next pick must not
+    /// prefer a proxy that just failed.
+    async fn forget_on_error<T>(
+        &self,
+        res: io::Result<T>,
+        proxy_name: &str,
+        sess: &Session,
+    ) -> io::Result<T> {
+        if res.is_err() {
+            self.smart_state
+                .lock()
+                .await
+                .forget_last_used(proxy_name, &sess.destination.host());
+        }
+        res
+    }
+
     async fn record_failure(
         &self,
         proxy_name: &str,
@@ -687,7 +702,8 @@ impl OutboundHandler for Handler {
         // For UDP we use the best proxy without retries for simplicity
         if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            let s = proxy.connect_datagram(sess, resolver).await?;
+            let res = proxy.connect_datagram(sess, resolver).await;
+            let s = self.forget_on_error(res, proxy.name(), sess).await?;
 
             Ok(s.through(self.name()))
         } else {
@@ -707,9 +723,10 @@ impl OutboundHandler for Handler {
     ) -> io::Result<ConnectedStream> {
         if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            let s = proxy
+            let res = proxy
                 .connect_stream_with_connector(sess, resolver, connector)
-                .await?;
+                .await;
+            let s = self.forget_on_error(res, proxy.name(), sess).await?;
             Ok(s.through_hop(self.name()))
         } else {
             Err(io::Error::other("no available proxy in smart group"))
@@ -816,6 +833,40 @@ mod selection_tests {
         dead.record_success("slow", SITE, None, 100.0).await;
         dead.proxy_health.report_alive("slow", false, None).await;
         assert_eq!(pick(&dead).await?, "fast");
+        Ok(())
+    }
+
+    /// "slow" sorts after "fast", and all this is within one second.
+    #[tokio::test]
+    async fn only_the_last_proxy_of_a_site_is_kept() -> anyhow::Result<()> {
+        let group = group(None).await;
+        let last = async || {
+            let state = group.smart_state.lock().await;
+            state.last_used_for(SITE).map(str::to_owned)
+        };
+        group.record_success("slow", SITE, None, 100.0).await;
+        group.record_success("fast", SITE, None, 50.0).await;
+        assert_eq!(last().await.as_deref(), Some("fast"));
+        // A late failure of another proxy changes nothing.
+        group.record_failure("slow", SITE, None).await;
+        assert_eq!(last().await.as_deref(), Some("fast"));
+        // The one before it is not used again when it fails.
+        group.record_failure("fast", SITE, None).await;
+        assert_eq!(last().await, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_udp_session_ends_the_preference() -> anyhow::Result<()> {
+        let group = group(Some(1.0)).await;
+        group.record_success("slow", SITE, None, 100.0).await;
+        let sess = Session {
+            destination: SocksAddr::Domain(SITE.to_owned(), 443),
+            ..Default::default()
+        };
+        let res = group.connect_datagram(&sess, Arc::new(NoopResolver)).await;
+        assert!(res.is_err());
+        assert_eq!(pick(&group).await?, "fast");
         Ok(())
     }
 }

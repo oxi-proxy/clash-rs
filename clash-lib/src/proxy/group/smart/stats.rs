@@ -62,12 +62,6 @@ impl SiteStats {
         self.last_attempt_secs = current_timestamp_secs();
     }
 
-    /// When the last connection was made, unless it failed
-    pub fn last_success(&self) -> Option<u64> {
-        (self.success_history.last() == Some(&true))
-            .then_some(self.last_attempt_secs)
-    }
-
     /// Check if stats are stale and should be cleaned up
     pub fn is_stale(&self) -> bool {
         let now_secs = current_timestamp_secs();

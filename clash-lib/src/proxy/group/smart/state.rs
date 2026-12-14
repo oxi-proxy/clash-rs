@@ -29,6 +29,8 @@ pub struct SmartState {
     penalty: HashMap<String, ProxyPenalty>,
     /// Site-specific statistics per proxy
     pub site_stats: HashMap<String, HashMap<String, SiteStats>>, /* Proxy name -> Site -> Stats */
+    /// Site -> the proxy that last connected to it
+    last_used: HashMap<String, String>,
     /// Unix second of the last [`Self::cleanup_stale_if_due`] run.
     last_cleanup_secs: Option<u64>,
 }
@@ -42,6 +44,7 @@ impl SmartState {
         Self {
             penalty: HashMap::new(),
             site_stats: HashMap::new(),
+            last_used: HashMap::new(),
             last_cleanup_secs: None,
         }
     }
@@ -58,6 +61,7 @@ impl SmartState {
             Self {
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
+                last_used: HashMap::new(),
                 last_cleanup_secs: None,
             }
         } else {
@@ -125,16 +129,16 @@ impl SmartState {
             .and_then(|sites| sites.get(site))
     }
 
-    /// The proxy that last connected to `site`, of those whose last attempt
-    /// did not fail
+    /// The proxy that last connected to `site`, unless it failed since
     pub fn last_used_for(&self, site: &str) -> Option<&str> {
-        self.site_stats
-            .iter()
-            .filter_map(|(proxy, sites)| {
-                Some((sites.get(site)?.last_success()?, proxy.as_str()))
-            })
-            .max()
-            .map(|(_, proxy)| proxy)
+        self.last_used.get(site).map(String::as_str)
+    }
+
+    /// Stop preferring `proxy_name` for `site`
+    pub fn forget_last_used(&mut self, proxy_name: &str, site: &str) {
+        if self.last_used_for(site) == Some(proxy_name) {
+            self.last_used.remove(site);
+        }
     }
 
     /// Record a connection result for penalty and statistics tracking
@@ -157,8 +161,11 @@ impl SmartState {
         let penalty = self.get_penalty_mut(proxy_name);
         if success {
             penalty.reward();
+            self.last_used
+                .insert(site.to_owned(), proxy_name.to_owned());
         } else {
             penalty.add_penalty();
+            self.forget_last_used(proxy_name, site);
         }
 
         // Update site statistics
@@ -195,6 +202,11 @@ impl SmartState {
         self.site_stats.retain(|_proxy, sites| {
             sites.retain(|_, site_stat| !site_stat.is_stale());
             !sites.is_empty() // Remove proxy entry if no sites left
+        });
+        self.last_used.retain(|site, proxy| {
+            self.site_stats
+                .get(proxy)
+                .is_some_and(|sites| sites.contains_key(site))
         });
 
         // Clean up penalties: decay and remove negligible ones
