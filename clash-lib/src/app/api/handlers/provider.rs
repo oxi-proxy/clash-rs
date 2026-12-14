@@ -3,7 +3,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
-    time::Duration,
 };
 
 use axum::{
@@ -22,7 +21,11 @@ use std::sync::RwLock;
 use crate::{
     RuntimeComponents,
     app::{
-        api::AppState, outbound::manager::ThreadSafeOutboundManager,
+        api::{
+            AppState,
+            handlers::{proxy::test_delay, utils::DelayRequest},
+        },
+        outbound::manager::ThreadSafeOutboundManager,
         remote_content_manager::providers::proxy_provider::ArcProxyProvider,
         router::ArcRouter,
     },
@@ -190,35 +193,12 @@ async fn get_proxy(
     axum::response::Json(outbound_manager.get_proxy(&proxy).await)
 }
 
-#[derive(Deserialize)]
-struct DelayRequest {
-    url: String,
-    timeout: u16,
-}
 async fn get_proxy_delay(
     State(state): State<ProviderState>,
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
 ) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager();
-    let timeout = Duration::from_millis(q.timeout.into());
-    let n = proxy.name().to_owned();
-    let result = outbound_manager
-        .url_test(&vec![proxy], &q.url, timeout, true)
-        .await;
-    match result.first().unwrap() {
-        Ok((actual, overall)) => {
-            let mut r = HashMap::new();
-            r.insert("delay".to_owned(), actual.as_millis());
-            r.insert("overall".to_owned(), overall.as_millis());
-            axum::response::Json(r).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            format!("get delay for {n} failed with error: {err}"),
-        )
-            .into_response(),
-    }
+    test_delay(&state.outbound_manager(), proxy, &q).await
 }
 
 // ── Rule provider routes ────────────────────────────────────────────────────

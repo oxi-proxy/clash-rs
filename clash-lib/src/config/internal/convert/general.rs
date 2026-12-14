@@ -3,17 +3,12 @@ use std::net::IpAddr;
 use crate::{
     app::net::Interface,
     config::{
-        config::{BindAddress, Controller, General},
+        config::{Controller, General},
         def,
     },
 };
 
 pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
-    let bind_address = if c.bind_address == BindAddress::default() && c.ipv6 {
-        BindAddress::dual_stack()
-    } else {
-        c.bind_address
-    };
     Ok(General {
         authentication: c.authentication.clone(),
         controller: Controller {
@@ -26,16 +21,10 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
             external_ui: c.external_ui.clone(),
             external_ui_download_url: c.external_ui_url.clone(),
             secret: c.secret.clone(),
-            cors_allow_origins: match &c.external_controller_cors {
-                Some(cors) => Some(
-                    cors.allow_origins
-                        .as_ref()
-                        .or(c.cors_allow_origins.as_ref())
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-                None => c.cors_allow_origins.clone(),
-            },
+            cors_allow_origins: c
+                .external_controller_cors
+                .as_ref()
+                .map(|cors| cors.allow_origins.clone().unwrap_or_default()),
             cors_allow_private_network: c
                 .external_controller_cors
                 .as_ref()
@@ -62,7 +51,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
         asn_mmdb_download_url: c.asn_mmdb_download_url.to_owned(),
         geosite: c.geosite.to_owned(),
         geosite_download_url: c.geosite_download_url.to_owned(),
-        bind_address,
+        bind_address: c.effective_bind_address(),
     })
 }
 
@@ -87,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn controller_cors_config_precedence() {
+    fn controller_cors_config_precedence() -> anyhow::Result<()> {
         let legacy = "cors-allow-origins: ['https://legacy.example']";
         let origin = vec![String::from("https://legacy.example")];
         for (yaml, origins, private_network) in [
@@ -112,14 +101,20 @@ mod tests {
                 true,
             ),
         ] {
-            let config = def::check_unknown_fields(&yaml).unwrap();
-            let controller = convert(&config).unwrap().controller;
+            let mut config = def::check_unknown_fields(&yaml)?;
+            config.desugar()?;
+            assert!(config.cors_allow_origins.is_none());
+            assert_eq!(config.external_controller_cors.is_some(), origins.is_some());
+            let controller = crate::config::RuntimeConfig::try_from(config)?
+                .general
+                .controller;
             assert_eq!(controller.cors_allow_origins, origins, "{yaml}");
             assert_eq!(
                 controller.cors_allow_private_network, private_network,
                 "{yaml}"
             );
         }
+        Ok(())
     }
 
     #[test]
