@@ -585,6 +585,8 @@ pub struct HysteriaConnection {
 }
 
 impl HysteriaConnection {
+    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
     pub fn new(
         conn: Arc<quinn::Connection>,
         udp_mtu: Option<u32>,
@@ -612,6 +614,7 @@ impl HysteriaConnection {
                     this.recv_packet(pkt).await;
                 }
                 Err(quinn::ConnectionError::LocallyClosed) => return,
+                Err(_) if this.strong_count() == 0 => return,
                 Err(e) => break e,
             }
         };
@@ -795,7 +798,20 @@ impl HysteriaConnection {
 
 impl Drop for HysteriaConnection {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"");
+        let conn = self.conn.clone();
+        let h3 = (
+            self._h3_conn.get_mut().take(),
+            self._h3_guard.get_mut().take(),
+        );
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            // Closing discards what the last user wrote but is not sent yet.
+            let _ = tokio::time::timeout(Self::DRAIN_TIMEOUT, conn.closed()).await;
+            conn.close(0u32.into(), b"");
+            drop(h3);
+        });
     }
 }
 
@@ -1122,7 +1138,10 @@ mod lifetime_tests {
     use super::*;
     use crate::{
         app::dns::MockClashResolver,
-        proxy::hysteria2::inbound::{authenticate, build_quic_server_config},
+        proxy::hysteria2::{
+            codec::Hy2TcpReqCodec,
+            inbound::{authenticate, build_quic_server_config},
+        },
     };
 
     /// A reload drops the handler. What it opened keeps working, and the
@@ -1149,10 +1168,14 @@ mod lifetime_tests {
             let conn = incoming.ok_or_else(|| anyhow!("closed"))?.await?;
             let users = HashMap::from([("p".to_owned(), String::new())]);
             let (_, h3) = authenticate(&conn, &users).await?;
-            let (mut tx, mut rx) = conn.accept_bi().await?;
-            rx.read_chunk(usize::MAX, true).await?;
+            let (mut tx, rx) = conn.accept_bi().await?;
+            let mut request = tokio_util::codec::FramedRead::new(rx, Hy2TcpReqCodec);
+            request
+                .next()
+                .await
+                .ok_or_else(|| anyhow!("no request"))??;
             tx.write_all(&[0, 0, 0]).await?;
-            anyhow::Ok((conn, h3, tx, rx))
+            anyhow::Ok((conn, h3, tx, request.into_inner()))
         };
         let connect = async {
             let stream = handler.connect_stream(&sess, resolver.clone()).await?;
@@ -1165,7 +1188,24 @@ mod lifetime_tests {
             })
             .await??;
 
+        let client = Arc::downgrade(
+            handler
+                .conn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(None)
+                .ok_or_else(|| anyhow!("not cached"))?,
+        );
         drop(handler);
+        assert_eq!(client.strong_count(), 2);
+        drop(datagram);
+        timeout(Duration::from_secs(5), async {
+            while client.strong_count() > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
         stream.write_all(b"ping").await?;
         let mut buf = [0; 4];
         rx.read_exact(&mut buf).await?;
@@ -1173,11 +1213,14 @@ mod lifetime_tests {
         stream.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"ping");
 
+        // More than one flight, so it can't all be sent before the drop.
+        let last = vec![1; 1 << 20];
+        stream.write_all(&last).await?;
         drop(stream);
-        let closed = timeout(Duration::from_millis(200), conn.closed()).await;
-        assert!(closed.is_err(), "the UDP session still uses it");
-        drop(datagram);
-        timeout(Duration::from_secs(5), conn.closed()).await?;
+        assert_eq!(client.strong_count(), 0);
+        let received = timeout(Duration::from_secs(5), rx.read_to_end(last.len()));
+        assert!(received.await?? == last);
+        timeout(Duration::from_secs(10), conn.closed()).await?;
         Ok(())
     }
 }
