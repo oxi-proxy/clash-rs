@@ -710,8 +710,14 @@ async fn relay_udp_session<W, R>(
                         orig_map.remove(&k);
                     }
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
-                } else if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
-                    plain_domains.insert(orig.clone());
+                } else {
+                    // Forget another spelling the client used before.
+                    if orig_map.get(&orig).is_some_and(SocksAddr::is_domain) {
+                        orig_map.remove(&orig);
+                    }
+                    if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
+                        plain_domains.insert(orig.clone());
+                    }
                 }
                 match remote_w.send(packet).await {
                     // Only a destination we reached counts.
@@ -1492,6 +1498,9 @@ mod tests {
             reply_src(&mixed_case, domain).await,
             "B.Example:443".parse().unwrap()
         );
+        let respelled = [mixed_case[0], ("b.example:443", "")];
+        let domain = SocksAddr::Domain("b.example".into(), 443);
+        assert_eq!(reply_src(&respelled, domain.clone()).await, domain);
         // Also without a fake IP.
         assert_eq!(
             reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))

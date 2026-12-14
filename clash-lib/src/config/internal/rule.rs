@@ -405,7 +405,7 @@ impl RuleType {
                 target: target.to_string(),
             }),
             "DOMAIN-KEYWORD" => Ok(RuleKind::DomainKeyword {
-                domain_keyword: payload.to_lowercase(),
+                domain_keyword: normalize_keyword(payload),
                 target: target.to_string(),
             }),
             "GEOSITE" => Ok(RuleKind::GeoSite {
@@ -555,6 +555,17 @@ impl FromStr for RuleType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         s.to_string().try_into()
     }
+}
+
+/// A part of a name, mapped as IDNA maps the names it is compared with.
+fn normalize_keyword(keyword: &str) -> String {
+    if !keyword.is_ascii() {
+        let mapped = idna::domain_to_unicode(keyword).0;
+        if !mapped.is_empty() {
+            return mapped;
+        }
+    }
+    keyword.to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -799,7 +810,17 @@ mod tests {
         for kind in ["DOMAIN", "DOMAIN-SUFFIX"] {
             assert_eq!(payload(kind, "B\u{fc}cher.test.")?, "xn--bcher-kva.test");
         }
-        assert_eq!(payload("DOMAIN-KEYWORD", "B\u{dc}CHER.")?, "b\u{fc}cher.");
+        for (keyword, expected) in [
+            ("Mail.", "mail."),
+            ("B\u{dc}CHER.", "b\u{fc}cher."),
+            ("bu\u{308}cher", "b\u{fc}cher"),
+            // No final sigma at the end of a part
+            ("\u{39f}\u{3a3}", "\u{3bf}\u{3c3}"),
+            // Must not become empty, which matches everything
+            ("\u{ad}", "\u{ad}"),
+        ] {
+            assert_eq!(payload("DOMAIN-KEYWORD", keyword)?, expected);
+        }
         Ok(())
     }
 }
