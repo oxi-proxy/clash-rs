@@ -215,7 +215,8 @@ impl OutboundHandler for Handler {
     }
 
     fn server_name(&self) -> Option<&str> {
-        Some(&self.opts.addr)
+        let addr = &self.opts.addr;
+        Some(addr.rsplit_once(':').map_or(addr, |(host, _)| host))
     }
 
     /// The protocol of the outbound handler

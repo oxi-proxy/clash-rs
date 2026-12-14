@@ -580,8 +580,10 @@ impl EnhancedResolver {
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
+        // Names from a provider keep their fake IP: a subscription must not
+        // take a host out of the domain rules.
         self.fake_dns.as_ref().filter(|pool| {
-            !self.proxy_servers.contains(host) && !pool.should_skip(host)
+            !self.proxy_servers.in_config(host) && !pool.should_skip(host)
         })
     }
 
@@ -1917,6 +1919,9 @@ dns:
         assert!(resolver.fake_dns_for("proxy.example.com").is_none());
         assert!(resolver.fake_dns_for("PROXY.example.com.").is_none());
         assert!(resolver.fake_dns_for("target.example.com").is_some());
+        let servers = vec!["target.example.com".to_owned()];
+        resolver.set_proxy_servers("sub", servers).await;
+        assert!(resolver.fake_dns_for("target.example.com").is_some());
         for ty in [
             rr::RecordType::A,
             rr::RecordType::AAAA,
@@ -2415,10 +2420,18 @@ dns:
             .set_proxy_servers("b", vec!["other.test".to_owned()])
             .await;
         resolver
-            .set_proxy_servers("a", vec!["new.test".to_owned()])
+            .set_proxy_servers(
+                "a",
+                vec!["new.test".to_owned(), "Bücher.test".to_owned()],
+            )
             .await;
         assert_eq!(ask("old.test.").await?, main);
-        for host in ["new.test.", "other.test.", "config.test."] {
+        for host in [
+            "new.test.",
+            "xn--bcher-kva.test.",
+            "other.test.",
+            "config.test.",
+        ] {
             assert_eq!(ask(host).await?, proxy, "{host}");
         }
         Ok(())

@@ -165,8 +165,7 @@ pub trait ClashResolver: Sync + Send {
     async fn rule_set_loaded(&self, _name: &str) {}
 
     /// Called when a proxy provider has new proxies, with the names of their
-    /// servers. `proxy-server-nameserver` resolves them, and they never get a
-    /// fake IP.
+    /// servers, which `proxy-server-nameserver` resolves.
     async fn set_proxy_servers(&self, _provider: &str, _servers: Vec<String>) {}
 
     /// Drop established upstream connections, e.g. after the network changed.
