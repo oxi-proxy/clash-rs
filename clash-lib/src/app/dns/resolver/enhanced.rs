@@ -949,19 +949,11 @@ impl ClashResolver for EnhancedResolver {
         let host = fqdn.trim_end_matches('.');
         let wants_v4 = kind == rr::RecordType::A;
         let data = match self.hosts_entry(host) {
-            Some(ips) => {
-                let ip = if wants_v4 {
-                    pick_v4(ips).map(net::IpAddr::from)
-                } else if self.ipv6() {
-                    pick_v6(ips).map(net::IpAddr::from)
-                } else {
-                    None
-                };
-                if let Some(ip) = ip {
-                    self.save_reverse_lookup(ip, host.to_owned()).await;
-                }
-                ip.map(rr::RData::from)
-            }
+            // Not saved for the reverse lookup: the dispatcher would dial the
+            // name, which outbounds resolve without `hosts`.
+            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
+            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
+            Some(_) => None,
             None => {
                 let pool = self.fake_dns_for(host)?;
                 if wants_v4 {
@@ -2060,9 +2052,8 @@ dns:
                 .map(|r| r.answers.into_iter().map(|x| x.data).collect::<Vec<_>>());
             assert_eq!(answers, Some(expected));
         }
-        // Lets domain rules match a connection to the address.
-        let host = resolver.cached_for("192.0.2.1".parse()?).await;
-        assert_eq!(host.as_deref(), Some("v4.test"));
+        // A connection to the address must keep it as its destination.
+        assert_eq!(resolver.cached_for("192.0.2.1".parse()?).await, None);
         let other = query("other.test.", rr::RecordType::A);
         assert!(resolver.local_response(&other).await.is_none());
         Ok(())
