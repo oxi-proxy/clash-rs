@@ -824,7 +824,7 @@ async fn create_components(
 
     debug!("initializing bootstrap outbounds");
 
-    let outbounds = OutboundManager::load_plain_outbounds(
+    let plain_outbounds = OutboundManager::load_plain_outbounds(
         config
             .proxies
             .into_values()
@@ -842,7 +842,7 @@ async fn create_components(
     // handlers (plain + proxy groups + provider proxies), so DNS clients
     // and the HTTP client can use any of them for bootstrap traffic.
     let outbound_registry = Arc::new(tokio::sync::RwLock::new(
-        outbounds
+        plain_outbounds
             .iter()
             .map(|x| (x.name().to_string(), x.clone()))
             .collect(),
@@ -921,7 +921,7 @@ async fn create_components(
     );
     let outbound_manager = Arc::new(
         OutboundManager::new(OutboundManagerOptions {
-            outbounds,
+            plain_outbounds,
             groups,
             proxy_providers: config.proxy_providers,
             proxy_names: config.proxy_names,

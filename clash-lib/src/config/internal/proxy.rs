@@ -793,30 +793,35 @@ impl OutboundGroupProtocol {
         }
     }
 
-    /// How the proxies of the group are checked. Without an interval, only on
-    /// request.
-    pub fn health_check(&self) -> HealthCheck {
+    pub fn health_check(&self) -> GroupHealthCheck<'_> {
         let (url, interval, lazy) = match self {
-            OutboundGroupProtocol::Relay(g) => (g.url.clone(), None, Some(true)),
+            OutboundGroupProtocol::Relay(g) => (g.url.as_deref(), 0, Some(true)),
             OutboundGroupProtocol::UrlTest(g) => {
-                (Some(g.url.clone()), Some(g.interval), g.lazy)
+                (Some(g.url.as_str()), g.interval, g.lazy)
             }
             OutboundGroupProtocol::Fallback(g) => {
-                (Some(g.url.clone()), Some(g.interval), g.lazy)
+                (Some(g.url.as_str()), g.interval, g.lazy)
             }
             OutboundGroupProtocol::LoadBalance(g) => {
-                (Some(g.url.clone()), Some(g.interval), g.lazy)
+                (Some(g.url.as_str()), g.interval, g.lazy)
             }
-            OutboundGroupProtocol::Smart(g) => (g.url.clone(), None, g.lazy),
-            OutboundGroupProtocol::Select(g) => (g.url.clone(), None, Some(true)),
+            OutboundGroupProtocol::Smart(g) => (g.url.as_deref(), 0, g.lazy),
+            OutboundGroupProtocol::Select(g) => (g.url.as_deref(), 0, Some(true)),
         };
-        HealthCheck {
-            enable: None,
+        GroupHealthCheck {
             url,
             interval,
-            lazy,
+            lazy: lazy.unwrap_or_default(),
         }
     }
+}
+
+/// How the proxies of a group are checked.
+pub struct GroupHealthCheck<'a> {
+    pub url: Option<&'a str>,
+    /// In seconds. 0 turns automatic checks off.
+    pub interval: u64,
+    pub lazy: bool,
 }
 
 impl Display for OutboundGroupProtocol {

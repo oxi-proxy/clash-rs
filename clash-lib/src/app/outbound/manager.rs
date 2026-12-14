@@ -55,8 +55,7 @@ pub struct OutboundManager {
 }
 
 pub(crate) struct OutboundManagerOptions {
-    /// The plain outbounds, see [`OutboundManager::load_plain_outbounds`].
-    pub outbounds: Vec<AnyOutboundHandler>,
+    pub plain_outbounds: Vec<AnyOutboundHandler>,
     pub groups: Vec<OutboundGroupProtocol>,
     pub proxy_providers: HashMap<String, OutboundProxyProviderDef>,
     /// Proxies and groups in config order, which GLOBAL lists them in.
@@ -93,7 +92,7 @@ pub type ThreadSafeOutboundManager = Arc<OutboundManager>;
 impl OutboundManager {
     pub(crate) async fn new(
         OutboundManagerOptions {
-            outbounds,
+            plain_outbounds,
             groups,
             proxy_providers,
             proxy_names,
@@ -120,7 +119,7 @@ impl OutboundManager {
         };
 
         // Before the health checks start.
-        for outbound in &outbounds {
+        for outbound in &plain_outbounds {
             DialerConnector::register(
                 outbound,
                 Arc::downgrade(&m.registry),
@@ -134,8 +133,14 @@ impl OutboundManager {
             .await?;
 
         debug!("initializing handlers");
-        m.load_handlers(&mut handlers, outbounds, groups, proxy_names, cache_store)
-            .await?;
+        m.load_handlers(
+            &mut handlers,
+            plain_outbounds,
+            groups,
+            proxy_names,
+            cache_store,
+        )
+        .await?;
 
         m.check_dialers(&handlers).await?;
 
@@ -461,7 +466,7 @@ impl OutboundManager {
 
         // Initialize handlers for each outbound group protocol
         for outbound_group in outbound_groups.iter() {
-            let providers = self.group_providers(outbound_group, handlers)?;
+            let providers = self.build_group_providers(outbound_group, handlers)?;
             match outbound_group {
                 OutboundGroupProtocol::Relay(proto) => {
                     handlers.insert(
@@ -597,9 +602,9 @@ impl OutboundManager {
         Ok(())
     }
 
-    /// The providers of `group`: those it uses and one for its own proxies,
-    /// which is registered under the name of the group.
-    fn group_providers(
+    /// The providers of `group`: first one for its own proxies, which is
+    /// registered under the name of the group, then those it uses.
+    fn build_group_providers(
         &mut self,
         group: &OutboundGroupProtocol,
         handlers: &HashMap<String, AnyOutboundHandler>,
@@ -627,11 +632,9 @@ impl OutboundManager {
             let check = group.health_check();
             let hc = HealthCheck::new(
                 proxies.clone(),
-                check
-                    .url
-                    .unwrap_or_else(|| DEFAULT_LATENCY_TEST_URL.to_owned()),
-                check.interval.unwrap_or_default(),
-                check.lazy.unwrap_or_default(),
+                check.url.unwrap_or(DEFAULT_LATENCY_TEST_URL).to_owned(),
+                check.interval,
+                check.lazy,
                 self.proxy_manager.clone(),
             );
             let provider: ArcProxyProvider = Arc::new(
@@ -792,7 +795,7 @@ mod tests {
 
     fn options() -> OutboundManagerOptions {
         OutboundManagerOptions {
-            outbounds: vec![],
+            plain_outbounds: vec![],
             groups: vec![],
             proxy_providers: HashMap::new(),
             proxy_names: vec![],
@@ -821,7 +824,7 @@ mod tests {
             })
             .collect();
         let mgr = OutboundManager::new(OutboundManagerOptions {
-            outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
             groups,
             proxy_names: names.map(str::to_owned).into(),
             ..options()
@@ -878,7 +881,7 @@ mod tests {
             Ok((name.to_owned(), definition))
         };
         let mgr = OutboundManager::new(OutboundManagerOptions {
-            outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
             proxy_providers: HashMap::from([
                 provider("hops", "proxies: [{name: hop, type: direct}]".into())?,
                 provider(
@@ -955,7 +958,7 @@ mod tests {
         );
         cache_store.set_selected("group", "b").await;
         let mgr = OutboundManager::new(OutboundManagerOptions {
-            outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
             groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
                 name: "group".to_owned(),
                 proxies: Some(vec![PROXY_DIRECT.to_owned()]),
@@ -1006,7 +1009,7 @@ mod tests {
         let mut node1 = MockDummyOutboundHandler::new();
         node1.expect_name().return_const("node-1".to_owned());
         let node1 = Arc::new(node1);
-        let outbounds: Vec<AnyOutboundHandler> = vec![node1];
+        let plain_outbounds: Vec<AnyOutboundHandler> = vec![node1];
         let groups = vec![
             OutboundGroupProtocol::UrlTest(OutboundGroupUrlTest {
                 name: "url-test-grp".to_string(),
@@ -1033,7 +1036,7 @@ mod tests {
         ];
 
         let mgr = OutboundManager::new(OutboundManagerOptions {
-            outbounds,
+            plain_outbounds,
             groups,
             proxy_names: vec!["node-1".to_string()],
             ..options()
@@ -1075,10 +1078,10 @@ mod tests {
         direct_node
             .expect_name()
             .return_const("direct-node".to_owned());
-        let outbounds: Vec<AnyOutboundHandler> = vec![Arc::new(direct_node)];
+        let plain_outbounds: Vec<AnyOutboundHandler> = vec![Arc::new(direct_node)];
 
         let mut mgr = OutboundManager::new(OutboundManagerOptions {
-            outbounds,
+            plain_outbounds,
             proxy_names: vec!["direct-node".to_string()],
             ..options()
         })
@@ -1126,7 +1129,7 @@ mod tests {
             let mut node = MockDummyOutboundHandler::new();
             node.expect_name().return_const("node".to_owned());
             let _manager = OutboundManager::new(OutboundManagerOptions {
-                outbounds: vec![Arc::new(node)],
+                plain_outbounds: vec![Arc::new(node)],
                 proxy_providers: HashMap::from([(
                     "p".to_owned(),
                     provider.try_into().unwrap(),
