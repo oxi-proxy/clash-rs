@@ -14,15 +14,14 @@ use tracing::{debug, trace, warn};
 use crate::{
     Error,
     app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
             ProxyHealth, providers::proxy_provider::ArcProxyProvider,
         },
     },
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
-        OutboundHandler, OutboundType,
+        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         group::{GroupProxyAPIResponse, selector::SelectorControl},
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
@@ -587,15 +586,14 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let fastest = self.fastest(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         match fastest.connect_stream(sess, resolver).await {
             Ok(s) => {
                 self.record_success(fastest.name());
-                s.append_to_chain(self.name()).await;
-                Ok(s)
+                Ok(s.through(self.name()))
             }
             Err(e) => {
                 self.record_failure(fastest.name());
@@ -608,15 +606,14 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let fastest = self.fastest(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         match fastest.connect_datagram(sess, resolver).await {
             Ok(d) => {
                 self.record_success(fastest.name());
-                d.append_to_chain(self.name()).await;
-                Ok(d)
+                Ok(d.through(self.name()))
             }
             Err(e) => {
                 self.record_failure(fastest.name());
@@ -637,7 +634,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let fastest = self.fastest(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
@@ -647,8 +644,7 @@ impl OutboundHandler for Handler {
         {
             Ok(s) => {
                 self.record_success(fastest.name());
-                s.append_to_chain(self.name()).await;
-                Ok(s)
+                Ok(s.through(self.name()))
             }
             Err(e) => {
                 self.record_failure(fastest.name());
@@ -662,7 +658,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let fastest = self.fastest(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
@@ -672,7 +668,7 @@ impl OutboundHandler for Handler {
         {
             Ok(d) => {
                 self.record_success(fastest.name());
-                Ok(d)
+                Ok(d.through(self.name()))
             }
             Err(e) => {
                 self.record_failure(fastest.name());

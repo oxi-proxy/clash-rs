@@ -9,13 +9,12 @@ use tracing::warn;
 use crate::{
     Error,
     app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::proxy_provider::ArcProxyProvider,
     },
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
-        OutboundHandler, OutboundType,
+        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
         utils::{
             RemoteConnector,
@@ -157,30 +156,26 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let selected = self.selected_proxy(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         let s = selected.connect_stream(sess, resolver).await?;
 
-        s.append_to_chain(self.name()).await;
-
-        Ok(s)
+        Ok(s.through(self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let selected = self.selected_proxy(true).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         let s = selected.connect_datagram(sess, resolver).await?;
 
-        s.append_to_chain(self.name()).await;
-
-        Ok(s)
+        Ok(s.through(self.name()))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -195,7 +190,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let s = self
             .selected_proxy(true)
             .await
@@ -205,8 +200,7 @@ impl OutboundHandler for Handler {
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
 
-        s.append_to_chain(self.name()).await;
-        Ok(s)
+        Ok(s.through(self.name()))
     }
 
     async fn connect_datagram_with_connector(
@@ -214,14 +208,17 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
-        self.selected_proxy(true)
+    ) -> io::Result<ConnectedDatagram> {
+        let d = self
+            .selected_proxy(true)
             .await
             .ok_or_else(|| {
                 io::Error::other(format!("no proxy found for {}", self.name()))
             })?
             .connect_datagram_with_connector(sess, resolver, connector)
-            .await
+            .await?;
+
+        Ok(d.through(self.name()))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {

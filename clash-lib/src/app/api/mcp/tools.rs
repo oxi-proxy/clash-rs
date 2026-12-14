@@ -409,7 +409,7 @@ impl ClashMcp {
     )]
     async fn get_status(&self) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
-        let snap = to_json(&c.statistics_manager.snapshot().await)?;
+        let snap = to_json(&c.statistics_manager.snapshot())?;
         let (up, down) = c.statistics_manager.now();
         ok(json!({
             "version": VERSION,
@@ -631,7 +631,7 @@ impl ClashMcp {
         &self,
         Parameters(args): Parameters<ListConnectionsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let snap = to_json(&self.comps().statistics_manager.snapshot().await)?;
+        let snap = to_json(&self.comps().statistics_manager.snapshot())?;
         let filter = args.filter.unwrap_or_default();
         let conns = snap["connections"].as_array().cloned().unwrap_or_default();
         let total = conns.len();

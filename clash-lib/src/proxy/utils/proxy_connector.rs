@@ -13,18 +13,11 @@ use tracing::trace;
 
 use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
 use crate::{
-    app::{
-        dispatcher::{
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-        net::OutboundInterface,
-    },
+    app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
     common::errors::new_io_error,
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
-        AnyOutboundDatagram, AnyOutboundHandler, AnyStream,
+        AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
         datagram::PacketDatagram, direct::datagram::DirectUdpIo,
     },
     session::{Network, Session, SocksAddr, Type},
@@ -40,7 +33,7 @@ pub trait RemoteConnector: Send + Sync + Debug {
         port: u16,
         iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyStream>;
+    ) -> std::io::Result<ConnectedStream>;
 
     async fn connect_datagram(
         &self,
@@ -48,7 +41,7 @@ pub trait RemoteConnector: Send + Sync + Debug {
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyOutboundDatagram>;
+    ) -> std::io::Result<ConnectedDatagram>;
 }
 
 #[derive(Debug)]
@@ -76,7 +69,7 @@ impl RemoteConnector for DirectConnector {
         port: u16,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let addrs: Vec<SocketAddr> = if let Some(ip) =
             crate::app::dns::parse_ip_literal(address)
         {
@@ -102,7 +95,10 @@ impl RemoteConnector for DirectConnector {
 
         new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
             .await
-            .map(|x| Box::new(x) as _)
+            .map(|x| Connected {
+                io: Box::new(x) as _,
+                chain: Vec::new(),
+            })
     }
 
     async fn connect_datagram(
@@ -111,7 +107,7 @@ impl RemoteConnector for DirectConnector {
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyOutboundDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let dgram = new_udp_socket(
             None,
             iface,
@@ -123,8 +119,10 @@ impl RemoteConnector for DirectConnector {
         .await
         .map(|x| PacketDatagram::new(DirectUdpIo::new(x, resolver)))?;
 
-        let dgram = InstrumentedDatagramWrapper::new(dgram);
-        Ok(Box::new(dgram))
+        Ok(Connected {
+            io: Box::new(dgram),
+            chain: Vec::new(),
+        })
     }
 }
 
@@ -180,7 +178,7 @@ impl RemoteConnector for ProxyConnector {
         port: u16,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
         let sess = hop_session(Network::Tcp, destination, iface, so_mark);
 
@@ -191,7 +189,7 @@ impl RemoteConnector for ProxyConnector {
             port
         );
 
-        let s = match &self.connector {
+        match &self.connector {
             Some(connector) => {
                 self.proxy
                     .connect_stream_with_connector(
@@ -199,14 +197,10 @@ impl RemoteConnector for ProxyConnector {
                         resolver,
                         connector.as_ref(),
                     )
-                    .await?
+                    .await
             }
-            None => self.proxy.connect_stream(&sess, resolver).await?,
-        };
-
-        let stream = InstrumentedStreamWrapper::new(s);
-        stream.append_to_chain(self.proxy.name()).await;
-        Ok(Box::new(stream))
+            None => self.proxy.connect_stream(&sess, resolver).await,
+        }
     }
 
     async fn connect_datagram(
@@ -215,9 +209,9 @@ impl RemoteConnector for ProxyConnector {
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyOutboundDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let sess = hop_session(Network::Udp, destination, iface, so_mark);
-        let s = match &self.connector {
+        match &self.connector {
             Some(connector) => {
                 self.proxy
                     .connect_datagram_with_connector(
@@ -225,14 +219,10 @@ impl RemoteConnector for ProxyConnector {
                         resolver,
                         connector.as_ref(),
                     )
-                    .await?
+                    .await
             }
-            None => self.proxy.connect_datagram(&sess, resolver).await?,
-        };
-
-        let stream = InstrumentedDatagramWrapper::new(s);
-        stream.append_to_chain(self.proxy.name()).await;
-        Ok(Box::new(stream))
+            None => self.proxy.connect_datagram(&sess, resolver).await,
+        }
     }
 }
 
@@ -350,15 +340,13 @@ impl RemoteConnector for DialerConnector {
         port: u16,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
         let sess = hop_session(Network::Tcp, destination, iface, so_mark);
-        let stream = self
-            .dial(|proxy| {
-                async move { proxy.connect_stream(&sess, resolver).await }.boxed()
-            })
-            .await?;
-        Ok(Box::new(stream))
+        self.dial(|proxy| {
+            async move { proxy.connect_stream(&sess, resolver).await }.boxed()
+        })
+        .await
     }
 
     async fn connect_datagram(
@@ -367,13 +355,11 @@ impl RemoteConnector for DialerConnector {
         destination: SocksAddr,
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyOutboundDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let sess = hop_session(Network::Udp, destination, iface, so_mark);
-        let datagram = self
-            .dial(|proxy| {
-                async move { proxy.connect_datagram(&sess, resolver).await }.boxed()
-            })
-            .await?;
-        Ok(Box::new(datagram))
+        self.dial(|proxy| {
+            async move { proxy.connect_datagram(&sess, resolver).await }.boxed()
+        })
+        .await
     }
 }

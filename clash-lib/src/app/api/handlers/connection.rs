@@ -33,7 +33,7 @@ pub fn routes(
 }
 
 async fn get_connections(State(state): State<ConnectionState>) -> impl IntoResponse {
-    Json(state.statistics_manager().snapshot().await)
+    Json(state.statistics_manager().snapshot())
 }
 
 async fn close_connection(

@@ -386,8 +386,10 @@ mod tests {
     #[tokio::test]
     async fn naive_stream_remote_half_close_preserves_upload() {
         use crate::{
-            app::dispatcher::InstrumentedStreamWrapper,
+            app::dispatcher::{StatisticsManager, Tracked},
             common::io::copy_bidirectional,
+            proxy::{AnyStream, Connected},
+            session::Session,
         };
         use std::time::Duration;
 
@@ -407,7 +409,12 @@ mod tests {
             let (mut client, inbound) = tokio::io::duplex(64 * 1024);
             let mut copy = Box::pin(copy_bidirectional(
                 Box::new(inbound),
-                Box::new(InstrumentedStreamWrapper::new(stream)),
+                Tracked::new(
+                    Connected::new(Box::new(stream) as AnyStream, "test"),
+                    StatisticsManager::new(),
+                    Session::default(),
+                    None,
+                ),
                 64 * 1024,
                 Duration::from_secs(10),
                 Duration::from_secs(10),

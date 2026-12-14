@@ -22,8 +22,6 @@ use crate::{
     session::Session,
 };
 
-use super::tracked::Tracked;
-
 /// Memory limit mode for the manager.
 /// When memory exceeds the limit, connections are closed to reduce memory
 /// usage instead of crashing the process.
@@ -58,20 +56,6 @@ pub struct UserTraffic {
     pub download: u64,
 }
 
-#[derive(Default, Clone, Debug)]
-pub struct ProxyChain(Arc<RwLock<Vec<String>>>);
-
-impl ProxyChain {
-    pub async fn push(&self, s: String) {
-        let mut chain = self.0.write().await;
-        chain.push(s);
-    }
-
-    pub async fn snapshot(&self) -> Vec<String> {
-        self.0.read().await.clone()
-    }
-}
-
 #[derive(Serialize, Default)]
 pub struct TrackerInfo {
     #[serde(rename = "id")]
@@ -91,8 +75,6 @@ pub struct TrackerInfo {
     #[serde(rename = "rulePayload")]
     pub rule_payload: String,
 
-    #[serde(skip)]
-    pub proxy_chain_holder: ProxyChain,
     #[serde(skip)]
     pub session_holder: Session,
 
@@ -142,14 +124,13 @@ pub struct Snapshot {
     memory: usize,
 }
 
-type ConnectionMap = HashMap<uuid::Uuid, (Tracked, Option<Sender<()>>)>;
+type ConnectionMap = HashMap<uuid::Uuid, (Arc<TrackerInfo>, Option<Sender<()>>)>;
 
 /// Lightweight record stored in the `closed_flows` ring buffer.
-/// Unlike `TrackerInfo`, this does NOT hold `session_holder` (Session) or
-/// `proxy_chain_holder` (ProxyChain), which are the biggest memory consumers
-/// per connection. This prevents the ring buffer from retaining large objects
-/// after connections close, which was the root cause of "memory keeps growing
-/// after speed test stops".
+/// Unlike `TrackerInfo`, this does NOT hold `session_holder` (Session), the
+/// biggest memory consumer per connection. This prevents the ring buffer from
+/// retaining large objects after connections close, which was the root cause of
+/// "memory keeps growing after speed test stops".
 ///
 /// Fields are stored as concrete types (not trait objects) so callers can
 /// access them directly without downcasting.
@@ -183,15 +164,14 @@ pub struct ClosedFlowInfo {
 impl ClosedFlowInfo {
     /// Create from a `TrackerInfo` by snapshotting atomic counters and
     /// extracting concrete fields from session_holder. The heavy
-    /// `session_holder` and `proxy_chain_holder` are NOT carried over.
-    pub async fn from_tracker_info(info: &TrackerInfo) -> Self {
-        let chain = info.proxy_chain_holder.snapshot().await;
+    /// `session_holder` is NOT carried over.
+    pub fn from_tracker_info(info: &TrackerInfo) -> Self {
         Self {
             uuid: info.uuid,
             upload_total: info.upload_total.load(Ordering::Acquire),
             download_total: info.download_total.load(Ordering::Acquire),
             start_time: info.start_time,
-            proxy_chain: chain,
+            proxy_chain: info.proxy_chain.clone(),
             rule: info.rule.clone(),
             rule_payload: info.rule_payload.clone(),
             host: info.session_holder.destination.host(),
@@ -239,7 +219,7 @@ pub struct Manager {
     dial_failures: std::sync::Mutex<VecDeque<DialFailure>>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
-    /// to avoid retaining `Session` and `ProxyChain` after close.
+    /// to avoid retaining `Session` after close.
     closed_flows: Arc<Mutex<VecDeque<ClosedFlowInfo>>>,
     upload_temp: AtomicU64,
     download_temp: AtomicU64,
@@ -393,7 +373,7 @@ impl Manager {
         *guard = Some(Arc::downgrade(&r));
     }
 
-    pub async fn track(&self, item: Tracked, close_notify: Sender<()>) {
+    pub fn track(&self, info: Arc<TrackerInfo>, close_notify: Sender<()>) {
         // Memory pressure check: reject NEW connections when over limit.
         // Existing connections are kept alive (network stays up, just slower).
         // When memory drops below limit, new connections are accepted again.
@@ -414,7 +394,7 @@ impl Manager {
         }
 
         let mut connections = self.connections.lock().unwrap();
-        connections.insert(item.id(), (item, Some(close_notify)));
+        connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
     /// Untrack a connection.
@@ -434,9 +414,7 @@ impl Manager {
             // deadlock).
             let info = {
                 let mut connections = connections.lock().unwrap();
-                connections
-                    .remove(&id)
-                    .map(|(tracked, _)| tracked.tracker_info())
+                connections.remove(&id).map(|(info, _)| info)
             };
             // --- connections lock released ---
 
@@ -456,12 +434,12 @@ impl Manager {
                 }
 
                 // Phase 3: push lightweight ClosedFlowInfo to closed_flows.
-                // This avoids retaining session_holder and proxy_chain_holder
-                // in the ring buffer, which was the root cause of memory
+                // This avoids retaining session_holder in the ring buffer,
+                // which was the root cause of memory
                 // growing after speed test stops.
-                let flow = ClosedFlowInfo::from_tracker_info(&info).await;
+                let flow = ClosedFlowInfo::from_tracker_info(&info);
                 // info (Arc<TrackerInfo>) is dropped here — no more references
-                // to the heavy Session/ProxyChain from the ring buffer.
+                // to the heavy Session from the ring buffer.
                 drop(info);
                 let mut ring = closed_flows.lock().await;
                 let cap = closed_flows_cap();
@@ -478,10 +456,7 @@ impl Manager {
     /// callers can access destination, source, and network fields directly.
     pub async fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
         let conns = self.connections.lock().unwrap();
-        conns
-            .values()
-            .map(|(tracked, _)| tracked.tracker_info())
-            .collect()
+        conns.values().map(|(info, _)| info.clone()).collect()
     }
 
     pub fn record_dial_failure(
@@ -534,8 +509,7 @@ impl Manager {
         // their user counters to 0. upload_total/download_total are untouched
         // so /connections keeps seeing the correct cumulative values.
         let connections = self.connections.lock().unwrap();
-        for (tracked, _) in connections.values() {
-            let info = tracked.tracker_info();
+        for (info, _) in connections.values() {
             if let Some(ref user) = info.session_holder.inbound_user {
                 let upload = info.user_upload.swap(0, Ordering::AcqRel);
                 let download = info.user_download.swap(0, Ordering::AcqRel);
@@ -596,14 +570,13 @@ impl Manager {
         )
     }
 
-    pub async fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self) -> Snapshot {
         let mut connections = vec![];
         let infos: Vec<_> = {
             let conns = self.connections.lock().unwrap();
-            conns.values().map(|v| v.0.tracker_info()).collect()
+            conns.values().map(|(info, _)| info.clone()).collect()
         };
         for t in infos {
-            let chain = t.proxy_chain_holder.0.read().await;
             connections.push(TrackerInfo {
                 uuid: t.uuid,
                 upload_total: AtomicU64::new(t.upload_total.load(Ordering::Acquire)),
@@ -611,7 +584,7 @@ impl Manager {
                     t.download_total.load(Ordering::Acquire),
                 ),
                 start_time: t.start_time,
-                proxy_chain: chain.clone(),
+                proxy_chain: t.proxy_chain.clone(),
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
                 session: t.session_holder.as_map(),
@@ -827,8 +800,7 @@ impl Manager {
                         .filter(|(_, (_, close_notify_opt))| {
                             close_notify_opt.is_some()
                         })
-                        .map(|(id, (tracked, _))| {
-                            let info = tracked.tracker_info();
+                        .map(|(id, (info, _))| {
                             let bytes = info.upload_total.load(Ordering::Relaxed)
                                 + info.download_total.load(Ordering::Relaxed);
                             let is_udp = info.session_holder.network
@@ -928,7 +900,7 @@ mod tests {
         mgr.push_downloaded(3);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(mgr.now(), (4, 9));
-        let snapshot = mgr.snapshot().await;
+        let snapshot = mgr.snapshot();
         assert_eq!((snapshot.upload_total, snapshot.download_total), (6, 12));
     }
 
@@ -946,34 +918,6 @@ mod tests {
         assert!(weak.upgrade().is_none());
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         assert!(task.is_finished());
-    }
-
-    /// A slow proxy-chain read must not hold the connection map.
-    #[tokio::test]
-    async fn snapshot_does_not_hold_connections_across_await() {
-        let mgr = Manager::new();
-        use crate::app::dispatcher::{
-            InstrumentedStream, InstrumentedStreamWrapper,
-        };
-        let (io, _peer) = tokio::io::duplex(16);
-        let mut stream = InstrumentedStreamWrapper::new(io);
-        stream
-            .install_tracking(mgr.clone(), Session::default(), None)
-            .await;
-        let info = stream.tracker_info().unwrap();
-
-        let chain = info.proxy_chain_holder.0.write().await;
-        let mut snapshot = std::pin::pin!(mgr.snapshot());
-        assert!(futures::poll!(&mut snapshot).is_pending());
-        let active = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            mgr.active_connections_snapshot(),
-        )
-        .await
-        .expect("snapshot held the connection map across an await");
-        assert_eq!(active.len(), 1);
-        drop(chain);
-        assert_eq!(snapshot.await.connections.len(), 1);
     }
 
     #[test]

@@ -28,15 +28,10 @@ use russh::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
     impl_default_connector,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 
@@ -243,7 +238,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let dialer = self.connector.read().await.clone();
 
         self.connect_stream_with_connector(
@@ -262,8 +257,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
-        let stream = connector
+    ) -> io::Result<ConnectedStream> {
+        let Connected { io: stream, chain } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
@@ -358,9 +353,7 @@ impl OutboundHandler for Handler {
         let s: crate::proxy::AnyStream = Box::new(ChannelStreamWrapper {
             inner: channel.into_stream(),
         });
-        let chained = InstrumentedStreamWrapper::new(s);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(Connected::via(s, self.name(), chain))
     }
 
     /// connect to remote target via UDP
@@ -368,7 +361,7 @@ impl OutboundHandler for Handler {
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         Err(new_io_error("ssh udp is not implemented yet"))
     }
 

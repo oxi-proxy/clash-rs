@@ -243,13 +243,12 @@ pub(crate) async fn build_flow_records(
     // is preserved (snapshot() materialises a reduced view that drops it).
     let active = mgr.active_connections_snapshot().await;
     for info in &active {
-        let chains = info.proxy_chain_holder.snapshot().await;
+        let chains = info.proxy_chain.clone();
         merge_info!(info, chains, true);
     }
 
     // Closed connections (ring buffer) — uses ClosedFlowInfo which has
-    // pre-extracted concrete fields (no session_holder/proxy_chain_holder
-    // needed).
+    // pre-extracted concrete fields (no session_holder needed).
     if include_closed {
         let closed = mgr.closed_flows_snapshot().await;
         for info in &closed {

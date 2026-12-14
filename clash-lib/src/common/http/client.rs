@@ -1,7 +1,6 @@
 use crate::{
     app::{
-        dispatcher::{BoxedInstrumentedStream, Dispatcher},
-        dns::ThreadSafeDNSResolver,
+        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver,
         outbound::manager::ThreadSafeOutboundManager,
     },
     common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
@@ -85,7 +84,7 @@ impl HttpClient {
         &self,
         sess: Session,
         outbound_name: Option<&str>,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<AnyStream> {
         let outbound = match &self.routing {
             HttpRouting::GeoData {
                 outbounds,
@@ -94,7 +93,7 @@ impl HttpClient {
                 if outbound_name.is_none()
                     && let Some(dispatcher) = dispatcher
                 {
-                    return dispatcher.connect_internal(sess).await;
+                    return Ok(dispatcher.connect_internal(sess).await?.io);
                 }
                 let name = outbound_name.unwrap_or(PROXY_DIRECT);
                 outbounds.get_outbound(name).await.ok_or_else(|| {
@@ -122,6 +121,7 @@ impl HttpClient {
             .inspect_err(|e| {
                 warn!(outbound = outbound.name(), err = ?e, "download via proxy");
             })
+            .map(|stream| stream.io)
     }
 
     pub async fn request<T>(
@@ -204,7 +204,7 @@ impl HttpClient {
                 .await??,
             )
         } else {
-            Box::new(stream)
+            stream
         };
 
         let (mut sender, conn) =

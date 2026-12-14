@@ -1,10 +1,5 @@
 use crate::{
-    app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
-        dns::ThreadSafeDNSResolver,
-    },
-    proxy::datagram::UdpPacket,
-    session::Session,
+    app::dns::ThreadSafeDNSResolver, proxy::datagram::UdpPacket, session::Session,
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -123,9 +118,9 @@ pub enum ProxyError {
 /// (the impl is empty for everything except `TcpStream`).
 ///
 /// `Send`/`Sync` are NOT trait bounds here — they are expressed at the boxed
-/// use sites (`AnyStream = Box<dyn ProxyStream + Sync>`, `InstrumentedStream:
-/// ProxyStream + Sync`) so inbound streams that are `Send` but not `Sync`
-/// (e.g. `TokioIo<Upgraded>`) can still be `ProxyStream`.
+/// use sites (`AnyStream = Box<dyn ProxyStream + Sync>`) so inbound streams
+/// that are `Send` but not `Sync` (e.g. `TokioIo<Upgraded>`) can still be
+/// `ProxyStream`.
 pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
@@ -190,6 +185,37 @@ impl<T, U> OutboundDatagram<U> for T where
 
 pub type AnyOutboundDatagram =
     Box<dyn OutboundDatagram<UdpPacket, Item = UdpPacket, Error = io::Error>>;
+
+/// An opened stream or datagram, and the proxies it goes through: the one that
+/// reaches the destination first, then each hop and group back to the client.
+pub struct Connected<T> {
+    pub io: T,
+    pub chain: Vec<String>,
+}
+
+impl<T> Connected<T> {
+    pub fn new(io: T, proxy: &str) -> Self {
+        Self {
+            io,
+            chain: vec![proxy.to_owned()],
+        }
+    }
+
+    /// Opened by `proxy` over a connection that goes through `chain`.
+    pub fn via(io: T, proxy: &str, mut chain: Vec<String>) -> Self {
+        chain.insert(0, proxy.to_owned());
+        Self { io, chain }
+    }
+
+    /// Adds the group that chose this connection.
+    pub fn through(mut self, group: &str) -> Self {
+        self.chain.push(group.to_owned());
+        self
+    }
+}
+
+pub type ConnectedStream = Connected<AnyStream>;
+pub type ConnectedDatagram = Connected<AnyOutboundDatagram>;
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub enum OutboundType {
@@ -288,14 +314,14 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream>;
+    ) -> io::Result<ConnectedStream>;
 
     /// connect to remote target via UDP
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram>;
+    ) -> io::Result<ConnectedDatagram>;
 
     /// relay related
     async fn support_connector(&self) -> ConnectorType;
@@ -305,7 +331,7 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
         _connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         error!("tcp relay not supported for {}", self.proto());
         Err(io::Error::other(format!(
             "tcp relay not supported for {}",
@@ -318,7 +344,7 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
         _connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         Err(io::Error::other(format!(
             "udp relay not supported for {}",
             self.proto()

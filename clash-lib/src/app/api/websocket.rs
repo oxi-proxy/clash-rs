@@ -87,7 +87,7 @@ async fn connections(
 ) -> Response {
     stream_json(ws, query.interval.unwrap_or(1), move || {
         let mgr = state.statistics_manager();
-        async move { mgr.snapshot().await }
+        async move { mgr.snapshot() }
     })
 }
 

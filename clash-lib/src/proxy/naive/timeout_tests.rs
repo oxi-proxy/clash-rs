@@ -90,7 +90,8 @@ async fn check_timeout(udp: bool) -> Result<()> {
     let start = Instant::now();
     let dial = async {
         if udp {
-            let mut datagram = handler.connect_datagram(&session, resolver).await?;
+            let mut datagram =
+                handler.connect_datagram(&session, resolver).await?.io;
             datagram.send(Default::default()).await?;
             // Keep the association alive until the handshake timeout closes it.
             ensure!(
@@ -142,7 +143,8 @@ async fn established_udp_survives_request_timeout() -> Result<()> {
     let (listener, tls, handler) = fixture().await?;
     let mut datagram = handler
         .connect_datagram(&Session::default(), Arc::new(SystemResolver::new(false)?))
-        .await?;
+        .await?
+        .io;
     datagram.send(Default::default()).await?;
     timeout(Duration::from_secs(5), async {
         let (socket, _) = listener.accept().await?;
@@ -196,8 +198,10 @@ async fn failed_dials_refresh_the_proxy_address_for_new_connections() -> Result<
                 &handler.outbound(&session, &resolver).await?
             ));
             if udp {
-                let mut association =
-                    handler.connect_datagram(&session, resolver.clone()).await?;
+                let mut association = handler
+                    .connect_datagram(&session, resolver.clone())
+                    .await?
+                    .io;
                 association.send(Default::default()).await?;
                 ensure!(
                     timeout(Duration::from_secs(5), association.next())
@@ -224,7 +228,8 @@ async fn failed_dials_refresh_the_proxy_address_for_new_connections() -> Result<
             anyhow::Ok(())
         };
         let dial = async {
-            let stream = handler.connect_stream(&session, resolver.clone()).await?;
+            let stream =
+                handler.connect_stream(&session, resolver.clone()).await?.io;
             let new = handler.outbound(&session, &resolver).await?;
             ensure!(!Arc::ptr_eq(&old, &new));
             // A later failure from the old generation cannot invalidate the new

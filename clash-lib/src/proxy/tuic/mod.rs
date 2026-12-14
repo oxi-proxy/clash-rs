@@ -1,7 +1,10 @@
 mod datagram;
 pub(crate) mod types;
 
-use crate::common::tls::{DefaultTlsVerifier, build_tls_client_config};
+use crate::{
+    common::tls::{DefaultTlsVerifier, build_tls_client_config},
+    proxy::{self, ConnectedDatagram, ConnectedStream},
+};
 use anyhow::Result;
 use async_trait::async_trait;
 
@@ -17,15 +20,7 @@ use wind_tuic::quinn::outbound::{
 use uuid::Uuid;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-        net::PerBinding,
-    },
+    app::{dns::ThreadSafeDNSResolver, net::PerBinding},
     proxy::{
         DialWithConnector,
         quic_offload::{
@@ -141,7 +136,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         self.do_connect_stream(sess, resolver).await.map_err(|e| {
             tracing::error!("{:?}", e);
             std::io::Error::other(e.to_string())
@@ -152,7 +147,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         self.do_connect_datagram(sess, resolver).await.map_err(|e| {
             tracing::error!("{:?}", e);
             std::io::Error::other(e.to_string())
@@ -380,7 +375,7 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> Result<BoxedInstrumentedStream> {
+    ) -> Result<ConnectedStream> {
         let (outbound, _) = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
@@ -390,21 +385,17 @@ impl Handler {
         .await
         .map_err(|_| anyhow::anyhow!("TUIC stream connect timed out"))?
         .map_err(|e| anyhow::anyhow!("TUIC stream connect: {e}"))?;
-        let s = InstrumentedStreamWrapper::new(io);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(proxy::Connected::new(Box::new(io), self.name()))
     }
 
     async fn do_connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> Result<BoxedInstrumentedDatagram> {
+    ) -> Result<ConnectedDatagram> {
         let (outbound, ctx) = self.get_outbound(sess, &resolver).await?;
         let quic_udp = datagram::new_datagram(outbound, ctx, sess);
-        let s = InstrumentedDatagramWrapper::new(quic_udp);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }
 }
 
@@ -522,7 +513,7 @@ mod tests {
             process: Default::default(),
         };
 
-        let mut stream = handler.connect_stream(&session, resolver).await?;
+        let mut stream = handler.connect_stream(&session, resolver).await?.io;
 
         for _ in 0..10 {
             stream.write_all(b"hello").await?;
@@ -578,7 +569,8 @@ mod tests {
         let echo = TcpEchoServer::start().await?;
         let mut stream = handler
             .connect_stream(&session(echo.port()), resolver.clone())
-            .await?;
+            .await?
+            .io;
         stream.write_all(b"hello").await?;
         stream.flush().await?;
         let mut buf = vec![0u8; 5];
@@ -624,7 +616,8 @@ mod tests {
         let echo = TcpEchoServer::start().await?;
         let mut stream = handler
             .connect_stream(&session(echo.port()), resolver)
-            .await?;
+            .await?
+            .io;
         stream.write_all(b"hello").await?;
         stream.flush().await?;
         stream.read_exact(&mut buf).await?;
@@ -679,7 +672,7 @@ mod tests {
         let result = handler.connect_stream(&session, resolver).await;
         // The stream connect may succeed initially (auth is async), but
         // reading/writing should fail after the server rejects authentication.
-        if let Ok(mut stream) = result {
+        if let Ok(mut stream) = result.map(|connected| connected.io) {
             let mut buf = [0u8; 5];
             // Give the server time to process auth and close
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -742,7 +735,7 @@ mod tests {
             process: Default::default(),
         };
 
-        let mut stream = handler.connect_stream(&session, resolver).await?;
+        let mut stream = handler.connect_stream(&session, resolver).await?.io;
 
         for _ in 0..10 {
             stream.write_all(b"hello").await?;
@@ -799,7 +792,7 @@ mod tests {
             process: Default::default(),
         };
 
-        let mut stream = handler.connect_stream(&session, resolver).await?;
+        let mut stream = handler.connect_stream(&session, resolver).await?.io;
 
         for _ in 0..10 {
             stream.write_all(b"hello").await?;
@@ -881,7 +874,8 @@ mod tests {
 
         let mut datagram = handler
             .connect_datagram(&session, Arc::new(NoopResolver))
-            .await?;
+            .await?
+            .io;
 
         // Two probes on one association: the second reply must still land in
         // this session, not a freshly registered one.
@@ -941,7 +935,8 @@ mod tests {
 
         let mut datagram = handler
             .connect_datagram(&session, Arc::new(NoopResolver))
-            .await?;
+            .await?
+            .io;
 
         datagram
             .send(UdpPacket {
@@ -1000,7 +995,8 @@ mod tests {
         // A fresh association on the reconnected link must still work.
         let mut datagram = handler
             .connect_datagram(&session, Arc::new(NoopResolver))
-            .await?;
+            .await?
+            .io;
         datagram
             .send(UdpPacket {
                 data: b"after-reconnect".to_vec(),

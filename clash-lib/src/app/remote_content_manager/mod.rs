@@ -616,7 +616,7 @@ impl ProxyHealth {
             .into_io()?;
 
             let stream = match stream {
-                Ok(s) => s,
+                Ok(s) => s.io,
                 Err(e) => {
                     if matches!(outbound.proto(), OutboundType::Anytls) {
                         let tcp_ms = connect_delay.as_millis();
@@ -650,7 +650,7 @@ impl ProxyHealth {
 
             let mut tls_handshake_delay = None;
             let stream: AnyStream = match uri.scheme_str() {
-                Some("http") => Box::new(stream),
+                Some("http") => stream,
                 Some("https") => {
                     let mut tls_config = rustls::ClientConfig::builder()
                         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
@@ -793,10 +793,7 @@ impl ProxyHealth {
 #[cfg(test)]
 mod tests {
     use crate::{
-        app::{
-            dispatcher::InstrumentedStreamWrapper, dns::MockClashResolver,
-            remote_content_manager,
-        },
+        app::{dns::MockClashResolver, remote_content_manager},
         config::internal::proxy::PROXY_DIRECT,
         proxy::{direct, mocks::MockDummyOutboundHandler},
         tests::initialize,
@@ -908,11 +905,10 @@ mod tests {
             .expect_proto()
             .return_const(crate::proxy::OutboundType::Direct);
         mock_handler.expect_connect_stream().returning(|_, _| {
-            Ok(Box::new(InstrumentedStreamWrapper::new(
-                tokio_test::io::Builder::new()
-                    .wait(Duration::from_secs(10))
-                    .build(),
-            )))
+            let io = tokio_test::io::Builder::new()
+                .wait(Duration::from_secs(10))
+                .build();
+            Ok(crate::proxy::Connected::new(Box::new(io), "test"))
         });
 
         let mock_handler = Arc::new(mock_handler);
@@ -1130,11 +1126,10 @@ mod tests {
             .expect_proto()
             .return_const(crate::proxy::OutboundType::Direct);
         handler.expect_connect_stream().returning(|_, _| {
-            Ok(Box::new(InstrumentedStreamWrapper::new(
-                tokio_test::io::Builder::new()
-                    .wait(Duration::from_secs(10))
-                    .build(),
-            )))
+            let io = tokio_test::io::Builder::new()
+                .wait(Duration::from_secs(10))
+                .build();
+            Ok(crate::proxy::Connected::new(Box::new(io), "test"))
         });
         let dead: Vec<AnyOutboundHandler> = vec![Arc::new(handler)];
         let url = "http://www.gstatic.com/generate_204";

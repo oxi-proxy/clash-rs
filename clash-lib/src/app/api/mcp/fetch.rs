@@ -152,7 +152,7 @@ pub async fn https_get_via(
         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
         .with_no_client_auth();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(server_name, tcp)
+        .connect(server_name, tcp.io)
         .await
         .map_err(|e| format!("TLS with {authority}: {e}"))?;
 

@@ -1,3 +1,4 @@
+use super::Tracked;
 use crate::{
     app::{
         dns::ClashResolver,
@@ -91,7 +92,7 @@ impl Dispatcher {
     pub(crate) async fn connect_internal(
         &self,
         mut sess: Session,
-    ) -> std::io::Result<super::BoxedInstrumentedStream> {
+    ) -> std::io::Result<crate::proxy::ConnectedStream> {
         let (_, handler, _) = select_outbound(
             &mut sess,
             self.get_mode().await,
@@ -146,14 +147,14 @@ impl Dispatcher {
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
             .await
         {
-            Ok(mut rhs) => {
+            Ok(rhs) => {
                 debug!("remote connection established {}", sess);
-                rhs.install_tracking(
+                let rhs = Tracked::new(
+                    rhs,
                     self.manager.clone(),
                     sess.clone(),
                     rule.map(|r| r.matcher()),
-                )
-                .await;
+                );
                 match copy_bidirectional(
                     lhs,
                     rhs,
@@ -623,8 +624,7 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    let mut outbound_datagram = match handler.connect_datagram(&sess, resolver).await
-    {
+    let outbound_datagram = match handler.connect_datagram(&sess, resolver).await {
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
@@ -645,9 +645,12 @@ async fn connect_udp_association(
     let rule = rule
         .as_ref()
         .and_then(|(router, index)| router.rule_at(*index));
-    outbound_datagram
-        .install_tracking(manager, sess.clone(), rule.map(|r| r.matcher()))
-        .await;
+    let outbound_datagram = Tracked::new(
+        outbound_datagram,
+        manager,
+        sess.clone(),
+        rule.map(|r| r.matcher()),
+    );
 
     let (remote_w, remote_r) = outbound_datagram.split();
     relay_udp_session(remote_w, remote_r, forwarder, replies, sess, activity).await;

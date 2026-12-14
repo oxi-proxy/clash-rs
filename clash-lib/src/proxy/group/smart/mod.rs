@@ -14,15 +14,14 @@ use tracing::{debug, info};
 
 use crate::{
     app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::ThreadSafeDNSResolver,
         remote_content_manager::{
             ProxyHealth, providers::proxy_provider::ArcProxyProvider,
         },
     },
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
-        OutboundHandler, OutboundType,
+        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
     session::Session,
@@ -463,7 +462,7 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let site = sess.destination.host();
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
         let mut tried = HashSet::new();
@@ -513,9 +512,7 @@ impl Handler {
                                 retries + 1
                             );
 
-                            stream.append_to_chain(self.name()).await;
-
-                            return Ok(stream);
+                            return Ok(stream.through(self.name()));
                         }
                         Err(e) => {
                             debug!(
@@ -653,7 +650,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         debug!("{} starting smart proxy selection", self.name());
         match self.adaptive_retry(sess, &resolver).await {
             Ok(stream) => {
@@ -678,15 +675,13 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         // For UDP we use the best proxy without retries for simplicity
         if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
             let s = proxy.connect_datagram(sess, resolver).await?;
 
-            s.append_to_chain(self.name()).await;
-
-            Ok(s)
+            Ok(s.through(self.name()))
         } else {
             Err(io::Error::other("no available proxy in smart group"))
         }
@@ -701,12 +696,13 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            proxy
+            let s = proxy
                 .connect_stream_with_connector(sess, resolver, connector)
-                .await
+                .await?;
+            Ok(s.through(self.name()))
         } else {
             Err(io::Error::other("no available proxy in smart group"))
         }

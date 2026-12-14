@@ -7,16 +7,12 @@ use async_trait::async_trait;
 
 use crate::{
     app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper,
-            InstrumentedStreamWrapper,
-        },
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, PerBinding},
     },
     common::errors::new_io_error,
     proxy::{
+        Connected, ConnectedDatagram, ConnectedStream,
         datagram::{ChannelDatagram, UdpPacket},
         utils::must_bind_socket_on_interface,
     },
@@ -37,7 +33,6 @@ use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
     PlainProxyAPIResponse,
 };
-use crate::app::dispatcher::InstrumentedStream;
 // This is ugly, it may be exposed better by shadowquic in the future
 type SQConn = shadowquic::squic::SQConn<<EndClient as QuicClient>::C>;
 pub type HandlerOptions = config::ShadowQuicClientCfg;
@@ -239,7 +234,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let conn = self.prepare_conn(sess, resolver).await?;
         let conn = shadowquic::squic::outbound::connect_tcp(
             &conn,
@@ -249,9 +244,7 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        let s = InstrumentedStreamWrapper::new(conn);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(conn), self.name()))
     }
 
     /// connect to remote target via UDP
@@ -259,7 +252,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let conn = self.prepare_conn(sess, resolver).await?;
         // clash-rs didn't expose udp associate address, so set to unspecified
         // address
@@ -278,7 +271,7 @@ impl OutboundHandler for Handler {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
         let local_addr: SocksAddr = sess.source.into();
-        let chain = InstrumentedDatagramWrapper::new(ChannelDatagram::with_codec(
+        let datagram = ChannelDatagram::with_codec(
             socket.0,
             socket.1,
             |packet| Ok((packet.data.into(), to_sq_socks_addr(packet.dst_addr))),
@@ -291,9 +284,8 @@ impl OutboundHandler for Handler {
                 };
                 Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
             },
-        ));
-        chain.append_to_chain(self.name()).await;
-        Ok(Box::new(chain))
+        );
+        Ok(Connected::new(Box::new(datagram), self.name()))
     }
 
     /// relay related

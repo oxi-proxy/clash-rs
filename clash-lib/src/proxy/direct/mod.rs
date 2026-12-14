@@ -3,17 +3,10 @@ use std::fmt::Debug;
 pub(crate) mod datagram;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
     proxy::{
-        OutboundHandler,
+        Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
         datagram::PacketDatagram,
         direct::datagram::DirectUdpIo,
         utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
@@ -69,7 +62,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let port = sess.destination.port();
         let addrs: Vec<std::net::SocketAddr> =
             if let Some(ip) = sess.destination.ip() {
@@ -98,26 +91,23 @@ impl OutboundHandler for Handler {
             new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
                 .await?;
 
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(s), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         // The outbound socket is shared across ALL destinations from the same
         // client (keyed by src_addr only in the dispatcher). Use a dual-stack
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
         let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
-        let d = InstrumentedDatagramWrapper::new(PacketDatagram::new(
-            DirectUdpIo::new(udp, resolver),
-        ));
-        d.append_to_chain(self.name()).await;
-        Ok(Box::new(d))
+        Ok(Connected::new(
+            Box::new(PacketDatagram::new(DirectUdpIo::new(udp, resolver))),
+            self.name(),
+        ))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -129,8 +119,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
-        let s = connector
+    ) -> std::io::Result<ConnectedStream> {
+        let Connected { io: s, chain } = connector
             .connect_stream(
                 resolver,
                 sess.destination.host().as_str(),
@@ -139,9 +129,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::via(s, self.name(), chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -149,8 +137,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
-        let d = connector
+    ) -> std::io::Result<ConnectedDatagram> {
+        let Connected { io: d, chain } = connector
             .connect_datagram(
                 resolver,
                 sess.destination.clone(),
@@ -158,9 +146,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        let d = InstrumentedDatagramWrapper::new(d);
-        d.append_to_chain(self.name()).await;
-        Ok(Box::new(d))
+        Ok(Connected::via(d, self.name(), chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -229,7 +215,8 @@ mod tests {
         let mut d = handler
             .connect_datagram(&sess, make_resolver())
             .await
-            .expect("connect_datagram failed");
+            .expect("connect_datagram failed")
+            .io;
 
         d.send(UdpPacket {
             data: b"hello-v4".to_vec(),
@@ -264,7 +251,8 @@ mod tests {
         let mut d = handler
             .connect_datagram(&sess, make_resolver())
             .await
-            .expect("connect_datagram failed");
+            .expect("connect_datagram failed")
+            .io;
 
         for (dst, payload) in [(echo_a, b"to-a" as &[u8]), (echo_b, b"to-b")] {
             d.send(UdpPacket {
@@ -309,7 +297,8 @@ mod tests {
         let mut d = handler
             .connect_datagram(&sess, make_resolver())
             .await
-            .expect("connect_datagram failed");
+            .expect("connect_datagram failed")
+            .io;
 
         d.send(UdpPacket {
             data: b"hello-v6".to_vec(),

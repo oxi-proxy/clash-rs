@@ -855,6 +855,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connections_name_every_proxy_they_go_through() -> anyhow::Result<()> {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = server.local_addr()?;
+        let exit: HashMap<String, serde_yaml::Value> =
+            serde_yaml::from_str(&format!(
+                "{{name: exit, type: vless, server: 127.0.0.1, port: {}, uuid: \
+                 b831381d-6324-4d53-ad4f-8cda48b30811, udp: true, dialer-proxy: \
+                 hops}}",
+                address.port()
+            ))?;
+        let mut plain_outbounds = OutboundManager::load_plain_outbounds(
+            vec![OutboundProxyProtocol::try_from(exit)?],
+            std::path::Path::new("."),
+            &Default::default(),
+        );
+        for name in [PROXY_DIRECT, "a", "b"] {
+            plain_outbounds.push(Arc::new(direct::Handler::new(name)));
+        }
+        let mgr = OutboundManager::new(OutboundManagerOptions {
+            plain_outbounds,
+            groups: serde_yaml::from_str(
+                "[{name: hops, type: select, proxies: [a]}, {name: auto, type: \
+                 select, proxies: [exit]}, {name: chain, type: relay, proxies: [a, \
+                 b]}]",
+            )?,
+            ..options()
+        })
+        .await?;
+
+        let sess = Session {
+            destination: address.into(),
+            ..Default::default()
+        };
+        for (group, expected) in [
+            ("auto", vec!["exit", "a", "hops", "auto"]),
+            ("chain", vec!["b", "a", "chain"]),
+        ] {
+            let group = mgr
+                .get_outbound(group)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("no group {group}"))?;
+            let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+            let stream = group.connect_stream(&sess, resolver.clone()).await?;
+            assert_eq!(stream.chain, expected);
+            let datagram = group.connect_datagram(&sess, resolver).await?;
+            assert_eq!(datagram.chain, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn refreshed_proxies_never_skip_their_dialer() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

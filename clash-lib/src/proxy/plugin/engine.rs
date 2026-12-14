@@ -431,6 +431,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await
+                .map(|opened| opened.io)
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
@@ -470,7 +471,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await?;
-            client.proxy_stream(s).await
+            client.proxy_stream(s.io).await
         }
         .await
         .map_err(|e| e.to_string());
@@ -495,6 +496,7 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
                     d.so_mark,
                 )
                 .await
+                .map(|opened| opened.io)
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };

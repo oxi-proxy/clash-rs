@@ -6,11 +6,6 @@ use super::{
 };
 use crate::{
     app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, PerBinding},
     },
@@ -19,8 +14,8 @@ use crate::{
         tls::{DefaultTlsVerifier, build_tls_client_config},
     },
     proxy::{
-        ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
+        Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
         converters::hysteria2::PortGenerator,
         datagram::UdpPacket,
         quic_offload::{
@@ -523,12 +518,10 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        let s = InstrumentedStreamWrapper::new(hy_stream);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(hy_stream), self.name()))
     }
 
     /// connect to remote target via UDP
@@ -536,15 +529,13 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let next_session_id = self
             .next_session_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
-        let s = InstrumentedDatagramWrapper::new(hy_datagram);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(hy_datagram), self.name()))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

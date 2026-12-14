@@ -17,21 +17,15 @@ pub use self::engine::LoadedPlugin;
 use self::engine::{DialerInner, Instance};
 use crate::{
     Error,
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     config::{
         def::PluginDef,
         internal::proxy::{OutboundPlugin, builtin_types},
     },
     proxy::{
-        ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse, Plugins,
+        Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
+        Plugins,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
     session::Session,
@@ -223,23 +217,21 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let dialer = self.dialer(sess, resolver).await?;
         let s = self
             .instance()
             .await?
             .connect_stream(dialer, &sess.destination)
             .await?;
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(s), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let dialer = self.dialer(sess, resolver).await?;
         let instance = self.instance().await?;
         if !instance.supports_udp() {
@@ -250,9 +242,7 @@ impl OutboundHandler for Handler {
             )));
         }
         let d = instance.connect_datagram(dialer).await?;
-        let d = InstrumentedDatagramWrapper::new(d);
-        d.append_to_chain(self.name()).await;
-        Ok(Box::new(d))
+        Ok(Connected::new(Box::new(d), self.name()))
     }
 
     async fn support_connector(&self) -> ConnectorType {

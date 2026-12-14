@@ -143,7 +143,7 @@ mod tests {
             net::{OutboundInterface, SocketMark},
         },
         proxy::{
-            OutboundHandler,
+            Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
             datagram::PacketDatagram,
             direct::datagram::DirectUdpIo,
             socks::outbound::{Handler, HandlerOptions},
@@ -225,7 +225,7 @@ mod tests {
             _: u16,
             _: Option<&OutboundInterface>,
             _: Option<SocketMark>,
-        ) -> io::Result<AnyStream> {
+        ) -> io::Result<ConnectedStream> {
             let (client, mut server) = tokio::io::duplex(1024);
             let port = self.relay.port().to_be_bytes();
             tokio::spawn(async move {
@@ -237,7 +237,7 @@ mod tests {
                     .await?;
                 server.read_u8().await
             });
-            Ok(Box::new(client))
+            Ok(Connected::new(Box::new(client), "hop"))
         }
 
         async fn connect_datagram(
@@ -246,14 +246,14 @@ mod tests {
             destination: SocksAddr,
             _: Option<&OutboundInterface>,
             _: Option<SocketMark>,
-        ) -> io::Result<AnyOutboundDatagram> {
+        ) -> io::Result<ConnectedDatagram> {
             assert_eq!(destination, SocksAddr::Ip(self.relay));
             if !self.carries_udp {
                 return Err(io::Error::other("no udp"));
             }
             let socket = UdpSocket::bind("127.0.0.1:0").await?;
             let io = DirectUdpIo::new(socket, Arc::new(NoopResolver));
-            Ok(Box::new(PacketDatagram::new(io)))
+            Ok(Connected::new(Box::new(PacketDatagram::new(io)), "hop"))
         }
     }
 
@@ -271,7 +271,8 @@ mod tests {
         };
         let mut d = handler
             .connect_datagram_with_connector(&session, Arc::new(NoopResolver), &hop)
-            .await?;
+            .await?
+            .io;
         d.send(UdpPacket::new(
             b"hi".to_vec(),
             SocksAddr::any_ipv4(),

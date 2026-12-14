@@ -10,7 +10,10 @@ pub use splice::zero_copy_bidirectional;
 
 pub use copy::copy_buf_bidirectional_with_timeout;
 
-use crate::{app::dispatcher::BoxedInstrumentedStream, proxy::ProxyStream};
+use crate::{
+    app::dispatcher::Tracked,
+    proxy::{AnyStream, ProxyStream},
+};
 
 #[derive(Debug)]
 pub enum CopyBidirectionalError {
@@ -53,7 +56,7 @@ impl From<std::io::Error> for CopyBidirectionalError {
 
 pub async fn copy_bidirectional(
     mut a: Box<dyn ProxyStream>,
-    mut b: BoxedInstrumentedStream,
+    mut b: Tracked<AnyStream>,
     size: usize,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
@@ -61,29 +64,25 @@ pub async fn copy_bidirectional(
     // zero copy is only available on linux
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     {
-        // splice when both ends are raw TcpStreams (socks5/http listener on
-        // one side, direct outbound without chains on the other) and tracking
-        // is installed; the trackers do the byte accounting the wrapper would
+        // splice when both ends are raw TcpStreams: a socks5/http listener on
+        // one side, a direct outbound on the other
         if a.underlying_socket().is_some()
-            && b.underlying_socket().is_some()
-            && let Some((r_tracker, w_tracker)) = b.trackers()
-            && let Some(closed) = b.take_close_notify()
-            && let (Some(a), Some(b)) =
-                (a.underlying_socket(), b.underlying_socket())
+            && let Some(b) = b.splice_parts()
+            && let Some(a) = a.underlying_socket()
         {
             tracing::trace!("using zero copy for bidirectional copy");
             return tokio::select! {
                 biased;
                 // the wrapper's close-notify is not polled on this path
-                _ = closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
+                _ = b.closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "connection closed",
                 ))),
                 res = zero_copy_bidirectional(
                     a,
-                    b,
-                    r_tracker,
-                    w_tracker,
+                    b.socket,
+                    b.download,
+                    b.upload,
                     a_to_b_timeout_duration,
                     b_to_a_timeout_duration,
                 ) => res,
@@ -119,10 +118,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        app::dispatcher::{
-            InstrumentedStream, InstrumentedStreamWrapper,
-            StatisticsManager as Manager,
-        },
+        app::dispatcher::StatisticsManager as Manager, proxy::Connected,
         session::Session,
     };
 
@@ -138,14 +134,13 @@ mod tests {
         let (_client, a) = tcp_pair().await;
         let (b, _server) = tcp_pair().await;
         let manager = Manager::new();
-        let mut b = InstrumentedStreamWrapper::new(b);
-        b.install_tracking(manager.clone(), Session::default(), None)
-            .await;
-        let id = b.tracker_info().unwrap().uuid;
+        let b = Connected::new(Box::new(b) as AnyStream, "test");
+        let b = Tracked::new(b, manager.clone(), Session::default(), None);
+        let id = b.info().uuid;
 
         let copy = tokio::spawn(copy_bidirectional(
             Box::new(a),
-            Box::new(b),
+            b,
             4096,
             Duration::from_secs(10),
             Duration::from_secs(10),

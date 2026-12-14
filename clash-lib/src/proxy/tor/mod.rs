@@ -1,19 +1,14 @@
-use crate::app::net::SocketMark;
+use crate::{
+    app::net::SocketMark,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
+};
 mod stream;
 
 use arti_client::{StreamPrefs, TorClientConfig};
 use async_trait::async_trait;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
-    common::errors::new_io_error,
-    session::Session,
+    app::dns::ThreadSafeDNSResolver, common::errors::new_io_error, session::Session,
 };
 
 use super::{
@@ -149,7 +144,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let s = self
             .client
             .connect_with_prefs(
@@ -165,16 +160,14 @@ impl OutboundHandler for Handler {
             )
             .await
             .map_err(|x| new_io_error(x.to_string()))?;
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(s), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         Err(new_io_error("Tor outbound handler does not support UDP"))
     }
 

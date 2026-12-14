@@ -5,18 +5,13 @@ use tracing::debug;
 
 use crate::{
     app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
         dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::proxy_provider::ArcProxyProvider,
     },
     common::errors::new_io_error,
     proxy::{
-        AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
-        OutboundHandler, OutboundType,
+        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
+        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
         utils::{
             ProxyConnector, RemoteConnector,
@@ -148,38 +143,32 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let (last, connector) = self.last_hop().await?;
         let Some(connector) = connector else {
             let stream = last.connect_stream(sess, resolver).await?;
-            stream.append_to_chain(self.name()).await;
-            return Ok(stream);
+            return Ok(stream.through(self.name()));
         };
-        let chained = InstrumentedStreamWrapper::new(
-            last.connect_stream_with_connector(sess, resolver, connector.as_ref())
-                .await?,
-        );
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(last
+            .connect_stream_with_connector(sess, resolver, connector.as_ref())
+            .await?
+            .through(self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let (last, connector) = self.last_hop().await?;
         let Some(connector) = connector else {
             let datagram = last.connect_datagram(sess, resolver).await?;
-            datagram.append_to_chain(self.name()).await;
-            return Ok(datagram);
+            return Ok(datagram.through(self.name()));
         };
-        let chained = InstrumentedDatagramWrapper::new(
-            last.connect_datagram_with_connector(sess, resolver, connector.as_ref())
-                .await?,
-        );
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(last
+            .connect_datagram_with_connector(sess, resolver, connector.as_ref())
+            .await?
+            .through(self.name()))
     }
 
     async fn support_connector(&self) -> ConnectorType {

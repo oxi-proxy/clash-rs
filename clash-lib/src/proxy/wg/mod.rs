@@ -7,16 +7,12 @@ use super::{
 use crate::{
     Error,
     app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
         dns::ThreadSafeDNSResolver,
         net::{OutboundInterface, same_binding},
     },
     common::errors::{map_io_error, new_io_error},
     impl_default_connector,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 use async_trait::async_trait;
@@ -58,6 +54,7 @@ pub struct HandlerOptions {
 }
 
 struct Inner {
+    dialer_chain: Vec<String>,
     device_manager: Arc<device::DeviceManager>,
     wg_handle: tokio::task::JoinHandle<()>,
     device_manager_handle: tokio::task::JoinHandle<()>,
@@ -198,6 +195,7 @@ impl Handler {
         .await
         .map_err(map_io_error)?;
 
+        let dialer_chain = wg.dialer_chain.clone();
         let wg_handle = tokio::spawn(async move {
             wg.start_polling().await;
         });
@@ -242,6 +240,7 @@ impl Handler {
         });
 
         Ok(Inner {
+            dialer_chain,
             device_manager,
             wg_handle,
             device_manager_handle,
@@ -272,7 +271,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let inner = self
             .initialize_inner(resolver.clone(), sess)
             .await
@@ -317,10 +316,9 @@ impl OutboundHandler for Handler {
         let remote = (ip, sess.destination.port()).into();
 
         let mut socket = inner.device_manager.new_tcp_socket(remote).await;
+        let chain = inner.dialer_chain.clone();
         socket.keep_alive(inner);
-        let chained = InstrumentedStreamWrapper::new(socket);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(Connected::via(Box::new(socket), self.name(), chain))
     }
 
     /// connect to remote target via UDP
@@ -328,20 +326,19 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let inner = self
             .initialize_inner(resolver, sess)
             .await
             .map_err(map_io_error)?;
 
+        let chain = inner.dialer_chain.clone();
         let socket = inner
             .device_manager
             .new_udp_socket()
             .await
             .with_guard(inner);
-        let chained = InstrumentedDatagramWrapper::new(socket);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(Connected::via(Box::new(socket), self.name(), chain))
     }
 
     async fn support_connector(&self) -> ConnectorType {

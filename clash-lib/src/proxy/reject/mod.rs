@@ -1,9 +1,6 @@
 use crate::{
-    app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
-        dns::ThreadSafeDNSResolver,
-    },
-    proxy::OutboundHandler,
+    app::dns::ThreadSafeDNSResolver,
+    proxy::{ConnectedDatagram, ConnectedStream, OutboundHandler},
     session::Session,
 };
 use async_trait::async_trait;
@@ -52,7 +49,7 @@ impl OutboundHandler for Handler {
         &self,
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         Err(io::Error::other("REJECT"))
     }
 
@@ -60,7 +57,7 @@ impl OutboundHandler for Handler {
         &self,
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         Err(io::Error::other("REJECT"))
     }
 

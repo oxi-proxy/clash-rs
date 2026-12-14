@@ -18,15 +18,9 @@ use tailscale::config::{BadFormatBehavior, load_key_file};
 use tokio::sync::Mutex;
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::{Session, SocksAddr},
 };
 
@@ -282,7 +276,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedStream> {
+    ) -> std::io::Result<ConnectedStream> {
         let device = self.get_device().await?;
         let remote_ip = match &sess.destination {
             SocksAddr::Ip(addr) => addr.ip(),
@@ -306,16 +300,14 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        let s = InstrumentedStreamWrapper::new(s);
-        s.append_to_chain(self.name()).await;
-        Ok(Box::new(s))
+        Ok(Connected::new(Box::new(s), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<BoxedInstrumentedDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         let device = self.get_device().await?;
         let local_ip: IpAddr = match &sess.destination {
             // Strict: IP literal family must match — fail fast rather than
@@ -357,9 +349,7 @@ impl OutboundHandler for Handler {
             })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
-        let d = InstrumentedDatagramWrapper::new(d);
-        d.append_to_chain(self.name()).await;
-        Ok(Box::new(d))
+        Ok(Connected::new(Box::new(d), self.name()))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -900,7 +890,8 @@ mod tests {
         )
         .await
         .expect("timed out creating tailscale datagram outbound")
-        .expect("connect_datagram over tailscale failed");
+        .expect("connect_datagram over tailscale failed")
+        .io;
 
         let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
         let pkt = UdpPacket {

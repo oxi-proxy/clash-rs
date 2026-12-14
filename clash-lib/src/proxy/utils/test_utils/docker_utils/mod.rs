@@ -1,10 +1,7 @@
 use self::docker_runner::RunAndCleanup;
 use crate::{
-    app::{
-        dispatcher::{BoxedInstrumentedDatagram, InstrumentedStream},
-        remote_content_manager::ProxyHealth,
-    },
-    proxy::{OutboundHandler, datagram::UdpPacket},
+    app::remote_content_manager::ProxyHealth,
+    proxy::{AnyOutboundDatagram, AnyStream, OutboundHandler, datagram::UdpPacket},
     session::{Session, SocksAddr},
 };
 use anyhow::{anyhow, bail};
@@ -163,7 +160,7 @@ pub async fn ping_pong_test(
         }
     });
 
-    async fn proxy_fn(stream: Box<dyn InstrumentedStream>) -> anyhow::Result<()> {
+    async fn proxy_fn(stream: AnyStream) -> anyhow::Result<()> {
         let (mut read_half, mut write_half) = split(stream);
 
         let chunk = "hello";
@@ -256,7 +253,7 @@ pub async fn ping_pong_test(
                 }
             };
 
-            match tokio::time::timeout(Duration::from_secs(3), proxy_fn(stream))
+            match tokio::time::timeout(Duration::from_secs(3), proxy_fn(stream.io))
                 .await
             {
                 Ok(Ok(())) => {
@@ -320,7 +317,7 @@ pub async fn ping_pong_udp_test(
     info!("target local server started at: {}", listener.local_addr()?);
 
     async fn proxy_fn(
-        mut datagram: BoxedInstrumentedDatagram,
+        mut datagram: AnyOutboundDatagram,
         src_addr: SocksAddr,
         dst_addr: SocksAddr,
     ) -> anyhow::Result<()> {
@@ -402,7 +399,7 @@ pub async fn ping_pong_udp_test(
 
             match tokio::time::timeout(
                 Duration::from_secs(3),
-                proxy_fn(datagram, src, dst),
+                proxy_fn(datagram.io, src, dst),
             )
             .await
             {
@@ -487,7 +484,7 @@ pub async fn dns_test(handler: Arc<dyn OutboundHandler>) -> anyhow::Result<()> {
 
     let resolver = config_helper::build_dns_resolver().await?;
     let stream = handler.connect_datagram(&sess, resolver).await?;
-    let (mut sink, mut stream) = stream.split();
+    let (mut sink, mut stream) = stream.io.split();
 
     // DNS request for www.google.com A record
     let dns_req = b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x06google\x03com\x00\x00\x01\x00\x01";

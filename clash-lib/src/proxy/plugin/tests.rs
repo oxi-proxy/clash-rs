@@ -20,7 +20,8 @@ use crate::{
         internal::proxy::{OutboundProxyProtocol, builtin_types},
     },
     proxy::{
-        AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler, Plugins,
+        ConnectedDatagram, ConnectedStream, DialWithConnector, OutboundHandler,
+        Plugins,
         datagram::UdpPacket,
         utils::{DirectConnector, RemoteConnector},
     },
@@ -140,7 +141,7 @@ async fn round_trip(mode: &str) {
         destination: SocksAddr::Ip(target),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     for i in 0..3 {
         let msg = vec![i as u8; 100_000];
         s.write_all(&msg).await.unwrap();
@@ -200,7 +201,7 @@ async fn udp_round_trip(mode: &str) {
         destination: SocksAddr::Ip(target),
         ..Default::default()
     };
-    let mut d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    let mut d = h.connect_datagram(&sess, resolver()).await.unwrap().io;
     d.send(UdpPacket::new(
         b"ping".to_vec(),
         SocksAddr::any_ipv4(),
@@ -223,7 +224,7 @@ async fn half_close(mode: &str) {
         destination: SocksAddr::Ip(target),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     s.write_all(b"bye").await.unwrap();
     s.shutdown().await.unwrap();
     let mut got = Vec::new();
@@ -256,7 +257,7 @@ async fn tcp_concurrent_connections() {
                     destination: SocksAddr::Ip(target),
                     ..Default::default()
                 };
-                let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+                let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
                 let msg = vec![i; 50_000];
                 s.write_all(&msg).await.unwrap();
                 let mut got = vec![0; msg.len()];
@@ -275,7 +276,7 @@ async fn assert_echo(h: &Handler, target: std::net::SocketAddr) {
         destination: SocksAddr::Ip(target),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     s.write_all(b"hello").await.unwrap();
     let mut got = [0; 5];
     s.read_exact(&mut got).await.unwrap();
@@ -409,7 +410,7 @@ async fn resolve_works_without_a_dialer_proxy() {
         destination: SocksAddr::Domain("localhost".into(), target.port()),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     s.write_all(b"ping").await.unwrap();
     let mut got = [0; 4];
     s.read_exact(&mut got).await.unwrap();
@@ -447,7 +448,7 @@ async fn close_datagram(mode: &str) {
         destination: SocksAddr::Ip("127.0.0.1:9".parse().unwrap()),
         ..Default::default()
     };
-    let d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    let d = h.connect_datagram(&sess, resolver()).await.unwrap().io;
     let before = h.instance.lock().await.clone().unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     drop(d);
@@ -473,7 +474,7 @@ async fn udp_session_releases_the_instance(mode: &str) {
         destination: SocksAddr::Ip(silent.local_addr().unwrap()),
         ..Default::default()
     };
-    let mut d = h.connect_datagram(&sess, resolver()).await.unwrap();
+    let mut d = h.connect_datagram(&sess, resolver()).await.unwrap().io;
     d.send(UdpPacket::new(
         b"ping".to_vec(),
         SocksAddr::any_ipv4(),
@@ -512,7 +513,7 @@ async fn tcp_session_releases_the_instance(mode: &str) {
         destination: SocksAddr::Ip(target),
         ..Default::default()
     };
-    let s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     let stopped = h.instance.lock().await.as_ref().unwrap().stopped();
     drop(s);
     drop(h);
@@ -537,7 +538,7 @@ async fn connections_outlive_the_handler() {
         destination: SocksAddr::Ip(target),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     drop(h);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     s.write_all(b"still here").await.unwrap();
@@ -588,7 +589,7 @@ impl RemoteConnector for RecordingConnector {
         port: u16,
         iface: Option<&OutboundInterface>,
         packet_mark: Option<SocketMark>,
-    ) -> std::io::Result<AnyStream> {
+    ) -> std::io::Result<ConnectedStream> {
         self.0
             .lock()
             .unwrap()
@@ -604,7 +605,7 @@ impl RemoteConnector for RecordingConnector {
         _: SocksAddr,
         _: Option<&OutboundInterface>,
         _: Option<SocketMark>,
-    ) -> std::io::Result<AnyOutboundDatagram> {
+    ) -> std::io::Result<ConnectedDatagram> {
         unimplemented!()
     }
 }
@@ -620,7 +621,7 @@ async fn dials_go_through_the_dialer_proxy() {
         so_mark: Some(SocketMark::from(42)),
         ..Default::default()
     };
-    let mut s = h.connect_stream(&sess, resolver()).await.unwrap();
+    let mut s = h.connect_stream(&sess, resolver()).await.unwrap().io;
     s.write_all(b"ping").await.unwrap();
     let mut got = [0; 4];
     s.read_exact(&mut got).await.unwrap();

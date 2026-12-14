@@ -1,38 +1,24 @@
 use std::{
-    fmt::Debug,
     future::Future,
     pin::Pin,
     sync::Arc,
-    task::{Poll, ready},
+    task::{Context, Poll, ready},
 };
 
-use async_trait::async_trait;
 use futures::{Sink, Stream};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::oneshot::{Receiver, error::TryRecvError},
 };
 use tracing::debug;
 
 use crate::{
     app::router::RuleMatcher,
-    proxy::{ProxyStream, datagram::UdpPacket},
+    proxy::{Connected, datagram::UdpPacket},
     session::Session,
 };
 
-use super::statistics_manager::{Manager, ProxyChain, TrackerInfo};
-
-pub struct Tracked(uuid::Uuid, Arc<TrackerInfo>);
-
-impl Tracked {
-    pub fn id(&self) -> uuid::Uuid {
-        self.0
-    }
-
-    pub fn tracker_info(&self) -> Arc<TrackerInfo> {
-        self.1.clone()
-    }
-}
+use super::statistics_manager::{Manager, TrackerInfo};
 
 /// The connection was closed through the manager (API or memory pressure).
 /// Permanent, so marked for the dispatcher to end a UDP session on it.
@@ -43,29 +29,56 @@ fn closed_by_manager() -> std::io::Error {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Shared instrumentation — proxy-chain metadata + optional byte/close tracking.
-// Embedded by both the stream and datagram wrappers; the only difference
-// between TCP and UDP is the I/O trait impls, not this bookkeeping.
-// ---------------------------------------------------------------------------
-
-struct Tracking {
+/// A stream or datagram whose bytes are counted and that `Manager::close` ends.
+pub struct Tracked<T> {
+    inner: T,
     manager: Arc<Manager>,
-    tracker: Arc<TrackerInfo>,
+    info: Arc<TrackerInfo>,
     /// `None` once the close signal has been seen. A tokio oneshot
     /// `Receiver` panics if polled again after it resolved, and both halves
     /// of a split datagram (and a close after a read saw EOF) poll it.
     close_notify: Option<Receiver<()>>,
 }
 
-impl Tracking {
+impl<T> Tracked<T> {
+    pub fn new(
+        connected: Connected<T>,
+        manager: Arc<Manager>,
+        sess: Session,
+        rule: Option<&dyn RuleMatcher>,
+    ) -> Self {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let info = Arc::new(TrackerInfo {
+            uuid: uuid::Uuid::new_v4(),
+            session_holder: sess,
+            start_time: chrono::Utc::now(),
+            rule: rule.map(|x| x.type_name().to_owned()).unwrap_or_default(),
+            rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
+            proxy_chain: connected.chain,
+            ..Default::default()
+        });
+        manager.track(info.clone(), tx);
+        Self {
+            inner: connected.io,
+            manager,
+            info,
+            close_notify: Some(rx),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn info(&self) -> &Arc<TrackerInfo> {
+        &self.info
+    }
+
     /// Whether `Manager::close` fired (or the manager dropped the sender).
     /// Registers the task waker while still open.
-    fn poll_close_notify(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+    fn poll_close_notify(&mut self, cx: &mut Context<'_>) -> bool {
         let Some(rx) = self.close_notify.as_mut() else {
             return true;
         };
         if Pin::new(rx).poll(cx).is_ready() {
+            debug!("connection closed: {}", self.info.uuid);
             self.close_notify = None;
             return true;
         }
@@ -83,289 +96,105 @@ impl Tracking {
         }
         false
     }
-}
-
-struct Instrumentation {
-    chain: ProxyChain,
-    tracking: Option<Tracking>,
-}
-
-impl Instrumentation {
-    fn new() -> Self {
-        Self {
-            chain: ProxyChain::default(),
-            tracking: None,
-        }
-    }
-
-    async fn append_to_chain(&self, name: &str) {
-        self.chain.push(name.to_owned()).await;
-    }
-
-    async fn install(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    ) {
-        let uuid = uuid::Uuid::new_v4();
-        let chain = self.chain.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tracker = Arc::new(TrackerInfo {
-            uuid,
-            session_holder: sess,
-            start_time: chrono::Utc::now(),
-            rule: rule
-                .as_ref()
-                .map(|x| x.type_name().to_owned())
-                .unwrap_or_default(),
-            rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
-            proxy_chain_holder: chain,
-            ..Default::default()
-        });
-        manager.track(Tracked(uuid, tracker.clone()), tx).await;
-        self.tracking = Some(Tracking {
-            manager,
-            tracker,
-            close_notify: Some(rx),
-        });
-    }
-
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>> {
-        self.tracking.as_ref().map(|t| t.tracker.clone())
-    }
-
-    /// Poll the close-notify channel, registering the task waker so an idle
-    /// connection wakes when `Manager::close` fires. Returns `Some(err)` when
-    /// the connection should be treated as closed, `None` while still open.
-    fn poll_closed(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> Option<std::io::Error> {
-        let t = self.tracking.as_mut()?;
-        if !t.poll_close_notify(cx) {
-            return None;
-        }
-        debug!("connection closed: {}", t.tracker.uuid);
-        Some(closed_by_manager())
-    }
 
     /// Runs `poll` unless the connection was closed through the manager.
     fn gated<R>(
         &mut self,
-        cx: &mut std::task::Context<'_>,
-        poll: impl FnOnce(&mut std::task::Context<'_>) -> Poll<std::io::Result<R>>,
-    ) -> Poll<std::io::Result<R>> {
-        match self.poll_closed(cx) {
-            Some(e) => Poll::Ready(Err(e)),
-            None => poll(cx),
+        cx: &mut Context<'_>,
+        poll: impl FnOnce(Pin<&mut T>, &mut Context<'_>) -> Poll<std::io::Result<R>>,
+    ) -> Poll<std::io::Result<R>>
+    where
+        T: Unpin,
+    {
+        if self.poll_close_notify(cx) {
+            return Poll::Ready(Err(closed_by_manager()));
         }
+        poll(Pin::new(&mut self.inner), cx)
     }
 
     fn upload(&self, n: usize) {
-        if let Some(t) = &self.tracking {
-            t.tracker.account_upload(&t.manager, n);
-        }
+        self.info.account_upload(&self.manager, n);
     }
 
     fn download(&self, n: usize) {
-        if let Some(t) = &self.tracking {
-            t.tracker.account_download(&t.manager, n);
-        }
+        self.info.account_download(&self.manager, n);
     }
 }
 
-impl Drop for Instrumentation {
-    fn drop(&mut self) {
-        if let Some(t) = &self.tracking {
-            debug!("untrack connection: {}", t.tracker.uuid);
-            t.manager.untrack(t.tracker.uuid);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// InstrumentedStream trait
-// ---------------------------------------------------------------------------
-
-#[async_trait]
-pub trait InstrumentedStream: ProxyStream + Sync {
-    fn chain(&self) -> &ProxyChain;
-    async fn append_to_chain(&self, name: &str);
-
-    /// Install byte-accounting / close-notify tracking on this wrapper.
-    /// Called exactly once by the dispatcher on the outermost box.
-    async fn install_tracking(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    );
-
-    /// Return the tracker info if tracking has been installed.
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>>;
-
-    /// Return tracker handles for the splice/zero-copy path.
-    /// Returns `None` when tracking is not installed (inner hops).
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn trackers(
-        &self,
-    ) -> Option<(
-        Arc<dyn TrackCopy + Send + Sync>,
-        Arc<dyn TrackCopy + Send + Sync>,
-    )> {
-        None
-    }
-
-    /// Hand the close signal to the splice path, which bypasses this
-    /// wrapper's I/O. Returns `None` when tracking is not installed.
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn take_close_notify(&mut self) -> Option<Receiver<()>> {
-        None
-    }
-}
-
-pub type BoxedInstrumentedStream = Box<dyn InstrumentedStream>;
-
-impl crate::proxy::ProxyStream for Box<dyn InstrumentedStream> {
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
-        crate::proxy::ProxyStream::underlying_socket(self.as_mut())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// InstrumentedStreamWrapper — the single stream wrapper
-// ---------------------------------------------------------------------------
-
-pub struct InstrumentedStreamWrapper<T> {
-    inner: T,
-    inst: Instrumentation,
-}
-
-impl<T> InstrumentedStreamWrapper<T> {
-    pub fn new(inner: T) -> Self {
-        Self {
-            inner,
-            inst: Instrumentation::new(),
-        }
-    }
-}
-
-#[async_trait]
-impl<T> InstrumentedStream for InstrumentedStreamWrapper<T>
-where
-    T: crate::proxy::ProxyStream
-        + AsyncRead
-        + AsyncWrite
-        + Unpin
-        + Send
-        + Sync
-        + 'static,
-{
-    fn chain(&self) -> &ProxyChain {
-        &self.inst.chain
-    }
-
-    async fn append_to_chain(&self, name: &str) {
-        self.inst.append_to_chain(name).await;
-    }
-
-    async fn install_tracking(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    ) {
-        self.inst.install(manager, sess, rule).await;
-    }
-
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>> {
-        self.inst.tracker_info()
-    }
-
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn trackers(
-        &self,
-    ) -> Option<(
-        Arc<dyn TrackCopy + Send + Sync>,
-        Arc<dyn TrackCopy + Send + Sync>,
-    )> {
-        self.inst.tracking.as_ref().map(|t| {
-            let r: Arc<dyn TrackCopy + Send + Sync> = Arc::new(DirCopy {
-                tracker: t.tracker.clone(),
-                manager: t.manager.clone(),
-                download: true,
-            });
-            let w: Arc<dyn TrackCopy + Send + Sync> = Arc::new(DirCopy {
-                tracker: t.tracker.clone(),
-                manager: t.manager.clone(),
-                download: false,
-            });
-            (r, w)
-        })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn take_close_notify(&mut self) -> Option<Receiver<()>> {
-        let t = self.inst.tracking.as_mut()?;
-        // Already closed: a receiver whose sender is gone resolves at once.
-        Some(
-            t.close_notify
+#[cfg(all(target_os = "linux", feature = "zero_copy"))]
+impl Tracked<crate::proxy::AnyStream> {
+    /// What the splice path needs, which bypasses the I/O here: the raw socket,
+    /// the download and upload counters, and the close signal. `None` without a
+    /// raw socket.
+    pub fn splice_parts(&mut self) -> Option<SpliceParts<'_>> {
+        let socket = self.inner.underlying_socket()?;
+        let copy = |download| DirCopy {
+            tracker: self.info.clone(),
+            manager: self.manager.clone(),
+            download,
+        };
+        Some(SpliceParts {
+            socket,
+            download: Arc::new(copy(true)),
+            upload: Arc::new(copy(false)),
+            // Already closed: a receiver whose sender is gone resolves at once.
+            closed: self
+                .close_notify
                 .take()
                 .unwrap_or_else(|| tokio::sync::oneshot::channel().1),
-        )
+        })
     }
 }
 
-impl<T> AsyncRead for InstrumentedStreamWrapper<T>
-where
-    T: AsyncRead + Unpin,
-{
+#[cfg(all(target_os = "linux", feature = "zero_copy"))]
+pub struct SpliceParts<'a> {
+    pub socket: &'a mut tokio::net::TcpStream,
+    pub download: Arc<dyn TrackCopy + Send + Sync>,
+    pub upload: Arc<dyn TrackCopy + Send + Sync>,
+    pub closed: Receiver<()>,
+}
+
+impl<T> Drop for Tracked<T> {
+    fn drop(&mut self) {
+        debug!("untrack connection: {}", self.info.uuid);
+        self.manager.untrack(self.info.uuid);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Tracked<T> {
     fn poll_read(
         self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
-        ready!(
-            this.inst
-                .gated(cx, |cx| Pin::new(&mut this.inner).poll_read(cx, buf))
-        )?;
-        this.inst.download(buf.filled().len() - before);
+        ready!(this.gated(cx, |io, cx| io.poll_read(cx, buf)))?;
+        this.download(buf.filled().len() - before);
         Poll::Ready(Ok(()))
     }
 }
 
-impl<T> AsyncWrite for InstrumentedStreamWrapper<T>
-where
-    T: AsyncWrite + Unpin,
-{
+impl<T: AsyncWrite + Unpin> AsyncWrite for Tracked<T> {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+    ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let n = ready!(
-            this.inst
-                .gated(cx, |cx| Pin::new(&mut this.inner).poll_write(cx, buf))
-        )?;
-        this.inst.upload(n);
+        let n = ready!(this.gated(cx, |io, cx| io.poll_write(cx, buf)))?;
+        this.upload(n);
         Poll::Ready(Ok(n))
     }
 
     fn poll_write_vectored(
         self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<Result<usize, std::io::Error>> {
+    ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let n = ready!(this.inst.gated(cx, |cx| {
-            Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
-        }))?;
-        this.inst.upload(n);
+        let n = ready!(this.gated(cx, |io, cx| io.poll_write_vectored(cx, bufs)))?;
+        this.upload(n);
         Poll::Ready(Ok(n))
     }
 
@@ -375,46 +204,80 @@ where
 
     fn poll_flush(
         self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        let this = self.get_mut();
-        this.inst
-            .gated(cx, |cx| Pin::new(&mut this.inner).poll_flush(cx))
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().gated(cx, |io, cx| io.poll_flush(cx))
     }
 
     fn poll_shutdown(
         self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), std::io::Error>> {
-        let this = self.get_mut();
-        this.inst
-            .gated(cx, |cx| Pin::new(&mut this.inner).poll_shutdown(cx))
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().gated(cx, |io, cx| io.poll_shutdown(cx))
     }
 }
 
-// ---------------------------------------------------------------------------
-// ProxyStream impl for InstrumentedStreamWrapper
-// ---------------------------------------------------------------------------
-
-impl<T> crate::proxy::ProxyStream for InstrumentedStreamWrapper<T>
+impl<T> Stream for Tracked<T>
 where
-    T: crate::proxy::ProxyStream
-        + AsyncRead
-        + AsyncWrite
-        + Unpin
-        + Send
-        + Sync
-        + 'static,
+    T: Stream<Item = UdpPacket> + Unpin,
 {
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
-        self.inner.underlying_socket()
+    type Item = UdpPacket;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        // Ends (no error) on close. Poll (not try_recv) so the task waker is
+        // registered and an idle receiver wakes on close.
+        if self.poll_close_notify(cx) {
+            return Poll::Ready(None);
+        }
+        let r = Pin::new(&mut self.inner).poll_next(cx);
+        if let Poll::Ready(Some(pkt)) = &r {
+            self.download(pkt.data.len());
+        }
+        r
     }
 }
 
-// ---------------------------------------------------------------------------
-// Zero-copy helpers (Linux only)
-// ---------------------------------------------------------------------------
+impl<T> Sink<UdpPacket> for Tracked<T>
+where
+    T: Sink<UdpPacket, Error = std::io::Error> + Unpin,
+{
+    type Error = std::io::Error;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().gated(cx, |io, cx| io.poll_ready(cx))
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: UdpPacket) -> std::io::Result<()> {
+        // No task context here; poll_ready/poll_flush register the close waker.
+        if self.try_close_notify() {
+            return Err(closed_by_manager());
+        }
+        let upload = item.data.len();
+        Pin::new(&mut self.inner).start_send(item)?;
+        self.upload(upload);
+        Ok(())
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().gated(cx, |io, cx| io.poll_flush(cx))
+    }
+
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().gated(cx, |io, cx| io.poll_close(cx))
+    }
+}
 
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 pub trait TrackCopy {
@@ -439,169 +302,21 @@ impl TrackCopy for DirCopy {
     }
 }
 
-// ---------------------------------------------------------------------------
-// InstrumentedDatagram trait
-// ---------------------------------------------------------------------------
-
-#[async_trait]
-pub trait InstrumentedDatagram:
-    Stream<Item = UdpPacket> + Sink<UdpPacket, Error = std::io::Error> + Unpin
-{
-    fn chain(&self) -> &ProxyChain;
-    async fn append_to_chain(&self, name: &str);
-
-    /// Install byte-accounting / close-notify tracking on this datagram
-    /// wrapper.
-    async fn install_tracking(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    );
-
-    /// Return the tracker info if tracking has been installed.
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>>;
-}
-
-pub type BoxedInstrumentedDatagram = Box<dyn InstrumentedDatagram + Send + Sync>;
-
-// ---------------------------------------------------------------------------
-// InstrumentedDatagramWrapper — the single datagram wrapper
-// ---------------------------------------------------------------------------
-
-pub struct InstrumentedDatagramWrapper<T> {
-    inner: T,
-    inst: Instrumentation,
-}
-
-impl<T: Debug> Debug for InstrumentedDatagramWrapper<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InstrumentedDatagramWrapper")
-            .field("inner", &self.inner)
-            .field("chain", &self.inst.chain)
-            .finish()
-    }
-}
-
-impl<T> InstrumentedDatagramWrapper<T> {
-    pub fn new(inner: T) -> Self {
-        Self {
-            inner,
-            inst: Instrumentation::new(),
-        }
-    }
-}
-
-#[async_trait]
-impl<T> InstrumentedDatagram for InstrumentedDatagramWrapper<T>
-where
-    T: Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + Sync + 'static,
-    T: Stream<Item = UdpPacket>,
-{
-    fn chain(&self) -> &ProxyChain {
-        &self.inst.chain
-    }
-
-    async fn append_to_chain(&self, name: &str) {
-        self.inst.append_to_chain(name).await;
-    }
-
-    async fn install_tracking(
-        &mut self,
-        manager: Arc<Manager>,
-        sess: Session,
-        rule: Option<&dyn RuleMatcher>,
-    ) {
-        self.inst.install(manager, sess, rule).await;
-    }
-
-    fn tracker_info(&self) -> Option<Arc<TrackerInfo>> {
-        self.inst.tracker_info()
-    }
-}
-
-impl<T> Stream for InstrumentedDatagramWrapper<T>
-where
-    T: Stream<Item = UdpPacket> + Unpin,
-{
-    type Item = UdpPacket;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        // poll_next returns None (not an error) on close. Poll (not try_recv)
-        // so the task waker is registered and an idle receiver wakes on close.
-        if let Some(t) = &mut self.inst.tracking
-            && t.poll_close_notify(cx)
-        {
-            return Poll::Ready(None);
-        }
-
-        let r = Pin::new(&mut self.inner).poll_next(cx);
-        if let Poll::Ready(Some(ref pkt)) = r {
-            self.inst.download(pkt.data.len());
-        }
-        r
-    }
-}
-
-impl<T> Sink<UdpPacket> for InstrumentedDatagramWrapper<T>
-where
-    T: Sink<UdpPacket, Error = std::io::Error> + Unpin,
-{
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.inst
-            .gated(cx, |cx| Pin::new(&mut this.inner).poll_ready(cx))
-    }
-
-    fn start_send(
-        mut self: Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        // No task context here; poll_ready/poll_flush register the close waker.
-        if let Some(t) = &mut self.inst.tracking
-            && t.try_close_notify()
-        {
-            return Err(closed_by_manager());
-        }
-        let upload = item.data.len();
-        Pin::new(&mut self.inner).start_send(item)?;
-        self.inst.upload(upload);
-        Ok(())
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.inst
-            .gated(cx, |cx| Pin::new(&mut this.inner).poll_flush(cx))
-    }
-
-    fn poll_close(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        this.inst
-            .gated(cx, |cx| Pin::new(&mut this.inner).poll_close(cx))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use futures::{SinkExt, StreamExt};
 
     use super::*;
     use crate::proxy::datagram::is_sink_closed;
+
+    fn tracked<T>(manager: &Arc<Manager>, io: T) -> Tracked<T> {
+        Tracked::new(
+            Connected::new(io, "test"),
+            manager.clone(),
+            Session::default(),
+            None,
+        )
+    }
 
     /// Datagram that accepts every packet and never receives one.
     struct Idle;
@@ -653,10 +368,8 @@ mod tests {
     #[tokio::test]
     async fn manager_close_is_seen_by_both_datagram_halves() {
         let manager = Manager::new();
-        let mut d = InstrumentedDatagramWrapper::new(Idle);
-        d.install_tracking(manager.clone(), Session::default(), None)
-            .await;
-        let id = d.tracker_info().unwrap().uuid;
+        let d = tracked(&manager, Idle);
+        let id = d.info.uuid;
         let (mut w, mut r) = d.split();
 
         manager.close(id).await;
@@ -735,24 +448,13 @@ mod tests {
         }
     }
 
-    async fn tracked_sink(
-        manager: &Arc<Manager>,
-        sink: VectoredSink,
-    ) -> InstrumentedStreamWrapper<VectoredSink> {
-        let mut w = InstrumentedStreamWrapper::new(sink);
-        w.inst
-            .install(manager.clone(), Session::default(), None)
-            .await;
-        w
-    }
-
     #[tokio::test]
     async fn vectored_write_is_forwarded_and_counted() {
         use std::{io::IoSlice, sync::atomic::Ordering};
         use tokio::io::AsyncWriteExt;
 
         let manager = Manager::new();
-        let mut w = tracked_sink(&manager, VectoredSink::default()).await;
+        let mut w = tracked(&manager, VectoredSink::default());
         assert!(w.is_write_vectored());
         let n = w
             .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
@@ -761,35 +463,35 @@ mod tests {
         assert_eq!(n, 11);
         assert_eq!(w.inner.vectored_calls, 1);
         assert_eq!(w.inner.data, b"hello world");
-        let info = w.inst.tracker_info().unwrap();
+        let info = w.info.clone();
         assert_eq!(info.upload_total.load(Ordering::Relaxed), 11);
 
         let plain = VectoredSink {
             not_vectored: true,
             ..Default::default()
         };
-        assert!(!tracked_sink(&manager, plain).await.is_write_vectored());
+        assert!(!tracked(&manager, plain).is_write_vectored());
 
         let partial = VectoredSink {
             mode: VectoredMode::Partial(3),
             ..Default::default()
         };
-        let mut w = tracked_sink(&manager, partial).await;
+        let mut w = tracked(&manager, partial);
         let n = w
             .write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"world")])
             .await
             .unwrap();
         assert_eq!(n, 3);
-        let info = w.inst.tracker_info().unwrap();
+        let info = w.info.clone();
         assert_eq!(info.upload_total.load(Ordering::Relaxed), 3);
 
         let failing = VectoredSink {
             mode: VectoredMode::Fail,
             ..Default::default()
         };
-        let mut w = tracked_sink(&manager, failing).await;
+        let mut w = tracked(&manager, failing);
         assert!(w.write_vectored(&[IoSlice::new(b"x")]).await.is_err());
-        let info = w.inst.tracker_info().unwrap();
+        let info = w.info.clone();
         assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
     }
 
@@ -804,8 +506,8 @@ mod tests {
             mode: VectoredMode::Pending,
             ..Default::default()
         };
-        let mut w = tracked_sink(&manager, pending).await;
-        let info = w.inst.tracker_info().unwrap();
+        let mut w = tracked(&manager, pending);
+        let info = w.info.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut started_tx = Some(started_tx);
@@ -876,20 +578,12 @@ mod tests {
             ..Default::default()
         };
 
-        let mut bad = InstrumentedDatagramWrapper::new(Rejecting);
-        bad.inst
-            .install(manager.clone(), Session::default(), None)
-            .await;
+        let mut bad = tracked(&manager, Rejecting);
         assert!(Pin::new(&mut bad).start_send(pkt()).is_err());
-        let info = bad.inst.tracker_info().unwrap();
-        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
+        assert_eq!(bad.info.upload_total.load(Ordering::Relaxed), 0);
 
-        let mut good = InstrumentedDatagramWrapper::new(Idle);
-        good.inst
-            .install(manager.clone(), Session::default(), None)
-            .await;
+        let mut good = tracked(&manager, Idle);
         Pin::new(&mut good).start_send(pkt()).unwrap();
-        let info = good.inst.tracker_info().unwrap();
-        assert_eq!(info.upload_total.load(Ordering::Relaxed), 100);
+        assert_eq!(good.info.upload_total.load(Ordering::Relaxed), 100);
     }
 }

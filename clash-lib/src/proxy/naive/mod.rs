@@ -12,14 +12,8 @@ use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType};
 use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 
@@ -365,7 +359,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let deadline = tokio::time::sleep(self.opts.request_timeout).deadline();
         let timed_out =
             |_| io::Error::new(io::ErrorKind::TimedOut, "Naive CONNECT timed out");
@@ -385,16 +379,14 @@ impl OutboundHandler for Handler {
         .map_err(timed_out)
         .flatten()
         .inspect_err(|_| engine.dial_failed())?;
-        let stream = InstrumentedStreamWrapper::new(io);
-        stream.append_to_chain(self.name()).await;
-        Ok(Box::new(stream))
+        Ok(Connected::new(Box::new(io), self.name()))
     }
 
     async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         if !self.opts.udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -411,14 +403,15 @@ impl OutboundHandler for Handler {
                         "Naive engine initialization timed out",
                     )
                 })??;
-        let datagram = InstrumentedDatagramWrapper::new(datagram::new_datagram(
-            outbound,
-            sess,
-            deadline,
-            self.cancel.child_token(),
-        ));
-        datagram.append_to_chain(self.name()).await;
-        Ok(Box::new(datagram))
+        Ok(Connected::new(
+            Box::new(datagram::new_datagram(
+                outbound,
+                sess,
+                deadline,
+                self.cancel.child_token(),
+            )),
+            self.name(),
+        ))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

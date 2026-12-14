@@ -1,4 +1,7 @@
-use crate::app::net::SocketMark;
+use crate::{
+    app::net::SocketMark,
+    proxy::{AnyOutboundDatagram, AnyStream},
+};
 use std::{
     io,
     net::SocketAddr,
@@ -9,7 +12,6 @@ use std::{
 
 use crate::{
     app::{
-        dispatcher::{BoxedInstrumentedDatagram, BoxedInstrumentedStream},
         dns::{RuleDispatch, ThreadSafeDNSResolver},
         net::{OutboundInterface, get_interface_by_name},
     },
@@ -98,7 +100,7 @@ impl DnsRuntimeProvider {
 
 impl RuntimeProvider for DnsRuntimeProvider {
     type Handle = TokioHandle;
-    type Tcp = AsyncIoTokioAsStd<BoxedInstrumentedStream>;
+    type Tcp = AsyncIoTokioAsStd<AnyStream>;
     type Timer = TokioTime;
     type Udp = DnsProxyUdpSocket;
 
@@ -133,8 +135,8 @@ impl RuntimeProvider for DnsRuntimeProvider {
         };
         let connect = async move {
             let outbound = provider.pick_outbound(&mut sess).await?;
-            let stream = outbound.connect_stream(&sess, dns);
-            stream.await.map(AsyncIoTokioAsStd)
+            let stream = outbound.connect_stream(&sess, dns).await?;
+            Ok(AsyncIoTokioAsStd(stream.io))
         };
         Box::pin(async move {
             // The timeout covers the outbound pick and the (possibly proxied)
@@ -189,7 +191,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
             outbound
                 .connect_datagram(&sess, dns)
                 .await
-                .map(DnsProxyUdpSocket::new)
+                .map(|datagram| DnsProxyUdpSocket::new(datagram.io))
         })
     }
 }
@@ -203,7 +205,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
 pub struct DnsProxyUdpSocket(std::sync::Mutex<ProxyDatagramState>);
 
 impl DnsProxyUdpSocket {
-    fn new(datagram: BoxedInstrumentedDatagram) -> Self {
+    fn new(datagram: AnyOutboundDatagram) -> Self {
         Self(std::sync::Mutex::new(ProxyDatagramState {
             datagram,
             flush_pending: false,
@@ -212,7 +214,7 @@ impl DnsProxyUdpSocket {
 }
 
 struct ProxyDatagramState {
-    datagram: BoxedInstrumentedDatagram,
+    datagram: AnyOutboundDatagram,
     /// A packet was handed to the sink but its flush returned `Pending`.
     /// The retry of `poll_send_to` must only finish that flush rather than
     /// queue the same query a second time.

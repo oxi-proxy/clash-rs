@@ -41,6 +41,8 @@ pub struct WireguardTunnel {
     pub(crate) source_peer_ipv6: Option<Ipv6Addr>,
     peer: Arc<Mutex<Tunn>>,
     pub(crate) endpoint: SocketAddr,
+    /// The proxies that carry the tunnel.
+    pub(crate) dialer_chain: Vec<String>,
     allowed_ips: Vec<IpNet>,
     reserved_bits: [u8; 3],
 
@@ -105,9 +107,10 @@ impl WireguardTunnel {
             )
             .await?;
 
-        let (tx, rx) = udp.split();
+        let (tx, rx) = udp.io.split();
 
         Ok(Self {
+            dialer_chain: udp.chain,
             source_peer_ip: config.source_peer_ip,
             source_peer_ipv6: config.source_peer_ipv6,
             peer: Arc::new(Mutex::new(peer)),

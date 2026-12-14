@@ -5,15 +5,9 @@ use super::{
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 use crate::{
-    app::{
-        dispatcher::{
-            BoxedInstrumentedDatagram, BoxedInstrumentedStream,
-            InstrumentedDatagram, InstrumentedDatagramWrapper, InstrumentedStream,
-            InstrumentedStreamWrapper,
-        },
-        dns::ThreadSafeDNSResolver,
-    },
+    app::dns::ThreadSafeDNSResolver,
     impl_default_connector,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
 use async_trait::async_trait;
@@ -120,7 +114,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedStream> {
+    ) -> io::Result<ConnectedStream> {
         let dialer = self.connector.read().await.clone();
 
         if let Some(dialer) = dialer.as_ref() {
@@ -142,7 +136,7 @@ impl OutboundHandler for Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
+    ) -> io::Result<ConnectedDatagram> {
         let dialer = self.connector.read().await.clone();
 
         if let Some(dialer) = dialer.as_ref() {
@@ -169,8 +163,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedStream> {
-        let stream = connector
+    ) -> io::Result<ConnectedStream> {
+        let Connected { io: stream, chain } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
@@ -181,9 +175,7 @@ impl OutboundHandler for Handler {
             .await?;
 
         let s = self.inner_proxy_stream(stream, sess, false).await?;
-        let chained = InstrumentedStreamWrapper::new(s);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(Connected::via(s, self.name(), chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -191,8 +183,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<BoxedInstrumentedDatagram> {
-        let stream = connector
+    ) -> io::Result<ConnectedDatagram> {
+        let Connected { io: stream, chain } = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
@@ -206,9 +198,7 @@ impl OutboundHandler for Handler {
 
         let d = OutboundDatagramVmess::new(stream, sess.destination.clone());
 
-        let chained = InstrumentedDatagramWrapper::new(d);
-        chained.append_to_chain(self.name()).await;
-        Ok(Box::new(chained))
+        Ok(Connected::via(Box::new(d), self.name(), chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
