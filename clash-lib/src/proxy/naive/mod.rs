@@ -12,7 +12,7 @@ use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType};
 use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
@@ -236,6 +236,7 @@ async fn resolve_server_rule(
         return None;
     }
 
+    let resolver = proxy_server_resolver(resolver);
     let ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
         .await
         .ok()?
@@ -537,7 +538,8 @@ mod dns_tests {
     use super::*;
     use crate::app::dns::MockClashResolver;
 
-    fn resolver(mock: MockClashResolver) -> ThreadSafeDNSResolver {
+    fn resolver(mut mock: MockClashResolver) -> ThreadSafeDNSResolver {
+        mock.expect_proxy_server_resolver().returning(|| None);
         Arc::new(mock)
     }
 

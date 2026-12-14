@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, PerBinding},
     },
     common::{
@@ -207,7 +207,7 @@ impl Handler {
             SocksAddr::Ip(ip) => ip,
             SocksAddr::Domain(d, port) => {
                 // Not enhanced: the server must never resolve to a fake IP.
-                let ip = resolver
+                let ip = proxy_server_resolver(&resolver)
                     .resolve(d.as_str(), false)
                     .await?
                     .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
@@ -997,6 +997,7 @@ mod resolve_tests {
             .withf(|host, enhanced| host == "hy2.test" && !enhanced)
             .once()
             .returning(|_, _| Ok(None));
+        resolver.expect_proxy_server_resolver().returning(|| None);
         let result = handler
             .new_authed_connection_inner(&Session::default(), Arc::new(resolver))
             .await;

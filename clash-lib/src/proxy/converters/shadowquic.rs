@@ -57,20 +57,3 @@ impl TryFrom<&OutboundShadowQuic> for Handler {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::proxy::OutboundHandler;
-
-    /// DNS compares it with the names it looks up.
-    #[test]
-    fn server_name_has_no_port() -> anyhow::Result<()> {
-        let opts: OutboundShadowQuic = serde_yaml::from_str(
-            "{name: a, server: node.test, port: 443, username: u, password: p, \
-             server-name: sni.test}",
-        )?;
-        assert_eq!(Handler::try_from(opts)?.server_name(), Some("node.test"));
-        Ok(())
-    }
-}

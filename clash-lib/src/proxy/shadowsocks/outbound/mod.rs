@@ -7,7 +7,7 @@ use self::{
 };
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::errors::new_io_error,
     impl_default_connector,
     proxy::{
@@ -212,7 +212,7 @@ impl OutboundHandler for Handler {
             &cfg,
             ShadowsocksUdpIo::new(socket),
         );
-        let server_addr = resolver
+        let server_addr = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
             .await
             .map_err(|x| {

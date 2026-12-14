@@ -9,13 +9,12 @@ use crate::{
     config::def::DNSMode,
     dns::{
         ClashResolver, Config, ResolverKind, RuleDispatch, RuleSets,
-        ThreadSafeDNSClient,
+        ThreadSafeDNSClient, ThreadSafeDNSResolver,
         config::PolicyMatcher,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::{Decision, FallbackFilter, PendingMmdb},
         helper::make_clients,
         normalize_domain, parse_ip_literal,
-        proxy_servers::ProxyServers,
     },
 };
 use anyhow::anyhow;
@@ -95,9 +94,10 @@ pub struct EnhancedResolver {
     policy: Vec<Policy>,
     rule_sets: RuleSets,
 
-    proxy_resolver: Option<Vec<ThreadSafeDNSClient>>,
+    /// Asks `proxy-server-nameserver`.
+    proxy_resolver: Option<Arc<EnhancedResolver>>,
     /// Upstream proxy names must bypass fake-IP resolution.
-    proxy_servers: ProxyServers,
+    proxy_server_domains: Option<trie::StringTrie<bool>>,
 
     fake_dns: Option<FakeDns>,
 
@@ -109,6 +109,30 @@ pub struct EnhancedResolver {
 }
 
 impl EnhancedResolver {
+    /// Only asks `main`: no policies, cache or fake IPs.
+    fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
+        Self {
+            pending_lookups: Default::default(),
+            ipv6: AtomicBool::new(false),
+            hosts: None,
+            main,
+            fallback: None,
+            fallback_filter: Default::default(),
+            mmdb: None,
+            lru_cache: None,
+            policy: vec![],
+            rule_sets: Default::default(),
+
+            proxy_resolver: None,
+            proxy_server_domains: None,
+
+            fake_dns: None,
+
+            reverse_lookup_cache: None,
+            bootstrap: None,
+        }
+    }
+
     /// For testing purpose
     #[cfg(test)]
     pub async fn new_default() -> Self {
@@ -118,11 +142,8 @@ impl EnhancedResolver {
 
         use crate::app::dns::config::NameServer;
 
-        EnhancedResolver {
-            pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(false),
-            hosts: None,
-            main: make_clients(
+        Self::with_main(
+            make_clients(
                 vec![NameServer {
                     net: DNSNetMode::Udp,
                     host: url::Host::Ipv4(Ipv4Addr::from_octets([8, 8, 8, 8])),
@@ -140,21 +161,7 @@ impl EnhancedResolver {
                 None,
             )
             .await,
-            fallback: None,
-            fallback_filter: Default::default(),
-            mmdb: None,
-            lru_cache: None,
-            policy: vec![],
-            rule_sets: Default::default(),
-
-            proxy_resolver: None,
-            proxy_servers: Default::default(),
-
-            fake_dns: None,
-
-            reverse_lookup_cache: None,
-            bootstrap: None,
-        }
+        )
     }
 
     pub(crate) async fn new(
@@ -167,11 +174,8 @@ impl EnhancedResolver {
     ) -> Self {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
 
-        let default_resolver = Arc::new(EnhancedResolver {
-            pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(false),
-            hosts: None,
-            main: make_clients(
+        let default_resolver = Arc::new(Self::with_main(
+            make_clients(
                 cfg.default_nameserver.clone(),
                 None,
                 Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -183,21 +187,7 @@ impl EnhancedResolver {
                 interface.clone(),
             )
             .await,
-            fallback: None,
-            fallback_filter: Default::default(),
-            mmdb: None,
-            lru_cache: None,
-            policy: vec![],
-            rule_sets: Default::default(),
-
-            proxy_resolver: None,
-            proxy_servers: Default::default(),
-
-            fake_dns: None,
-
-            reverse_lookup_cache: None,
-            bootstrap: None,
-        });
+        ));
 
         let proxy_resolver =
             if let Some(proxy_resolver) = cfg.proxy_server_nameserver {
@@ -221,21 +211,36 @@ impl EnhancedResolver {
                     );
                     None
                 } else {
-                    Some(clients)
+                    Some(Arc::new(Self {
+                        ipv6: AtomicBool::new(cfg.ipv6),
+                        lru_cache: Some(std::sync::RwLock::new(
+                            ResponseCacheState::new(1024),
+                        )),
+                        ..Self::with_main(clients)
+                    }))
                 }
             } else {
                 None
             };
 
-        // Providers add theirs once they load.
-        let proxy_servers = ProxyServers::default();
-        let names = outbounds
-            .read()
-            .await
+        // Only plain outbounds are available before the manager finishes
+        // initialization.
+        let plain_outbounds = outbounds.read().await;
+        let proxy_server_domains = plain_outbounds
             .values()
-            .filter_map(|x| x.server_name().map(str::to_owned))
-            .collect();
-        proxy_servers.set(None, names);
+            .filter_map(|x| x.server_name())
+            .collect::<Vec<_>>();
+
+        let proxy_server_domains_trie = if !proxy_server_domains.is_empty() {
+            let mut domains = trie::StringTrie::new();
+            for server in proxy_server_domains {
+                domains.insert(&Self::proxy_domain_key(server), Arc::new(true));
+                debug!("added proxy server domain: {}", server);
+            }
+            Some(domains)
+        } else {
+            None
+        };
 
         if mmdb.is_none() && cfg.fallback_filter.uses_geoip() {
             warn!(
@@ -356,7 +361,7 @@ impl EnhancedResolver {
             },
 
             proxy_resolver,
-            proxy_servers,
+            proxy_server_domains: proxy_server_domains_trie,
 
             reverse_lookup_cache: Some(Arc::new(RwLock::new(
                 lru_time_cache::LruCache::with_expiry_duration_and_capacity(
@@ -574,16 +579,24 @@ impl EnhancedResolver {
         self.pending_lookups.clear();
     }
 
+    fn proxy_domain_key(host: &str) -> String {
+        host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+    }
+
+    fn is_proxy_server_domain(&self, host: &str) -> bool {
+        self.proxy_server_domains.as_ref().is_some_and(|domains| {
+            domains.search(&Self::proxy_domain_key(host)).is_some()
+        })
+    }
+
     fn hosts_entry(&self, host: &str) -> Option<&[net::IpAddr]> {
         let node = self.hosts.as_ref()?.search(&normalize_domain(host))?;
         node.get_data().map(Vec::as_slice)
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
-        // Names from a provider keep their fake IP: a subscription must not
-        // take a host out of the domain rules.
         self.fake_dns.as_ref().filter(|pool| {
-            !self.proxy_servers.in_config(host) && !pool.should_skip(host)
+            !self.is_proxy_server_domain(host) && !pool.should_skip(host)
         })
     }
 
@@ -605,19 +618,6 @@ impl EnhancedResolver {
         &self,
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
-        // Check if this is a proxy server domain, use proxy-server-nameserver
-        // if configured
-        if let Some(proxy_resolver) = &self.proxy_resolver
-            && let Some(domain) = EnhancedResolver::domain_name_of_message(message)
-            && self.proxy_servers.contains(&domain)
-        {
-            debug!(
-                "using proxy-server-nameserver for proxy server domain: {}",
-                domain
-            );
-            return EnhancedResolver::batch_exchange(proxy_resolver, message).await;
-        }
-
         if let Some(matched) = self.match_policy(message) {
             return EnhancedResolver::batch_exchange(matched, message).await;
         }
@@ -715,7 +715,6 @@ impl EnhancedResolver {
     fn clients(&self) -> Vec<ThreadSafeDNSClient> {
         let mut clients = self.main.clone();
         clients.extend(self.fallback.iter().flatten().cloned());
-        clients.extend(self.proxy_resolver.iter().flatten().cloned());
         for policy in &self.policy {
             match policy {
                 Policy::Domains(trie) => trie.traverse(|_, group| {
@@ -727,8 +726,11 @@ impl EnhancedResolver {
                 }
             }
         }
-        if let Some(bootstrap) = &self.bootstrap {
-            clients.extend(bootstrap.clients());
+        for resolver in [&self.proxy_resolver, &self.bootstrap]
+            .into_iter()
+            .flatten()
+        {
+            clients.extend(resolver.clients());
         }
         clients
     }
@@ -881,10 +883,17 @@ impl ClashResolver for EnhancedResolver {
 
     fn set_ipv6(&self, enable: bool) {
         self.ipv6.store(enable, Relaxed);
+        if let Some(resolver) = &self.proxy_resolver {
+            resolver.set_ipv6(enable);
+        }
     }
 
     fn kind(&self) -> ResolverKind {
         ResolverKind::Clash
+    }
+
+    fn proxy_server_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        Some(self.proxy_resolver.clone()?)
     }
 
     /// Clear DNS caches under memory pressure.
@@ -901,14 +910,8 @@ impl ClashResolver for EnhancedResolver {
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
         self.clear_answers();
-    }
-
-    async fn set_proxy_servers(&self, provider: &str, servers: Vec<String>) {
-        // Cached answers may come from the wrong nameserver.
-        if self.proxy_servers.set(Some(provider), servers)
-            && self.proxy_resolver.is_some()
-        {
-            self.clear_answers();
+        if let Some(resolver) = &self.proxy_resolver {
+            resolver.clear_answers();
         }
     }
 
@@ -1686,7 +1689,11 @@ dns:
         )
         .await;
 
+        // proxy_resolver is set from config; proxy_server_domains is None
+        // because no outbound handlers are registered (domains come
+        // from server_name()).
         assert!(resolver.proxy_resolver.is_some());
+        assert!(resolver.proxy_server_domains.is_none());
     }
 
     #[tokio::test]
@@ -1740,6 +1747,7 @@ dns:
 
         // Should not have proxy_resolver when proxy_server_nameserver is empty
         assert!(resolver.proxy_resolver.is_none());
+        assert!(resolver.proxy_server_domains.is_none());
     }
 
     /// Build a test outbound registry containing socks5 handlers whose
@@ -1822,6 +1830,8 @@ dns:
         );
 
         let (config, _) = make_proxy_nameserver_config();
+        // Two domain-based proxies and one IP-based — IP should not appear in
+        // trie.
         let outbounds = make_outbound_registry(&[
             ("proxy-a", "proxy.example.com"),
             ("proxy-b", "vpn.example.net"),
@@ -1833,8 +1843,13 @@ dns:
                 .await;
 
         assert!(resolver.proxy_resolver.is_some());
-        assert!(resolver.proxy_servers.contains("proxy.example.com"));
-        assert!(resolver.proxy_servers.contains("vpn.example.net"));
+        let domains = resolver.proxy_server_domains.as_ref().expect(
+            "proxy_server_domains should be Some when domain-named outbounds exist",
+        );
+        assert!(domains.search("proxy.example.com").is_some());
+        assert!(domains.search("vpn.example.net").is_some());
+        // IP entries are inserted but DNS queries will never match them
+        assert!(domains.search("1.2.3.4").is_some());
     }
 
     #[tokio::test]
@@ -1855,11 +1870,22 @@ dns:
             EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
                 .await;
 
-        assert!(resolver.proxy_servers.contains("one.one.one.one"));
+        // Sanity: the trie was built
+        assert!(resolver.proxy_server_domains.is_some());
+        assert!(
+            resolver
+                .proxy_server_domains
+                .as_ref()
+                .unwrap()
+                .search("one.one.one.one")
+                .is_some()
+        );
 
         // The domain should resolve successfully through the proxy nameserver
         // path.
         let ip = resolver
+            .proxy_server_resolver()
+            .expect("the proxy nameserver is set")
             .resolve("one.one.one.one", false)
             .await
             .expect("should resolve one.one.one.one")
@@ -1889,8 +1915,8 @@ dns:
             EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
                 .await;
 
-        assert!(resolver.proxy_servers.contains("proxy.example.com"));
-        assert!(!resolver.proxy_servers.contains("target.example.com"));
+        assert!(resolver.is_proxy_server_domain("proxy.example.com"));
+        assert!(!resolver.is_proxy_server_domain("target.example.com"));
     }
 
     #[tokio::test]
@@ -1918,9 +1944,6 @@ dns:
         assert!(resolver.fake_ip_enabled());
         assert!(resolver.fake_dns_for("proxy.example.com").is_none());
         assert!(resolver.fake_dns_for("PROXY.example.com.").is_none());
-        assert!(resolver.fake_dns_for("target.example.com").is_some());
-        let servers = vec!["target.example.com".to_owned()];
-        resolver.set_proxy_servers("sub", servers).await;
         assert!(resolver.fake_dns_for("target.example.com").is_some());
         for ty in [
             rr::RecordType::A,
@@ -2390,50 +2413,27 @@ dns:
         );
     }
 
+    /// Other lookups of the same name must not change nameservers.
     #[tokio::test]
-    async fn providers_replace_their_proxy_servers() -> anyhow::Result<()> {
+    async fn only_proxies_ask_the_proxy_nameserver() -> anyhow::Result<()> {
         const MAIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
         const PROXY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 
+        let proxy = FakeUpstream::answer(PROXY, 0);
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.main = vec![FakeUpstream::answer(MAIN, 0)];
-        resolver.proxy_resolver = Some(vec![FakeUpstream::answer(PROXY, 0)]);
-        resolver.lru_cache =
-            Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
-        resolver
-            .proxy_servers
-            .set(None, vec!["config.test".to_owned()]);
-        let ask = async |host: &str| {
-            let reply = resolver.exchange(&a_query(host)).await?;
-            let ip = EnhancedResolver::ip_list_of_message(&reply);
-            anyhow::Ok(ip.first().copied())
-        };
-        let (main, proxy) = (Some(MAIN.into()), Some(PROXY.into()));
+        resolver.proxy_resolver =
+            Some(Arc::new(EnhancedResolver::with_main(vec![proxy])));
+        let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
 
-        assert_eq!(ask("old.test.").await?, main);
-        // Cached answers must not outlive a change.
-        resolver
-            .set_proxy_servers("a", vec!["Old.test".to_owned()])
-            .await;
-        assert_eq!(ask("old.test.").await?, proxy);
-        resolver
-            .set_proxy_servers("b", vec!["other.test".to_owned()])
-            .await;
-        resolver
-            .set_proxy_servers(
-                "a",
-                vec!["new.test".to_owned(), "Bücher.test".to_owned()],
-            )
-            .await;
-        assert_eq!(ask("old.test.").await?, main);
-        for host in [
-            "new.test.",
-            "xn--bcher-kva.test.",
-            "other.test.",
-            "config.test.",
-        ] {
-            assert_eq!(ask(host).await?, proxy, "{host}");
-        }
+        let servers = crate::app::dns::proxy_server_resolver(&resolver);
+        assert_eq!(servers.resolve("a.test", false).await?, Some(PROXY.into()));
+        assert_eq!(resolver.resolve("a.test", false).await?, Some(MAIN.into()));
+        let reply = resolver.exchange(&a_query("a.test.")).await?;
+        assert_eq!(EnhancedResolver::ip_list_of_message(&reply), [MAIN]);
+
+        resolver.set_ipv6(true);
+        assert!(servers.ipv6());
         Ok(())
     }
 

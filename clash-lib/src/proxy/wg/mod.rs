@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Error,
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, same_binding},
     },
     common::errors::{map_io_error, new_io_error},
@@ -147,7 +147,7 @@ impl Handler {
     ) -> Result<Inner, Error> {
         let recv_pair = tokio::sync::mpsc::channel(1024);
         let send_pair = tokio::sync::mpsc::channel(1024);
-        let server_ip = resolver
+        let server_ip = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
             .await
             .map_err(map_io_error)?

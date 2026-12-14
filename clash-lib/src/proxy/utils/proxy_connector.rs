@@ -13,7 +13,10 @@ use tracing::trace;
 
 use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
+    app::{
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+        net::OutboundInterface,
+    },
     common::errors::new_io_error,
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
@@ -75,6 +78,7 @@ impl RemoteConnector for DirectConnector {
         {
             vec![SocketAddr::new(ip, port)]
         } else {
+            let resolver = proxy_server_resolver(&resolver);
             let ips = resolver
                 .resolve_all(address, false)
                 .await
@@ -173,6 +177,8 @@ impl RemoteConnector for ProxyConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
+        // The proxy may be DIRECT, which looks up the address itself.
+        let resolver = proxy_server_resolver(&resolver);
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
         let sess = hop_session(Network::Tcp, destination, iface, so_mark);
 
@@ -335,6 +341,8 @@ impl RemoteConnector for DialerConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
+        // The proxy may be DIRECT, which looks up the address itself.
+        let resolver = proxy_server_resolver(&resolver);
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
         let sess = hop_session(Network::Tcp, destination, iface, so_mark);
         self.dial(|proxy| {
@@ -355,5 +363,44 @@ impl RemoteConnector for DialerConnector {
             async move { proxy.connect_datagram(&sess, resolver).await }.boxed()
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::dns::MockClashResolver, config::internal::proxy::PROXY_DIRECT,
+        proxy::direct,
+    };
+
+    /// Also when DIRECT is the dialer, which looks up the address itself.
+    #[tokio::test]
+    async fn servers_are_looked_up_with_their_own_resolver() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let dialer =
+            ProxyConnector::new(Arc::new(direct::Handler::new(PROXY_DIRECT)), None);
+        for connector in [&DirectConnector as &dyn RemoteConnector, &dialer] {
+            let mut resolver = MockClashResolver::new();
+            resolver.expect_proxy_server_resolver().returning(move || {
+                let mut servers = MockClashResolver::new();
+                servers
+                    .expect_resolve_all()
+                    .returning(move |_, _| Ok(vec![addr.ip()]));
+                servers.expect_proxy_server_resolver().returning(|| None);
+                Some(Arc::new(servers))
+            });
+            connector
+                .connect_stream(
+                    Arc::new(resolver),
+                    "node.test",
+                    addr.port(),
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        Ok(())
     }
 }

@@ -1,14 +1,11 @@
 use super::ProxyProvider;
 use crate::{
     Error,
-    app::{
-        dns::ClashResolver,
-        remote_content_manager::{
-            healthcheck::HealthCheck,
-            providers::{
-                Provider, ProviderType, ProviderVehicleType,
-                ThreadSafeProviderVehicle, fetcher::Fetcher,
-            },
+    app::remote_content_manager::{
+        healthcheck::HealthCheck,
+        providers::{
+            Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
+            fetcher::Fetcher,
         },
     },
     common::errors::map_io_error,
@@ -23,11 +20,7 @@ use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tracing::{debug, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -52,33 +45,22 @@ pub struct ProxySetProvider {
     inner: Arc<tokio::sync::RwLock<Vec<AnyOutboundHandler>>>,
 }
 
-pub struct ProxySetProviderOptions {
-    pub name: String,
-    pub interval: Duration,
-    pub vehicle: ThreadSafeProviderVehicle,
-    pub hc: HealthCheck,
-    pub registry: Option<OutboundHandlerRegistry>,
-    /// Told the servers of the proxies on every update. Weak, as it holds the
-    /// groups that hold this provider.
-    pub resolver: Weak<dyn ClashResolver>,
-    /// Resolves relative paths in the provider's content (Tailscale's
-    /// `state-dir`). `None` leaves them as they are.
-    pub cwd: Option<std::path::PathBuf>,
-    pub plugins: Plugins,
-}
-
 impl ProxySetProvider {
+    /// Create a proxy-set provider.
+    ///
+    /// `cwd` is the directory used to resolve relative paths in provider
+    /// contents (currently Tailscale's `state-dir`). Pass `None` to leave
+    /// such paths unresolved, as tests do. The parameter remains in the
+    /// signature when the `tailscale` feature is disabled so that call sites
+    /// stay feature-independent.
     pub fn new(
-        ProxySetProviderOptions {
-            name,
-            interval,
-            vehicle,
-            hc,
-            registry,
-            resolver,
-            cwd,
-            plugins,
-        }: ProxySetProviderOptions,
+        name: String,
+        interval: Duration,
+        vehicle: ThreadSafeProviderVehicle,
+        hc: HealthCheck,
+        registry: Option<OutboundHandlerRegistry>,
+        cwd: Option<std::path::PathBuf>,
+        plugins: Plugins,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
@@ -106,7 +88,6 @@ impl ProxySetProvider {
                 let n = n.clone();
                 let inner = inner_clone.clone();
                 let registry = registry.clone();
-                let resolver = resolver.clone();
                 Box::pin(async move {
                     for handler in &input {
                         DialerConnector::register(
@@ -115,14 +96,6 @@ impl ProxySetProvider {
                             Arc::downgrade(&inner),
                         )
                         .await;
-                    }
-                    // Before anything uses the new proxies.
-                    if let Some(resolver) = resolver.upgrade() {
-                        let servers = input
-                            .iter()
-                            .filter_map(|x| x.server_name().map(str::to_owned))
-                            .collect();
-                        resolver.set_proxy_servers(&n, servers).await;
                     }
                     {
                         let mut proxies = inner.write().await;
@@ -296,33 +269,23 @@ impl ProxyProvider for ProxySetProvider {
 #[cfg(test)]
 mod tests {
     use crate::proxy::OutboundType;
-    use std::{
-        sync::{Arc, Weak},
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use tokio::time::sleep;
 
     use crate::app::{
-        dns::{ClashResolver, MockClashResolver},
+        dns::MockClashResolver,
         remote_content_manager::{
             ProxyHealth,
             healthcheck::HealthCheck,
             providers::{
                 MockProviderVehicle, Provider, ProviderVehicleType,
                 proxy_provider::{
-                    ProxyProvider,
-                    proxy_set_provider::{
-                        ProxySetProvider, ProxySetProviderOptions,
-                    },
+                    ProxyProvider, proxy_set_provider::ProxySetProvider,
                 },
             },
         },
     };
-
-    fn no_resolver() -> Weak<dyn ClashResolver> {
-        Weak::<MockClashResolver>::new()
-    }
 
     #[cfg(feature = "naive")]
     #[tokio::test]
@@ -370,16 +333,15 @@ mod tests {
             true,
             ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
         );
-        let provider = ProxySetProvider::new(ProxySetProviderOptions {
-            name: "test".into(),
-            interval: Duration::ZERO,
-            vehicle: Arc::new(vehicle),
+        let provider = ProxySetProvider::new(
+            "test".into(),
+            Duration::ZERO,
+            Arc::new(vehicle),
             hc,
-            registry: None,
-            resolver: no_resolver(),
-            cwd: Some(dir.path().into()),
-            plugins: Default::default(),
-        })
+            None,
+            Some(dir.path().into()),
+            Default::default(),
+        )
         .unwrap();
 
         let proxies = provider.fetcher.initial().await.unwrap();
@@ -426,16 +388,15 @@ mod tests {
                 true,
                 ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
             );
-            let provider = ProxySetProvider::new(ProxySetProviderOptions {
-                name: "test".into(),
-                interval: Duration::ZERO,
-                vehicle: Arc::new(vehicle),
+            let provider = ProxySetProvider::new(
+                "test".into(),
+                Duration::ZERO,
+                Arc::new(vehicle),
                 hc,
-                registry: None,
-                resolver: no_resolver(),
-                cwd: None,
-                plugins: Default::default(),
-            })?;
+                None,
+                None,
+                Default::default(),
+            )?;
             let loaded = provider.fetcher.initial().await.ok().map(|proxies| {
                 proxies
                     .iter()
@@ -486,16 +447,15 @@ proxies:
             latency_manager.clone(),
         );
 
-        let provider = ProxySetProvider::new(ProxySetProviderOptions {
-            name: "test".to_owned(),
-            interval: Duration::from_secs(1),
+        let provider = ProxySetProvider::new(
+            "test".to_owned(),
+            Duration::from_secs(1),
             vehicle,
             hc,
-            registry: None,
-            resolver: no_resolver(),
-            cwd: None,
-            plugins: Default::default(),
-        })
+            None,
+            None,
+            Default::default(),
+        )
         .unwrap();
 
         assert_eq!(provider.proxies().await.len(), 0);
@@ -505,62 +465,5 @@ proxies:
         sleep(Duration::from_secs_f64(1.5)).await;
 
         assert_eq!(provider.proxies().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn updates_tell_the_resolver_the_proxy_servers() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cache = dir.path().join("provider.yaml");
-        let mut vehicle = MockProviderVehicle::new();
-        vehicle
-            .expect_path()
-            .return_const(cache.to_string_lossy().into_owned());
-        vehicle.expect_typ().return_const(ProviderVehicleType::Http);
-        for server in ["Old.test", "new.test"] {
-            let content = format!(
-                "proxies: [{{type: socks5, name: a, server: {server}, port: 1}}]"
-            );
-            vehicle
-                .expect_read()
-                .once()
-                .return_once(move || Ok(content.into_bytes()));
-        }
-        let hc = HealthCheck::new(
-            vec![],
-            String::new(),
-            0,
-            true,
-            ProxyHealth::new(
-                Arc::new(MockClashResolver::new()),
-                None,
-                false,
-                Default::default(),
-            ),
-        );
-        let mut resolver = MockClashResolver::new();
-        let mut order = mockall::Sequence::new();
-        for server in ["Old.test", "new.test"] {
-            resolver
-                .expect_set_proxy_servers()
-                .withf(move |name, servers| name == "test" && *servers == [server])
-                .once()
-                .in_sequence(&mut order)
-                .return_const(());
-        }
-        let resolver: Arc<dyn ClashResolver> = Arc::new(resolver);
-        let provider = ProxySetProvider::new(ProxySetProviderOptions {
-            name: "test".to_owned(),
-            interval: Duration::ZERO,
-            vehicle: Arc::new(vehicle),
-            hc,
-            registry: None,
-            resolver: Arc::downgrade(&resolver),
-            cwd: None,
-            plugins: Default::default(),
-        })?;
-
-        provider.initialize().await?;
-        provider.update().await?;
-        Ok(())
     }
 }

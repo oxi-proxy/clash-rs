@@ -5,7 +5,7 @@ use wind_tuic::quinn::{
     CongestionControl as WindCongestionControl, UdpRelayMode as WindUdpRelayMode,
 };
 
-use crate::app::dns::ThreadSafeDNSResolver;
+use crate::app::dns::{ThreadSafeDNSResolver, proxy_server_resolver};
 
 /// The configured TUIC server address, resolved to a socket address just
 /// before the Wind outbound is built.
@@ -50,7 +50,7 @@ impl ServerAddr {
         {
             ip
         } else {
-            resolver
+            proxy_server_resolver(resolver)
                 .resolve(&self.domain, false)
                 .await?
                 .ok_or_else(|| {

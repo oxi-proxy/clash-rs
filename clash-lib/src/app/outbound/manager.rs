@@ -12,7 +12,6 @@ use crate::{
                 http_vehicle,
                 proxy_provider::{
                     ArcProxyProvider, PlainProvider, ProxySetProvider,
-                    ProxySetProviderOptions,
                 },
             },
         },
@@ -677,23 +676,21 @@ impl OutboundManager {
         // provider is cheap and keeps Tailscale `state-dir` resolution
         // consistent with plain outbounds.
         let provider_cwd = PathBuf::from(&cwd);
-        let provider_resolver = Arc::downgrade(&resolver);
         let make_proxy_set_provider =
             move |name: &str,
                   vehicle: ThreadSafeProviderVehicle,
                   interval_secs: u64,
                   hc: HealthCheck|
                   -> Result<ArcProxyProvider, Error> {
-                ProxySetProvider::new(ProxySetProviderOptions {
-                    name: name.to_owned(),
-                    interval: Duration::from_secs(interval_secs),
+                ProxySetProvider::new(
+                    name.to_owned(),
+                    Duration::from_secs(interval_secs),
                     vehicle,
                     hc,
-                    registry: Some(registry.clone()),
-                    resolver: provider_resolver.clone(),
-                    cwd: Some(provider_cwd.clone()),
-                    plugins: plugins.clone(),
-                })
+                    Some(registry.clone()),
+                    Some(provider_cwd.clone()),
+                    plugins.clone(),
+                )
                 .map(|p| Arc::new(p) as ArcProxyProvider)
                 .map_err(|x| {
                     Error::InvalidConfig(format!("invalid provider config: {x}"))
@@ -794,14 +791,12 @@ mod tests {
     use std::sync::Arc;
 
     fn options() -> OutboundManagerOptions {
-        let mut resolver = MockClashResolver::new();
-        resolver.expect_set_proxy_servers().return_const(());
         OutboundManagerOptions {
             plain_outbounds: vec![],
             groups: vec![],
             proxy_providers: HashMap::new(),
             proxy_names: vec![],
-            dns_resolver: Arc::new(resolver),
+            dns_resolver: Arc::new(MockClashResolver::new()),
             cache_store: ThreadSafeCacheFile::new("", false),
             cwd: ".".to_owned(),
             proxy_health: ProxyHealth::for_test(Arc::new(MockClashResolver::new())),

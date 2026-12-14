@@ -14,7 +14,6 @@ mod dns_client;
 mod fakeip;
 mod filters;
 mod helper;
-mod proxy_servers;
 pub mod resolver;
 mod rule_dispatch;
 mod rule_sets;
@@ -155,6 +154,12 @@ pub trait ClashResolver: Sync + Send {
 
     fn kind(&self) -> ResolverKind;
 
+    /// Asks `proxy-server-nameserver`, if it is set. See
+    /// [`proxy_server_resolver`].
+    fn proxy_server_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        None
+    }
+
     /// Clear all in-memory caches (DNS response cache, reverse lookup cache).
     /// Called under memory pressure to free RSS.  Default no-op for resolvers
     /// that don't cache (e.g. SystemResolver).
@@ -164,15 +169,21 @@ pub trait ClashResolver: Sync + Send {
     /// before that may come from the wrong nameserver.
     async fn rule_set_loaded(&self, _name: &str) {}
 
-    /// Called when a proxy provider has new proxies, with the names of their
-    /// servers, which `proxy-server-nameserver` resolves.
-    async fn set_proxy_servers(&self, _provider: &str, _servers: Vec<String>) {}
-
     /// Drop established upstream connections, e.g. after the network changed.
     async fn reset_connections(&self) {}
 
     /// Clear all fake-ip mappings. Default no-op for resolvers without fake-ip.
     async fn flush_fakeip(&self) {}
+}
+
+/// The resolver that a proxy uses for the address of its own server, as opposed
+/// to the destinations of its connections.
+pub fn proxy_server_resolver(
+    resolver: &ThreadSafeDNSResolver,
+) -> ThreadSafeDNSResolver {
+    resolver
+        .proxy_server_resolver()
+        .unwrap_or_else(|| resolver.clone())
 }
 
 /// Returns the IP address if `host` is a valid IP literal, otherwise `None`.

@@ -3,7 +3,7 @@ pub mod plain_provider;
 pub mod proxy_set_provider;
 
 pub use plain_provider::PlainProvider;
-pub use proxy_set_provider::{ProxySetProvider, ProxySetProviderOptions};
+pub use proxy_set_provider::ProxySetProvider;
 
 use std::sync::Arc;
 
