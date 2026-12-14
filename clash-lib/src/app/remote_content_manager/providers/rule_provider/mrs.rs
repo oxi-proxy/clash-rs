@@ -208,18 +208,33 @@ fn read_u64_length<R: Read>(reader: &mut R, field_name: &str) -> Result<usize> {
     Ok(len as usize)
 }
 
+fn check_field_size(bytes: usize, field_name: &str) -> Result<()> {
+    const MAX_FIELD_BYTES: usize = 512 * 1024 * 1024;
+    if bytes > MAX_FIELD_BYTES {
+        bail!(
+            "{field_name} data length ({bytes}) exceeds maximum allowed size \
+             ({MAX_FIELD_BYTES})"
+        );
+    }
+    Ok(())
+}
+
 fn read_u64_vec<R: Read>(
     reader: &mut R,
     count: usize,
     field_name: &str,
 ) -> Result<Vec<u64>> {
-    let bytes = read_byte_vec(reader, count.saturating_mul(8), field_name)?;
-    Ok(bytes
-        .as_chunks()
-        .0
-        .iter()
-        .map(|b| u64::from_be_bytes(*b))
-        .collect())
+    check_field_size(count.saturating_mul(8), field_name)?;
+    // Grows with the data that is really there, not with the claimed length.
+    let mut vec = Vec::new();
+    for i in 0..count {
+        let val = reader.read_u64::<BigEndian>().with_context(|| {
+            format!("Failed to read {field_name} data element #{i}")
+        })?;
+        vec.push(val);
+    }
+    vec.shrink_to_fit();
+    Ok(vec)
 }
 
 fn read_byte_vec<R: Read>(
@@ -227,15 +242,7 @@ fn read_byte_vec<R: Read>(
     len: usize,
     field_name: &str,
 ) -> Result<Vec<u8>> {
-    const MAX_BYTE_VEC_LEN: usize = 512 * 1024 * 1024; // 512 MiB limit
-    if len > MAX_BYTE_VEC_LEN {
-        bail!(
-            "{} data length ({}) exceeds maximum allowed size ({})",
-            field_name,
-            len,
-            MAX_BYTE_VEC_LEN
-        );
-    }
+    check_field_size(len, field_name)?;
     let mut vec = vec![0u8; len];
     reader.read_exact(&mut vec).with_context(|| {
         format!("Failed to read {field_name} data ({len} bytes)")
