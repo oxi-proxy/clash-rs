@@ -115,7 +115,7 @@ pub enum ProxyError {
 /// This trait is intentionally NOT blanket-implemented: the `underlying_socket`
 /// capability requires `TcpStream` to override the default, which coherence
 /// forbids under a blanket impl. Each concrete stream type impls it explicitly
-/// (the impl is empty for everything except `TcpStream`).
+/// (the impl is empty for everything except `TcpStream` and the box).
 pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Sync + Unpin {
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {

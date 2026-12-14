@@ -63,7 +63,8 @@ fn into_stream(upgraded: Upgraded) -> Option<AnyStream> {
     let parts = upgraded.downcast::<TokioIo<AnyStream>>().ok()?;
     let (r, w) = tokio::io::split(parts.io.into_inner());
     Some(Box::new(tokio::io::join(
-        std::io::Cursor::new(parts.read_buf).chain(r),
+        // a copy, to let go of hyper's whole read buffer
+        std::io::Cursor::new(parts.read_buf.to_vec()).chain(r),
         w,
     )))
 }
@@ -279,6 +280,12 @@ mod tests {
             let mut received = String::new();
             stream.read_to_string(&mut received).await?;
             assert_eq!(received, format!("{early} data"));
+
+            stream.write_all(b"reply").await?;
+            stream.shutdown().await?;
+            let mut received = String::new();
+            client.read_to_string(&mut received).await?;
+            assert!(received.ends_with("\r\n\r\nreply"), "{received}");
         }
         Ok(())
     }
