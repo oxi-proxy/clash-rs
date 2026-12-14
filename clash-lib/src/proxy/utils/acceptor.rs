@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -152,6 +152,36 @@ impl SourceFilter {
     }
 }
 
+/// Whether a transparent inbound on `listen` got a connection meant for itself,
+/// not a redirected one. Dialing `dst` would come back here.
+#[cfg(any(
+    all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
+    all(feature = "redir", target_os = "linux")
+))]
+pub fn is_own_listener(listen: SocketAddr, dst: SocketAddr) -> bool {
+    // Not cached: one missed address is enough for a loop. Only this one port
+    // pays for the listing.
+    is_own_listener_at(listen, dst, list_local_ips)
+}
+
+#[cfg(any(
+    all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
+    all(feature = "redir", target_os = "linux")
+))]
+fn is_own_listener_at(
+    listen: SocketAddr,
+    dst: SocketAddr,
+    list: impl FnOnce() -> Vec<HostAddr>,
+) -> bool {
+    let target = host_addr(dst);
+    listen.port() == dst.port()
+        && if listen.ip().is_unspecified() {
+            target.0.is_loopback() || list().contains(&target)
+        } else {
+            host_addr(listen) == target
+        }
+}
+
 /// A canonical address and, as link-local ones repeat across links, the index
 /// of its interface (0 for any other address).
 type HostAddr = (IpAddr, u32);
@@ -165,18 +195,32 @@ fn host_addr(addr: SocketAddr) -> HostAddr {
     }
 }
 
+/// The broadcast address of a subnet, if it has one.
+fn subnet_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let host_bits = !netmask.to_bits();
+    (host_bits > 1).then(|| Ipv4Addr::from_bits(ip.to_bits() | host_bits))
+}
+
+/// The addresses this host receives on, IPv4 subnet broadcasts included.
 fn list_local_ips() -> Vec<HostAddr> {
     use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
     match NetworkInterface::show() {
         Ok(ifaces) => ifaces
             .into_iter()
             .flat_map(|i| i.addr.into_iter().map(move |addr| (addr, i.index)))
-            .map(|(addr, index)| {
-                host_addr(match addr {
-                    Addr::V4(v4) => (v4.ip, 0).into(),
-                    Addr::V6(v6) => SocketAddrV6::new(v6.ip, 0, 0, index).into(),
-                })
+            .flat_map(|(addr, index)| match addr {
+                Addr::V4(v4) => {
+                    let broadcast =
+                        v4.netmask.and_then(|mask| subnet_broadcast(v4.ip, mask));
+                    let ips = [Some(v4.ip), broadcast];
+                    ips.map(|ip| ip.map(|ip| (ip.into(), 0)))
+                }
+                Addr::V6(v6) => {
+                    let addr = SocketAddrV6::new(v6.ip, 0, 0, index);
+                    [Some(host_addr(addr.into())), None]
+                }
             })
+            .flatten()
             .collect(),
         Err(e) => {
             warn!("failed to list local addresses for allow-lan: {e}");
@@ -252,6 +296,48 @@ mod tests {
         let loopback = host_addr(src("127.0.0.1", 0)?);
         assert!(filter.allows_at(loopback, later + LOCAL_ADDRS_TTL * 3, no_list));
         Ok(())
+    }
+
+    #[cfg(any(
+        all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
+        all(feature = "redir", target_os = "linux")
+    ))]
+    #[test]
+    fn own_listener_is_told_from_redirected_targets() -> anyhow::Result<()> {
+        let local = || {
+            vec![
+                (IpAddr::from([192, 168, 1, 10]), 0),
+                (IpAddr::from([192, 168, 1, 255]), 0),
+            ]
+        };
+        for (listen, dst, expected) in [
+            ("0.0.0.0:7895", "127.0.0.1:7895", true),
+            ("0.0.0.0:7895", "192.168.1.10:7895", true),
+            ("0.0.0.0:7895", "192.168.1.255:7895", true),
+            ("[::]:7895", "[::ffff:192.168.1.10]:7895", true),
+            ("127.0.0.1:7895", "127.0.0.1:7895", true),
+            ("0.0.0.0:7895", "192.168.1.20:7895", false),
+            ("0.0.0.0:7895", "192.168.1.10:80", false),
+            ("127.0.0.1:7895", "127.0.0.2:7895", false),
+            ("[fe80::1%1]:7895", "[fe80::1%1]:7895", true),
+            ("[fe80::1%1]:7895", "[fe80::1%2]:7895", false),
+        ] {
+            let own = is_own_listener_at(listen.parse()?, dst.parse()?, local);
+            assert_eq!(own, expected, "{listen} {dst}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subnets_with_hosts_have_a_broadcast_address() {
+        let ip = Ipv4Addr::new(10, 1, 2, 3);
+        for (mask, expected) in [
+            ([255, 255, 0, 0], Some(Ipv4Addr::new(10, 1, 255, 255))),
+            ([255, 255, 255, 254], None),
+            ([255, 255, 255, 255], None),
+        ] {
+            assert_eq!(subnet_broadcast(ip, mask.into()), expected);
+        }
     }
 
     #[test]

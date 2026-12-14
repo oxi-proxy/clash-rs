@@ -2,7 +2,7 @@ use super::inbound::InboundHandlerTrait;
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical},
+    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical, is_own_listener},
     session::{Network, Session, Type},
 };
 
@@ -65,6 +65,10 @@ impl InboundHandlerTrait for RedirInbound {
                     continue;
                 }
             };
+            if is_own_listener(self.addr, orig_dst) {
+                warn!("redir: {src_addr} connected to the listener itself");
+                continue;
+            }
 
             let sess = Session {
                 network: Network::Tcp,

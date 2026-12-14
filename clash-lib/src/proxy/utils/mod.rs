@@ -2,6 +2,11 @@
 pub mod test_utils;
 
 mod acceptor;
+#[cfg(any(
+    all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
+    all(feature = "redir", target_os = "linux")
+))]
+pub use acceptor::is_own_listener;
 pub use acceptor::{AllowLan, SourceFilter, TcpAcceptor};
 
 mod platform;
