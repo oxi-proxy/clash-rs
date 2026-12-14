@@ -265,7 +265,6 @@ mod chain_tests {
                         loadbalance::HandlerOptions {
                             common_opts: Default::default(),
                             name: name.into(),
-                            udp: false,
                             strategy: Default::default(),
                         },
                         vec![Arc::new(provider)],
