@@ -18,6 +18,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use crate::app::api::middlewares::auth::constant_time_eq;
+
 use super::{
     McpShared,
     store::{
@@ -710,10 +712,6 @@ fn redirect_matches(registered: &str, given: &str) -> bool {
     }
     let _ = g.set_port(r.port());
     r == g
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn escape(s: &str) -> String {

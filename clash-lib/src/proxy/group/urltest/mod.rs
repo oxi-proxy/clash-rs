@@ -670,7 +670,7 @@ impl OutboundHandler for Handler {
     async fn support_connector(&self) -> ConnectorType {
         match self.fastest(false).await {
             Some(fastest) => fastest.support_connector().await,
-            None => ConnectorType::Tcp,
+            None => ConnectorType::None,
         }
     }
 
