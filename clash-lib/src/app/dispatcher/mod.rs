@@ -6,8 +6,7 @@ mod tracked;
 
 pub use dispatcher_impl::Dispatcher;
 pub use statistics_manager::{
-    ClosedFlowInfo, DEFAULT_CLOSED_FLOWS_CAP, DialFailure,
-    Manager as StatisticsManager, MemLimitMode, set_closed_flows_cap,
+    ClosedFlowInfo, DialFailure, Manager as StatisticsManager, MemLimitMode,
 };
 pub use tracked::Tracked;
 

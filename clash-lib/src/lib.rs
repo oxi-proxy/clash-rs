@@ -671,11 +671,9 @@ impl RuntimeComponents {
         use crate::proxy::anytls;
         proxy::utils::set_tcp_keepalive_disabled(self.disable_keep_alive);
         let settings = &self.experimental;
-        crate::app::dispatcher::set_closed_flows_cap(
-            settings
-                .closed_flows_cap
-                .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP),
-        );
+        self.statistics_manager
+            .activate(&self.dns_resolver, settings.closed_flows_cap)
+            .await;
         anytls::set_buffer_config(
             settings
                 .anytls_duplex_buffer_size
@@ -684,10 +682,6 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
-        // Under memory pressure it clears the DNS caches in use.
-        self.statistics_manager
-            .set_dns_resolver(self.dns_resolver.clone())
-            .await;
         // Hold the handle while publishing, so a network watcher replacing the
         // interface meanwhile publishes after this, not before.
         let interface = self.default_interface.read().await;

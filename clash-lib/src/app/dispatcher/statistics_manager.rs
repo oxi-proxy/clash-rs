@@ -220,7 +220,7 @@ pub struct Manager {
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` after close.
-    closed_flows: Arc<Mutex<VecDeque<ClosedFlowInfo>>>,
+    closed_flows: Arc<Mutex<ClosedFlows>>,
     upload_temp: AtomicU64,
     download_temp: AtomicU64,
     upload_blip: AtomicU64,
@@ -248,22 +248,19 @@ pub struct Manager {
     ticker: OnceLock<Mutex<TickerState>>,
 }
 
-/// Default capacity of the `closed_flows` ring buffer.
-/// Can be overridden via `experimental.closed-flows-cap` in config.
-pub const DEFAULT_CLOSED_FLOWS_CAP: usize = 50;
-
-/// Global closed_flows capacity. Uses AtomicUsize so it can be
-/// updated on config reload (unlike OnceLock which is set-once).
-static CLOSED_FLOWS_CAP_CONFIG: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(DEFAULT_CLOSED_FLOWS_CAP);
-
-/// Set the global closed_flows capacity. Called during config loading.
-pub fn set_closed_flows_cap(cap: usize) {
-    CLOSED_FLOWS_CAP_CONFIG.store(cap, std::sync::atomic::Ordering::Release);
+struct ClosedFlows {
+    ring: VecDeque<ClosedFlowInfo>,
+    /// `experimental.closed-flows-cap` in the config.
+    cap: usize,
 }
 
-fn closed_flows_cap() -> usize {
-    CLOSED_FLOWS_CAP_CONFIG.load(std::sync::atomic::Ordering::Acquire)
+impl ClosedFlows {
+    const DEFAULT_CAP: usize = 50;
+
+    fn trim(&mut self) {
+        let excess = self.ring.len().saturating_sub(self.cap);
+        self.ring.drain(..excess);
+    }
 }
 
 /// Default hard-mode trigger: 2x the soft limit.
@@ -327,7 +324,10 @@ impl Manager {
         let manager = Arc::new(Self {
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dial_failures: Default::default(),
-            closed_flows: Arc::new(Mutex::new(VecDeque::new())),
+            closed_flows: Arc::new(Mutex::new(ClosedFlows {
+                ring: VecDeque::new(),
+                cap: ClosedFlows::DEFAULT_CAP,
+            })),
             upload_temp: AtomicU64::new(0),
             download_temp: AtomicU64::new(0),
             upload_blip: AtomicU64::new(0),
@@ -366,11 +366,19 @@ impl Manager {
         self.mem_limit_bytes.load(Ordering::Relaxed)
     }
 
-    /// Inject the DNS resolver so caches can be cleared under memory pressure.
-    /// Called whenever a configuration is activated.
-    pub async fn set_dns_resolver(&self, r: ThreadSafeDNSResolver) {
-        let mut guard = self.dns_resolver.write().await;
-        *guard = Some(Arc::downgrade(&r));
+    /// Called when a configuration takes over. `resolver` is the one whose
+    /// caches are cleared under memory pressure.
+    pub async fn activate(
+        &self,
+        resolver: &ThreadSafeDNSResolver,
+        closed_flows_cap: Option<usize>,
+    ) {
+        *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
+        // They are about the rules and proxies of the previous one.
+        self.dial_failures.lock().unwrap().clear();
+        let mut closed_flows = self.closed_flows.lock().await;
+        closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
+        closed_flows.trim();
     }
 
     pub fn track(&self, info: Arc<TrackerInfo>, close_notify: Sender<()>) {
@@ -441,12 +449,9 @@ impl Manager {
                 // info (Arc<TrackerInfo>) is dropped here — no more references
                 // to the heavy Session from the ring buffer.
                 drop(info);
-                let mut ring = closed_flows.lock().await;
-                let cap = closed_flows_cap();
-                ring.push_back(flow);
-                while ring.len() > cap {
-                    ring.pop_front();
-                }
+                let mut closed_flows = closed_flows.lock().await;
+                closed_flows.ring.push_back(flow);
+                closed_flows.trim();
             }
         });
     }
@@ -490,8 +495,13 @@ impl Manager {
 
     /// Return a snapshot of recently closed connections.
     pub async fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
-        let ring = self.closed_flows.lock().await;
-        ring.iter().cloned().collect()
+        self.closed_flows
+            .lock()
+            .await
+            .ring
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Return per-user traffic accumulated since the last call (for both closed
@@ -717,7 +727,7 @@ impl Manager {
         if (current as u64) > limit_u64 {
             // 1. Clear closed_flows ring buffer (biggest business-layer cache)
             {
-                let mut ring = self.closed_flows.lock().await;
+                let ring = &mut self.closed_flows.lock().await.ring;
                 let freed = ring.len();
                 if freed > 0 {
                     ring.clear();
@@ -732,7 +742,7 @@ impl Manager {
             // 2. Clear DNS caches (reverse_lookup_cache & lru_cache)
             // Fix(2026-08-04): upgrade Weak resolver ref before .await to avoid
             // holding the read lock across the async boundary, which can
-            // deadlock set_dns_resolver().
+            // deadlock activate().
             {
                 let guard = self.dns_resolver.read().await;
                 let resolver_opt = guard.as_ref().and_then(|w| w.upgrade());
@@ -876,8 +886,9 @@ mod tests {
         use std::time::Duration;
 
         let mgr = Manager::new();
-        let resolver = Arc::new(crate::app::dns::MockClashResolver::new());
-        mgr.set_dns_resolver(resolver.clone()).await;
+        let resolver: ThreadSafeDNSResolver =
+            Arc::new(crate::app::dns::MockClashResolver::new());
+        mgr.activate(&resolver, None).await;
         mgr.push_uploaded(4);
         mgr.push_downloaded(9);
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -918,6 +929,32 @@ mod tests {
         assert!(weak.upgrade().is_none());
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         assert!(task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn activation_trims_closed_flows_and_forgets_dial_failures() {
+        let mgr = Manager::new();
+        let resolver: ThreadSafeDNSResolver =
+            Arc::new(crate::app::dns::MockClashResolver::new());
+        let error = std::io::Error::other("refused");
+        mgr.record_dial_failure(&Session::default(), "a", None, &error);
+        for id in 1..=3 {
+            let uuid = uuid::Uuid::from_u128(id);
+            let info = TrackerInfo {
+                uuid,
+                ..Default::default()
+            };
+            let (close, _closed) = tokio::sync::oneshot::channel();
+            mgr.track(Arc::new(info), close);
+            mgr.untrack(uuid);
+        }
+        while mgr.closed_flows_snapshot().await.len() < 3 {
+            tokio::task::yield_now().await;
+        }
+
+        mgr.activate(&resolver, Some(2)).await;
+        assert_eq!(mgr.closed_flows_snapshot().await.len(), 2);
+        assert!(mgr.dial_failures().is_empty());
     }
 
     #[test]
