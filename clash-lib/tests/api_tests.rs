@@ -1152,6 +1152,53 @@ async fn test_user_stats_endpoint_empty_on_no_traffic() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_api_works_when_the_tcp_port_is_in_use() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let port_base = alloc_ports(CLIENT_PORT_BLOCK);
+    let _occupied = std::net::TcpListener::bind(("127.0.0.1", port_base))?;
+    let dir = tempfile::tempdir()?;
+    let ipc = dir.path().join("api.sock");
+    let config = format!(
+        "{}\nexternal-controller-ipc: {}\n",
+        make_client_config_str(port_base),
+        ipc.display()
+    );
+    let wd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(wd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        (port_base + 1..port_base + 4).collect(),
+    )?;
+
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match tokio::net::UnixStream::connect(&ipc).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await?;
+    stream
+        .write_all(
+            b"GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    Ok(())
+}
+
 #[cfg(feature = "shadowsocks")]
 #[tokio::test(flavor = "current_thread")]
 async fn test_plain_proxy_api_response_shadowsocks() {
@@ -1163,10 +1210,7 @@ async fn test_plain_proxy_api_response_shadowsocks() {
     assert_eq!(proxy["server"], "127.0.0.1");
     assert_eq!(proxy["port"], 8901);
     assert_eq!(proxy["cipher"], "2022-blake3-aes-256-gcm");
-    assert!(
-        proxy.get("password").is_some(),
-        "password should be present"
-    );
+    assert!(proxy.get("password").is_none(), "secrets stay private");
     assert_eq!(proxy["udp"], true);
 }
 

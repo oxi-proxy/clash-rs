@@ -8,6 +8,7 @@ use axum::{
     response::Redirect,
     routing::{get, post},
 };
+use futures::future::OptionFuture;
 use http::{Method, header};
 use tokio::sync::{Mutex, broadcast::Sender};
 use tower::ServiceBuilder;
@@ -292,16 +293,20 @@ impl Runner for ApiRunner {
                 }
             }
 
-            let result = tokio::select! {
-                Some(result) = futures::future::OptionFuture::from(tcp_fut) => result,
-                Some(result) = futures::future::OptionFuture::from(ipc_fut) => result,
-                _ = cancellation_token.cancelled() => {
-                    info!("API server closed");
-                    Ok(())
+            // One listener failing leaves the other running.
+            let serve_tcp = async {
+                if let Some(Err(e)) = OptionFuture::from(tcp_fut).await {
+                    error!("TCP API server failed: {e}");
                 }
             };
-            if let Err(e) = result {
-                error!("API server failed to start, error: {}", e);
+            let serve_ipc = async {
+                if let Some(Err(e)) = OptionFuture::from(ipc_fut).await {
+                    error!("IPC API server failed: {e}");
+                }
+            };
+            tokio::select! {
+                _ = futures::future::join(serve_tcp, serve_ipc) => {}
+                _ = cancellation_token.cancelled() => info!("API server closed"),
             }
         });
         *self.task_handle.lock().unwrap() = Some(handle);
