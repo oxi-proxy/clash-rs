@@ -109,7 +109,7 @@ impl ThreadSafeCacheFile {
         // One at a time, so that this also waits for a write under way.
         let flushing = self.0.read().await.flushing.clone();
         let _flushing = flushing.lock().await;
-        let (path, db) = {
+        let (path, persist, mut db) = {
             let mut w = self.0.write().await;
             let Persistence {
                 selected,
@@ -120,9 +120,25 @@ impl ThreadSafeCacheFile {
             {
                 return;
             }
-            (w.path.clone(), w.db.clone())
+            (w.path.clone(), w.persist, w.db.clone())
         };
         let written = tokio::task::spawn_blocking(move || {
+            // What this profile doesn't keep may have changed since it was
+            // read.
+            if let Ok(s) = std::fs::read_to_string(&path)
+                && let Ok(saved) = serde_yaml::from_str::<Db>(&s)
+            {
+                if !persist.selected {
+                    db.selected = saved.selected;
+                }
+                if !persist.fake_ip {
+                    db.fake_ipv4 = saved.fake_ipv4;
+                    db.fake_ipv6 = saved.fake_ipv6;
+                }
+                if !persist.smart_stats {
+                    db.smart_stats = saved.smart_stats;
+                }
+            }
             let s = serde_yaml::to_string(&db).map_err(std::io::Error::other)?;
             crate::common::utils::write_atomic(
                 std::path::Path::new(&path),
@@ -482,6 +498,35 @@ mod tests {
             cache.set_smart_stats("new", Default::default()).await;
             assert_eq!(cache.0.read().await.dirty, smart_stats);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flush_keeps_what_another_profile_saved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cache.db");
+        let path = path.to_string_lossy();
+        let open = |smart_stats| {
+            ThreadSafeCacheFile::with_persistence(
+                &path,
+                Persistence {
+                    selected: !smart_stats,
+                    fake_ip: !smart_stats,
+                    smart_stats,
+                },
+            )
+        };
+        let (old, new) = (open(false), open(true));
+        old.set_selected("group", "server").await;
+        old.set_fake_ip("198.18.0.5".parse()?, "host").await;
+        old.flush().await;
+        new.set_smart_stats("group", Default::default()).await;
+        new.flush().await;
+
+        let saved = open(false);
+        assert_eq!(saved.get_selected("group").await.as_deref(), Some("server"));
+        assert!(saved.fake_ip_for("host", false).await.is_some());
+        assert!(open(true).get_smart_stats("group").await.is_some());
         Ok(())
     }
 }
