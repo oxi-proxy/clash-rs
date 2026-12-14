@@ -104,10 +104,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SendHeader<T> {
     }
 
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = self.get_mut();
+        if !matches!(this.state, State::Waiting(_)) {
+            ready!(this.poll_finish_header(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
@@ -116,6 +120,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for SendHeader<T> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_finish_header(cx))?;
+        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -245,6 +250,26 @@ mod tests {
         server.write_all(b"x").await?;
         assert_eq!(reader.await??, b'x');
         writer.await??;
+        Ok(())
+    }
+
+    /// Flushing early must neither send the header nor give up on it, and a
+    /// shutdown must not cut off a header on its way.
+    #[tokio::test(start_paused = true)]
+    async fn flush_and_shutdown_keep_the_header_whole() -> anyhow::Result<()> {
+        let (mut client, mut server) = pair(2);
+        client.flush().await?;
+        assert!(
+            timeout(FIRST_PAYLOAD_WAIT * 2, client.read_u8())
+                .await
+                .is_err()
+        );
+        let mut sent = Vec::new();
+        let (closed, read) =
+            tokio::join!(client.shutdown(), server.read_to_end(&mut sent));
+        closed?;
+        read?;
+        assert_eq!(sent, HEADER);
         Ok(())
     }
 }
