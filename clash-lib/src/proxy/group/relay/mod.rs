@@ -19,7 +19,7 @@ use crate::{
         OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
         utils::{
-            DirectConnector, ProxyConnector, RemoteConnector,
+            ProxyConnector, RemoteConnector,
             provider_helper::{any_provider_empty, get_proxies_from_providers},
         },
     },
@@ -74,10 +74,7 @@ impl Handler {
         let mut connector: Option<Box<dyn RemoteConnector>> = None;
         for proxy in proxies {
             debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
-            connector = Some(Box::new(ProxyConnector::new(
-                proxy,
-                connector.unwrap_or_else(|| Box::new(DirectConnector::new())),
-            )));
+            connector = Some(Box::new(ProxyConnector::new(proxy, connector)));
         }
         debug!("relay `{}` via proxy `{}`", self.name(), last.name());
         Ok((last, connector))
@@ -101,7 +98,7 @@ impl OutboundHandler for Handler {
         // From the last hop back. Most protocols carry UDP inside a TCP stream,
         // so the hops before them only have to carry TCP.
         let mut datagrams = true;
-        for proxy in proxies.iter().rev() {
+        for (hop, proxy) in proxies.iter().enumerate().rev() {
             let mut active = proxy.clone();
             while let Some(group) = active.try_as_group_handler() {
                 match group.get_active_proxy().await {
@@ -112,7 +109,7 @@ impl OutboundHandler for Handler {
                         if members.is_empty() {
                             return false;
                         }
-                        for member in members.iter().filter(|_| proxies.len() > 1) {
+                        for member in members.iter().filter(|_| hop > 0) {
                             if matches!(
                                 member.support_connector().await,
                                 ConnectorType::None
@@ -125,7 +122,8 @@ impl OutboundHandler for Handler {
                 }
             }
             let connects = match active.support_connector().await {
-                _ if proxies.len() == 1 => true,
+                // The first hop connects on its own.
+                _ if hop == 0 => true,
                 ConnectorType::None => false,
                 _ => match proxy.support_connector().await {
                     ConnectorType::All => true,
@@ -285,15 +283,17 @@ mod chain_tests {
             (vec!["direct", "socks"], true),
             (vec!["trojan", "direct"], true),
             (vec!["no-udp", "direct"], false),
-            (vec!["no-udp", "direct", "trojan"], false),
-            (vec!["no-udp", "trojan"], false),
+            (vec!["no-udp", "direct", "trojan"], true),
+            (vec!["no-udp", "trojan"], true),
             (vec!["trojan", "socks"], true),
             (vec!["trojan", "no-udp"], false),
-            // Hysteria2 can't connect another hop, but works on its own.
-            (vec!["hysteria2", "socks"], false),
+            // Hysteria2 can't connect through another hop, but works first.
+            (vec!["hysteria2", "socks"], true),
+            (vec!["socks", "hysteria2"], false),
             (vec!["hysteria2"], true),
             (vec!["balance", "trojan"], false),
-            (vec!["balance hysteria2", "trojan"], false),
+            (vec!["balance hysteria2", "trojan"], true),
+            (vec!["direct", "balance hysteria2", "trojan"], false),
         ] {
             let proxies = hops
                 .iter()

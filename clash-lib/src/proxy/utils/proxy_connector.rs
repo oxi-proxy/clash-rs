@@ -152,14 +152,14 @@ fn hop_session(
 
 pub struct ProxyConnector {
     proxy: AnyOutboundHandler,
-    connector: Box<dyn RemoteConnector>,
+    /// `None` connects as the proxy does on its own, with its own dialer.
+    connector: Option<Box<dyn RemoteConnector>>,
 }
 
 impl ProxyConnector {
     pub fn new(
         proxy: AnyOutboundHandler,
-        // TODO: make this Arc
-        connector: Box<dyn RemoteConnector>,
+        connector: Option<Box<dyn RemoteConnector>>,
     ) -> Self {
         Self { proxy, connector }
     }
@@ -193,10 +193,18 @@ impl RemoteConnector for ProxyConnector {
             port
         );
 
-        let s = self
-            .proxy
-            .connect_stream_with_connector(&sess, resolver, self.connector.as_ref())
-            .await?;
+        let s = match &self.connector {
+            Some(connector) => {
+                self.proxy
+                    .connect_stream_with_connector(
+                        &sess,
+                        resolver,
+                        connector.as_ref(),
+                    )
+                    .await?
+            }
+            None => self.proxy.connect_stream(&sess, resolver).await?,
+        };
 
         let stream = InstrumentedStreamWrapper::new(s);
         stream.append_to_chain(self.proxy.name()).await;
@@ -212,14 +220,18 @@ impl RemoteConnector for ProxyConnector {
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram> {
         let sess = hop_session(Network::Udp, destination, iface, so_mark);
-        let s = self
-            .proxy
-            .connect_datagram_with_connector(
-                &sess,
-                resolver,
-                self.connector.as_ref(),
-            )
-            .await?;
+        let s = match &self.connector {
+            Some(connector) => {
+                self.proxy
+                    .connect_datagram_with_connector(
+                        &sess,
+                        resolver,
+                        connector.as_ref(),
+                    )
+                    .await?
+            }
+            None => self.proxy.connect_datagram(&sess, resolver).await?,
+        };
 
         let stream = InstrumentedDatagramWrapper::new(s);
         stream.append_to_chain(self.proxy.name()).await;

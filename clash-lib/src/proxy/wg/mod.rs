@@ -124,7 +124,14 @@ impl Handler {
         {
             return Ok(inner.clone());
         }
-        let inner = Arc::new(self.build_inner(resolver, sess).await?);
+        // Dialers that form a loop may wait for this lock.
+        let inner = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.build_inner(resolver, sess),
+        )
+        .await
+        .map_err(|_| new_io_error("timed out setting up the wireguard tunnel"))?;
+        let inner = Arc::new(inner?);
         if let Some((old, _)) = current.replace((inner.clone(), sess.iface.clone()))
         {
             // Its sockets end with it: only one tunnel can be live.
