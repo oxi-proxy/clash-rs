@@ -5,6 +5,8 @@ use std::fmt::Debug;
 use hickory_proto::op;
 use std::sync::Arc;
 
+use crate::session::Session;
+
 #[cfg(test)]
 use mockall::automock;
 
@@ -184,6 +186,18 @@ pub fn proxy_server_resolver(
     resolver
         .proxy_server_resolver()
         .unwrap_or_else(|| resolver.clone())
+}
+
+/// The resolver for the destination of `sess`.
+pub fn destination_resolver(
+    resolver: &ThreadSafeDNSResolver,
+    sess: &Session,
+) -> ThreadSafeDNSResolver {
+    if sess.to_proxy_server {
+        proxy_server_resolver(resolver)
+    } else {
+        resolver.clone()
+    }
 }
 
 /// Returns the IP address if `host` is a valid IP literal, otherwise `None`.

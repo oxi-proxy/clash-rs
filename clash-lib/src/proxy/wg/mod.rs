@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Error,
     app::{
-        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+        dns::{ThreadSafeDNSResolver, destination_resolver, proxy_server_resolver},
         net::{OutboundInterface, same_binding},
     },
     common::errors::{map_io_error, new_io_error},
@@ -306,7 +306,7 @@ impl OutboundHandler for Handler {
                 .await
                 .ok_or(new_io_error("invalid remote address"))?
         } else {
-            resolver
+            destination_resolver(&resolver, sess)
                 .resolve(&sess.destination.host(), false)
                 .map_err(map_io_error)
                 .await?

@@ -455,7 +455,7 @@ pub struct ProcessInfo {
     pub path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Session {
     /// The network type, representing either TCP or UDP.
     pub network: Network,
@@ -485,6 +485,9 @@ pub struct Session {
     /// Set by the router when a rule needs it.
     #[serde(skip)]
     pub process: Option<std::sync::Arc<ProcessInfo>>,
+    /// The destination is the server of a proxy that this connection dials.
+    #[serde(skip)]
+    pub to_proxy_server: bool,
 }
 
 impl Session {
@@ -541,6 +544,7 @@ impl Default for Session {
             asn_number: None,
             inbound_user: None,
             process: None,
+            to_proxy_server: false,
         }
     }
 }
@@ -580,25 +584,6 @@ impl Debug for Session {
                 .field("processPath", &process.path);
         }
         debug.finish()
-    }
-}
-
-impl Clone for Session {
-    fn clone(&self) -> Self {
-        Self {
-            network: self.network,
-            typ: self.typ,
-            source: self.source,
-            destination: self.destination.clone(),
-            resolved_ip: self.resolved_ip,
-            so_mark: self.so_mark,
-            iface: self.iface.as_ref().cloned(),
-            country: self.country.clone(),
-            asn: self.asn.clone(),
-            asn_number: self.asn_number,
-            inbound_user: self.inbound_user.clone(),
-            process: self.process.clone(),
-        }
     }
 }
 

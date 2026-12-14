@@ -3,7 +3,7 @@ use std::fmt::Debug;
 pub(crate) mod datagram;
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::dns::{ThreadSafeDNSResolver, destination_resolver},
     common::errors::map_io_error,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
@@ -69,6 +69,7 @@ impl OutboundHandler for Handler {
                 vec![std::net::SocketAddr::new(ip, port)]
             } else {
                 let host = sess.destination.host();
+                let resolver = destination_resolver(&resolver, sess);
                 let ips = resolver
                     .resolve_all(host.as_str(), false)
                     .map_err(map_io_error)

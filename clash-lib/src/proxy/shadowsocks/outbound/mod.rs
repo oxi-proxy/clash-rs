@@ -27,7 +27,7 @@ use shadowsocks::{
     ProxyClientStream, ProxySocket, ServerConfig, config::ServerType,
     context::Context, relay::udprelay::proxy_socket::UdpSocketType,
 };
-use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
+use std::{collections::HashMap, fmt::Debug, io, net::SocketAddr, sync::Arc};
 use tracing::debug;
 
 pub struct HandlerOptions {
@@ -195,24 +195,8 @@ impl OutboundHandler for Handler {
     ) -> io::Result<ConnectedDatagram> {
         let cfg = self.server_config()?;
 
-        let Connected {
-            io: socket, chain, ..
-        } = connector
-            .connect_datagram(
-                resolver.clone(),
-                (self.opts.server.clone(), self.opts.port).try_into()?,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await?;
-
-        let socket = ProxySocket::from_socket(
-            UdpSocketType::Client,
-            self.ctx.clone(),
-            &cfg,
-            ShadowsocksUdpIo::new(socket),
-        );
-        let server_addr = proxy_server_resolver(&resolver)
+        // Before the socket is opened, which has to be of the same family.
+        let server_ip = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
             .await
             .map_err(|x| {
@@ -225,10 +209,25 @@ impl OutboundHandler for Handler {
                 "failed to resolve {}",
                 self.opts.server
             )))?;
-        let d = PacketDatagram::new(ShadowsocksPacketIo::new(
-            socket,
-            (server_addr, self.opts.port).into(),
-        ));
+        let server_addr = SocketAddr::new(server_ip, self.opts.port);
+        let Connected {
+            io: socket, chain, ..
+        } = connector
+            .connect_datagram(
+                resolver,
+                server_addr.into(),
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
+
+        let socket = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            self.ctx.clone(),
+            &cfg,
+            ShadowsocksUdpIo::new(socket),
+        );
+        let d = PacketDatagram::new(ShadowsocksPacketIo::new(socket, server_addr));
         Ok(Connected::via(Box::new(d), self.name(), chain))
     }
 

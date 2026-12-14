@@ -80,7 +80,7 @@ fn pick_v6(ips: &[net::IpAddr]) -> Option<net::Ipv6Addr> {
 }
 
 pub struct EnhancedResolver {
-    ipv6: AtomicBool,
+    ipv6: Arc<AtomicBool>,
     hosts: Option<trie::StringTrie<Vec<net::IpAddr>>>,
     main: Vec<ThreadSafeDNSClient>,
     pending_lookups: SingleFlight<op::Query, LookupResult>,
@@ -113,7 +113,7 @@ impl EnhancedResolver {
     fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
         Self {
             pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(false),
+            ipv6: Default::default(),
             hosts: None,
             main,
             fallback: None,
@@ -189,6 +189,7 @@ impl EnhancedResolver {
             .await,
         ));
 
+        let ipv6 = Arc::new(AtomicBool::new(cfg.ipv6));
         let proxy_resolver =
             if let Some(proxy_resolver) = cfg.proxy_server_nameserver {
                 let clients = make_clients(
@@ -212,7 +213,7 @@ impl EnhancedResolver {
                     None
                 } else {
                     Some(Arc::new(Self {
-                        ipv6: AtomicBool::new(cfg.ipv6),
+                        ipv6: ipv6.clone(),
                         lru_cache: Some(std::sync::RwLock::new(
                             ResponseCacheState::new(1024),
                         )),
@@ -282,7 +283,7 @@ impl EnhancedResolver {
 
         Self {
             pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(cfg.ipv6),
+            ipv6,
             main: make_clients(
                 cfg.nameserver.clone(),
                 Some(default_resolver.clone()),
@@ -883,9 +884,6 @@ impl ClashResolver for EnhancedResolver {
 
     fn set_ipv6(&self, enable: bool) {
         self.ipv6.store(enable, Relaxed);
-        if let Some(resolver) = &self.proxy_resolver {
-            resolver.set_ipv6(enable);
-        }
     }
 
     fn kind(&self) -> ResolverKind {
@@ -2422,8 +2420,10 @@ dns:
         let proxy = FakeUpstream::answer(PROXY, 0);
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.main = vec![FakeUpstream::answer(MAIN, 0)];
-        resolver.proxy_resolver =
-            Some(Arc::new(EnhancedResolver::with_main(vec![proxy])));
+        resolver.proxy_resolver = Some(Arc::new(EnhancedResolver {
+            ipv6: resolver.ipv6.clone(),
+            ..EnhancedResolver::with_main(vec![proxy])
+        }));
         let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
 
         let servers = crate::app::dns::proxy_server_resolver(&resolver);
