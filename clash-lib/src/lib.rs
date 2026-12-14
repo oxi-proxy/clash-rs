@@ -924,6 +924,8 @@ async fn create_components(
         config.general.unified_delay,
         default_interface.clone(),
     );
+    // An error from here on ends the background tasks that already run.
+    let stop_on_error = proxy_health.shutdown_token().clone().drop_guard();
     let outbound_manager = Arc::new(
         OutboundManager::new(OutboundManagerOptions {
             plain_outbounds,
@@ -977,9 +979,8 @@ async fn create_components(
         geo_databases.mmdb(Database::Asn),
         geo_databases.sites(),
         cwd.to_string_lossy().to_string(),
-    )
-    // Its provider refreshes and group tasks are already running.
-    .inspect_err(|_| outbound_manager.stop())?;
+    )?;
+    stop_on_error.disarm();
     let router = Arc::new(router);
     dns_rule_sets.bind(router.get_rule_providers());
     // Some providers may have loaded before they were bound.
@@ -1136,6 +1137,43 @@ mod tests {
             ..Default::default()
         };
         assert!(!provider.search(&sess));
+    }
+
+    /// With DNS, the registry and the resolver hold each other, so dropping a
+    /// rejected configuration is not enough.
+    #[tokio::test]
+    async fn rejected_config_stops_its_health_checks() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        std::fs::write(
+            cwd.path().join("nodes.yaml"),
+            "proxies: [{name: node, type: direct}]",
+        )?;
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let config = Config::Str(format!(
+            "dns: {{enable: true, nameserver: [127.0.0.1:1]}}\nmmdb: \
+             missing.mmdb\nmmdb-download-url: 'bad://x'\n\
+             proxy-providers: {{p: {{type: file, path: nodes.yaml, health-check: \
+             {{enable: true, lazy: false, interval: 1, url: 'http://{}'}}}}}}\n\
+             proxy-groups: [{{name: g, type: select, use: [p]}}]",
+            target.local_addr()?
+        ))
+        .try_parse()?;
+        let result =
+            super::create_components(cwd.path().into(), "cache.db", config, None)
+                .await;
+        assert!(result.is_err());
+
+        // Checks that were under way may still connect.
+        let pending = async {
+            loop {
+                let _ = target.accept().await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), pending).await;
+        let check = tokio::time::timeout(Duration::from_secs(2), target.accept());
+        assert!(check.await.is_err(), "still checked");
+        Ok(())
     }
 
     #[tokio::test]

@@ -374,19 +374,22 @@ where
             this.loaded = true;
             return Ok(false);
         }
+        drop(this);
 
         if vehicle.typ() != ProviderVehicleType::File {
             save_cache(vehicle.path().to_owned(), content, cancel_token).await?;
         }
 
-        this.hash = hash;
-        this.updated_at = now;
-        this.loaded = true;
-        drop(this);
-
         if let Some(on_update) = on_update {
             on_update(proxies).await;
         }
+
+        // Last: an update dropped before this, e.g. by an API client that
+        // disconnects, must run again.
+        let mut this = state.inner.write().await;
+        this.hash = hash;
+        this.updated_at = now;
+        this.loaded = true;
         Ok(true)
     }
 
@@ -999,6 +1002,36 @@ mod tests {
         let (a, b) = tokio::join!(f.update(), f.update());
         assert!(a.unwrap() && b.unwrap());
         assert_eq!(*installed.lock().unwrap(), ["v1", "v2"]);
+    }
+
+    /// The next update must not take the content for installed.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_update_is_installed_by_the_next() -> anyhow::Result<()> {
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle.expect_path().return_const("unused".to_owned());
+        vehicle.expect_typ().return_const(ProviderVehicleType::File);
+        vehicle.expect_read().returning(|| Ok(b"v1".to_vec()));
+        let (tx, mut installed) = tokio::sync::mpsc::unbounded_channel();
+        let f = Fetcher::new(
+            "dropped".to_string(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            parse,
+            Some(move |input: String| -> BoxFuture<'static, ()> {
+                let tx = tx.clone();
+                Box::pin(async move {
+                    sleep(Duration::from_secs(1)).await;
+                    let _ = tx.send(input);
+                })
+            }),
+        );
+
+        let dropped = tokio::time::timeout(Duration::from_millis(1), f.update());
+        assert!(dropped.await.is_err());
+        assert!(f.update().await?);
+        assert_eq!(installed.try_recv()?, "v1");
+        assert!(!f.update().await?);
+        Ok(())
     }
 
     /// A fetcher replaced by a config reload must leave the cache file to its
