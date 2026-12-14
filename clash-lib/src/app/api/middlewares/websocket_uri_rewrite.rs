@@ -103,6 +103,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[tracing_test::traced_test]
     async fn test_websocket_uri_with_query_params() {
         let router = Router::new().route("/ws/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
@@ -123,6 +124,8 @@ mod tests {
         let uri = String::from_utf8(body.to_vec()).unwrap();
 
         assert_eq!(uri, "/ws/api/messages?token=abc123&limit=10");
+        assert!(logs_contain("/ws/api/messages"));
+        assert!(!logs_contain("abc123"));
     }
 
     #[tokio::test]

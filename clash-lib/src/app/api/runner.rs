@@ -166,6 +166,7 @@ impl Runner for ApiRunner {
                     // No query: it may hold the secret as `token`.
                     |req: &axum::extract::Request| {
                         tracing::debug_span!(
+                            target: "tower_http::trace::make_span",
                             "request",
                             method = %req.method(),
                             path = req.uri().path(),
