@@ -1006,7 +1006,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nodes.yaml");
         std::fs::write(&path, "proxies: [{name: node, type: direct}]")?;
-        let load = async |proxies: Option<Vec<String>>| {
+        let names = |x: &[&str]| x.iter().map(|x| x.to_string()).collect();
+        let load = async |proxies: &[&str], uses: &[&str]| {
             let definition = serde_yaml::from_str(&format!(
                 "{{name: same, type: file, path: '{}', health-check: {{enable: \
                  false}}}}",
@@ -1017,8 +1018,8 @@ mod tests {
                 proxy_providers: HashMap::from([("same".to_owned(), definition)]),
                 groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
                     name: "same".to_owned(),
-                    proxies,
-                    use_provider: Some(vec!["same".to_owned()]),
+                    proxies: Some(names(proxies)),
+                    use_provider: Some(names(uses)),
                     ..Default::default()
                 })],
                 cwd: dir.path().to_string_lossy().into_owned(),
@@ -1028,9 +1029,11 @@ mod tests {
             anyhow::Ok(mgr.get_outbound("node").await.is_some())
         };
 
-        assert!(load(None).await?);
-        let error = load(Some(vec![PROXY_DIRECT.to_owned()])).await;
-        assert!(error.is_err_and(|e| e.to_string().contains("`same`")));
+        assert!(load(&[], &["same"]).await?);
+        for uses in [&["same"][..], &[]] {
+            let error = load(&[PROXY_DIRECT], uses).await;
+            assert!(error.is_err_and(|e| e.to_string().contains("`same`")));
+        }
         Ok(())
     }
 
