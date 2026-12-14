@@ -1,6 +1,6 @@
 /// XTLS-splice capable TLS stream.
 ///
-/// Wraps a `TlsStream<AnyStream>` and can switch to raw (bypass-TLS) **reads**
+/// Wraps a TLS stream and can switch to raw (bypass-TLS) **reads**
 /// when signalled via a shared `Arc<AtomicBool>` flag.
 ///
 /// Why reads must splice: an Xray server decides on its own to leave the outer
@@ -259,30 +259,28 @@ mod tests {
         assert_eq!(read_exact_small(&mut io, rec.len()).await, rec);
     }
 
+    /// Raw bytes that arrive together with the DIRECT record are read ahead,
+    /// and must come out untouched even if they are no TLS records.
     #[tokio::test]
-    async fn test_record_reads_raw_passthrough_after_flag() {
-        let (mut io, mut server) = make_io();
+    async fn test_record_reads_raw_passthrough_after_flag() -> io::Result<()> {
+        for raw in [&b"\x17\x03\x03\xff\xffraw"[..], b"raw"] {
+            let (mut io, mut server) = make_io();
+            let record = tls_record(&[7; 9000]);
+            server.write_all(&[&record, raw].concat()).await?;
+            server.shutdown().await?;
 
-        // The DIRECT record ...
-        server
-            .write_all(&tls_record(b"direct-frame"))
-            .await
-            .unwrap();
-        let mut out = vec![0u8; 65536];
-        let n = io.read(&mut out).await.unwrap();
-        assert_eq!(&out[..n], &tls_record(b"direct-frame"));
+            // in two reads, like rustls with its 4 KiB buffer
+            let mut out = vec![0u8; 65536];
+            let n = io.read(&mut out[..4096]).await?;
+            let m = io.read(&mut out[n..]).await?;
+            assert_eq!(out[..n + m], record);
 
-        // ... is followed on the socket by raw inner records, which must NOT
-        // be handed to the TLS reader until decoding is stopped.
-        let raw_bytes = [tls_record(b"inner-1"), tls_record(b"inner-2")].concat();
-        server.write_all(&raw_bytes).await.unwrap();
-        server.shutdown().await.unwrap();
-
-        io.0.set_passthrough();
-
-        let mut got = Vec::new();
-        io.read_to_end(&mut got).await.unwrap();
-        assert_eq!(got, raw_bytes, "raw bytes pass through untouched");
+            io.0.set_passthrough();
+            let mut got = Vec::new();
+            io.read_to_end(&mut got).await?;
+            assert_eq!(got, raw);
+        }
+        Ok(())
     }
 
     #[tokio::test]

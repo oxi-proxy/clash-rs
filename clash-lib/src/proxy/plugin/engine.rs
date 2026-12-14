@@ -157,12 +157,6 @@ impl Drop for OpenConn {
     }
 }
 
-impl std::fmt::Debug for OpenConn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OpenConn")
-    }
-}
-
 fn start_epoch_ticker() {
     static TICKER: Once = Once::new();
     TICKER.call_once(|| {
