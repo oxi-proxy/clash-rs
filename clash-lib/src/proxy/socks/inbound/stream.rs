@@ -50,7 +50,6 @@ async fn handshake(
 
         if authenticator.enabled() {
             if !methods.contains(&auth_methods::USER_PASS) {
-                response[1] = response_code::FAILURE;
                 s.write_all(&response).await?;
                 s.shutdown().await?;
                 return Err(new_io_error("auth required"));
@@ -118,7 +117,6 @@ async fn handshake(
             response[1] = auth_methods::NO_AUTH;
             s.write_all(&response).await?;
         } else {
-            response[1] = auth_methods::NO_METHODS;
             s.write_all(&response).await?;
             s.shutdown().await?;
             return Err(io::Error::other("auth failure"));
@@ -239,5 +237,36 @@ pub async fn handle_tcp(
             s.write_all(&buf).await?;
             Err(io::Error::other("unsupported SOCKS command"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::auth::{PlainAuthenticator, User};
+
+    #[tokio::test]
+    async fn no_acceptable_method_is_reported_as_such() -> anyhow::Result<()> {
+        let user = || User::new("u".to_owned(), "p".to_owned());
+        for (users, offered) in [
+            (vec![user()], auth_methods::NO_AUTH),
+            (vec![], auth_methods::USER_PASS),
+        ] {
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await?;
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut server, _) = listener.accept().await?;
+            client.write_all(&[SOCKS5_VERSION, 1, offered]).await?;
+
+            let auth: ThreadSafeAuthenticator =
+                Arc::new(PlainAuthenticator::new(users));
+            let result = handshake(&mut server, &mut BytesMut::new(), &auth).await;
+            assert!(result.is_err());
+            let mut reply = [0; 2];
+            client.read_exact(&mut reply).await?;
+            assert_eq!(reply, [SOCKS5_VERSION, auth_methods::NO_METHODS]);
+        }
+        Ok(())
     }
 }
