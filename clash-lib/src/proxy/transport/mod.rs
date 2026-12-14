@@ -23,7 +23,7 @@ pub use simple_obfs::{
     SimpleOBFSMode, SimpleOBFSOption, SimpleObfsHttp, SimpleObfsTLS,
 };
 pub use splice_tls::VisionOptions;
-pub use tls::Client as TlsClient;
+pub use tls::{Client as TlsClient, TLSOptions};
 #[cfg(feature = "shadowsocks")]
 pub use v2ray::{V2RayOBFSOption, V2rayWsClient};
 pub use ws::Client as WsClient;

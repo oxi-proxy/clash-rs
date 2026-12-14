@@ -5,7 +5,7 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         anytls::{Handler, HandlerOptions},
-        transport::{TlsClient, TransportLayer},
+        transport::{TLSOptions, TlsClient, TransportLayer},
     },
 };
 
@@ -56,18 +56,16 @@ impl TryFrom<&OutboundAnytls> for Handler {
             password: s.password.clone(),
             udp: s.udp.unwrap_or_default(),
             tls: {
-                let client = TlsClient::new(
+                let client = TlsClient::new(TLSOptions {
                     skip_cert_verify,
-                    s.sni
+                    sni: s.sni.as_ref().unwrap_or(&s.common_opts.server).clone(),
+                    alpn: s
+                        .alpn
                         .clone()
-                        .unwrap_or_else(|| s.common_opts.server.clone()),
-                    s.alpn
-                        .clone()
-                        .or(Some(DEFAULT_ALPN.map(str::to_owned).to_vec())),
-                    None,
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
+                        .unwrap_or_else(|| DEFAULT_ALPN.map(str::to_owned).to_vec()),
+                    tls_cert: s.tls_cert.clone(),
+                    tls_key: s.tls_key.clone(),
+                })?;
                 Some(TransportLayer::Tls(client))
             },
             transport: None,

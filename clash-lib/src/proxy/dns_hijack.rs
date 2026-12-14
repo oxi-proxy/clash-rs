@@ -19,7 +19,7 @@ pub(crate) async fn exchange(
 ) -> io::Result<Vec<u8>> {
     let query = Message::from_vec(wire).map_err(io::Error::other)?;
     trace!("hijack dns request: {query:?}");
-    let encoded = match exchange_with_resolver(resolver, &query, true).await {
+    let encoded = match exchange_with_resolver(resolver, &query).await {
         Ok(mut response) => {
             // The ID belongs to this hop, not to the upstream one: hickory's
             // TCP/DoT multiplexer picks its own random ID, DoH, DoH3 and DoQ

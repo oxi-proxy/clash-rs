@@ -291,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_robin_skips_dead_proxies() {
-        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let manager = ProxyManager::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c"]);
         manager.report_alive("b", false, None).await;
 
@@ -316,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn consistent_hashing_skips_dead_proxies() {
-        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let manager = ProxyManager::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c", "d"]);
         let strategy_fn = strategy_consistent_hashring(manager.clone());
 
@@ -348,7 +348,7 @@ mod tests {
     async fn test_sticky_session() {
         let resolver = Arc::new(NoopResolver);
         let proxies = proxies(&["a", "b", "c"]);
-        let manager = ProxyManager::new(resolver, None);
+        let manager = ProxyManager::for_test(resolver);
         // if the proxy alive state isn't set, will return true by default
         // so we need to clear the alive states first
         manager.report_alive("a", false, None).await;

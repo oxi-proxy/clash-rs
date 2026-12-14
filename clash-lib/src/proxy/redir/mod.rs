@@ -2,9 +2,7 @@ use super::inbound::InboundHandlerTrait;
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{
-        ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener,
-    },
+    proxy::utils::{AllowLan, TcpAcceptor, ToCanonical},
     session::{Network, Session, Type},
 };
 
@@ -15,7 +13,7 @@ use tracing::{info, trace, warn};
 
 pub struct RedirInbound {
     addr: SocketAddr,
-    allow_lan: bool,
+    allow_lan: AllowLan,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
 }
@@ -29,7 +27,7 @@ impl Drop for RedirInbound {
 impl RedirInbound {
     pub fn new(
         addr: SocketAddr,
-        allow_lan: bool,
+        allow_lan: AllowLan,
         dispatcher: Arc<Dispatcher>,
         fw_mark: Option<SocketMark>,
     ) -> Self {
@@ -53,43 +51,11 @@ impl InboundHandlerTrait for RedirInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
+        let acceptor =
+            TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
 
         loop {
-            let (socket, _) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("redir accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-            let src_addr = match socket.peer_addr() {
-                Ok(a) => a.to_canonical(),
-                Err(e) => {
-                    warn!("redir peer_addr failed: {e}");
-                    continue;
-                }
-            };
-
-            if !self.allow_lan {
-                let local_ip = match socket.local_addr() {
-                    Ok(a) => a.ip().to_canonical(),
-                    Err(e) => {
-                        warn!("redir local_addr failed: {e}");
-                        continue;
-                    }
-                };
-                if src_addr.ip() != local_ip {
-                    warn!("Connection from {} is not allowed", src_addr);
-                    continue;
-                }
-            }
-
-            if let Err(e) = apply_tcp_options(&socket) {
-                warn!("redir apply_tcp_options failed: {e}");
-                continue;
-            }
+            let (socket, src_addr) = acceptor.accept().await;
 
             // get redirect traffic original destination
             let orig_dst = match get_original_destination_addr(&socket) {

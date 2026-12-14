@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 ///     type: shadowsocks
 ///     listen: 0.0.0.0
 ///     port: 8901
+///     allow-lan: true
 ///     cipher: 2022-blake3-aes-256-gcm
 ///     password: "base64key"
 ///     udp: true

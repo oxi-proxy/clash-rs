@@ -1,12 +1,9 @@
 use crate::{
-    Error,
     config::internal::proxy::OutboundVless,
     proxy::{
         HandlerCommonOptions,
-        transport::{
-            GrpcClient, H2Client, RealityClient, TlsClient, TransportLayer,
-            WsClient, XhttpClient,
-        },
+        converters::utils::{Network, build_transport},
+        transport::{RealityClient, TLSOptions, TlsClient, TransportLayer},
         vless::{Handler, HandlerOptions},
     },
 };
@@ -39,6 +36,14 @@ impl TryFrom<&OutboundVless> for Handler {
             );
         }
 
+        let network = Network {
+            kind: s.network.as_deref(),
+            sni: s.server_name.as_ref(),
+            ws: s.ws_opts.as_ref(),
+            h2: s.h2_opts.as_ref(),
+            grpc: s.grpc_opts.as_ref(),
+            xhttp: s.xhttp_opts.as_ref(),
+        };
         let tls: Option<TransportLayer> = if let Some(ref reality_opts) =
             s.reality_opts
         {
@@ -62,60 +67,15 @@ impl TryFrom<&OutboundVless> for Handler {
             Some(TransportLayer::Reality(RealityClient::new(
                 sni, pk_bytes, short_id,
             )))
+        } else if s.tls.unwrap_or_default() {
+            Some(TransportLayer::Tls(TlsClient::new(TLSOptions {
+                skip_cert_verify,
+                tls_cert: s.tls_cert.clone(),
+                tls_key: s.tls_key.clone(),
+                ..network.tls_options(&s.common_opts)
+            })?))
         } else {
-            // vless without reality
-            match s.tls.unwrap_or_default() {
-                true => {
-                    let client = TlsClient::new(
-                        s.skip_cert_verify.unwrap_or_default(),
-                        s.server_name.as_ref().map(|x| x.to_owned()).unwrap_or(
-                            s.ws_opts
-                                .as_ref()
-                                .and_then(|x| {
-                                    x.headers.clone().and_then(|x| {
-                                        let h = x.get("Host");
-                                        h.cloned()
-                                    })
-                                })
-                                .or_else(|| {
-                                    s.xhttp_opts.as_ref().and_then(|x| {
-                                        x.host.clone().or_else(|| {
-                                            x.headers.as_ref().and_then(|h| {
-                                                h.iter()
-                                                    .find(|(k, _)| {
-                                                        k.eq_ignore_ascii_case(
-                                                            "host",
-                                                        )
-                                                    })
-                                                    .map(|(_, v)| v.clone())
-                                            })
-                                        })
-                                    })
-                                })
-                                .unwrap_or(s.common_opts.server.to_owned()),
-                        ),
-                        s.network
-                            .as_ref()
-                            .map(|x| match x.as_str() {
-                                "tcp" => Ok(vec![]),
-                                "ws" => Ok(vec!["http/1.1".to_owned()]),
-                                "http" => Ok(vec![]),
-                                "h2" | "grpc" | "xhttp" | "splithttp" => {
-                                    Ok(vec!["h2".to_owned()])
-                                }
-                                _ => Err(Error::InvalidConfig(format!(
-                                    "unsupported network: {x}"
-                                ))),
-                            })
-                            .transpose()?,
-                        None,
-                        s.tls_cert.as_deref(),
-                        s.tls_key.as_deref(),
-                    )?;
-                    Some(TransportLayer::Tls(client))
-                }
-                false => None,
-            }
+            None
         };
 
         Ok(Handler::new(HandlerOptions {
@@ -128,65 +88,7 @@ impl TryFrom<&OutboundVless> for Handler {
             port: s.common_opts.port,
             uuid: s.uuid.clone(),
             udp: s.udp.unwrap_or(true),
-            transport: s
-                .network
-                .clone()
-                .map(|x| match x.as_str() {
-                    "tcp" => Ok(None),
-                    "ws" => s
-                        .ws_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: WsClient = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid ws options");
-                            Some(TransportLayer::Ws(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "ws_opts is required for ws".to_owned(),
-                        )),
-                    "h2" => s
-                        .h2_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: H2Client = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid h2 options");
-                            Some(TransportLayer::H2(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "h2_opts is required for h2".to_owned(),
-                        )),
-                    "grpc" => s
-                        .grpc_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: GrpcClient =
-                                (s.server_name.clone(), x, &s.common_opts)
-                                    .try_into()
-                                    .expect("invalid grpc options");
-                            Some(TransportLayer::Grpc(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "grpc_opts is required for grpc".to_owned(),
-                        )),
-                    "xhttp" | "splithttp" => {
-                        let default_opts = Default::default();
-                        let opts = s.xhttp_opts.as_ref().unwrap_or(&default_opts);
-                        let client: XhttpClient =
-                            (opts, &s.common_opts).try_into().map_err(|e| {
-                                Error::InvalidConfig(format!(
-                                    "invalid xhttp options: {e}"
-                                ))
-                            })?;
-                        Ok(Some(TransportLayer::Xhttp(client)))
-                    }
-                    _ => Err(Error::InvalidConfig(format!(
-                        "unsupported network: {x}"
-                    ))),
-                })
-                .transpose()?
-                .flatten(),
+            transport: build_transport(&network, &s.common_opts)?,
             tls,
             flow: s.flow.clone(),
         }))

@@ -313,12 +313,3 @@ pub(crate) fn fragment_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 pub(crate) fn forces_download(url: &str) -> bool {
     fragment_param(url, "force") == Some("true")
 }
-
-/// Creates a new HTTP client with the given DNS resolver and optional bootstrap
-/// outbounds, that is used by clash to send outgoing HTTP requests.
-pub fn new_http_client(
-    dns_resolver: ThreadSafeDNSResolver,
-    bootstrap_outbounds: Option<OutboundHandlerRegistry>,
-) -> std::io::Result<HttpClient> {
-    HttpClient::new(dns_resolver, bootstrap_outbounds, None)
-}

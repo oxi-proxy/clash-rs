@@ -1,7 +1,7 @@
 use crate::{
     app::{dispatcher::Dispatcher, net::SocketMark},
     common::errors::new_io_error,
-    proxy::utils::{ToCanonical, try_create_dualstack_tcplistener},
+    proxy::utils::TcpAcceptor,
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
@@ -13,12 +13,11 @@ use std::{
     task::{Context, Poll, ready},
 };
 use tokio::{io::ReadBuf, net::UdpSocket};
-use tracing::{info, warn};
+use tracing::info;
 
 use super::{
     datagram::{PacketDatagram, PacketIo, UdpPacket, check_sent},
     inbound::InboundHandlerTrait,
-    utils::apply_tcp_options,
 };
 
 #[derive(Clone)]
@@ -79,28 +78,16 @@ impl InboundHandlerTrait for TunnelInbound {
             "[Tunnel-TCP] listening on {}, remote: {}",
             self.listen, self.target
         );
-        let listener = try_create_dualstack_tcplistener(self.listen)?;
+        let acceptor = TcpAcceptor::bind(self.listen, true, "tunnel")?;
 
         loop {
-            let (socket, src_addr) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("tunnel accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
-
-            if let Err(e) = apply_tcp_options(&socket) {
-                warn!("tunnel apply_tcp_options failed: {e}");
-                continue;
-            }
+            let (socket, src_addr) = acceptor.accept().await;
 
             let dispatcher = self.dispatcher.clone();
             let sess = Session {
                 network: Network::Tcp,
                 typ: Type::Tunnel,
-                source: src_addr.to_canonical(),
+                source: src_addr,
                 destination: self.target.clone(),
                 so_mark: self.fw_mark,
                 ..Default::default()

@@ -21,7 +21,7 @@ use crate::{
     common::{
         auth, dashboard,
         geo_update::{Database, GeoDatabases},
-        http::{HttpClient, new_http_client},
+        http::HttpClient,
     },
     config::{
         InternalConfig, def, internal::proxy::OutboundProxy,
@@ -253,15 +253,8 @@ pub fn start_scaffold_with_overrides(
         token_guard.push(shutdown_token.clone());
     }
     let result = rt.block_on(async {
-        match start_with_overrides(
-            config,
-            cwd,
-            config_path,
-            log_tx,
-            shutdown_token,
-            overrides,
-        )
-        .await
+        match start(config, cwd, config_path, log_tx, shutdown_token, overrides)
+            .await
         {
             Err(e) => {
                 eprintln!("start error: {e}");
@@ -317,9 +310,14 @@ pub fn start_scaffold_instance(
 
         let (log_tx, _) = tokio::sync::broadcast::channel(100);
 
-        if let Err(e) =
-            rt.block_on(start(config, cwd, config_path, log_tx, token_clone))
-        {
+        if let Err(e) = rt.block_on(start(
+            config,
+            cwd,
+            config_path,
+            log_tx,
+            token_clone,
+            StartupOverrides::default(),
+        )) {
             eprintln!("Clash instance error: {}", e);
         }
         rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
@@ -354,24 +352,6 @@ pub fn setup_default_crypto_provider() {
 }
 
 pub async fn start(
-    config: InternalConfig,
-    cwd: String,
-    config_path: Option<String>,
-    log_tx: broadcast::Sender<LogEvent>,
-    shutdown_token: tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    start_with_overrides(
-        config,
-        cwd,
-        config_path,
-        log_tx,
-        shutdown_token,
-        StartupOverrides::default(),
-    )
-    .await
-}
-
-async fn start_with_overrides(
     mut config: InternalConfig,
     cwd: String,
     config_path: Option<String>,
@@ -488,6 +468,8 @@ async fn start_with_overrides(
             let log_level = config.general.log_level;
 
             let old_components = shared_components.read().unwrap().clone();
+            // The new components read the file.
+            old_components.cache_store.flush().await;
             #[cfg(feature = "tun")]
             let tun_reload = tun::TunReload::before_bootstrap(
                 &old_components.tun_runner,
@@ -611,6 +593,7 @@ async fn start_with_overrides(
         #[cfg(feature = "tun")]
         components.tun_runner.stop().await;
         components.stop_listeners().await;
+        components.cache_store.flush().await;
     });
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
         .await
@@ -817,8 +800,11 @@ async fn create_components(
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::with_persistence(
         cwd.join(cache_name).as_path().to_str().unwrap(),
-        config.profile.store_selected,
-        config.dns.store_fake_ip,
+        profile::Persistence {
+            selected: config.profile.store_selected,
+            fake_ip: config.dns.store_fake_ip,
+            smart_stats: config.profile.store_smart_stats,
+        },
     );
 
     let system_resolver = Arc::new(
@@ -862,9 +848,12 @@ async fn create_components(
             .collect(),
     ));
 
-    let client =
-        new_http_client(system_resolver.clone(), Some(outbound_registry.clone()))
-            .map_err(|x| Error::DNSError(x.to_string()))?;
+    let client = HttpClient::new(
+        system_resolver.clone(),
+        Some(outbound_registry.clone()),
+        None,
+    )
+    .map_err(|x| Error::DNSError(x.to_string()))?;
 
     // Download the dashboard if both `external-ui` and `external-ui-url` are
     // configured and the directory is absent or empty. This is done here so
@@ -905,7 +894,7 @@ async fn create_components(
         None
     };
 
-    let dns_resolver = dns::resolver::new_with_interface(
+    let dns_resolver = dns::resolver::new(
         config.dns,
         Some(cache_store.clone()),
         pending_country_mmdb.clone(),
@@ -917,7 +906,7 @@ async fn create_components(
 
     debug!("initializing outbound manager");
     let outbound_manager = Arc::new(
-        OutboundManager::new_with_proxy_manager(
+        OutboundManager::new(
             plain_outbounds,
             config
                 .proxy_groups
@@ -932,7 +921,7 @@ async fn create_components(
             dns_resolver.clone(),
             cache_store.clone(),
             cwd.to_string_lossy().to_string(),
-            ProxyManager::with_interface(
+            ProxyManager::new(
                 dns_resolver.clone(),
                 config.general.routing_mask,
                 config.general.unified_delay,
@@ -1030,6 +1019,7 @@ async fn create_components(
             dispatcher.clone(),
             authenticator,
             config.listeners,
+            config.general.allow_lan,
             Some(cancellation_token.child_token()),
             Some(dns_resolver.clone()),
         )
@@ -1273,6 +1263,7 @@ mod tests {
             None,
             log_tx,
             token.clone(),
+            StartupOverrides::default(),
         ));
         let client = reqwest::Client::new();
         let configs = format!("http://{controller}/configs");

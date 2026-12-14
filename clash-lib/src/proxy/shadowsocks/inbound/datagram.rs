@@ -1,7 +1,7 @@
 use crate::{
     proxy::{
         datagram::{PacketIo, UdpPacket, check_sent},
-        utils::ToCanonical,
+        utils::{SourceFilter, ToCanonical},
     },
     session::SocksAddr,
 };
@@ -60,6 +60,7 @@ pub(crate) struct ShadowsocksInboundIo {
     last_sweep: Instant,
 
     socket: ProxySocket<shadowsocks::net::UdpSocket>,
+    sources: SourceFilter,
     buf: Vec<u8>,
 }
 
@@ -73,10 +74,14 @@ impl std::fmt::Debug for ShadowsocksInboundIo {
 }
 
 impl ShadowsocksInboundIo {
-    pub fn new(socket: ProxySocket<shadowsocks::net::UdpSocket>) -> Self {
+    pub fn new(
+        socket: ProxySocket<shadowsocks::net::UdpSocket>,
+        sources: SourceFilter,
+    ) -> Self {
         Self {
             buf: vec![0u8; 65535],
             socket,
+            sources,
             client_controls: HashMap::new(),
             last_sweep: Instant::now(),
         }
@@ -95,8 +100,11 @@ impl PacketIo for ShadowsocksInboundIo {
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<UdpPacket>> {
         let mut read_buf = ReadBuf::new(&mut self.buf);
-        let (n, src, target, _, ctrl) =
-            match ready!(self.socket.poll_recv_from_with_ctrl(cx, &mut read_buf)) {
+        let (n, src, target, ctrl) = loop {
+            read_buf.clear();
+            let (n, src, target, _, ctrl) = match ready!(
+                self.socket.poll_recv_from_with_ctrl(cx, &mut read_buf)
+            ) {
                 Ok(v) => v,
                 Err(ProxySocketError::IoError(e)) => return Poll::Ready(Err(e)),
                 // Anyone can send us a packet that fails to decrypt.
@@ -107,6 +115,11 @@ impl PacketIo for ShadowsocksInboundIo {
                     )));
                 }
             };
+            if self.sources.allows(src) {
+                break (n, src, target, ctrl);
+            }
+            debug!("shadowsocks packet from {src} rejected: allow-lan is off");
+        };
         // Key client_controls by the canonical address: replies are
         // addressed to the canonical sess.source the dispatcher assigns.
         let src = src.to_canonical();
@@ -234,7 +247,10 @@ mod tests {
             &cfg,
             shadowsocks::net::UdpSocket::from(server_udp),
         );
-        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(server));
+        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(
+            server,
+            SourceFilter::new(true),
+        ));
 
         let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client_udp.local_addr().unwrap();
@@ -292,7 +308,10 @@ mod tests {
             &cfg,
             shadowsocks::net::UdpSocket::from(server_udp),
         );
-        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(server));
+        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(
+            server,
+            SourceFilter::new(true),
+        ));
 
         let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_udp.send_to(&[0u8; 64], server_addr).await.unwrap();
@@ -333,7 +352,10 @@ mod tests {
             &cfg,
             shadowsocks::net::UdpSocket::from(server_udp),
         );
-        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(server));
+        let mut inbound = PacketDatagram::new(ShadowsocksInboundIo::new(
+            server,
+            SourceFilter::new(true),
+        ));
 
         // `Instant` can't go below boot time on some platforms (Windows).
         let Some(long_ago) =

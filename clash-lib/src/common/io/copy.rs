@@ -81,7 +81,7 @@ pub(super) struct CopyBuffer {
 }
 
 impl CopyBuffer {
-    pub(super) fn new_with_capacity(size: usize) -> io::Result<Self> {
+    pub(super) fn new(size: usize) -> io::Result<Self> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(size)
             .map_err(|e| io::Error::other(format!("new buffer failed: {e}")))?;
@@ -456,8 +456,8 @@ where
     CopyBidirectional::new(
         a,
         b,
-        CopyBuffer::new_with_capacity(size)?,
-        CopyBuffer::new_with_capacity(size)?,
+        CopyBuffer::new(size)?,
+        CopyBuffer::new(size)?,
         a_to_b_timeout_duration,
         b_to_a_timeout_duration,
         DEFAULT_IDLE_TIMEOUT,
@@ -554,8 +554,8 @@ mod tests {
         CopyBidirectional::new(
             a,
             b,
-            CopyBuffer::new_with_capacity(4096).unwrap(),
-            CopyBuffer::new_with_capacity(4096).unwrap(),
+            CopyBuffer::new(4096).unwrap(),
+            CopyBuffer::new(4096).unwrap(),
             Duration::from_secs(10),
             Duration::from_secs(10),
             DEFAULT_IDLE_TIMEOUT,

@@ -199,8 +199,9 @@ fn strings(v: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-impl From<&InboundOpts> for ListenerFacts {
-    fn from(opts: &InboundOpts) -> Self {
+impl ListenerFacts {
+    /// `allow_lan` is the top-level setting.
+    pub fn new(opts: &InboundOpts, allow_lan: bool) -> Self {
         let common = opts.common_opts();
         let v = serde_json::to_value(opts).unwrap_or_default();
         let text = |k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_owned);
@@ -209,7 +210,7 @@ impl From<&InboundOpts> for ListenerFacts {
             kind: text("type").unwrap_or_default(),
             listen: common.listen.0,
             port: common.port,
-            allow_lan: common.allow_lan,
+            allow_lan: common.allow_lan.unwrap_or(allow_lan),
             uses_proxy_auth: matches!(
                 opts,
                 InboundOpts::Http { .. }
@@ -224,7 +225,11 @@ impl From<&InboundOpts> for ListenerFacts {
 impl From<&Config> for ConfigFacts {
     fn from(c: &Config) -> Self {
         let controller = &c.general.controller;
-        let listeners = c.listeners.iter().map(ListenerFacts::from).collect();
+        let listeners = c
+            .listeners
+            .iter()
+            .map(|l| ListenerFacts::new(l, c.general.allow_lan))
+            .collect();
         let mut groups: Vec<GroupFacts> = c
             .proxy_groups
             .values()
