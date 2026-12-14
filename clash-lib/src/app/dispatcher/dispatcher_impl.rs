@@ -35,7 +35,10 @@ use tracing::{Instrument, debug, error, info, info_span, instrument, trace, warn
 
 use crate::app::dns::ThreadSafeDNSResolver;
 
-use super::statistics_manager::Manager;
+use super::{
+    dial_failures::{DialFailure, DialFailures},
+    statistics_manager::Manager,
+};
 
 // SS2022 (AEAD-2022) MAX_PACKET_SIZE is 0xFFFF (65535 bytes). Using a relay
 // buffer smaller than that forces the cipher to split every full packet into
@@ -49,6 +52,7 @@ pub struct Dispatcher {
     resolver: ThreadSafeDNSResolver,
     mode: Arc<RwLock<RunMode>>,
     manager: Arc<Manager>,
+    dial_failures: DialFailures,
     tcp_buffer_size: usize,
 }
 
@@ -73,8 +77,14 @@ impl Dispatcher {
             resolver,
             mode: Arc::new(RwLock::new(mode)),
             manager: statistics_manager,
+            dial_failures: DialFailures::default(),
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
         }
+    }
+
+    /// Recent failed outbound connects, oldest first.
+    pub fn dial_failures(&self) -> Vec<DialFailure> {
+        self.dial_failures.list()
     }
 
     pub async fn set_mode(&self, mode: RunMode) {
@@ -237,7 +247,7 @@ impl Dispatcher {
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
-                self.manager.record_dial_failure(
+                self.dial_failures.record(
                     &sess,
                     &outbound_name,
                     rule.map(|r| r.matcher()),
@@ -286,6 +296,7 @@ impl Dispatcher {
         let resolver = self.resolver.clone();
         let mode = self.mode.clone();
         let manager = self.manager.clone();
+        let dial_failures = self.dial_failures.clone();
 
         #[rustfmt::skip]
         /*
@@ -385,6 +396,7 @@ impl Dispatcher {
                                 route.sess.clone(),
                                 resolver.clone(),
                                 manager.clone(),
+                                dial_failures.clone(),
                                 route.rule.map(|index| (router.clone(), index)),
                                 forwarder,
                                 remote_receiver_w.clone(),
@@ -618,6 +630,7 @@ async fn connect_udp_association(
     sess: Session,
     resolver: ThreadSafeDNSResolver,
     manager: Arc<Manager>,
+    dial_failures: DialFailures,
     rule: Option<(ArcRouter, usize)>,
     forwarder: PacketReceiver,
     replies: tokio::sync::mpsc::Sender<UdpPacket>,
@@ -631,7 +644,7 @@ async fn connect_udp_association(
             let rule = rule
                 .as_ref()
                 .and_then(|(router, index)| router.rule_at(*index));
-            manager.record_dial_failure(
+            dial_failures.record(
                 &sess,
                 handler.name(),
                 rule.map(|r| r.matcher()),
