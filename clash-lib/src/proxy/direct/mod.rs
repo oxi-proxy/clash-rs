@@ -105,6 +105,7 @@ impl OutboundHandler for Handler {
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
         let udp = new_dual_stack_udp_socket(sess.iface.as_ref(), sess.so_mark)?;
+        let resolver = destination_resolver(&resolver, sess);
         Ok(Connected::new(
             Box::new(PacketDatagram::new(DirectUdpIo::new(udp, resolver))),
             self.name(),

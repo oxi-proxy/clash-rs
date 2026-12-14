@@ -70,11 +70,7 @@ impl Handler {
         let mut connector: Option<Box<dyn RemoteConnector>> = None;
         for proxy in proxies {
             debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
-            connector = Some(Box::new(ProxyConnector::new(
-                proxy,
-                connector,
-                sess.destination.clone(),
-            )));
+            connector = Some(Box::new(ProxyConnector::new(proxy, connector, sess)));
         }
         debug!("relay `{}` via proxy `{}`", self.name(), last.name());
         Ok((last, connector))
