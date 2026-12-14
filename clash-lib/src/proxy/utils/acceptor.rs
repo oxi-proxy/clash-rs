@@ -124,7 +124,10 @@ impl SourceFilter {
 
     /// Whether a transparent inbound on `listen` got a connection meant for
     /// itself, not a redirected one. Dialing `dst` would come back here.
-    #[cfg(any(feature = "tproxy", feature = "redir"))]
+    #[cfg(any(
+        all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
+        all(feature = "redir", target_os = "linux")
+    ))]
     pub fn is_listener(&self, listen: SocketAddr, dst: SocketAddr) -> bool {
         let (listen, dst) = (listen.to_canonical(), dst.to_canonical());
         listen.port() == dst.port()
@@ -276,7 +279,10 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(feature = "tproxy", feature = "redir"))]
+    #[cfg(any(
+        all(feature = "tproxy", any(target_os = "linux", target_os = "android")),
+        all(feature = "redir", target_os = "linux")
+    ))]
     #[test]
     fn own_listener_is_told_from_redirected_targets() -> anyhow::Result<()> {
         let filter = SourceFilter::new(true);
