@@ -13,57 +13,6 @@ use tokio::{
 };
 use tracing::{debug, error, instrument, trace};
 
-/// Host callback invoked on newly created outbound socket file descriptors so
-/// mobile VPN services (OpenHarmony `VpnExtensionAbility`, Android
-/// `VpnService`, etc.) can mark outbound sockets to bypass the TUN interface.
-///
-/// Returning `false` rejects the socket (for example, when the host reports fd
-/// exhaustion), causing the connection attempt to fail immediately.
-pub type SocketProtectHook = fn(i32) -> bool;
-
-static SOCKET_PROTECT_HOOK: std::sync::RwLock<Option<SocketProtectHook>> =
-    std::sync::RwLock::new(None);
-
-pub fn set_socket_protect_hook(hook: Option<SocketProtectHook>) {
-    match SOCKET_PROTECT_HOOK.write() {
-        Ok(mut guard) => *guard = hook,
-        Err(poisoned) => *poisoned.into_inner() = hook,
-    }
-}
-
-#[cfg(any(unix, test))]
-fn run_socket_protect_hook_with(
-    hook: Option<SocketProtectHook>,
-    fd: i32,
-) -> std::io::Result<()> {
-    match hook {
-        Some(hook) if !hook(fd) => Err(std::io::Error::other(
-            "outbound socket rejected by host protect hook",
-        )),
-        _ => Ok(()),
-    }
-}
-
-#[cfg(unix)]
-fn run_socket_protect_hook(fd: i32) -> std::io::Result<()> {
-    let hook = match SOCKET_PROTECT_HOOK.read() {
-        Ok(guard) => *guard,
-        Err(poisoned) => *poisoned.into_inner(),
-    };
-    run_socket_protect_hook_with(hook, fd)
-}
-
-#[cfg(unix)]
-fn protect_socket(socket: &socket2::Socket) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    run_socket_protect_hook(socket.as_raw_fd())
-}
-
-#[cfg(not(unix))]
-fn protect_socket(_socket: &socket2::Socket) -> std::io::Result<()> {
-    Ok(())
-}
-
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -153,7 +102,6 @@ pub async fn new_tcp_stream(
     let family = socket2::Domain::for_address(endpoint);
     let socket = socket2::Socket::new(family, socket2::Type::STREAM, None)?;
     debug!("created tcp socket");
-    protect_socket(&socket)?;
 
     if let Some(iface) =
         binding_for(iface, Some(endpoint), socket2::Protocol::TCP, so_mark)
@@ -342,35 +290,12 @@ pub async fn new_tcp_stream_happy_eyeballs(
         .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
 }
 
-/// Synchronous core of [`new_udp_socket`], for outbound callers that cannot
-/// await.
+/// Synchronous core of [`new_udp_socket`], for callers that cannot await
 pub fn new_udp_socket_blocking(
     src: Option<SocketAddr>,
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
     family_hint: Option<std::net::SocketAddr>,
-) -> std::io::Result<std::net::UdpSocket> {
-    create_udp_socket_blocking(src, iface, so_mark, family_hint, true)
-}
-
-/// Creates a bound inbound UDP listener socket without invoking the outbound
-/// `SocketProtectHook`.
-#[instrument(skip(fw_mark))]
-pub async fn new_inbound_udp_socket(
-    src: SocketAddr,
-    fw_mark: Option<SocketMark>,
-) -> std::io::Result<UdpSocket> {
-    let std_socket =
-        create_udp_socket_blocking(Some(src), None, fw_mark, None, false)?;
-    UdpSocket::from_std(std_socket)
-}
-
-fn create_udp_socket_blocking(
-    src: Option<SocketAddr>,
-    iface: Option<&OutboundInterface>,
-    so_mark: Option<SocketMark>,
-    family_hint: Option<std::net::SocketAddr>,
-    protect: bool,
 ) -> std::io::Result<std::net::UdpSocket> {
     // Determine the socket family based on the source address or interface
     // logic:
@@ -411,9 +336,6 @@ fn create_udp_socket_blocking(
         ),
     };
     debug!("created udp socket");
-    if protect {
-        protect_socket(&socket)?;
-    }
 
     let bind_iface =
         binding_for(iface, family_hint, socket2::Protocol::UDP, so_mark);
@@ -525,8 +447,6 @@ pub fn new_dual_stack_udp_socket(
                 ipv4_only,
             ),
         };
-
-    protect_socket(&socket)?;
 
     if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
@@ -945,14 +865,5 @@ mod tests {
             sock_ref.tcp_keepalive_time().unwrap(),
             super::OUTBOUND_TCP_KEEPALIVE_IDLE
         );
-    }
-
-    #[test]
-    fn socket_protect_hook_accepts_or_rejects_descriptors() {
-        assert!(super::run_socket_protect_hook_with(None, 42).is_ok());
-
-        let hook: super::SocketProtectHook = |fd| fd == 42;
-        assert!(super::run_socket_protect_hook_with(Some(hook), 42).is_ok());
-        assert!(super::run_socket_protect_hook_with(Some(hook), 99).is_err());
     }
 }
