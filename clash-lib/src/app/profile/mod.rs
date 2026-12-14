@@ -506,7 +506,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("cache.db");
         let path = path.to_string_lossy();
-        let open = |smart_stats| {
+        let open = |smart_stats: bool| {
             ThreadSafeCacheFile::with_persistence(
                 &path,
                 Persistence {
