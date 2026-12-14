@@ -13,6 +13,7 @@ use tokio::{
 };
 
 use super::CopyBidirectionalError;
+use crate::app::dispatcher::Tracker;
 
 /// Number of bytes one direction moves before it cooperatively yields back to
 /// the tokio runtime.
@@ -177,6 +178,7 @@ impl<T> Half<T> {
         mut r: Pin<&mut R>,
         mut w: Pin<&mut W>,
         idle: &mut Idle,
+        tracker: Option<&Tracker>,
     ) -> Poll<Result<(), CopyBidirectionalError>>
     where
         R: AsyncRead + ?Sized,
@@ -188,7 +190,10 @@ impl<T> Half<T> {
             match self.dir {
                 Dir::Reading => match self.xfer.poll_fill(cx, r.as_mut()) {
                     Poll::Ready(Ok(0)) => self.dir = Dir::Flushing(None),
-                    Poll::Ready(Ok(_)) => {
+                    Poll::Ready(Ok(n)) => {
+                        if let (Side::Right, Some(t)) = (self.reader, tracker) {
+                            t.download(n);
+                        }
                         idle.progress = true;
                         self.dir = Dir::Writing;
                     }
@@ -220,6 +225,9 @@ impl<T> Half<T> {
                             io::ErrorKind::WriteZero,
                             "write zero byte into writer",
                         ))));
+                    }
+                    if let (Side::Right, Some(t)) = (self.writer, tracker) {
+                        t.upload(n);
                     }
                     self.amt += n as u64;
                     self.since_yield += n as u64;
@@ -311,6 +319,7 @@ pub(super) struct CopyBidirectional<'a, A: ?Sized, B: ?Sized, TA, TB> {
     a_to_b_grace: Duration,
     b_to_a_grace: Duration,
     idle: Idle,
+    tracker: Option<&'a Tracker>,
 }
 
 impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
@@ -321,10 +330,10 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
         b_to_a: TB,
         a_to_b_grace: Duration,
         b_to_a_grace: Duration,
-        idle_timeout: Duration,
+        tracker: Option<&'a Tracker>,
     ) -> Self {
         let now = Instant::now();
-        let armed = now + idle_timeout;
+        let armed = now + DEFAULT_IDLE_TIMEOUT;
         Self {
             a,
             b,
@@ -337,8 +346,9 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
                 armed,
                 last: now,
                 progress: false,
-                timeout: idle_timeout,
+                timeout: DEFAULT_IDLE_TIMEOUT,
             },
+            tracker,
         }
     }
 
@@ -405,6 +415,7 @@ where
                 Pin::new(&mut *this.a),
                 Pin::new(&mut *this.b),
                 &mut this.idle,
+                this.tracker,
             ) {
                 return Poll::Ready(Err(e));
             }
@@ -413,6 +424,7 @@ where
                 Pin::new(&mut *this.b),
                 Pin::new(&mut *this.a),
                 &mut this.idle,
+                this.tracker,
             ) {
                 return Poll::Ready(Err(e));
             }
@@ -448,6 +460,7 @@ pub async fn copy_buf_bidirectional_with_timeout<A, B>(
     size: usize,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
+    tracker: Option<&Tracker>,
 ) -> Result<(u64, u64), CopyBidirectionalError>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -460,7 +473,7 @@ where
         CopyBuffer::new(size)?,
         a_to_b_timeout_duration,
         b_to_a_timeout_duration,
-        DEFAULT_IDLE_TIMEOUT,
+        tracker,
     )
     .await
 }
@@ -558,7 +571,7 @@ mod tests {
             CopyBuffer::new(4096).unwrap(),
             Duration::from_secs(10),
             Duration::from_secs(10),
-            DEFAULT_IDLE_TIMEOUT,
+            None,
         )
     }
 
@@ -790,6 +803,7 @@ mod tests {
                 2 * 1024,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
+                None,
             )
             .await
         });
@@ -821,6 +835,7 @@ mod tests {
                 512 * 1024,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
+                None,
             )
             .await
         });
@@ -856,6 +871,7 @@ mod tests {
                 4 * 1024,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
+                None,
             )
             .await
         });
@@ -896,6 +912,7 @@ mod tests {
                 4 * 1024,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
+                None,
             )
             .await
         });

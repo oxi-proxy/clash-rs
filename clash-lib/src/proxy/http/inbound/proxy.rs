@@ -154,6 +154,7 @@ async fn tunnel(
         16 * 1024,
         TIMEOUT,
         TIMEOUT,
+        None,
     )
     .await
     .map_err(|e| ProxyError::General(format!("{e:?}")))?;

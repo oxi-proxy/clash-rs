@@ -385,18 +385,13 @@ mod tests {
 
     #[tokio::test]
     async fn naive_stream_remote_half_close_preserves_upload() {
-        use crate::{
-            app::dispatcher::{StatisticsManager, Tracked},
-            common::io::copy_bidirectional,
-            proxy::{AnyStream, Connected},
-            session::Session,
-        };
+        use crate::common::io::copy_buf_bidirectional_with_timeout;
         use std::time::Duration;
 
         tokio::time::timeout(Duration::from_secs(2), async {
             let resume = Arc::new(tokio::sync::Notify::new());
             let (received, mut upload) = tokio::sync::mpsc::channel(1);
-            let stream = connect(
+            let mut stream = connect(
                 Arc::new(TestOutbound::RemoteHalfClose {
                     resume: resume.clone(),
                     received,
@@ -406,18 +401,14 @@ mod tests {
             )
             .await
             .unwrap();
-            let (mut client, inbound) = tokio::io::duplex(64 * 1024);
-            let mut copy = Box::pin(copy_bidirectional(
-                Box::new(inbound),
-                Tracked::new(
-                    Connected::new(Box::new(stream) as AnyStream, "test"),
-                    StatisticsManager::new(),
-                    Session::default(),
-                    None,
-                ),
+            let (mut client, mut inbound) = tokio::io::duplex(64 * 1024);
+            let mut copy = Box::pin(copy_buf_bidirectional_with_timeout(
+                &mut inbound,
+                &mut stream,
                 64 * 1024,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
+                None,
             ));
             assert!(futures::poll!(&mut copy).is_pending());
             let mut response = Vec::new();

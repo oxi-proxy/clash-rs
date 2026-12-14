@@ -1,4 +1,4 @@
-use super::Tracked;
+use super::Tracker;
 use crate::{
     app::{
         dns::ClashResolver,
@@ -149,15 +149,17 @@ impl Dispatcher {
         {
             Ok(rhs) => {
                 debug!("remote connection established {}", sess);
-                let rhs = Tracked::new(
-                    rhs,
+                let (tracker, closed) = Tracker::new(
+                    rhs.chain,
                     self.manager.clone(),
                     sess.clone(),
                     rule.map(|r| r.matcher()),
                 );
                 match copy_bidirectional(
                     lhs,
-                    rhs,
+                    rhs.io,
+                    tracker,
+                    closed,
                     self.tcp_buffer_size,
                     Duration::from_secs(10),
                     Duration::from_secs(10),
@@ -624,7 +626,7 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    let outbound_datagram = match handler.connect_datagram(&sess, resolver).await {
+    let outbound = match handler.connect_datagram(&sess, resolver).await {
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
@@ -645,15 +647,21 @@ async fn connect_udp_association(
     let rule = rule
         .as_ref()
         .and_then(|(router, index)| router.rule_at(*index));
-    let outbound_datagram = Tracked::new(
-        outbound_datagram,
+    let (tracker, closed) = Tracker::new(
+        outbound.chain,
         manager,
         sess.clone(),
         rule.map(|r| r.matcher()),
     );
 
-    let (remote_w, remote_r) = outbound_datagram.split();
-    relay_udp_session(remote_w, remote_r, forwarder, replies, sess, activity).await;
+    let (remote_w, remote_r) = outbound.io.split();
+    tokio::select! {
+        biased;
+        _ = closed => {}
+        _ = relay_udp_session(
+            remote_w, remote_r, forwarder, replies, sess, activity, tracker,
+        ) => {}
+    }
 }
 
 // helper function to resolve the destination address
@@ -677,6 +685,7 @@ async fn relay_udp_session<W, R>(
     remote_receiver_w: tokio::sync::mpsc::Sender<UdpPacket>,
     sess: Session,
     activity: Activity,
+    tracker: Tracker,
 ) where
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
@@ -713,9 +722,11 @@ async fn relay_udp_session<W, R>(
                 } else if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
                     plain_domains.insert(orig.clone());
                 }
+                let len = packet.data.len();
                 match remote_w.send(packet).await {
                     // Only a destination we reached counts.
                     Ok(_) => {
+                        tracker.upload(len);
                         last_orig = Some(orig.clone());
                         if !many_origs {
                             match &sole_orig {
@@ -751,6 +762,7 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
+                tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.
                 activity.touch();
@@ -1333,6 +1345,10 @@ mod tests {
         )
     }
 
+    fn tracker() -> Tracker {
+        Tracker::new(Vec::new(), Manager::new(), Session::default(), None).0
+    }
+
     fn spawn_relay(
         closed_marker: bool,
     ) -> (
@@ -1359,6 +1375,7 @@ mod tests {
             local_tx,
             sess,
             Activity::new(),
+            tracker(),
         ));
         (handle, fwd_tx, closes)
     }
@@ -1387,6 +1404,60 @@ mod tests {
         .await
         .expect("outbound sink closed after the session ended");
         assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Closing through the manager ends the session at once, idle or with a
+    /// send that never finishes. Only packets the outbound took are counted.
+    #[tokio::test]
+    async fn manager_close_ends_udp_session() -> anyhow::Result<()> {
+        for stuck in [false, true] {
+            let (outgoing, mut sent) = tokio::sync::mpsc::channel(1);
+            let (reply, incoming) = tokio::sync::mpsc::channel(1);
+            let io =
+                crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
+            let mut handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
+            handler.expect_connect_datagram().return_once(|_, _| {
+                Ok(crate::proxy::Connected::new(Box::new(io), "test"))
+            });
+
+            let manager = Manager::new();
+            let (forwarder, packets) = tokio::sync::mpsc::channel(4);
+            let (local, mut replies) = tokio::sync::mpsc::channel(4);
+            let session = tokio::spawn(connect_udp_association(
+                Arc::new(handler),
+                Session::default(),
+                Arc::new(crate::app::dns::MockClashResolver::new()),
+                manager.clone(),
+                None,
+                packets,
+                local,
+                Activity::new(),
+            ));
+            reply
+                .send(UdpPacket::new(b"reply".to_vec(), packet().1, packet().1))
+                .await?;
+            assert!(replies.recv().await.is_some());
+            forwarder.send(packet()).await?;
+            if stuck {
+                forwarder.send(packet()).await?;
+                // The relay has taken the second packet and waits for room.
+                while forwarder.capacity() != forwarder.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+                tokio::task::yield_now().await;
+            } else {
+                assert!(sent.recv().await.is_some());
+            }
+
+            let info = manager.active_connections_snapshot().remove(0);
+            manager.close(info.uuid).await;
+            tokio::time::timeout(Duration::from_secs(5), session).await??;
+            assert!(forwarder.is_closed());
+            let total = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            assert_eq!(total(&info.upload_total), 1);
+            assert_eq!(total(&info.download_total), 5);
+        }
+        Ok(())
     }
 
     /// Other send errors may be transient (one unreachable destination on a
@@ -1425,7 +1496,13 @@ mod tests {
                     |e: std::convert::Infallible| -> std::io::Error { match e {} },
                 );
                 tokio::spawn(relay_udp_session(
-                    sink, reply_rx, forwarder, local_tx, sess, activity,
+                    sink,
+                    reply_rx,
+                    forwarder,
+                    local_tx,
+                    sess,
+                    activity,
+                    tracker(),
                 ))
             },
         )
@@ -1464,6 +1541,7 @@ mod tests {
                 local_tx,
                 sess,
                 Activity::new(),
+                tracker(),
             ));
             for (fake, domain) in targets {
                 let fake: SocksAddr = fake.parse().unwrap();
