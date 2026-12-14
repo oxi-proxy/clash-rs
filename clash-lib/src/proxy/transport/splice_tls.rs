@@ -28,15 +28,18 @@ use bytes::{Buf, BufMut, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
-use crate::proxy::AnyStream;
+use crate::{
+    common::io::chunked::{ChunkDecoder, ChunkedReads, ChunkedStream, Frame},
+    proxy::AnyStream,
+};
 
-pub type RealityTlsStream = tokio_rustls::client::TlsStream<AnyStream>;
+type RecordTlsStream = tokio_rustls::client::TlsStream<RecordReads>;
 
 /// Options passed to `VisionStream` when XTLS-splice mode is active.
 ///
 /// `VisionStream` sets the shared flag when it receives `CMD_PADDING_DIRECT`
-/// from the server; `SplicableTlsStream` and `RecordChunkIo` read it to know
-/// when the peer has left the outer TLS layer.
+/// from the server; `SplicableTlsStream` reads it to know when the peer has
+/// left the outer TLS layer.
 pub struct VisionOptions {
     pub read_flag: Arc<AtomicBool>,
 }
@@ -57,174 +60,43 @@ const MAX_RECORD_LEN: usize = 16384 + 2048;
 /// `read()` makes rustls try to decrypt them and fail with
 /// `cannot decrypt peer's message`.  Feeding one record at a time guarantees
 /// that the DIRECT record is the last byte rustls ever buffers; everything
-/// after it stays in the socket until `raw` is set and this layer becomes a
-/// plain passthrough.
-pub struct RecordChunkIo {
-    inner: AnyStream,
-    raw: Arc<AtomicBool>,
-    header: [u8; RECORD_HEADER_LEN],
-    header_len: usize,
-    /// Total length (header included) of the record being assembled; 0 = none.
-    record_total: usize,
-    /// The record buffered in `pending` is complete and may be handed out.
-    record_complete: bool,
-    pending: BytesMut,
-    scratch: Box<[u8]>,
+/// after it stays in this layer until `SplicableTlsStream` stops the decoding.
+pub struct RecordCodec;
+
+/// The socket as the TLS layer sees it.
+pub type RecordReads = ChunkedReads<AnyStream, RecordCodec>;
+
+pub fn record_reads(stream: AnyStream) -> RecordReads {
+    ChunkedReads(ChunkedStream::new(stream, RecordCodec))
 }
 
-impl RecordChunkIo {
-    pub fn new(inner: AnyStream, raw: Arc<AtomicBool>) -> Self {
-        Self {
-            inner,
-            raw,
-            header: [0u8; RECORD_HEADER_LEN],
-            header_len: 0,
-            record_total: 0,
-            record_complete: false,
-            pending: BytesMut::new(),
-            scratch: vec![0u8; MAX_RECORD_LEN].into_boxed_slice(),
+impl ChunkDecoder for RecordCodec {
+    fn header_len(&self) -> usize {
+        RECORD_HEADER_LEN
+    }
+
+    fn body_len(&mut self, header: &[u8]) -> io::Result<usize> {
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if len > MAX_RECORD_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tls record too large",
+            ));
         }
+        Ok(len)
     }
 
-    fn record_len(&self) -> usize {
-        u16::from_be_bytes([self.header[3], self.header[4]]) as usize
+    fn decode(&mut self, frame: &mut [u8]) -> io::Result<Frame> {
+        Ok(Frame::Data(0..frame.len()))
     }
 
-    fn reset_record(&mut self) {
-        self.header_len = 0;
-        self.record_total = 0;
-        self.record_complete = false;
-        self.pending.clear();
+    fn frame_per_read(&self) -> bool {
+        true
     }
 }
-
-impl AsyncRead for RecordChunkIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        loop {
-            // 1. A complete record is buffered: hand it out (possibly in
-            //    pieces).
-            if this.record_complete {
-                let amt = this.pending.len().min(buf.remaining());
-                buf.put_slice(&this.pending[..amt]);
-                this.pending.advance(amt);
-                if this.pending.is_empty() {
-                    this.reset_record();
-                }
-                return Poll::Ready(Ok(()));
-            }
-
-            // 2. The peer has left TLS: the stream is opaque bytes now.  Hand
-            //    over anything still buffered, then pass straight through.
-            if this.raw.load(Ordering::Acquire) {
-                if !this.pending.is_empty() {
-                    let amt = this.pending.len().min(buf.remaining());
-                    buf.put_slice(&this.pending[..amt]);
-                    this.pending.advance(amt);
-                    return Poll::Ready(Ok(()));
-                }
-                this.reset_record();
-                return Pin::new(&mut this.inner).poll_read(cx, buf);
-            }
-
-            // 3. Record header.
-            if this.header_len < RECORD_HEADER_LEN {
-                let mut hb = ReadBuf::new(&mut this.header[this.header_len..]);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut hb) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        let n = hb.filled().len();
-                        if n == 0 {
-                            return Poll::Ready(if this.header_len == 0 {
-                                Ok(())
-                            } else {
-                                Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "truncated tls record header",
-                                ))
-                            });
-                        }
-                        this.header_len += n;
-                    }
-                }
-                if this.header_len < RECORD_HEADER_LEN {
-                    continue;
-                }
-                if this.record_len() > MAX_RECORD_LEN {
-                    this.reset_record();
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "tls record too large",
-                    )));
-                }
-                this.record_total = RECORD_HEADER_LEN + this.record_len();
-                this.pending.clear();
-                this.pending.put_slice(&this.header[..RECORD_HEADER_LEN]);
-                continue;
-            }
-
-            // 4. Record body.
-            let want = this.record_total - this.pending.len();
-            let mut bb = ReadBuf::new(&mut this.scratch[..want]);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut bb) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let n = bb.filled().len();
-                    if n == 0 {
-                        this.reset_record();
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated tls record",
-                        )));
-                    }
-                    this.pending.extend_from_slice(bb.filled());
-                }
-            }
-            if this.pending.len() == this.record_total {
-                this.record_complete = true;
-            }
-        }
-    }
-}
-
-impl AsyncWrite for RecordChunkIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-impl crate::proxy::ProxyStream for RecordChunkIo {}
 
 pub struct SplicableTlsStream {
-    tls: RealityTlsStream,
+    tls: RecordTlsStream,
 
     // Bytes drained from TLS plaintext buffer on the first raw-read.
     leftover: BytesMut,
@@ -235,20 +107,24 @@ pub struct SplicableTlsStream {
 }
 
 impl SplicableTlsStream {
-    pub fn new(tls: RealityTlsStream, read_flag: Arc<AtomicBool>) -> Self {
-        Self {
+    /// The stream, and the flag that makes its reads raw.
+    pub fn new(tls: RecordTlsStream) -> (Self, VisionOptions) {
+        let read_flag = Arc::new(AtomicBool::new(false));
+        let stream = Self {
             tls,
             leftover: BytesMut::new(),
-            read_flag,
+            read_flag: read_flag.clone(),
             read_spliced: false,
-        }
+        };
+        (stream, VisionOptions { read_flag })
     }
 
     /// Drain the TLS plaintext buffer into `self.leftover` and flip
     /// `read_spliced`.  After this, reads go directly to the raw IO.
     fn activate_read_splice(&mut self) {
         debug!("SplicableTlsStream: activating read splice (bypassing outer TLS)");
-        let (_, conn) = self.tls.get_mut();
+        let (io, conn) = self.tls.get_mut();
+        io.0.set_passthrough();
         let mut tmp = [0u8; 4096];
         loop {
             match conn.reader().read(&mut tmp) {
@@ -330,19 +206,14 @@ mod tests {
         v
     }
 
-    fn make_io() -> (RecordChunkIo, tokio::io::DuplexStream, Arc<AtomicBool>) {
+    fn make_io() -> (RecordReads, tokio::io::DuplexStream) {
         let (client, server) = tokio::io::duplex(65536);
-        let raw = Arc::new(AtomicBool::new(false));
-        (
-            RecordChunkIo::new(Box::new(client), Arc::clone(&raw)),
-            server,
-            raw,
-        )
+        (record_reads(Box::new(client)), server)
     }
 
     /// Reads from the TLS side in tiny pieces to prove the chunking is done by
     /// this layer regardless of the caller's buffer size.
-    async fn read_exact_small(io: &mut RecordChunkIo, n: usize) -> Vec<u8> {
+    async fn read_exact_small(io: &mut RecordReads, n: usize) -> Vec<u8> {
         let mut out = Vec::new();
         while out.len() < n {
             let mut piece = [0u8; 7];
@@ -355,8 +226,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_chunk_io_yields_one_record_per_read() {
-        let (mut io, mut server, _raw) = make_io();
+    async fn test_record_reads_yields_one_record_per_read() {
+        let (mut io, mut server) = make_io();
 
         // Two records land in the socket at once.
         server
@@ -377,8 +248,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_chunk_io_assembles_split_record() {
-        let (mut io, mut server, _raw) = make_io();
+    async fn test_record_reads_assembles_split_record() {
+        let (mut io, mut server) = make_io();
 
         let rec = tls_record(&[0x42u8; 100]);
         server.write_all(&rec[..3]).await.unwrap();
@@ -389,8 +260,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_chunk_io_raw_passthrough_after_flag() {
-        let (mut io, mut server, raw) = make_io();
+    async fn test_record_reads_raw_passthrough_after_flag() {
+        let (mut io, mut server) = make_io();
 
         // The DIRECT record ...
         server
@@ -402,12 +273,12 @@ mod tests {
         assert_eq!(&out[..n], &tls_record(b"direct-frame"));
 
         // ... is followed on the socket by raw inner records, which must NOT
-        // be handed to the TLS reader until the flag says so.
+        // be handed to the TLS reader until decoding is stopped.
         let raw_bytes = [tls_record(b"inner-1"), tls_record(b"inner-2")].concat();
         server.write_all(&raw_bytes).await.unwrap();
         server.shutdown().await.unwrap();
 
-        raw.store(true, Ordering::Release);
+        io.0.set_passthrough();
 
         let mut got = Vec::new();
         io.read_to_end(&mut got).await.unwrap();
@@ -415,8 +286,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_chunk_io_truncated_record_is_error() {
-        let (mut io, mut server, _raw) = make_io();
+    async fn test_record_reads_truncated_record_is_error() {
+        let (mut io, mut server) = make_io();
         server.write_all(&tls_record(b"hello")[..7]).await.unwrap();
         drop(server);
 
@@ -426,8 +297,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_chunk_io_oversized_record_is_error() {
-        let (mut io, mut server, _raw) = make_io();
+    async fn test_record_reads_oversized_record_is_error() {
+        let (mut io, mut server) = make_io();
         server
             .write_all(&[0x17, 0x03, 0x03, 0xff, 0xff])
             .await
@@ -439,8 +310,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_chunk_io_write_passthrough() {
-        let (mut io, mut server, _raw) = make_io();
+    async fn test_record_reads_write_passthrough() {
+        let (mut io, mut server) = make_io();
         io.write_all(b"outbound").await.unwrap();
         io.flush().await.unwrap();
 
@@ -458,10 +329,9 @@ mod tests {
     /// TLS, then raw bytes on the same socket — all written before the client
     /// reads anything.  Returns what the client reads after the splice flag is
     /// set (what `VisionStream` does on `CMD_PADDING_DIRECT`).
-    async fn server_direct_then_raw<F>(make_client_io: F) -> io::Result<Vec<u8>>
-    where
-        F: FnOnce(AnyStream, Arc<AtomicBool>) -> AnyStream,
-    {
+    async fn server_direct_then_raw(
+        one_record_per_read: bool,
+    ) -> io::Result<Vec<u8>> {
         crate::setup_default_crypto_provider();
         let (certs, key) = crate::common::tls::resolve_server_cert_and_key(
             None,
@@ -479,8 +349,10 @@ mod tests {
             .unwrap();
 
         let (a, b) = tokio::io::duplex(65536);
-        let raw = Arc::new(AtomicBool::new(false));
-        let client_io = make_client_io(Box::new(a), Arc::clone(&raw));
+        let mut client_io = record_reads(Box::new(a));
+        if !one_record_per_read {
+            client_io.0.set_passthrough();
+        }
 
         // Inner TLS records, as an Xray server writes them after going raw.
         let raw_bytes = [
@@ -507,14 +379,14 @@ mod tests {
         let tls = tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
             .connect(name, client_io)
             .await?;
-        let mut client = SplicableTlsStream::new(tls, Arc::clone(&raw));
+        let (mut client, opts) = SplicableTlsStream::new(tls);
         server.await.unwrap()?;
 
         let mut framed = vec![0u8; "continue-frame".len() + "direct-frame".len()];
         client.read_exact(&mut framed).await?;
         assert_eq!(&framed, b"continue-framedirect-frame");
 
-        raw.store(true, Ordering::Release);
+        opts.read_flag.store(true, Ordering::Release);
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await?;
         Ok(rest)
@@ -525,11 +397,9 @@ mod tests {
     /// follow it are handed over untouched.
     #[tokio::test]
     async fn test_server_direct_then_raw_with_record_chunking() {
-        let rest = server_direct_then_raw(|io, raw| {
-            Box::new(RecordChunkIo::new(io, raw)) as AnyStream
-        })
-        .await
-        .expect("spliced read must succeed");
+        let rest = server_direct_then_raw(true)
+            .await
+            .expect("spliced read must succeed");
         let expected = [
             tls_record(b"inner-app-data-0001"),
             tls_record(b"inner-app-data-0002"),
@@ -545,7 +415,7 @@ mod tests {
     /// (`cannot decrypt peer's message`).
     #[tokio::test]
     async fn test_server_direct_then_raw_without_record_chunking_fails() {
-        let err = server_direct_then_raw(|io, _raw| io)
+        let err = server_direct_then_raw(false)
             .await
             .expect_err("rustls must choke on the raw records");
         let msg = err.to_string();

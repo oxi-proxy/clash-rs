@@ -70,7 +70,7 @@ impl Handler {
             !is_udp && self.opts.flow.as_deref() == Some("xtls-rprx-vision");
 
         // Only Vision can trigger a splice; everything else takes the plain
-        // TLS path so it doesn't pay for per-record reads in `RecordChunkIo`.
+        // TLS path so it doesn't pay for per-record reads in `RecordReads`.
         let (s, vision_opts) = match self.opts.tls.as_ref() {
             Some(tls) if use_vision => tls.wrap_spliced(s).await?,
             Some(tls) => (tls.wrap(s).await?, None),

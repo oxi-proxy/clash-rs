@@ -1,12 +1,10 @@
 use async_trait::async_trait;
-use std::{
-    io,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{io, sync::Arc};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
     Transport, VisionOptions,
-    splice_tls::{RecordChunkIo, SplicableTlsStream},
+    splice_tls::{SplicableTlsStream, record_reads},
 };
 use crate::{
     common::{
@@ -79,21 +77,17 @@ impl Transport for Client {
         &self,
         stream: AnyStream,
     ) -> io::Result<(AnyStream, Option<VisionOptions>)> {
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let chunked: AnyStream =
-            Box::new(RecordChunkIo::new(stream, Arc::clone(&read_flag)));
-        let tls_stream = self.connect(chunked).await?;
-        let splicable = SplicableTlsStream::new(tls_stream, Arc::clone(&read_flag));
-        let opts = VisionOptions { read_flag };
+        let tls_stream = self.connect(record_reads(stream)).await?;
+        let (splicable, opts) = SplicableTlsStream::new(tls_stream);
         Ok((Box::new(splicable), Some(opts)))
     }
 }
 
 impl Client {
-    async fn connect(
+    async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: AnyStream,
-    ) -> io::Result<tokio_rustls::client::TlsStream<AnyStream>> {
+        stream: S,
+    ) -> io::Result<tokio_rustls::client::TlsStream<S>> {
         let dns_name =
             rustls::pki_types::ServerName::try_from(self.sni.as_str().to_owned())
                 .map_err(map_io_error)?;
