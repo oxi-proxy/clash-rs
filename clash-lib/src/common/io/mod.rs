@@ -153,6 +153,12 @@ mod tests {
         );
         assert_eq!(up(), accepted);
         assert_eq!(info.download_total.load(Ordering::Relaxed), 3);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !manager.active_connections_snapshot().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
         Ok(())
     }
 

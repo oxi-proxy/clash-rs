@@ -1351,6 +1351,7 @@ mod tests {
 
     fn spawn_relay(
         closed_marker: bool,
+        tracker: Tracker,
     ) -> (
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Sender<(UdpPacket, SocksAddr)>,
@@ -1375,7 +1376,7 @@ mod tests {
             local_tx,
             sess,
             Activity::new(),
-            tracker(),
+            tracker,
         ));
         (handle, fwd_tx, closes)
     }
@@ -1385,7 +1386,7 @@ mod tests {
     /// out.
     #[tokio::test]
     async fn dead_outbound_sink_ends_udp_session() {
-        let (handle, fwd_tx, closes) = spawn_relay(true);
+        let (handle, fwd_tx, closes) = spawn_relay(true, tracker());
         fwd_tx.send(packet()).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(1), handle)
             .await
@@ -1437,23 +1438,30 @@ mod tests {
                 .send(UdpPacket::new(b"reply".to_vec(), packet().1, packet().1))
                 .await?;
             assert!(replies.recv().await.is_some());
+            let info = manager.active_connections_snapshot().remove(0);
+            let total = |n: &AtomicU64| n.load(Ordering::Relaxed);
             forwarder.send(packet()).await?;
             if stuck {
+                // The relay takes it, but the outbound has no room.
                 forwarder.send(packet()).await?;
-                // The relay has taken the second packet and waits for room.
-                while forwarder.capacity() != forwarder.max_capacity() {
-                    tokio::task::yield_now().await;
-                }
-                tokio::task::yield_now().await;
             } else {
                 assert!(sent.recv().await.is_some());
             }
-
-            let info = manager.active_connections_snapshot().remove(0);
-            manager.close(info.uuid).await;
-            tokio::time::timeout(Duration::from_secs(5), session).await??;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while total(&info.upload_total) == 0
+                    || forwarder.capacity() != forwarder.max_capacity()
+                {
+                    tokio::task::yield_now().await;
+                }
+                manager.close(info.uuid).await;
+                session.await?;
+                while !manager.active_connections_snapshot().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                anyhow::Ok(())
+            })
+            .await??;
             assert!(forwarder.is_closed());
-            let total = |n: &AtomicU64| n.load(Ordering::Relaxed);
             assert_eq!(total(&info.upload_total), 1);
             assert_eq!(total(&info.download_total), 5);
         }
@@ -1464,11 +1472,14 @@ mod tests {
     /// UDP socket); they must not tear the session down.
     #[tokio::test]
     async fn transient_send_error_keeps_udp_session() {
-        let (handle, fwd_tx, _closes) = spawn_relay(false);
+        let tracker = tracker();
+        let info = tracker.info().clone();
+        let (handle, fwd_tx, _closes) = spawn_relay(false, tracker);
         fwd_tx.send(packet()).await.unwrap();
         fwd_tx.send(packet()).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!handle.is_finished(), "transient error ended the session");
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
         assert!(!fwd_tx.is_closed());
         handle.abort();
     }

@@ -308,7 +308,6 @@ struct Idle {
     last: Instant,
     /// set by halves on progress; folded into `last` once per poll
     progress: bool,
-    timeout: Duration,
 }
 
 pub(super) struct CopyBidirectional<'a, A: ?Sized, B: ?Sized, TA, TB> {
@@ -346,7 +345,6 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
                 armed,
                 last: now,
                 progress: false,
-                timeout: DEFAULT_IDLE_TIMEOUT,
             },
             tracker,
         }
@@ -354,7 +352,7 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
 
     /// Idle limit per direction; a half-closed connection uses the grace.
     fn limits(&self) -> (Duration, Duration) {
-        let t = self.idle.timeout;
+        let t = DEFAULT_IDLE_TIMEOUT;
         let ab = if self.b_to_a.is_done() {
             self.a_to_b_grace.min(t)
         } else {
@@ -371,7 +369,7 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
     fn next_deadline(&self) -> Option<Instant> {
         let (ab, ba) = self.limits();
         let last = self.idle.last;
-        let t = self.idle.timeout;
+        let t = DEFAULT_IDLE_TIMEOUT;
         match (
             self.a_to_b.deadline(last, ab, t),
             self.b_to_a.deadline(last, ba, t),
@@ -383,7 +381,7 @@ impl<'a, A: ?Sized, B: ?Sized, TA, TB> CopyBidirectional<'a, A, B, TA, TB> {
 
     fn expire(&mut self, now: Instant) -> Result<bool, CopyBidirectionalError> {
         let (ab, ba) = self.limits();
-        let (last, t) = (self.idle.last, self.idle.timeout);
+        let (last, t) = (self.idle.last, DEFAULT_IDLE_TIMEOUT);
         Ok(self.a_to_b.expire(now, last, ab, t)?
             | self.b_to_a.expire(now, last, ba, t)?)
     }
