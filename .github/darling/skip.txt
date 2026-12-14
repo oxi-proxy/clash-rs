@@ -2,6 +2,7 @@
 # workflow runs them on macOS on master and for pull requests with ci:full.
 
 # No IP_DONTFRAG or IPV6_DONTFRAG, which QUIC endpoints set.
+^proxy::hysteria2::outbound::lifetime_tests::
 ^proxy::hysteria2::udp_hop::tests::
 ^proxy::shadowquic::connection_tests::
 ^proxy::tuic::tests::test_tuic_
