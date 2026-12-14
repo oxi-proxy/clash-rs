@@ -37,11 +37,7 @@ pub fn convert(
                 })?;
             let (route_all, routes) = routes(&t, gateway_v6.is_some())?;
             let mut so_mark = t.so_mark;
-            if cfg!(all(target_os = "linux", not(target_env = "ohos")))
-                && t.enable
-                && route_all
-                && auto_route
-            {
+            if cfg!(target_os = "linux") && t.enable && route_all && auto_route {
                 // Use the same mark for the policy rule and outbound sockets.
                 so_mark.get_or_insert_with(|| t.route_table.into());
             }
@@ -336,7 +332,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn automatic_full_routing_uses_a_bypass_mark() {
         assert_eq!(

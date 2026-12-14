@@ -10,14 +10,14 @@
 mod freebsd;
 #[cfg(any(target_os = "freebsd", test))]
 mod freebsd_route_msg;
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(any(
     windows,
     target_os = "macos",
-    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "linux",
     target_os = "freebsd"
 )))]
 mod other;
@@ -26,14 +26,14 @@ mod windows;
 
 #[cfg(target_os = "freebsd")]
 use self::freebsd as platform;
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+#[cfg(target_os = "linux")]
 use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
 #[cfg(not(any(
     windows,
     target_os = "macos",
-    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "linux",
     target_os = "freebsd"
 )))]
 use self::other as platform;
@@ -87,13 +87,7 @@ pub(super) fn configure_existing_dns(
 
 /// Routes that send all traffic to the TUN while leaving the system's
 /// default route in place: the two halves of each family.
-#[cfg(any(
-    test,
-    not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    ))
-))]
+#[cfg(any(test, not(any(target_os = "linux", target_os = "freebsd"))))]
 fn all_traffic_routes(v6: bool) -> Vec<ipnet::IpNet> {
     let mut routes = vec!["0.0.0.0/1", "128.0.0.0/1"];
     if v6 {
@@ -143,10 +137,7 @@ fn spare_unspecified(routes: &[ipnet::IpNet]) -> Vec<ipnet::IpNet> {
 
 /// Linux and FreeBSD send all traffic to the TUN by policy routing, keeping
 /// our own traffic out with a socket mark or a separate FIB.
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn add_routes(
     cfg: &TunConfig,
     tun_iface: &crate::app::net::OutboundInterface,
@@ -173,10 +164,7 @@ fn add_routes(
 /// macOS spares the unspecified address: sockets bound to the outbound
 /// interface with nothing scoped to it fall back to the default route, which
 /// XNU finds by looking that address up.
-#[cfg(not(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn add_routes(
     cfg: &TunConfig,
     tun_iface: &crate::app::net::OutboundInterface,

@@ -24,7 +24,12 @@ pub(super) struct Opened {
 
 impl Opened {
     fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
+        // `tun-rs` has no `if_index` on OpenHarmony.
+        #[cfg(target_env = "ohos")]
+        let index =
+            std::io::Result::<u32>::Err(std::io::ErrorKind::Unsupported.into());
         // A device handed over as a file descriptor may not tell its index.
+        #[cfg(not(target_env = "ohos"))]
         let index = device.if_index().inspect_err(|e| {
             tracing::warn!("cannot tell the TUN's interface index: {e}");
         });

@@ -724,9 +724,14 @@ fn tun_interface_selection(config: &InternalConfig) -> Result<InterfaceSelection
         }
         Some(interface) => InterfaceSelection::Explicit(interface.clone()),
         // A Network Extension's own traffic never enters its tunnel, and
-        // guessing the interface there can pick cellular over Wi-Fi.
+        // guessing the interface there can pick cellular over Wi-Fi. An
+        // OpenHarmony app keeps its process out with `protectProcessNet`.
         None if config.tun.auto_detect_interface == Some(false)
-            || cfg!(any(target_os = "ios", target_os = "tvos")) =>
+            || cfg!(any(
+                target_os = "ios",
+                target_os = "tvos",
+                target_env = "ohos"
+            )) =>
         {
             InterfaceSelection::Disabled
         }
