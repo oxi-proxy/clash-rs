@@ -487,6 +487,7 @@ impl OutboundManager {
                     let url_test = urltest::Handler::new(
                         urltest::HandlerOptions {
                             name: proto.name.clone(),
+                            selected: cache_store.get_selected(&proto.name).await,
                             common_opts: crate::proxy::HandlerCommonOptions {
                                 icon: proto.icon.clone(),
                                 url: Some(proto.url.clone()),
@@ -1004,14 +1005,23 @@ mod tests {
             true,
         );
         cache_store.set_selected("group", "b").await;
+        cache_store.set_selected("auto", "b").await;
         let mgr = OutboundManager::new(OutboundManagerOptions {
             plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
-            groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
-                name: "group".to_owned(),
-                proxies: Some(vec![PROXY_DIRECT.to_owned()]),
-                use_provider: Some(vec!["late".to_owned()]),
-                ..Default::default()
-            })],
+            groups: vec![
+                OutboundGroupProtocol::Select(OutboundGroupSelect {
+                    name: "group".to_owned(),
+                    proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                    use_provider: Some(vec!["late".to_owned()]),
+                    ..Default::default()
+                }),
+                OutboundGroupProtocol::UrlTest(OutboundGroupUrlTest {
+                    name: "auto".to_owned(),
+                    proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                    use_provider: Some(vec!["late".to_owned()]),
+                    ..Default::default()
+                }),
+            ],
             proxy_providers: HashMap::from([(
                 "late".to_owned(),
                 OutboundProxyProviderDef::File(OutboundFileProvider {
@@ -1034,6 +1044,12 @@ mod tests {
         .unwrap();
         let group = mgr.get_selector_control("group").unwrap();
         assert_eq!(group.current().await, "<none>");
+        let auto_uses = async || {
+            let auto = mgr.get_outbound("auto").await?;
+            let proxy = auto.try_as_group_handler()?.get_active_proxy().await?;
+            Some(proxy.name().to_owned())
+        };
+        assert_eq!(auto_uses().await.as_deref(), Some(PROXY_DIRECT));
 
         std::fs::create_dir(cwd.path().join("sub")).unwrap();
         std::fs::write(
@@ -1044,6 +1060,7 @@ mod tests {
         .unwrap();
         for _ in 0..60 {
             if group.current().await == "b" {
+                assert_eq!(auto_uses().await.as_deref(), Some("b"));
                 return;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;

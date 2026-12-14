@@ -23,7 +23,10 @@ use crate::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         group::{GroupProxyAPIResponse, selector::SelectorControl},
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{
+            RemoteConnector,
+            provider_helper::{any_provider_empty, get_proxies_from_providers},
+        },
     },
     session::Session,
 };
@@ -212,6 +215,8 @@ impl AdaptiveState {
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
+    /// The stored manual selection, locked from the start.
+    pub selected: Option<String>,
 }
 
 pub struct Handler {
@@ -251,11 +256,12 @@ impl std::fmt::Debug for Handler {
 
 impl Handler {
     pub fn new(
-        opts: HandlerOptions,
+        mut opts: HandlerOptions,
         tolerance: u16,
         providers: Vec<ArcProxyProvider>,
         proxy_health: ProxyHealth,
     ) -> Self {
+        let manual_lock = Mutex::new(opts.selected.take());
         Self {
             opts,
             base_tolerance: tolerance,
@@ -264,7 +270,7 @@ impl Handler {
             current: Mutex::new(None),
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
             force_switch: AtomicBool::new(false),
-            manual_lock: Mutex::new(None),
+            manual_lock,
             circuit_breaker: Mutex::new(CircuitBreakerState::new()),
         }
     }
@@ -335,6 +341,13 @@ impl Handler {
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxy_health = self.proxy_health.clone();
 
+        let locked = self
+            .manual_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // Checked first, so a load finishing meanwhile keeps the lock.
+        let loading = locked.is_some() && any_provider_empty(&self.providers).await;
         let proxies = self.get_proxies(touch).await;
         if proxies.is_empty() {
             return None;
@@ -344,15 +357,18 @@ impl Handler {
         // /proxies/AUTO) --- When locked: return locked node without
         // auto-switching. If locked node was removed, clear lock and
         // resume auto selection.
-        if let Ok(mut lock) = self.manual_lock.lock()
-            && let Some(locked_name) = lock.clone()
-        {
+        if let Some(locked_name) = locked {
             if let Some(proxy) = proxies.iter().find(|p| p.name() == locked_name) {
                 self.set_current(&locked_name);
                 self.force_switch.swap(false, Ordering::Relaxed);
                 return Some(proxy.clone());
-            } else {
-                *lock = None;
+            }
+            // A provider that is still loading may have it.
+            if !loading {
+                self.manual_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take_if(|name| *name == locked_name);
                 warn!(
                     locked_name = locked_name,
                     "manual_lock: node no longer exists, lock cleared"
