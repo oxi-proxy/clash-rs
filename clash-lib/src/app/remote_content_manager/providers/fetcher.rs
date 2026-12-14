@@ -87,7 +87,7 @@ fn watch_file(
     let dir = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(file);
+        .unwrap_or(Path::new("."));
     let name = file.file_name().map(ToOwned::to_owned);
     let mut watcher =
         recommended_watcher(move |result: notify::Result<notify::Event>| {
