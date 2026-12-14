@@ -46,10 +46,11 @@ pub(crate) fn rewrite_websocket_uri(mut req: Request) -> Request {
 
                 // Reconstruct URI
                 if let Ok(new_uri) = Uri::from_parts(parts) {
+                    // The query may hold the API secret as `token`.
                     tracing::debug!(
-                        "Rewriting WebSocket URI from {} to {}",
-                        original_uri,
-                        new_uri
+                        "Rewriting WebSocket path from {} to {}",
+                        path,
+                        new_uri.path()
                     );
                     *req.uri_mut() = new_uri;
                 }

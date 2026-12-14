@@ -279,9 +279,6 @@ impl PlainProxyAPIResponse for Handler {
         if let Some(username) = self.opts.user.as_ref() {
             m.insert("username".to_owned(), Box::new(username.clone()) as _);
         }
-        if let Some(password) = self.opts.password.as_ref() {
-            m.insert("password".to_owned(), Box::new(password.clone()) as _);
-        }
         if self.opts.tls_client.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
         }

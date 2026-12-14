@@ -344,6 +344,6 @@ pub trait DialWithConnector {
 /// response.
 #[async_trait]
 pub trait PlainProxyAPIResponse: OutboundHandler {
-    /// used in the API responses.
+    /// used in the API responses. Must not contain passwords, UUIDs or keys.
     async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>>;
 }

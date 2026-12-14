@@ -251,10 +251,6 @@ impl PlainProxyAPIResponse for Handler {
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
         m.insert("cipher".to_owned(), Box::new(self.opts.cipher.clone()) as _);
-        m.insert(
-            "password".to_owned(),
-            Box::new(self.opts.password.clone()) as _,
-        );
         if self.opts.plugin.is_some() {
             m.insert("plugin".to_owned(), Box::new(true) as _);
         }

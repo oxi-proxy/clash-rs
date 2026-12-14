@@ -218,7 +218,6 @@ impl PlainProxyAPIResponse for Handler {
         let mut m = HashMap::new();
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("uuid".to_owned(), Box::new(self.opts.uuid.clone()) as _);
         m.insert("alter-id".to_owned(), Box::new(self.opts.alter_id) as _);
         m.insert(
             "cipher".to_owned(),

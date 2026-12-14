@@ -459,10 +459,6 @@ impl PlainProxyAPIResponse for Handler {
         let mut m = HashMap::new();
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert(
-            "password".to_owned(),
-            Box::new(self.opts.password.clone()) as _,
-        );
         if self.opts.tls.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
         }
@@ -620,7 +616,7 @@ mod tests {
         let map = h.as_map().await;
         assert!(map.contains_key("server"));
         assert!(map.contains_key("port"));
-        assert!(map.contains_key("password"));
+        assert!(!map.contains_key("password"));
         assert!(!map.contains_key("tls"), "tls absent when None");
     }
 

@@ -174,11 +174,6 @@ impl PlainProxyAPIResponse for Handler {
         let mut m = HashMap::new();
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("uuid".to_owned(), Box::new(self.opts.uuid.to_string()) as _);
-        m.insert(
-            "password".to_owned(),
-            Box::new(self.opts.password.clone()) as _,
-        );
         let udp_relay_mode = match &self.opts.udp_relay_mode {
             crate::proxy::tuic::types::UdpRelayMode::Native => "native",
             crate::proxy::tuic::types::UdpRelayMode::Quic => "quic",

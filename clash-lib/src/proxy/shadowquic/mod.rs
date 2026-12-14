@@ -319,10 +319,6 @@ impl PlainProxyAPIResponse for Handler {
             "username".to_owned(),
             Box::new(self.opts.username.clone()) as _,
         );
-        m.insert(
-            "password".to_owned(),
-            Box::new(self.opts.password.clone()) as _,
-        );
         if !self.opts.alpn.is_empty() {
             m.insert("alpn".to_owned(), Box::new(self.opts.alpn.clone()) as _);
         }
