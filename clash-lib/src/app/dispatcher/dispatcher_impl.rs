@@ -712,8 +712,10 @@ async fn relay_udp_session<W, R>(
                     orig_map.insert(packet.dst_addr.clone(), orig.clone());
                 } else {
                     // Forget another spelling the client used before.
-                    if orig_map.get(&orig).is_some_and(SocksAddr::is_domain) {
-                        orig_map.remove(&orig);
+                    if let Some(known) = orig_map.get_mut(&orig)
+                        && known.is_domain()
+                    {
+                        *known = orig.clone();
                     }
                     if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
                         plain_domains.insert(orig.clone());

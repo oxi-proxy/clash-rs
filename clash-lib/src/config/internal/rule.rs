@@ -560,8 +560,9 @@ impl FromStr for RuleType {
 /// A part of a name, mapped as IDNA maps the names it is compared with.
 fn normalize_keyword(keyword: &str) -> String {
     if !keyword.is_ascii() {
-        let mapped = idna::domain_to_unicode(keyword).0;
-        if !mapped.is_empty() {
+        // A part can be invalid as a whole label.
+        let (mapped, result) = idna::domain_to_unicode(keyword);
+        if result.is_ok() && !mapped.is_empty() {
             return mapped;
         }
     }
@@ -816,6 +817,7 @@ mod tests {
             ("bu\u{308}cher", "b\u{fc}cher"),
             // No final sigma at the end of a part
             ("\u{39f}\u{3a3}", "\u{3bf}\u{3c3}"),
+            ("\u{301}Bar", "\u{301}bar"),
             // Must not become empty, which matches everything
             ("\u{ad}", "\u{ad}"),
         ] {
