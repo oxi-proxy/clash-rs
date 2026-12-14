@@ -348,6 +348,7 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
+        let resolver = destination_resolver(&resolver, sess);
         let d = datagram::new_datagram(udp, device, resolver);
         Ok(Connected::new(Box::new(d), self.name()))
     }
