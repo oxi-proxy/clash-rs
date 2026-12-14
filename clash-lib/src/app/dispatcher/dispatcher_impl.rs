@@ -683,7 +683,8 @@ async fn relay_udp_session<W, R>(
                 let orig = packet.dst_addr.clone();
                 packet.dst_addr = dest;
                 if orig != packet.dst_addr {
-                    if orig_map.len() >= ORIG_MAP_MAX
+                    if !orig_map.contains_key(&packet.dst_addr)
+                        && orig_map.len() >= ORIG_MAP_MAX
                         && let Some(k) =
                             orig_map.keys().next().cloned()
                     {
@@ -1474,7 +1475,7 @@ mod tests {
                 let dest = if domain.is_empty() {
                     fake.clone()
                 } else {
-                    SocksAddr::Domain(domain.to_string(), 443)
+                    SocksAddr::Domain(domain.to_string(), fake.port())
                 };
                 fwd_tx
                     .send((UdpPacket::new(b"q".to_vec(), src().into(), fake), dest))
@@ -1521,6 +1522,14 @@ mod tests {
         // A plain domain on the port may be the sender too.
         let domain = [("198.18.0.1:443", "a.example"), ("b.example:443", "")];
         assert_eq!(reply_src(&domain, real.clone()).await, real);
+        // So may one that a full table forgot. Sending again keeps it full.
+        let fakes: Vec<_> = (0..ORIG_MAP_MAX)
+            .map(|i| format!("198.18.1.1:{}", 443 + i))
+            .collect();
+        let mut full: Vec<_> =
+            fakes.iter().map(|f| (f.as_str(), "a.example")).collect();
+        full.push(full[0]);
+        assert_eq!(reply_src(&full, real.clone()).await, real);
         // A domain source can't be delivered to TUN: use the latest target.
         assert_eq!(
             reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
