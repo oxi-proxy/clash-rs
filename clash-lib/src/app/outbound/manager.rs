@@ -617,6 +617,12 @@ impl OutboundManager {
                     "proxy group name `{name}` is reserved"
                 )));
             }
+            if self.proxy_providers.contains_key(name) {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy group `{name}` lists `proxies`, so it can't have the \
+                     same name as a proxy provider: rename one of them"
+                )));
+            }
             let proxies = proxies
                 .iter()
                 .map(|x| {
@@ -989,6 +995,42 @@ mod tests {
             .update()
             .await?;
         assert!(dialled().await.is_empty());
+        Ok(())
+    }
+
+    /// The provider of a group's own `proxies` used to replace the configured
+    /// one, whose proxies then disappeared.
+    #[tokio::test]
+    async fn group_with_proxies_cannot_take_the_name_of_a_provider()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nodes.yaml");
+        std::fs::write(&path, "proxies: [{name: node, type: direct}]")?;
+        let load = async |proxies: Option<Vec<String>>| {
+            let definition = serde_yaml::from_str(&format!(
+                "{{name: same, type: file, path: '{}', health-check: {{enable: \
+                 false}}}}",
+                path.display()
+            ))?;
+            let mgr = OutboundManager::new(OutboundManagerOptions {
+                plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+                proxy_providers: HashMap::from([("same".to_owned(), definition)]),
+                groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+                    name: "same".to_owned(),
+                    proxies,
+                    use_provider: Some(vec!["same".to_owned()]),
+                    ..Default::default()
+                })],
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..options()
+            })
+            .await?;
+            anyhow::Ok(mgr.get_outbound("node").await.is_some())
+        };
+
+        assert!(load(None).await?);
+        let error = load(Some(vec![PROXY_DIRECT.to_owned()])).await;
+        assert!(error.is_err_and(|e| e.to_string().contains("`same`")));
         Ok(())
     }
 
