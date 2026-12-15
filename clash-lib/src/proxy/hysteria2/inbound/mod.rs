@@ -510,19 +510,39 @@ impl UdpSession {
     }
 }
 
-/// The UDP sessions of a connection by id. Dropping it ends them all.
-#[derive(Default)]
-struct UdpSessions(HashMap<u32, UdpSession>);
+/// The UDP sessions of a connection. Dropping it ends them all.
+struct UdpSessions {
+    by_id: HashMap<u32, UdpSession>,
+    next_sweep: Instant,
+}
 
 impl UdpSessions {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            next_sweep: Instant::now() + UDP_IDLE_TIMEOUT,
+        }
+    }
+
+    /// Removes the sessions that ended, and those still without a whole packet.
+    fn sweep_if_due(&mut self) {
+        let now = Instant::now();
+        if now >= self.next_sweep {
+            self.next_sweep = now + UDP_IDLE_TIMEOUT;
+            self.by_id
+                .retain(|_, session| session.tx.is_some() && !session.is_closed());
+        }
+    }
+
     /// Passes `pkt` to its session. When the packet starts one, returns its
     /// destination and input for the caller to dispatch.
     fn feed(&mut self, pkt: HysUdpPacket) -> Option<(SocksAddr, UdpSessionInput)> {
+        self.sweep_if_due();
         let id = pkt.session_id;
-        if self.0.get(&id).is_none_or(UdpSession::is_closed) {
-            self.0.retain(|_, session| !session.is_closed());
+        let session = self.by_id.entry(id).or_default();
+        if session.is_closed() {
+            *session = UdpSession::default();
         }
-        let session = self.0.entry(id).or_default();
         let pkt = session.defragger.feed(pkt)?;
         if let Some(tx) = &session.tx {
             // Never waits: one stalled destination must not hold up the other
@@ -550,7 +570,7 @@ async fn handle_udp_datagrams(
     fw_mark: Option<SocketMark>,
     inbound_user: Option<String>,
 ) {
-    let mut sessions = UdpSessions::default();
+    let mut sessions = UdpSessions::new();
     loop {
         let data = match conn.read_datagram().await {
             Ok(d) => d,
@@ -694,7 +714,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_sessions_end_with_the_connection() -> anyhow::Result<()> {
-        let mut sessions = UdpSessions::default();
+        let mut sessions = UdpSessions::new();
         let mut input = start(&mut sessions, packet(1, b"a"))?;
         assert!(sessions.feed(packet(1, b"b")).is_none());
         drop(sessions);
@@ -706,7 +726,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn idle_udp_session_ends_and_its_id_can_be_reused() -> anyhow::Result<()> {
-        let mut sessions = UdpSessions::default();
+        let mut sessions = UdpSessions::new();
         let mut old = start(&mut sessions, packet(1, b"old"))?;
         assert!(recv(&mut old).await.is_some());
 
@@ -720,11 +740,26 @@ mod tests {
         assert_eq!(recv(&mut old).await, None);
         assert!(idle.elapsed() >= UDP_IDLE_TIMEOUT);
 
-        let _other = start(&mut sessions, packet(2, b"other"))?;
         drop(old);
         let mut new = start(&mut sessions, packet(1, b"new"))?;
-        assert_eq!(sessions.0.len(), 2);
         assert_eq!(recv(&mut new).await.as_deref(), Some(&b"new"[..]));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_and_incomplete_udp_sessions_are_swept() -> anyhow::Result<()> {
+        let mut sessions = UdpSessions::new();
+        let _open = start(&mut sessions, packet(1, b"a"))?;
+        drop(start(&mut sessions, packet(2, b"a"))?);
+        let fragment = HysUdpPacket {
+            frag_count: 2,
+            ..packet(3, b"a")
+        };
+        assert!(sessions.feed(fragment).is_none());
+
+        tokio::time::advance(UDP_IDLE_TIMEOUT).await;
+        assert!(sessions.feed(packet(1, b"b")).is_none());
+        assert_eq!(sessions.by_id.keys().collect::<Vec<_>>(), [&1]);
         Ok(())
     }
 }
