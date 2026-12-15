@@ -23,8 +23,8 @@ pub trait Store: Sync + Send {
 }
 
 pub struct FakeDns {
-    pub ipv4: Option<RwLock<Pool>>,
-    pub ipv6: Option<RwLock<Pool>>,
+    pub ipv4: Option<Pool>,
+    pub ipv6: Option<Pool>,
     pub skipped_hostnames: trie::StringTrie<bool>,
     pub skipped_rule_sets: Vec<String>,
     pub rule_sets: crate::app::dns::RuleSets,
@@ -39,20 +39,20 @@ impl FakeDns {
     }
 
     pub async fn lookup_v4(&self, host: &str) -> Option<net::Ipv4Addr> {
-        match self.ipv4.as_ref()?.write().await.lookup(host).await {
+        match self.ipv4.as_ref()?.lookup(host).await {
             net::IpAddr::V4(ip) => Some(ip),
             _ => unreachable!("IPv4 pool"),
         }
     }
 
     pub async fn lookup_v6(&self, host: &str) -> Option<net::Ipv6Addr> {
-        match self.ipv6.as_ref()?.write().await.lookup(host).await {
+        match self.ipv6.as_ref()?.lookup(host).await {
             net::IpAddr::V6(ip) => Some(ip),
             _ => unreachable!("IPv6 pool"),
         }
     }
 
-    pub fn pool(&self, ip: net::IpAddr) -> Option<&RwLock<Pool>> {
+    pub fn pool(&self, ip: net::IpAddr) -> Option<&Pool> {
         if ip.is_ipv4() {
             self.ipv4.as_ref()
         } else {
@@ -65,10 +65,14 @@ pub struct Pool {
     ipnet: ipnet::IpNet,
     first: u128,
     last: u128,
+    reserved: Vec<net::IpAddr>,
+    leased: RwLock<Leased>,
+}
+
+struct Leased {
     next: u128,
     /// Set once a scan finds no free lease; new hosts then recycle `next`.
     full: bool,
-    reserved: Vec<net::IpAddr>,
     store: Box<dyn Store>,
 }
 
@@ -95,10 +99,12 @@ impl Pool {
             ipnet,
             first,
             last,
-            next: first,
-            full: false,
             reserved: Vec::new(),
-            store,
+            leased: RwLock::new(Leased {
+                next: first,
+                full: false,
+                store,
+            }),
         }
     }
 
@@ -121,20 +127,23 @@ impl Pool {
         let mut leases = Self::available_leases(self.ipnet, reserved);
         self.first = leases.next()?;
         self.last = leases.next_back().unwrap_or(self.first);
-        self.next = self.first;
+        self.leased.get_mut().next = self.first;
         self.reserved = reserved.to_vec();
         Some(self)
     }
 
-    fn take_next(&mut self) -> net::IpAddr {
-        let ip = Self::ip_at(self.ipnet, self.next);
+    fn take_next(&self, leased: &mut Leased) -> net::IpAddr {
+        let ip = Self::ip_at(self.ipnet, leased.next);
         loop {
-            self.next = if self.next == self.last {
+            leased.next = if leased.next == self.last {
                 self.first
             } else {
-                self.next + 1
+                leased.next + 1
             };
-            if !self.reserved.contains(&Self::ip_at(self.ipnet, self.next)) {
+            if !self
+                .reserved
+                .contains(&Self::ip_at(self.ipnet, leased.next))
+            {
                 return ip;
             }
         }
@@ -149,46 +158,48 @@ impl Pool {
         (self.first..=self.last).contains(&addr) && !self.reserved.contains(&ip)
     }
 
-    pub async fn lookup(&mut self, host: &str) -> net::IpAddr {
+    pub async fn lookup(&self, host: &str) -> net::IpAddr {
         let host = &crate::app::dns::normalize_domain(host);
-        if let Some(ip) = self.store.get_by_host(host).await
+        let mut leased = self.leased.write().await;
+        if let Some(ip) = leased.store.get_by_host(host).await
             && self.allocatable(ip)
         {
             return ip;
         }
 
-        if !self.full {
-            let start = self.next;
+        if !leased.full {
+            let start = leased.next;
             loop {
-                let ip = self.take_next();
-                if !self.store.exist(ip).await {
-                    self.store.put_by_ip(ip, host).await;
+                let ip = self.take_next(&mut leased);
+                if !leased.store.exist(ip).await {
+                    leased.store.put_by_ip(ip, host).await;
                     return ip;
                 }
-                if self.next == start {
-                    self.full = true;
+                if leased.next == start {
+                    leased.full = true;
                     break;
                 }
             }
         }
         // The pool is full. Reuse the oldest address in allocation order.
-        let ip = self.take_next();
-        self.store.put_by_ip(ip, host).await;
+        let ip = self.take_next(&mut leased);
+        leased.store.put_by_ip(ip, host).await;
         ip
     }
 
     pub async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         if self.allocatable(ip) {
-            self.store.get_by_ip(ip).await
+            self.leased.read().await.store.get_by_ip(ip).await
         } else {
             None
         }
     }
 
-    pub async fn flush(&mut self) {
-        self.next = self.first;
-        self.full = false;
-        self.store.flush().await;
+    pub async fn flush(&self) {
+        let mut leased = self.leased.write().await;
+        leased.next = self.first;
+        leased.full = false;
+        leased.store.flush().await;
     }
 
     pub fn is_lease_ip(&self, ip: net::IpAddr) -> bool {
@@ -201,7 +212,7 @@ impl Pool {
     }
 
     pub async fn is_fake_ip(&self, ip: net::IpAddr) -> bool {
-        self.is_lease_ip(ip) && self.store.exist(ip).await
+        self.is_lease_ip(ip) && self.leased.read().await.store.exist(ip).await
     }
 }
 
@@ -227,7 +238,7 @@ mod tests {
             assert_eq!(broadcast, net::Ipv4Addr::new(198, 19, 0, 3));
             let mut store = InMemStore::new(16);
             store.put_by_ip(broadcast.into(), "old.test").await;
-            let mut pool = Pool::new(
+            let pool = Pool::new(
                 config.dns.fake_ip_range.0.unwrap().into(),
                 Box::new(store),
             )
@@ -269,7 +280,7 @@ mod tests {
             );
             let mut store = InMemStore::new(16);
             store.put_by_ip(dns, "cached.test").await;
-            let mut pool = Pool::new(net, Box::new(store))
+            let pool = Pool::new(net, Box::new(store))
                 .with_reserved(reserved)
                 .unwrap();
             assert_eq!(pool.reverse_lookup(dns).await, None);
@@ -299,7 +310,7 @@ mod tests {
         let net = "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fff9/125"
             .parse()
             .unwrap();
-        let mut pool = Pool::new(net, Box::new(InMemStore::new(8)));
+        let pool = Pool::new(net, Box::new(InMemStore::new(8)));
         let first = pool.lookup("first.test").await;
         assert_eq!(
             first,
@@ -327,7 +338,7 @@ mod tests {
     async fn test_inmem_basic() {
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
         let store = Box::new(InMemStore::new(10));
-        let mut pool = Pool::new(ipnet, store);
+        let pool = Pool::new(ipnet, store);
 
         let first = pool.lookup("foo.com").await;
         let last = pool.lookup("bar.com").await;
@@ -353,7 +364,7 @@ mod tests {
         let store = Box::new(InMemStore::new(10));
 
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = Pool::new(ipnet, store);
+        let pool = Pool::new(ipnet, store);
 
         let foo = pool.lookup("foo.com").await;
         let bar = pool.lookup("bar.com").await;
@@ -376,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn lookup_is_case_insensitive() {
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = Pool::new(ipnet, Box::new(InMemStore::new(10)));
+        let pool = Pool::new(ipnet, Box::new(InMemStore::new(10)));
         let ip = pool.lookup("Example.COM").await;
         assert_eq!(pool.lookup("example.com.").await, ip);
         assert_eq!(pool.lookup("EXAMPLE.com").await, ip);
@@ -422,7 +433,7 @@ mod tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let ipnet = "192.168.0.0/28".parse::<ipnet::IpNet>().unwrap();
         let store = Counting(InMemStore::new(64), probes.clone());
-        let mut pool = Pool::new(ipnet, Box::new(store));
+        let pool = Pool::new(ipnet, Box::new(store));
         // 14 leases: .2 through .15.
         let mut first = Vec::new();
         for i in 0..14 {
@@ -445,7 +456,7 @@ mod tests {
     async fn reverse_lookup_keeps_a_mapping_recent() {
         // A pool far larger than the store, as with IPv6 ranges.
         let ipnet = "fd00::/64".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = Pool::new(ipnet, Box::new(InMemStore::new(3)));
+        let pool = Pool::new(ipnet, Box::new(InMemStore::new(3)));
         let used = pool.lookup("used.test").await;
         pool.lookup("a.test").await;
         pool.lookup("b.test").await;
@@ -492,7 +503,7 @@ mod tests {
         let store = Box::new(InMemStore::new(2));
 
         let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = Pool::new(ipnet, store);
+        let pool = Pool::new(ipnet, store);
 
         let first = pool.lookup("foo.com").await;
 
@@ -520,7 +531,11 @@ mod tests {
 
         let mut new_pool = Pool::new(ipnet, store);
 
-        pool.store.copy_to(&mut new_pool.store).await;
+        pool.leased
+            .get_mut()
+            .store
+            .copy_to(&mut new_pool.leased.get_mut().store)
+            .await;
 
         assert!(new_pool.reverse_lookup(first).await.is_some());
         assert!(new_pool.reverse_lookup(last).await.is_some());
@@ -535,7 +550,7 @@ mod tests {
         // is 198.18.0.1/24 and its subnet broadcast 198.18.0.255 fell inside
         // the wider /16 fake-ip range.
         let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = Pool::new(ipnet, store);
+        let pool = Pool::new(ipnet, store);
 
         // Allocate one real fake IP.
         let allocated = pool.lookup("foo.com").await;
@@ -578,7 +593,7 @@ mod tests {
     async fn test_fake_ip_flush() {
         let store = Box::new(InMemStore::new(10));
         let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = Pool::new(ipnet, store);
+        let pool = Pool::new(ipnet, store);
 
         let ip1 = pool.lookup("foo.com").await;
         assert!(pool.is_fake_ip(ip1).await);
@@ -607,7 +622,7 @@ mod tests {
         .try_parse_strict()
         .unwrap();
 
-        let mut v4_pool = Pool::new(
+        let v4_pool = Pool::new(
             config.dns.fake_ip_range.0.unwrap().into(),
             Box::new(InMemStore::new(2)),
         )
@@ -636,7 +651,7 @@ mod tests {
         assert!(!v4_pool.is_lease_ip("224.0.0.1".parse().unwrap()));
         assert!(!v4_pool.is_lease_ip("255.255.255.255".parse().unwrap()));
 
-        let mut v6_pool = Pool::new(
+        let v6_pool = Pool::new(
             config.dns.fake_ip_range6.0.unwrap().into(),
             Box::new(InMemStore::new(2)),
         );

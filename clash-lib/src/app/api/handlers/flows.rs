@@ -250,7 +250,7 @@ pub(crate) async fn build_flow_records(
     // Closed connections (ring buffer) — uses ClosedFlowInfo which has
     // pre-extracted concrete fields (no session_holder needed).
     if include_closed {
-        let closed = mgr.closed_flows_snapshot().await;
+        let closed = mgr.closed_flows_snapshot();
         for info in &closed {
             let key = FlowKey {
                 dst_host: info.host.clone(),

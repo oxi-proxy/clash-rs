@@ -37,7 +37,7 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 use thiserror::Error;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 pub mod app;
@@ -391,11 +391,11 @@ pub async fn start(
         overrides.launch_dir.clone(),
     );
 
-    let global_state = Arc::new(Mutex::new(GlobalState {
+    let global_state = Arc::new(GlobalState {
         reload_tx,
         cwd: cwd.to_string_lossy().to_string(),
         config_path,
-    }));
+    });
 
     let shared_components = Arc::new(RwLock::new(Arc::new(components)));
 

@@ -416,7 +416,7 @@ impl ClashMcp {
             "uploadRate": up,
             "downloadRate": down,
             "memoryInuse": c.statistics_manager.memory_usage(),
-            "mode": c.dispatcher.get_mode().await.to_string(),
+            "mode": c.dispatcher.get_mode().to_string(),
             "connections": snap["connections"].as_array().map_or(0, Vec::len),
             "uploadTotal": snap["uploadTotal"],
             "downloadTotal": snap["downloadTotal"],
@@ -574,7 +574,7 @@ impl ClashMcp {
             destination,
             ..Default::default()
         };
-        let mode = c.dispatcher.get_mode().await;
+        let mode = c.dispatcher.get_mode();
         let (target, rule) = match mode {
             RunMode::Global => ("GLOBAL".to_owned(), Value::Null),
             RunMode::Direct => ("DIRECT".to_owned(), Value::Null),
@@ -715,7 +715,7 @@ impl ClashMcp {
         require(&ctx, SCOPE_WRITE)?;
         let mode: RunMode = serde_json::from_value(Value::String(args.mode.clone()))
             .map_err(|_| invalid(format!("unknown mode {}", args.mode)))?;
-        self.comps().dispatcher.set_mode(mode).await;
+        self.comps().dispatcher.set_mode(mode);
         ok(json!({ "mode": mode.to_string() }))
     }
 
@@ -734,11 +734,11 @@ impl ClashMcp {
         match args.id {
             Some(id) => {
                 let id = id.parse().map_err(|_| invalid("id must be a UUID"))?;
-                mgr.close(id).await;
+                mgr.close(id);
                 ok(json!({ "closed": id.to_string() }))
             }
             None => {
-                mgr.close_all().await;
+                mgr.close_all();
                 ok(json!({ "closed": "all" }))
             }
         }
@@ -1103,7 +1103,7 @@ impl ClashMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
         let failures = c.dispatcher.dial_failures();
-        let closed = c.statistics_manager.closed_flows_snapshot().await;
+        let closed = c.statistics_manager.closed_flows_snapshot();
         let om = c.outbound_manager.clone();
         let groups = om.get_groups().await;
         let relays: Vec<_> = groups
@@ -1213,7 +1213,7 @@ impl ClashMcp {
     )]
     async fn audit_config(&self) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
-        let mode = c.dispatcher.get_mode().await;
+        let mode = c.dispatcher.get_mode();
         let findings = audit::audit(&live_facts(&c).await, &rule_views(&c), mode);
         ok(json!({
             "summary": summarize(&findings),
@@ -1238,7 +1238,7 @@ impl ClashMcp {
         Parameters(args): Parameters<CheckLeaksArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
-        let mode = c.dispatcher.get_mode().await;
+        let mode = c.dispatcher.get_mode();
         let facts = live_facts(&c).await;
         let routes = dns_egress(&c, &facts).await;
         let mut findings = audit::static_leaks(

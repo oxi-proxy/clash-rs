@@ -21,6 +21,7 @@ use crate::{
 use futures::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
 // of the crate.
+use arc_swap::ArcSwap;
 use portable_atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet},
@@ -49,7 +50,7 @@ pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
     resolver: ThreadSafeDNSResolver,
-    mode: Arc<RwLock<RunMode>>,
+    mode: Arc<ArcSwap<RunMode>>,
     manager: Arc<Manager>,
     dial_failures: DialFailures,
     tcp_buffer_size: usize,
@@ -74,7 +75,7 @@ impl Dispatcher {
             outbound_manager,
             router,
             resolver,
-            mode: Arc::new(RwLock::new(mode)),
+            mode: Arc::new(ArcSwap::from_pointee(mode)),
             manager: statistics_manager,
             dial_failures: DialFailures::default(),
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
@@ -86,14 +87,14 @@ impl Dispatcher {
         self.dial_failures.list()
     }
 
-    pub async fn set_mode(&self, mode: RunMode) {
+    pub fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 
-        *self.mode.write().await = mode;
+        self.mode.store(Arc::new(mode));
     }
 
-    pub async fn get_mode(&self) -> RunMode {
-        *self.mode.read().await
+    pub fn get_mode(&self) -> RunMode {
+        **self.mode.load()
     }
 
     /// Dial a connection originating in the core using the active routing
@@ -104,7 +105,7 @@ impl Dispatcher {
     ) -> std::io::Result<crate::proxy::ConnectedStream> {
         let (_, handler, _) = select_outbound(
             &mut sess,
-            self.get_mode().await,
+            self.get_mode(),
             &self.router,
             &self.outbound_manager,
             None,
@@ -138,7 +139,7 @@ impl Dispatcher {
 
         sess.destination = dest.clone();
 
-        let mode = *self.mode.read().await;
+        let mode = **self.mode.load();
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -395,7 +396,7 @@ impl Dispatcher {
                     *addr = addr.to_canonical();
                 }
 
-                let mode = *mode.read().await;
+                let mode = **mode.load();
                 let key = RouteKey {
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                     dst_addr: packet.dst_addr.clone(),
@@ -1490,7 +1491,7 @@ mod tests {
                 {
                     tokio::task::yield_now().await;
                 }
-                manager.close(info.uuid).await;
+                manager.close(info.uuid);
                 session.await?;
                 while !manager.active_connections_snapshot().is_empty() {
                     tokio::task::yield_now().await;

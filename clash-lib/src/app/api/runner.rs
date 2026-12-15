@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use axum::{
@@ -10,7 +10,7 @@ use axum::{
 };
 use futures::future::OptionFuture;
 use http::{Method, header};
-use tokio::sync::{Mutex, broadcast::Sender};
+use tokio::sync::broadcast::Sender;
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 use tracing::{debug, error, info};
 
@@ -29,12 +29,12 @@ pub struct ApiRunner {
     controller_cfg: Controller,
     log_source: Sender<LogEvent>,
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
-    global_state: Arc<Mutex<GlobalState>>,
+    global_state: Arc<GlobalState>,
     process: Arc<ProcessControl>,
     cwd: String,
 
     cancellation_token: tokio_util::sync::CancellationToken,
-    task_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl ApiRunner {
@@ -42,7 +42,7 @@ impl ApiRunner {
         controller_cfg: Controller,
         log_source: Sender<LogEvent>,
         components: Arc<RwLock<Arc<RuntimeComponents>>>,
-        global_state: Arc<Mutex<GlobalState>>,
+        global_state: Arc<GlobalState>,
         process: Arc<ProcessControl>,
         cwd: String,
         cancellation_token: Option<tokio_util::sync::CancellationToken>,
@@ -55,7 +55,7 @@ impl ApiRunner {
             process,
             cwd,
             cancellation_token: cancellation_token.unwrap_or_default(),
-            task_handle: StdMutex::new(None),
+            task_handle: Mutex::new(None),
         }
     }
 }

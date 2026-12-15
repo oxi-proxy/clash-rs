@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, OnceLock, PoisonError, Weak,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -196,11 +196,11 @@ enum TickerState {
 }
 
 pub struct Manager {
-    connections: Arc<std::sync::Mutex<ConnectionMap>>,
+    connections: std::sync::Mutex<ConnectionMap>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` after close.
-    closed_flows: Arc<Mutex<ClosedFlows>>,
+    closed_flows: std::sync::Mutex<ClosedFlows>,
     upload_temp: AtomicU64,
     download_temp: AtomicU64,
     upload_blip: AtomicU64,
@@ -209,7 +209,7 @@ pub struct Manager {
     download_total: AtomicU64,
     /// Bytes accumulated from **closed** connections, keyed by inbound_user.
     /// Drained (and reset) by [`Manager::drain_user_stats`].
-    user_period_stats: Arc<Mutex<HashMap<String, UserTraffic>>>,
+    user_period_stats: std::sync::Mutex<HashMap<String, UserTraffic>>,
     /// Memory limit in bytes. 0 = unlimited.
     mem_limit_bytes: AtomicU64,
     /// Current memory limit mode.
@@ -302,18 +302,18 @@ impl Manager {
         };
 
         let manager = Arc::new(Self {
-            connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            closed_flows: Arc::new(Mutex::new(ClosedFlows {
+            connections: Default::default(),
+            closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
                 cap: ClosedFlows::DEFAULT_CAP,
-            })),
+            }),
             upload_temp: AtomicU64::new(0),
             download_temp: AtomicU64::new(0),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
             upload_total: AtomicU64::new(0),
             download_total: AtomicU64::new(0),
-            user_period_stats: Arc::new(Mutex::new(HashMap::new())),
+            user_period_stats: Default::default(),
             mem_limit_bytes: AtomicU64::new(limit_bytes),
             mem_limit_mode: AtomicU8::new(mode as u8),
             dns_resolver: RwLock::new(None),
@@ -353,7 +353,7 @@ impl Manager {
         closed_flows_cap: Option<usize>,
     ) {
         *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
-        let mut closed_flows = self.closed_flows.lock().await;
+        let mut closed_flows = self.closed_flows.lock().unwrap();
         closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
         closed_flows.trim();
     }
@@ -383,54 +383,43 @@ impl Manager {
     }
 
     /// Untrack a connection.
-    /// This method is not async because it is called in Drop.
     /// When the connection has an inbound_user, its final byte counts are
     /// accumulated into `user_period_stats` so they survive connection close.
     pub fn untrack(&self, id: uuid::Uuid) {
-        let connections = self.connections.clone();
-        let user_period_stats = self.user_period_stats.clone();
-        let closed_flows = self.closed_flows.clone();
+        // Called in Drop, maybe while unwinding: must not panic on a poisoned
+        // lock. Only one lock is held at a time.
+        let removed = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        let Some((info, _)) = removed else {
+            return;
+        };
 
-        tokio::spawn(async move {
-            // Phase 1: hold connections lock only to remove the entry.
-            // We must NOT acquire user_period_stats or closed_flows while
-            // holding connections, because drain_user_stats acquires
-            // user_period_stats -> connections (reverse order = AB-BA
-            // deadlock).
-            let info = {
-                let mut connections = connections.lock().unwrap();
-                connections.remove(&id).map(|(info, _)| info)
-            };
-            // --- connections lock released ---
+        let upload = info.user_upload.swap(0, Ordering::AcqRel);
+        let download = info.user_download.swap(0, Ordering::AcqRel);
+        if let Some(user) = &info.session_holder.inbound_user
+            && (upload > 0 || download > 0)
+        {
+            let mut stats = self
+                .user_period_stats
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = stats.entry(user.clone()).or_default();
+            entry.upload += upload;
+            entry.download += download;
+        }
 
-            if let Some(info) = info {
-                // Phase 2: update user stats (no connections lock held).
-                let upload = info.user_upload.swap(0, Ordering::AcqRel);
-                let download = info.user_download.swap(0, Ordering::AcqRel);
-                if let Some(ref user) = info.session_holder.inbound_user
-                    && (upload > 0 || download > 0)
-                {
-                    let mut stats = user_period_stats.lock().await;
-                    let entry = stats
-                        .entry(user.clone())
-                        .or_insert_with(UserTraffic::default);
-                    entry.upload += upload;
-                    entry.download += download;
-                }
-
-                // Phase 3: push lightweight ClosedFlowInfo to closed_flows.
-                // This avoids retaining session_holder in the ring buffer,
-                // which was the root cause of memory
-                // growing after speed test stops.
-                let flow = ClosedFlowInfo::from_tracker_info(&info);
-                // info (Arc<TrackerInfo>) is dropped here — no more references
-                // to the heavy Session from the ring buffer.
-                drop(info);
-                let mut closed_flows = closed_flows.lock().await;
-                closed_flows.ring.push_back(flow);
-                closed_flows.trim();
-            }
-        });
+        // The ring keeps a light record: holding on to the sessions made
+        // memory grow.
+        let flow = ClosedFlowInfo::from_tracker_info(&info);
+        let mut closed_flows = self
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        closed_flows.ring.push_back(flow);
+        closed_flows.trim();
     }
 
     /// Return `Arc<TrackerInfo>` for every currently-active connection.
@@ -442,10 +431,10 @@ impl Manager {
     }
 
     /// Return a snapshot of recently closed connections.
-    pub async fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
+    pub fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
         self.closed_flows
             .lock()
-            .await
+            .unwrap()
             .ring
             .iter()
             .cloned()
@@ -456,10 +445,10 @@ impl Manager {
     /// and currently-active connections) and reset all counters.
     ///
     /// Called by the `/user-stats` REST endpoint so FAC can poll for deltas.
-    pub async fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
+    pub fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
         // Drain the closed-connection accumulator.
         let mut result: HashMap<String, UserTraffic> = {
-            let mut stats = self.user_period_stats.lock().await;
+            let mut stats = self.user_period_stats.lock().unwrap();
             std::mem::take(&mut *stats)
         };
 
@@ -482,23 +471,17 @@ impl Manager {
         result
     }
 
-    pub async fn close(&self, id: uuid::Uuid) {
-        let connections = self.connections.clone();
-
-        tokio::spawn(async move {
-            let mut connections = connections.lock().unwrap();
-            if let Some((_, close_notify_opt)) = connections.get_mut(&id)
-                && let Some(close_notify) = close_notify_opt.take()
-            {
-                let _ = close_notify.send(());
-            }
-        });
+    pub fn close(&self, id: uuid::Uuid) {
+        let mut connections = self.connections.lock().unwrap();
+        if let Some((_, close_notify_opt)) = connections.get_mut(&id)
+            && let Some(close_notify) = close_notify_opt.take()
+        {
+            let _ = close_notify.send(());
+        }
     }
 
-    pub async fn close_all(&self) {
-        let connections = self.connections.clone();
-
-        let mut connections = connections.lock().unwrap();
+    pub fn close_all(&self) {
+        let mut connections = self.connections.lock().unwrap();
         for (_, close_notify_opt) in connections.values_mut() {
             if let Some(close_notify) = close_notify_opt.take() {
                 let _ = close_notify.send(());
@@ -569,13 +552,8 @@ impl Manager {
     /// Test helper: directly populate `user_period_stats` to simulate closed
     /// connections without going through the full `Tracker` machinery.
     #[cfg(test)]
-    pub async fn inject_closed_user_bytes(
-        &self,
-        user: &str,
-        upload: u64,
-        download: u64,
-    ) {
-        let mut stats = self.user_period_stats.lock().await;
+    pub fn inject_closed_user_bytes(&self, user: &str, upload: u64, download: u64) {
+        let mut stats = self.user_period_stats.lock().unwrap();
         let entry = stats.entry(user.to_string()).or_default();
         entry.upload += upload;
         entry.download += download;
@@ -675,7 +653,7 @@ impl Manager {
         if (current as u64) > limit_u64 {
             // 1. Clear closed_flows ring buffer (biggest business-layer cache)
             {
-                let ring = &mut self.closed_flows.lock().await.ring;
+                let ring = &mut self.closed_flows.lock().unwrap().ring;
                 let freed = ring.len();
                 if freed > 0 {
                     ring.clear();
@@ -894,12 +872,10 @@ mod tests {
             mgr.track(Arc::new(info), close);
             mgr.untrack(uuid);
         }
-        while mgr.closed_flows_snapshot().await.len() < 3 {
-            tokio::task::yield_now().await;
-        }
+        assert_eq!(mgr.closed_flows_snapshot().len(), 3);
 
         mgr.activate(&resolver, Some(2)).await;
-        assert_eq!(mgr.closed_flows_snapshot().await.len(), 2);
+        assert_eq!(mgr.closed_flows_snapshot().len(), 2);
     }
 
     #[test]
@@ -912,16 +888,16 @@ mod tests {
     #[tokio::test]
     async fn test_drain_user_stats_empty() {
         let mgr = Manager::new();
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         assert!(stats.is_empty(), "fresh manager should have no user stats");
     }
 
     #[tokio::test]
     async fn test_drain_user_stats_returns_closed_connection_bytes() {
         let mgr = Manager::new();
-        mgr.inject_closed_user_bytes("user1", 1000, 2000).await;
+        mgr.inject_closed_user_bytes("user1", 1000, 2000);
 
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         let u = stats.get("user1").expect("user1 not found");
         assert_eq!(u.upload, 1000);
         assert_eq!(u.download, 2000);
@@ -930,12 +906,12 @@ mod tests {
     #[tokio::test]
     async fn test_drain_user_stats_resets_on_read() {
         let mgr = Manager::new();
-        mgr.inject_closed_user_bytes("user1", 500, 750).await;
+        mgr.inject_closed_user_bytes("user1", 500, 750);
 
-        let first = mgr.drain_user_stats().await;
+        let first = mgr.drain_user_stats();
         assert!(!first.is_empty());
 
-        let second = mgr.drain_user_stats().await;
+        let second = mgr.drain_user_stats();
         assert!(
             second.is_empty(),
             "second drain should be empty after reset"
@@ -945,10 +921,10 @@ mod tests {
     #[tokio::test]
     async fn test_drain_user_stats_multiple_users() {
         let mgr = Manager::new();
-        mgr.inject_closed_user_bytes("alice", 100, 200).await;
-        mgr.inject_closed_user_bytes("bob", 300, 400).await;
+        mgr.inject_closed_user_bytes("alice", 100, 200);
+        mgr.inject_closed_user_bytes("bob", 300, 400);
 
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         assert_eq!(stats.len(), 2);
         assert_eq!(stats["alice"].upload, 100);
         assert_eq!(stats["alice"].download, 200);
@@ -960,10 +936,10 @@ mod tests {
     async fn test_drain_user_stats_accumulates_across_connections() {
         let mgr = Manager::new();
         // Same user closes two separate connections before a drain.
-        mgr.inject_closed_user_bytes("user1", 100, 200).await;
-        mgr.inject_closed_user_bytes("user1", 50, 80).await;
+        mgr.inject_closed_user_bytes("user1", 100, 200);
+        mgr.inject_closed_user_bytes("user1", 50, 80);
 
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         let u = stats.get("user1").expect("user1 not found");
         assert_eq!(u.upload, 150, "upload should be sum of both connections");
         assert_eq!(

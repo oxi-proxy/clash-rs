@@ -164,7 +164,7 @@ mod tests {
         })
         .await?;
 
-        manager.close(info.uuid).await;
+        manager.close(info.uuid);
         let res = tokio::time::timeout(Duration::from_secs(5), copy).await??;
         assert!(
             matches!(&res, Err(CopyBidirectionalError::Other(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),

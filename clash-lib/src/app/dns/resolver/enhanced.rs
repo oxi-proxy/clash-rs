@@ -333,9 +333,7 @@ impl EnhancedResolver {
                         } else {
                             Box::new(InMemStore::new(InMemStore::size_for(net)))
                         };
-                        Pool::new(net, cache)
-                            .with_reserved(&cfg.tun_reserved_ips)
-                            .map(RwLock::new)
+                        Pool::new(net, cache).with_reserved(&cfg.tun_reserved_ips)
                     };
                     let mut skipped = trie::StringTrie::new();
                     for host in &cfg.fake_ip_filter {
@@ -977,7 +975,7 @@ impl ClashResolver for EnhancedResolver {
         else {
             return false;
         };
-        pool.read().await.is_fake_ip(ip).await
+        pool.is_fake_ip(ip).await
     }
 
     async fn is_fake_ip_range(&self, ip: std::net::IpAddr) -> bool {
@@ -985,19 +983,19 @@ impl ClashResolver for EnhancedResolver {
         else {
             return false;
         };
-        pool.read().await.is_lease_ip(ip)
+        pool.is_lease_ip(ip)
     }
 
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         debug!("reverse lookup: {}", ip);
         let pool = self.fake_dns.as_ref()?.pool(ip)?;
-        pool.read().await.reverse_lookup(ip).await
+        pool.reverse_lookup(ip).await
     }
 
     async fn flush_fakeip(&self) {
         if let Some(fake) = &self.fake_dns {
             for pool in [&fake.ipv4, &fake.ipv6].into_iter().flatten() {
-                pool.write().await.flush().await;
+                pool.flush().await;
             }
         }
     }
@@ -1136,10 +1134,10 @@ mod tests {
         let mut skipped = StringTrie::new();
         skipped.insert("+.lan", Arc::new(true));
         resolver.fake_dns = Some(fakeip::FakeDns {
-            ipv4: Some(tokio::sync::RwLock::new(fakeip::Pool::new(
+            ipv4: Some(fakeip::Pool::new(
                 "198.18.0.0/16".parse().unwrap(),
                 Box::new(fakeip::InMemStore::new(8)),
-            ))),
+            )),
             ipv6: None,
             skipped_hostnames: skipped,
             skipped_rule_sets: vec![],

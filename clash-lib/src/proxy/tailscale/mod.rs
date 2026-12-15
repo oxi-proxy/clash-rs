@@ -15,7 +15,7 @@ use std::{
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 use tailscale::config::{BadFormatBehavior, load_key_file};
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -96,21 +96,17 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    device: Mutex<Option<Arc<::tailscale::Device>>>,
-    /// Runtime state for the API, readable without waiting on `device`.
+    device: OnceCell<Arc<::tailscale::Device>>,
+    /// Runtime state for the API.
     status: Arc<StatusState>,
 }
 
-/// What the API reports about the device. Kept apart from `device`: that lock
-/// is taken by every connection, so "can't lock it" says nothing about whether
-/// the device is starting.
+/// What the API reports about the device.
 #[derive(Default)]
 struct StatusState {
-    /// The device once it has been created.
-    device: std::sync::RwLock<Option<Arc<::tailscale::Device>>>,
     /// Set while `get_device` creates the device.
     starting: AtomicBool,
-    /// Why the last attempt to create the device failed, until one succeeds.
+    /// Why the last attempt to create the device failed.
     last_error: std::sync::Mutex<Option<String>>,
     /// The last answer from the device, refreshed in the background.
     cached: std::sync::Mutex<Option<serde_json::Value>>,
@@ -139,7 +135,7 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            device: Mutex::new(None),
+            device: OnceCell::new(),
             status: Arc::default(),
         }
     }
@@ -152,29 +148,26 @@ impl Handler {
     /// held in memory only; the device will register a fresh node on every
     /// startup unless `ephemeral: true` is also set.
     async fn get_device(&self) -> io::Result<Arc<::tailscale::Device>> {
-        let mut guard = self.device.lock().await;
-        if let Some(device) = guard.as_ref() {
-            return Ok(Arc::clone(device));
-        }
-
-        // Cleared when this scope ends, including if the connection is dropped
-        // (and this future with it) while the device is being created. The
-        // outcome is recorded first, so a reader never sees "not starting"
-        // without it.
-        let _starting = ClearOnDrop::set(&self.status.starting);
-        match self.create_device().await {
-            Ok(device) => {
-                *self.status.last_error.lock().unwrap() = None;
-                *self.status.device.write().unwrap() = Some(Arc::clone(&device));
-                *guard = Some(Arc::clone(&device));
-                Ok(device)
-            }
-            Err(e) => {
-                *self.status.last_error.lock().unwrap() =
-                    Some(redact_urls(&e.to_string()));
-                Err(e)
-            }
-        }
+        // Cleared once the device or the error is visible, so a reader never
+        // sees "not starting" without it, and also if this future is dropped.
+        let mut starting = None;
+        self.device
+            .get_or_try_init(|| async {
+                let flag = ClearOnDrop::set(&self.status.starting);
+                match self.create_device().await {
+                    Ok(device) => {
+                        starting = Some(flag);
+                        Ok(device)
+                    }
+                    Err(e) => {
+                        *self.status.last_error.lock().unwrap() =
+                            Some(redact_urls(&e.to_string()));
+                        Err(e)
+                    }
+                }
+            })
+            .await
+            .cloned()
     }
 
     async fn create_device(&self) -> io::Result<Arc<::tailscale::Device>> {
@@ -230,7 +223,7 @@ impl Handler {
         // tailscale-rs requires this env var as an acknowledgement that the
         // crate is experimental.  Set it on behalf of the user so they don't
         // need to configure it themselves.
-        // SAFETY: single-threaded point inside a Mutex-guarded lazy-init block;
+        // SAFETY: single-threaded point inside the OnceCell's lazy init;
         // no other thread is reading or writing this variable concurrently.
         unsafe {
             std::env::set_var("TS_RS_EXPERIMENT", "this_is_unstable_software");
@@ -414,8 +407,7 @@ impl Handler {
         // Read `starting` first: it is cleared after the device is published,
         // so seeing it false guarantees the device (or error) is visible.
         let starting = self.status.starting.load(Ordering::Acquire);
-        let device = self.status.device.read().unwrap().clone();
-        let Some(device) = device else {
+        let Some(device) = self.device.get() else {
             if starting {
                 return serde_json::json!({ "state": "starting" });
             }
@@ -425,7 +417,7 @@ impl Handler {
             return serde_json::json!({ "state": "idle" });
         };
 
-        self.refresh(device);
+        self.refresh(device.clone());
         self.status
             .cached
             .lock()
@@ -655,7 +647,7 @@ mod tests {
         let h = handler();
         // Reading the status must not start the device.
         assert_eq!(h.status(), serde_json::json!({ "state": "idle" }));
-        assert!(h.device.lock().await.is_none());
+        assert!(h.device.get().is_none());
 
         let map = h.as_map().await;
         let status =
@@ -666,11 +658,6 @@ mod tests {
     #[tokio::test]
     async fn status_is_starting_only_while_the_device_is_created() {
         let h = handler();
-        // A connection holding the device lock doesn't mean it is starting.
-        {
-            let _guard = h.device.lock().await;
-            assert_eq!(h.status()["state"], "idle");
-        }
         h.status
             .starting
             .store(true, std::sync::atomic::Ordering::Release);
