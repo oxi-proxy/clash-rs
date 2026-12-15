@@ -2,7 +2,7 @@
 
 use crate::{
     Dispatcher,
-    app::net::SocketMark,
+    common::socket_mark::SocketMark,
     proxy::{
         AnyStream,
         anytls::{

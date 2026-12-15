@@ -2,16 +2,11 @@
 use crate::session::Network;
 use crate::{
     Error,
-    app::{
-        dns,
-        net::{Interface, SocketMark},
-        remote_content_manager::providers::rule_provider::{
-            RuleSetBehavior, RuleSetFormat,
-        },
-    },
-    common::{auth, http::HttpHeaders},
+    app::dns,
+    common::{auth, http::HttpHeaders, socket_mark::SocketMark},
     config::{
-        def::{self, LogLevel, RunMode},
+        def,
+        def::{LogLevel, RuleSetBehavior, RuleSetFormat, RunMode},
         internal::{proxy::OutboundProxy, rule::RuleType},
     },
 };
@@ -20,6 +15,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Display,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
@@ -411,6 +407,34 @@ pub struct InlineRuleProvider {
     pub behavior: RuleSetBehavior,
     #[serde(alias = "payload")]
     pub inline_rules: Vec<String>,
+}
+
+/// Represents a network interface in configuration.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Interface {
+    IpAddr(IpAddr),
+    Name(String),
+}
+
+impl From<&str> for Interface {
+    fn from(s: &str) -> Self {
+        Self::Name(s.to_owned())
+    }
+}
+
+impl From<IpAddr> for Interface {
+    fn from(ip: IpAddr) -> Self {
+        Self::IpAddr(ip)
+    }
+}
+
+impl Display for Interface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Interface::IpAddr(ip) => write!(f, "{ip}"),
+            Interface::Name(name) => write!(f, "{name}"),
+        }
+    }
 }
 
 #[cfg(test)]

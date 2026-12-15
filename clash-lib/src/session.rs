@@ -1,4 +1,4 @@
-use crate::app::net::{OutboundInterface, SocketMark};
+use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;

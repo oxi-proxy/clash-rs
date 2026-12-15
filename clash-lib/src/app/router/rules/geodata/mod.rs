@@ -1,7 +1,7 @@
 use crate::{Error, app::router::RuleMatcher, session::Session};
 use std::fmt::{Display, Formatter};
 
-use crate::common::geodata::{GeoData, GeoDataLookup};
+use crate::app::geodata::{GeoData, GeoDataLookup};
 use attribute::{AndAttrMatcher, AttrMatcher};
 
 pub(crate) use matcher_group::{DomainGroupMatcher, SuccinctMatcherGroup};
@@ -144,13 +144,13 @@ mod tests {
     use super::*;
     use crate::{
         Error,
-        app::dns::SystemResolver,
-        common::{
+        app::{
+            dns::SystemResolver,
             geodata::geodata_proto::{
                 Domain, GeoSite, GeoSiteList,
                 domain::{Attribute, Type},
             },
-            http::HttpClient,
+            http_client::HttpClient,
         },
         tests::initialize,
     };

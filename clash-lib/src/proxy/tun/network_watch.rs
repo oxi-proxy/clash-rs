@@ -284,9 +284,9 @@ mod tests {
     use tokio::sync::{RwLock, mpsc};
 
     use super::*;
-    use crate::app::{
-        dns::MockClashResolver,
-        net::{Interface, sys::LinkEventKind},
+    use crate::{
+        app::{dns::MockClashResolver, net::sys::LinkEventKind},
+        config::internal::config::Interface,
     };
 
     struct Channel(mpsc::UnboundedReceiver<LinkEvent>);

@@ -1,4 +1,4 @@
-/// ref: https://github.com/Hanaasagi/tokio-splice & clash_lib/src/common/io/mod.rs
+/// ref: https://github.com/Hanaasagi/tokio-splice
 use std::{
     io::{self, Error, ErrorKind},
     os::unix::io::{AsRawFd, RawFd},

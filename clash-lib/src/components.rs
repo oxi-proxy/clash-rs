@@ -3,8 +3,12 @@ use crate::proxy::tun;
 use crate::{
     ArcRunner, Error, Result,
     app::{
+        dashboard,
         dispatcher::{Dispatcher, StatisticsManager},
-        dns::{self, SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
+        dns,
+        dns::{SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
+        geo_update::{Database, GeoDatabases},
+        http_client::HttpClient,
         inbound::manager::InboundManager,
         net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
         outbound::manager::{OutboundManager, OutboundManagerOptions},
@@ -12,14 +16,10 @@ use crate::{
         remote_content_manager::ProxyHealth,
         router::Router,
     },
-    common::{
-        auth, dashboard,
-        geo_update::{Database, GeoDatabases},
-        http::HttpClient,
-    },
+    common::auth,
+    config,
     config::{
-        self, InternalConfig, internal::proxy::OutboundProxy,
-        listener::InboundProviderDef,
+        InternalConfig, internal::proxy::OutboundProxy, listener::InboundProviderDef,
     },
     proxy,
     runner::Runner,

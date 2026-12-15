@@ -1,9 +1,8 @@
 use crate::{
     app::{
-        dispatcher::Dispatcher,
-        dns::ThreadSafeDNSResolver,
-        net::{OutboundInterface, SocketMark},
+        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
     },
+    common::socket_mark::SocketMark,
     config::config::TunDnsHijack,
     proxy::{
         datagram::{ChannelDatagram, UdpPacket},

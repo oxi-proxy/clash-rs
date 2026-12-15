@@ -1,5 +1,6 @@
 use crate::{
-    app::{dns::unicode_domain, router::rules::RuleMatcher},
+    app::router::rules::RuleMatcher,
+    common::domain_name::unicode_domain,
     session::{Session, SocksAddr},
 };
 

@@ -18,12 +18,11 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use super::restart::refuse_process_change;
-use crate::{
-    app::{
-        api::AppState,
-        process::{self, ProcessControl},
-    },
-    common::{http::HttpClient, utils::download_to_temp},
+use crate::app::{
+    api::AppState,
+    http_client::{HttpClient, download_to_temp},
+    process,
+    process::ProcessControl,
 };
 
 const LATEST_RELEASE: &str =

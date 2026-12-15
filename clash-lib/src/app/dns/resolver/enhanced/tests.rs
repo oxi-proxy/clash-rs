@@ -1472,12 +1472,14 @@ async fn only_proxies_ask_the_proxy_nameserver() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn rule_sets_select_nameservers_and_skip_fake_ip() {
-    use crate::app::remote_content_manager::providers::{
-        Provider,
-        rule_provider::{
-            RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
-            ThreadSafeRuleProvider,
+    use crate::{
+        app::remote_content_manager::providers::{
+            Provider,
+            rule_provider::{
+                RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+            },
         },
+        config::def::RuleSetBehavior,
     };
     use std::collections::HashMap;
 
@@ -1548,9 +1550,11 @@ async fn rule_sets_select_nameservers_and_skip_fake_ip() {
 
 #[tokio::test]
 async fn fallback_filter_rules_pick_the_servers() -> anyhow::Result<()> {
-    use crate::app::remote_content_manager::providers::rule_provider::{
-        RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
-        ThreadSafeRuleProvider,
+    use crate::{
+        app::remote_content_manager::providers::rule_provider::{
+            RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+        },
+        config::def::RuleSetBehavior,
     };
     use std::sync::atomic::Ordering;
 

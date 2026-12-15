@@ -385,7 +385,7 @@ mod tests {
 
     #[tokio::test]
     async fn naive_stream_remote_half_close_preserves_upload() {
-        use crate::common::io::copy_buf_bidirectional_with_timeout;
+        use crate::app::dispatcher::relay::copy_buf_bidirectional_with_timeout;
         use std::time::Duration;
 
         tokio::time::timeout(Duration::from_secs(2), async {

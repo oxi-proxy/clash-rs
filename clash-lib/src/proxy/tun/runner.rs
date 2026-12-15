@@ -577,7 +577,7 @@ async fn accept_tcp(
     mut listener: watfaq_netstack::TcpListener,
     dispatcher: Arc<Dispatcher>,
     default_interface: Option<OutboundInterface>,
-    so_mark: Option<crate::app::net::SocketMark>,
+    so_mark: Option<crate::common::socket_mark::SocketMark>,
     resolver: &ThreadSafeDNSResolver,
     dns_hijack: &TunDnsHijack,
     generation: &CancellationToken,

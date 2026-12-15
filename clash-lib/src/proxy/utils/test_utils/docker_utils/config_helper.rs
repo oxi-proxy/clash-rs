@@ -1,4 +1,4 @@
-use crate::{Error, common::mmdb::DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL};
+use crate::{Error, app::mmdb::DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -10,10 +10,11 @@ use tracing::debug;
 use crate::{
     Config,
     app::{
-        dns::{self, ClashResolver, PendingMmdb, SystemResolver},
-        profile,
+        dns,
+        dns::{ClashResolver, PendingMmdb, SystemResolver},
+        http_client::HttpClient,
+        mmdb, profile,
     },
-    common::{http::HttpClient, mmdb},
 };
 
 pub fn root_dir() -> PathBuf {

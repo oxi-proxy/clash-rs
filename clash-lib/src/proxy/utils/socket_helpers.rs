@@ -1,5 +1,5 @@
 use super::platform::must_bind_socket_on_interface;
-use crate::app::net::{OutboundInterface, SocketMark};
+use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;

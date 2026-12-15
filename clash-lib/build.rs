@@ -30,13 +30,11 @@ fn main() -> anyhow::Result<()> {
 
     build_dashboard()?;
 
-    println!("cargo:rerun-if-changed=src/common/geodata/geodata.proto");
+    println!("cargo:rerun-if-changed=src/app/geodata/geodata.proto");
 
     // Use protox (pure Rust) instead of system protobuf-compiler
-    let file_descriptors = protox::compile(
-        ["src/common/geodata/geodata.proto"],
-        ["src/common/geodata"],
-    )?;
+    let file_descriptors =
+        protox::compile(["src/app/geodata/geodata.proto"], ["src/app/geodata"])?;
 
     prost_build::compile_fds(file_descriptors)?;
 

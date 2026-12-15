@@ -1,6 +1,6 @@
 use crate::{
     Dispatcher,
-    app::net::SocketMark,
+    common::socket_mark::SocketMark,
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, Type},
 };

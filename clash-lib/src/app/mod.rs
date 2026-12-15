@@ -1,8 +1,13 @@
 pub mod api;
+pub mod dashboard;
 pub mod dispatcher;
 pub mod dns;
+pub(crate) mod geo_update;
+pub mod geodata;
+pub mod http_client;
 pub mod inbound;
 pub mod logging;
+pub mod mmdb;
 pub mod net;
 pub mod outbound;
 pub(crate) mod process;

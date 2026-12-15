@@ -1,6 +1,5 @@
-use crate::{
-    app::net::SocketMark,
-    common::{http::HttpHeaders, utils::default_bool_true},
+use crate::common::{
+    http::HttpHeaders, socket_mark::SocketMark, utils::default_bool_true,
 };
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;

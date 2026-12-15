@@ -1,4 +1,4 @@
-use crate::app::net::SocketMark;
+use crate::common::socket_mark::SocketMark;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -25,11 +25,9 @@ type HttpClient = Client<Connector, Incoming>;
 use tracing::{debug, instrument, warn};
 
 use crate::{
-    app::dispatcher::Dispatcher,
+    app::dispatcher::{Dispatcher, relay::copy_buf_bidirectional_with_timeout},
     common::{
-        auth::ThreadSafeAuthenticator,
-        errors::map_io_error,
-        io::{copy_buf_bidirectional_with_timeout, join_prefixed},
+        auth::ThreadSafeAuthenticator, errors::map_io_error, io::join_prefixed,
     },
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},

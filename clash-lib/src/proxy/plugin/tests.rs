@@ -13,8 +13,9 @@ use super::Handler;
 use crate::{
     app::{
         dns::{SystemResolver, ThreadSafeDNSResolver},
-        net::{OutboundInterface, SocketMark},
+        net::OutboundInterface,
     },
+    common::socket_mark::SocketMark,
     config::{
         def::PluginDef,
         internal::proxy::{OutboundProxyProtocol, builtin_types},

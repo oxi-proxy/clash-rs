@@ -1,10 +1,9 @@
 use crate::{
     app::{
-        remote_content_manager::providers::rule_provider::{
-            RuleSetBehavior, ThreadSafeRuleProvider,
-        },
+        remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
         router::rules::RuleMatcher,
     },
+    config::def::RuleSetBehavior,
     session::Session,
 };
 

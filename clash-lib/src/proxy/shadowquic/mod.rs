@@ -39,7 +39,7 @@ pub type HandlerOptions = config::ShadowQuicClientCfg;
 #[cfg(socket_mark)]
 struct MarkedSocketFactory {
     inner: Arc<dyn SocketFactory>,
-    mark: crate::app::net::SocketMark,
+    mark: crate::common::socket_mark::SocketMark,
 }
 
 #[cfg(socket_mark)]

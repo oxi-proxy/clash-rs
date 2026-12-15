@@ -1,12 +1,6 @@
 use crate::{
     Error,
-    app::{
-        net::SocketMark,
-        remote_content_manager::providers::rule_provider::{
-            RuleSetBehavior, RuleSetFormat,
-        },
-    },
-    common::http::HttpHeaders,
+    common::{http::HttpHeaders, socket_mark::SocketMark},
 };
 use educe::Educe;
 use indexmap::IndexMap;
@@ -1079,6 +1073,46 @@ pub struct InlineRuleProviderDef {
     /// The inline rules (alias: `payload`).
     #[serde(alias = "payload")]
     pub inline_rules: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleSetFormat {
+    #[default]
+    Yaml,
+    Text,
+    Mrs,
+}
+
+impl Display for RuleSetFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuleSetFormat::Yaml => write!(f, "yaml"),
+            RuleSetFormat::Text => write!(f, "text"),
+            RuleSetFormat::Mrs => write!(f, "mrs"),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleSetBehavior {
+    /// Rule contents will be built into a DomainSet
+    Domain,
+    /// Rule contents will be built into a IpCidr Trie
+    Ipcidr,
+    /// Classical line based rules
+    Classical,
+}
+
+impl Display for RuleSetBehavior {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuleSetBehavior::Domain => write!(f, "Domain"),
+            RuleSetBehavior::Ipcidr => write!(f, "IPCIDR"),
+            RuleSetBehavior::Classical => write!(f, "Classical"),
+        }
+    }
 }
 
 #[cfg(test)]

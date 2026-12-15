@@ -1,12 +1,12 @@
 use super::Tracker;
 use crate::{
     app::{
+        dispatcher::relay::copy_bidirectional,
         dns::ClashResolver,
         net::get_interface_by_name,
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
     },
-    common::io::copy_bidirectional,
     config::{
         def::RunMode,
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
@@ -35,7 +35,9 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle, time::Instant};
 use tracing::{Instrument, debug, error, info, info_span, instrument, trace, warn};
 
-use crate::app::dns::{ThreadSafeDNSResolver, normalize_domain};
+use crate::{
+    app::dns::ThreadSafeDNSResolver, common::domain_name::normalize_domain,
+};
 
 use super::{
     dial_failures::{DialFailure, DialFailures},
@@ -190,7 +192,7 @@ impl Dispatcher {
                         );
                     }
                     Err(err) => match err {
-                        crate::common::io::CopyBidirectionalError::LeftClosed(
+                        crate::app::dispatcher::relay::CopyBidirectionalError::LeftClosed(
                             err,
                         ) => match err.kind() {
                             std::io::ErrorKind::UnexpectedEof
@@ -208,7 +210,7 @@ impl Dispatcher {
                                 );
                             }
                         },
-                        crate::common::io::CopyBidirectionalError::RightClosed(
+                        crate::app::dispatcher::relay::CopyBidirectionalError::RightClosed(
                             err,
                         ) => match err.kind() {
                             std::io::ErrorKind::UnexpectedEof
@@ -226,7 +228,7 @@ impl Dispatcher {
                                 );
                             }
                         },
-                        crate::common::io::CopyBidirectionalError::Other(err) => {
+                        crate::app::dispatcher::relay::CopyBidirectionalError::Other(err) => {
                             match err.kind() {
                                 std::io::ErrorKind::UnexpectedEof
                                 | std::io::ErrorKind::ConnectionReset

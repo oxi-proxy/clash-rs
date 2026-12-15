@@ -1,9 +1,9 @@
 use crate::{
-    app::router::rules::geodata::str_matcher::{Matcher, try_new_matcher},
-    common::{
-        domain_trie::DomainSuffixTrie,
+    app::{
         geodata::geodata_proto::{Domain, domain::Type},
+        router::rules::geodata::str_matcher::{Matcher, try_new_matcher},
     },
+    common::domain_trie::DomainSuffixTrie,
 };
 use aho_corasick::AhoCorasick;
 use std::collections::HashSet;

@@ -3,8 +3,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use super::{RuleSets, normalize_domain};
-use crate::common::{mmdb::MmdbLookup, trie};
+use super::RuleSets;
+use crate::{
+    app::mmdb::MmdbLookup,
+    common::{domain_name::normalize_domain, trie},
+};
 
 /// A shared, lazily-populated MMDB handle.  The `OnceLock` starts empty and is
 /// filled in after the `OutboundManager` (and its full outbound registry) is
@@ -153,7 +156,7 @@ impl FallbackFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::mmdb::{MmdbLookupCountry, MockMmdbLookupTrait};
+    use crate::app::mmdb::{MmdbLookupCountry, MockMmdbLookupTrait};
 
     fn mmdb() -> PendingMmdb {
         let mut mmdb = MockMmdbLookupTrait::new();

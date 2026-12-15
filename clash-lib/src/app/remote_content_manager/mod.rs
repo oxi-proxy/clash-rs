@@ -1,9 +1,10 @@
 use super::dns::ThreadSafeDNSResolver;
 use crate::{
-    app::net::{OutboundInterface, SocketMark},
+    app::net::OutboundInterface,
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         singleflight::SingleFlight,
+        socket_mark::SocketMark,
         timed_future::TimedFuture,
         tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,

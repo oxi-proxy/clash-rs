@@ -33,7 +33,7 @@ pub struct FakeDns {
 impl FakeDns {
     pub fn should_skip(&self, domain: &str) -> bool {
         // Entries are stored normalized; clients may randomize the case.
-        let domain = crate::app::dns::normalize_domain(domain);
+        let domain = crate::common::domain_name::normalize_domain(domain);
         self.skipped_hostnames.search(&domain).is_some()
             || self.rule_sets.matches(&self.skipped_rule_sets, &domain)
     }
@@ -159,7 +159,7 @@ impl Pool {
     }
 
     pub async fn lookup(&self, host: &str) -> net::IpAddr {
-        let host = &crate::app::dns::normalize_domain(host);
+        let host = &crate::common::domain_name::normalize_domain(host);
         let mut leased = self.leased.write().await;
         if let Some(ip) = leased.store.get_by_host(host).await
             && self.allocatable(ip)

@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::{app::dns::unicode_domain, session};
+use crate::{common::domain_name::unicode_domain, session};
 
 use super::RuleMatcher;
 

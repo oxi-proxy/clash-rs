@@ -1,14 +1,13 @@
 use crate::{
-    app::net::{SharedOutboundInterface, SocketMark},
+    app::net::SharedOutboundInterface,
+    common::socket_mark::SocketMark,
     config::internal::proxy::PROXY_DIRECT,
     dns::{
         ClashResolver, EdnsClientSubnet, RuleDispatch, ThreadSafeDNSClient,
         dns_client::{DNSNetMode, DnsClient, Opts},
     },
-    proxy::{
-        self,
-        utils::{OutboundHandlerRegistry, SharedOutboundHandler},
-    },
+    proxy,
+    proxy::utils::{OutboundHandlerRegistry, SharedOutboundHandler},
 };
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::sync::Arc;

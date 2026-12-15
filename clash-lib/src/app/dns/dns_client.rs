@@ -1,5 +1,5 @@
 use super::{ClashResolver, Client, EdnsClientSubnet, runtime::DnsRuntimeProvider};
-use crate::app::net::SocketMark;
+use crate::common::socket_mark::SocketMark;
 use std::{
     fmt::{Debug, Display, Formatter},
     net::{self, IpAddr},

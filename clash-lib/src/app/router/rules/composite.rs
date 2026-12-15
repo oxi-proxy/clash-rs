@@ -7,10 +7,11 @@ use tracing::warn;
 
 use crate::{
     app::{
+        geodata::GeoDataLookup,
+        mmdb::MmdbLookup,
         remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
         router::{RuleMatcher, map_rule_type, rules::geodata::GeoSiteMatcher},
     },
-    common::{geodata::GeoDataLookup, mmdb::MmdbLookup},
     config::internal::rule::{RuleKind, RuleType},
     session,
 };
@@ -1011,9 +1012,9 @@ mod tests {
     #[test]
     fn test_missing_geosite_disables_enclosing_not_rule_while_valid_geosite_negates()
     {
-        use crate::{
-            app::router::rules::geodata::DomainGroupMatcher,
-            common::geodata::{GeoDataLookup, MockGeoDataLookupTrait},
+        use crate::app::{
+            geodata::{GeoDataLookup, MockGeoDataLookupTrait},
+            router::rules::geodata::DomainGroupMatcher,
         };
         use std::sync::Arc;
 

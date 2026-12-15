@@ -1,5 +1,5 @@
 use crate::{
-    app::net::SocketMark,
+    common::socket_mark::SocketMark,
     proxy::{AnyDatagram, AnyStream},
 };
 use std::{

@@ -1,5 +1,5 @@
 use crate::{
-    app::net::SocketMark,
+    common::socket_mark::SocketMark,
     dns::{
         Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
         helper::make_clients,

@@ -2,15 +2,12 @@ pub use super::dns_client::DNSNetMode;
 use super::filters::{DomainFilter, FallbackFilter, FallbackMatcher, FallbackRule};
 use crate::{
     Error,
-    app::{
-        net::{OutboundInterface, SocketMark, get_interface_by_name},
-        remote_content_manager::providers::rule_provider::RuleSetBehavior,
-    },
-    common::trie,
+    app::net::{OutboundInterface, get_interface_by_name},
+    common::{domain_name::normalize_domain, socket_mark::SocketMark, trie},
     config::{
         def::{
             DNSListen, DNSMode, EdnsClientSubnet as DefEdnsClientSubnet,
-            RuleProviderDef,
+            RuleProviderDef, RuleSetBehavior,
         },
         internal::rule::{RuleKind, RuleType},
         utils::OneOrMany,
@@ -358,7 +355,7 @@ impl Config {
             } else {
                 let domains = key
                     .split(',')
-                    .map(|x| super::normalize_domain(x.trim()))
+                    .map(|x| normalize_domain(x.trim()))
                     .collect::<Vec<_>>();
                 for domain in &domains {
                     if !trie::valid_and_split_domain(domain).1 {
@@ -414,7 +411,7 @@ impl Config {
                 })
                 .collect::<Vec<_>>();
             if !ips.is_empty() {
-                tree.insert(&super::normalize_domain(host), Arc::new(ips));
+                tree.insert(&normalize_domain(host), Arc::new(ips));
             }
         }
 

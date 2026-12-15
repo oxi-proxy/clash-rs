@@ -8,8 +8,8 @@ use listeners::{Listener, Protocol, SocketState};
 use tokio::sync::Mutex;
 
 use crate::{
-    app::net::Interface,
     common::singleflight::SingleFlight,
+    config::internal::config::Interface,
     session::{Network, ProcessInfo},
 };
 

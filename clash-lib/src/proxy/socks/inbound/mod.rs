@@ -1,4 +1,4 @@
-use crate::app::net::SocketMark;
+use crate::common::socket_mark::SocketMark;
 mod datagram;
 mod stream;
 

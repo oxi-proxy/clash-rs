@@ -13,7 +13,7 @@ use super::{
     config::BindAddress,
     listener::{CommonInboundOpts, InboundOpts},
 };
-use crate::{Error, app::net::SocketMark, session::SocksAddr};
+use crate::{Error, common::socket_mark::SocketMark, session::SocksAddr};
 
 // The map and comma-separated forms describe the same listener.
 #[derive(Deserialize)]

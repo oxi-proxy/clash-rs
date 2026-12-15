@@ -1,13 +1,13 @@
 use crate::{
     Error,
     app::dns::helper::{build_dns_response_message, is_server_failure},
-    common::{singleflight::SingleFlight, trie},
+    common::{domain_name::normalize_domain, singleflight::SingleFlight, trie},
     dns::{
         ClashResolver, ResolverKind, RuleSets, ThreadSafeDNSClient,
         ThreadSafeDNSResolver,
         fakeip::FakeDns,
         filters::{Decision, FallbackFilter, PendingMmdb},
-        normalize_domain, parse_ip_literal,
+        parse_ip_literal,
     },
 };
 use anyhow::anyhow;

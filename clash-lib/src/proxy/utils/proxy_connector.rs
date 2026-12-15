@@ -1,4 +1,4 @@
-use crate::app::net::SocketMark;
+use crate::common::socket_mark::SocketMark;
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
 use std::{

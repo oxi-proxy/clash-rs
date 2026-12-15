@@ -10,7 +10,7 @@
 //!    proxying (Hysteria2 frame format) and sends QUIC datagrams for UDP
 //!    proxying.
 
-use crate::app::net::SocketMark;
+use crate::common::socket_mark::SocketMark;
 use std::{
     collections::HashMap,
     net::SocketAddr,

@@ -2,12 +2,11 @@ use super::{
     geodata::{
         DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData, GeoDataLookup, GeoDataLookupTrait,
     },
-    http::HttpClient,
+    http_client::{HttpClient, download_to_temp},
     mmdb::{
         DEFAULT_ASN_MMDB_DOWNLOAD_URL, DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL, Mmdb,
         MmdbLookup, MmdbLookupAsn, MmdbLookupCountry, MmdbLookupTrait,
     },
-    utils::download_to_temp,
 };
 use crate::{
     app::router::rules::geodata::{DomainGroupMatcher, SuccinctMatcherGroup},

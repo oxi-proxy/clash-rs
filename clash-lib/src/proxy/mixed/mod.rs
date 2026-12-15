@@ -1,7 +1,6 @@
 use crate::{
     Dispatcher,
-    app::net::SocketMark,
-    common::auth::ThreadSafeAuthenticator,
+    common::{auth::ThreadSafeAuthenticator, socket_mark::SocketMark},
     proxy::utils::{AllowLan, TcpAcceptor},
     session::{Network, Session, Type},
 };

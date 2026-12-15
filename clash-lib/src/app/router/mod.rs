@@ -28,7 +28,7 @@ use tracing::{error, info, trace, warn};
 
 pub(crate) mod rules;
 
-use crate::common::{geodata::GeoDataLookup, mmdb::MmdbLookup};
+use crate::app::{geodata::GeoDataLookup, mmdb::MmdbLookup};
 pub use rules::RuleMatcher;
 
 pub struct Router {
@@ -541,10 +541,10 @@ mod tests {
     use anyhow::Ok;
 
     use crate::{
-        app::dns::{MockClashResolver, SystemResolver},
-        common::{
+        app::{
+            dns::{MockClashResolver, SystemResolver},
             geodata::{DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData},
-            http::HttpClient,
+            http_client::HttpClient,
             mmdb::{DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL, Mmdb},
         },
         config::internal::rule::{RuleKind, RuleType},
@@ -569,9 +569,11 @@ mod tests {
 
     #[test]
     fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
-        use crate::app::remote_content_manager::providers::rule_provider::{
-            RuleProviderImpl, RuleProviderOptions, RuleSetBehavior, RuleSetFormat,
-            ThreadSafeRuleProvider,
+        use crate::{
+            app::remote_content_manager::providers::rule_provider::{
+                RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+            },
+            config::def::{RuleSetBehavior, RuleSetFormat},
         };
         use std::collections::HashMap;
 
@@ -612,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn test_ip_asn_in_match_route() -> anyhow::Result<()> {
         use crate::{
-            common::mmdb::{MmdbLookup, MmdbLookupAsn, MockMmdbLookupTrait},
+            app::mmdb::{MmdbLookup, MmdbLookupAsn, MockMmdbLookupTrait},
             session::SocksAddr,
         };
         use std::collections::HashMap;
@@ -682,9 +684,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_rule_set_resolution_in_match_route() -> anyhow::Result<()> {
-        use crate::{
-            app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
-            config::internal::config::{InlineRuleProvider, RuleProviderDef},
+        use crate::config::{
+            def::RuleSetBehavior,
+            internal::config::{InlineRuleProvider, RuleProviderDef},
         };
         use std::collections::HashMap;
 
@@ -757,9 +759,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_should_find_process() -> anyhow::Result<()> {
-        use crate::{
-            app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
-            config::internal::config::{InlineRuleProvider, RuleProviderDef},
+        use crate::config::{
+            def::RuleSetBehavior,
+            internal::config::{InlineRuleProvider, RuleProviderDef},
         };
         use std::collections::HashMap;
 
@@ -848,7 +850,7 @@ mod tests {
     /// not once per rule.
     #[tokio::test]
     async fn geo_lookup_runs_once_per_match() -> anyhow::Result<()> {
-        let mut mmdb = crate::common::mmdb::MockMmdbLookupTrait::new();
+        let mut mmdb = crate::app::mmdb::MockMmdbLookupTrait::new();
         mmdb.expect_lookup_country()
             .times(1)
             .returning(|_| Err(std::io::Error::other("not found")));
@@ -1116,7 +1118,7 @@ mod tests {
     async fn missing_geosite_category_degrades_without_panicking()
     -> anyhow::Result<()> {
         use super::{Error, HashMap, Router, ThreadSafeDNSResolver};
-        use crate::common::geodata::{GeoDataLookup, MockGeoDataLookupTrait};
+        use crate::app::geodata::{GeoDataLookup, MockGeoDataLookupTrait};
 
         let mock_resolver: ThreadSafeDNSResolver =
             Arc::new(MockClashResolver::new());
@@ -1182,9 +1184,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_rule_set_and_bad_provider_url_are_errors() -> anyhow::Result<()>
     {
-        use crate::{
-            app::remote_content_manager::providers::rule_provider::RuleSetBehavior,
-            config::internal::config::{HttpRuleProvider, RuleProviderDef},
+        use crate::config::{
+            def::RuleSetBehavior,
+            internal::config::{HttpRuleProvider, RuleProviderDef},
         };
         use std::collections::HashMap;
 

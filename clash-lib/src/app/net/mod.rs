@@ -1,19 +1,17 @@
-mod socket_mark;
 pub mod sys;
-pub use socket_mark::SocketMark;
 #[cfg(feature = "tun")]
 pub(crate) use sys::ReceivingTun;
 
+use crate::config::internal::config::Interface;
 use network_interface::{
     NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
 };
 use std::{
-    fmt::Display,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tracing::trace;
 
 /// An outbound interface that can be replaced while the runtime is active.
@@ -347,34 +345,6 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
     );
 
     all_outbounds.into_iter().next()
-}
-
-/// Represents a network interface in configuration.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub enum Interface {
-    IpAddr(IpAddr),
-    Name(String),
-}
-
-impl From<&str> for Interface {
-    fn from(s: &str) -> Self {
-        Self::Name(s.to_owned())
-    }
-}
-
-impl From<IpAddr> for Interface {
-    fn from(ip: IpAddr) -> Self {
-        Self::IpAddr(ip)
-    }
-}
-
-impl Display for Interface {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Interface::IpAddr(ip) => write!(f, "{ip}"),
-            Interface::Name(name) => write!(f, "{name}"),
-        }
-    }
 }
 
 impl Interface {

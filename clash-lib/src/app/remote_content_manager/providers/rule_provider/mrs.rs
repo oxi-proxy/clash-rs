@@ -9,11 +9,11 @@ use tracing::{debug, error, warn};
 
 use crate::{
     app::remote_content_manager::providers::rule_provider::{
-        RuleSetBehavior,
         cidr_trie::CidrTrie,
         provider::{RuleContent, RuleSet},
     },
     common::succinct_set::DomainSet,
+    config::def::RuleSetBehavior,
 };
 
 // MRS Magic bytes for version 1

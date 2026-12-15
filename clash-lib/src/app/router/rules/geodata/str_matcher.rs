@@ -1,4 +1,4 @@
-use crate::common::geodata::{compile_domain_regex, geodata_proto::domain::Type};
+use crate::app::geodata::{compile_domain_regex, geodata_proto::domain::Type};
 
 pub trait Matcher: Send + Sync {
     fn matches(&self, url: &str) -> bool;

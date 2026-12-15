@@ -31,9 +31,9 @@ use super::io::{PacketConsumer, PacketProducer, ReadProducer, WriteConsumer};
 use crate::{
     app::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-        net::{OutboundInterface, SocketMark},
+        net::OutboundInterface,
     },
-    common::io::Guarded,
+    common::{io::Guarded, socket_mark::SocketMark},
     proxy::{
         AnyStream, Connected,
         datagram::{UdpPacket, is_sink_closed},

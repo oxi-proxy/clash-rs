@@ -1,7 +1,7 @@
 use super::{ProviderVehicle, ProviderVehicleType};
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
-    common::http::{HttpClient, HttpHeaders},
+    app::{dns::ThreadSafeDNSResolver, http_client::HttpClient},
+    common::http::HttpHeaders,
 };
 
 use async_trait::async_trait;
@@ -147,7 +147,7 @@ mod tests {
             Default::default(),
             r.clone(),
         );
-        v.http_client = crate::common::http::HttpClient::new(
+        v.http_client = crate::app::http_client::HttpClient::new(
             r,
             None,
             Some(std::time::Duration::from_millis(200)),

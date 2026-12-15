@@ -9,10 +9,7 @@ use tracing::{info, warn};
 
 use crate::{
     Error,
-    common::{
-        http::{HttpClient, forces_download},
-        utils::download_to_temp,
-    },
+    app::http_client::{HttpClient, download_to_temp, forces_download},
     config::safe_paths::SafePaths,
 };
 

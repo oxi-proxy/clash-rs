@@ -135,10 +135,8 @@ impl Stream for Socks5Datagram {
 mod tests {
     use super::*;
     use crate::{
-        app::{
-            dns::ThreadSafeDNSResolver,
-            net::{OutboundInterface, SocketMark},
-        },
+        app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
+        common::socket_mark::SocketMark,
         proxy::{
             Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
             datagram::PacketDatagram,

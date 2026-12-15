@@ -1,6 +1,6 @@
 use crate::{
-    app::{dispatcher::Dispatcher, net::SocketMark},
-    common::errors::new_io_error,
+    app::dispatcher::Dispatcher,
+    common::{errors::new_io_error, socket_mark::SocketMark},
     proxy::utils::TcpAcceptor,
     session::{Network, Session, SocksAddr, Type},
 };

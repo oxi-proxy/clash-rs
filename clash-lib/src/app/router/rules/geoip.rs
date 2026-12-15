@@ -1,7 +1,7 @@
 use tracing::warn;
 
 use super::RuleMatcher;
-use crate::{common::mmdb::MmdbLookup, session::Session};
+use crate::{app::mmdb::MmdbLookup, session::Session};
 
 #[derive(Clone)]
 pub struct GeoIP {

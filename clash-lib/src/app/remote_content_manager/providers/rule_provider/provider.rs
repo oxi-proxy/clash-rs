@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    fmt::Display,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
@@ -15,7 +14,9 @@ use super::cidr_trie::CidrTrie;
 use crate::{
     Error,
     app::{
-        dns::{ThreadSafeDNSResolver, normalize_domain, punycode, unicode_domain},
+        dns::ThreadSafeDNSResolver,
+        geodata::GeoDataLookup,
+        mmdb::MmdbLookup,
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
@@ -23,56 +24,20 @@ use crate::{
         router::{RuleMatcher, map_rule_type},
     },
     common::{
-        errors::map_io_error, geodata::GeoDataLookup, mmdb::MmdbLookup,
+        domain_name::{normalize_domain, punycode, unicode_domain},
+        errors::map_io_error,
         succinct_set, trie,
     },
-    config::internal::rule::{RuleKind, RuleType, split_rule_tokens},
+    config::{
+        def::{RuleSetBehavior, RuleSetFormat},
+        internal::rule::{RuleKind, RuleType, split_rule_tokens},
+    },
     session::Session,
 };
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct ProviderScheme {
     pub payload: Vec<String>,
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum RuleSetFormat {
-    #[default]
-    Yaml,
-    Text,
-    Mrs,
-}
-
-impl Display for RuleSetFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RuleSetFormat::Yaml => write!(f, "yaml"),
-            RuleSetFormat::Text => write!(f, "text"),
-            RuleSetFormat::Mrs => write!(f, "mrs"),
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum RuleSetBehavior {
-    /// Rule contents will be built into a DomainSet
-    Domain,
-    /// Rule contents will be built into a IpCidr Trie
-    Ipcidr,
-    /// Classical line based rules
-    Classical,
-}
-
-impl Display for RuleSetBehavior {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RuleSetBehavior::Domain => write!(f, "Domain"),
-            RuleSetBehavior::Ipcidr => write!(f, "IPCIDR"),
-            RuleSetBehavior::Classical => write!(f, "Classical"),
-        }
-    }
 }
 
 pub enum RuleContent {
@@ -683,14 +648,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     use crate::app::dns::MockClashResolver;
     use crate::{
-        app::remote_content_manager::providers::{
-            MockProviderVehicle, Provider, ProviderVehicleType,
-            rule_provider::{
-                RuleProviderImpl, RuleProviderOptions, RuleSetBehavior,
-                RuleSetFormat, provider::RuleProvider,
+        app::{
+            geodata::MockGeoDataLookupTrait,
+            mmdb::MockMmdbLookupTrait,
+            remote_content_manager::providers::{
+                MockProviderVehicle, Provider, ProviderVehicleType,
+                rule_provider::{
+                    RuleProviderImpl, RuleProviderOptions, provider::RuleProvider,
+                },
             },
         },
-        common::{geodata::MockGeoDataLookupTrait, mmdb::MockMmdbLookupTrait},
+        config::def::{RuleSetBehavior, RuleSetFormat},
         session::{Session, SocksAddr},
     };
     use std::{path::Path, sync::Arc, time::Duration};

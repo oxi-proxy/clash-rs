@@ -1,5 +1,5 @@
 use crate::{
-    app::net::SocketMark,
+    common::socket_mark::SocketMark,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
 };
 mod stream;

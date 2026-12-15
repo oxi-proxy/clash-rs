@@ -1,11 +1,8 @@
-use crate::common::http::HttpClient;
-use futures::StreamExt;
 use rand::distr::uniform::{SampleRange, SampleUniform};
 use sha2::Digest;
 use std::{
     fmt::Write,
     path::Path,
-    pin::pin,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -104,37 +101,6 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         std::fs::write(path, data)?;
     }
     Ok(())
-}
-
-pub async fn download<P>(
-    url: &str,
-    path: P,
-    http_client: &HttpClient,
-) -> anyhow::Result<()>
-where
-    P: AsRef<Path> + std::marker::Send,
-{
-    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
-    let tmp = download_to_temp(url, parent, http_client).await?;
-    if let Err(e) = tmp.persist(path.as_ref()) {
-        std::fs::copy(e.file.path(), path.as_ref())?;
-    }
-    Ok(())
-}
-
-/// Keep the candidate in the destination directory until the caller validates
-/// it.
-pub async fn download_to_temp(
-    url: &str,
-    parent: &Path,
-    http_client: &HttpClient,
-) -> anyhow::Result<tempfile::NamedTempFile> {
-    let mut stream = pin!(http_client.get(url, Default::default()).await?);
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    while let Some(chunk) = stream.next().await {
-        std::io::Write::write_all(&mut tmp, &chunk?)?;
-    }
-    Ok(tmp)
 }
 
 #[cfg(all(test, unix))]

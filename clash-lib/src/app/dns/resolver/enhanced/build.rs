@@ -1,7 +1,7 @@
 use super::{EnhancedResolver, Policy, ResponseCacheState};
 use crate::{
     app::{net::SharedOutboundInterface, profile::ThreadSafeCacheFile},
-    common::trie,
+    common::{domain_name::normalize_domain, trie},
     config::def::DNSMode,
     dns::{
         Config, RuleDispatch, ThreadSafeDNSClient,
@@ -9,7 +9,6 @@ use crate::{
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::PendingMmdb,
         helper::make_clients,
-        normalize_domain,
     },
 };
 use std::{

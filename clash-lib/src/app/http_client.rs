@@ -1,10 +1,11 @@
 use crate::{
     app::{
-        dispatcher::Dispatcher,
-        dns::{ThreadSafeDNSResolver, normalize_domain},
+        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver,
         outbound::manager::ThreadSafeOutboundManager,
     },
-    common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
+    common::{
+        domain_name::normalize_domain, errors::map_io_error, tls::GLOBAL_ROOT_STORE,
+    },
     config::internal::proxy::PROXY_DIRECT,
     proxy::{AnyStream, direct, utils::OutboundHandlerRegistry},
     session::{Session, SocksAddr},
@@ -15,10 +16,10 @@ use futures::{Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, header};
 use http_body_util::{BodyDataStream, Empty};
 use hyper_util::rt::TokioIo;
-use std::{io, sync::Arc};
+use std::{io, path::Path, pin::pin, sync::Arc};
 use tracing::{debug, trace, warn};
 
-use super::DEFAULT_USER_AGENT;
+use crate::common::http::DEFAULT_USER_AGENT;
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -313,4 +314,34 @@ pub(crate) fn fragment_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 /// Whether a download URL asks for `#force=true`.
 pub(crate) fn forces_download(url: &str) -> bool {
     fragment_param(url, "force") == Some("true")
+}
+pub async fn download<P>(
+    url: &str,
+    path: P,
+    http_client: &HttpClient,
+) -> anyhow::Result<()>
+where
+    P: AsRef<Path> + std::marker::Send,
+{
+    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
+    let tmp = download_to_temp(url, parent, http_client).await?;
+    if let Err(e) = tmp.persist(path.as_ref()) {
+        std::fs::copy(e.file.path(), path.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Keep the candidate in the destination directory until the caller validates
+/// it.
+pub async fn download_to_temp(
+    url: &str,
+    parent: &Path,
+    http_client: &HttpClient,
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    let mut stream = pin!(http_client.get(url, Default::default()).await?);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    while let Some(chunk) = stream.next().await {
+        std::io::Write::write_all(&mut tmp, &chunk?)?;
+    }
+    Ok(tmp)
 }
