@@ -161,6 +161,17 @@ pub enum RunMode {
     Direct,
 }
 
+impl RunMode {
+    /// Reads back a mode stored with `as u8`.
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            v if v == Self::Global as u8 => Self::Global,
+            v if v == Self::Direct as u8 => Self::Direct,
+            _ => Self::Rule,
+        }
+    }
+}
+
 impl Display for RunMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1074,8 +1085,15 @@ mod tests {
     ))]
     use crate::config::internal::proxy::OutboundProxyProtocol;
 
-    use super::{Config, RuleProviderDef};
+    use super::{Config, RuleProviderDef, RunMode};
     use crate::config::internal::listener::InboundProviderDef;
+
+    #[test]
+    fn run_mode_round_trips_through_u8() {
+        for mode in [RunMode::Global, RunMode::Rule, RunMode::Direct] {
+            assert!(RunMode::from_u8(mode as u8) == mode);
+        }
+    }
 
     #[test]
     fn parse_simple() {

@@ -21,13 +21,15 @@ use crate::{
 use futures::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
 // of the crate.
-use arc_swap::ArcSwap;
 use portable_atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Debug, Formatter},
     net::SocketAddr,
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, sync::RwLock, task::JoinHandle, time::Instant};
@@ -50,7 +52,8 @@ pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
     resolver: ThreadSafeDNSResolver,
-    mode: Arc<ArcSwap<RunMode>>,
+    /// A `RunMode`.
+    mode: Arc<AtomicU8>,
     manager: Arc<Manager>,
     dial_failures: DialFailures,
     tcp_buffer_size: usize,
@@ -75,7 +78,7 @@ impl Dispatcher {
             outbound_manager,
             router,
             resolver,
-            mode: Arc::new(ArcSwap::from_pointee(mode)),
+            mode: Arc::new(AtomicU8::new(mode as u8)),
             manager: statistics_manager,
             dial_failures: DialFailures::default(),
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
@@ -90,11 +93,11 @@ impl Dispatcher {
     pub fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 
-        self.mode.store(Arc::new(mode));
+        self.mode.store(mode as u8, Ordering::Relaxed);
     }
 
     pub fn get_mode(&self) -> RunMode {
-        **self.mode.load()
+        RunMode::from_u8(self.mode.load(Ordering::Relaxed))
     }
 
     /// Dial a connection originating in the core using the active routing
@@ -139,7 +142,7 @@ impl Dispatcher {
 
         sess.destination = dest.clone();
 
-        let mode = **self.mode.load();
+        let mode = self.get_mode();
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -396,7 +399,7 @@ impl Dispatcher {
                     *addr = addr.to_canonical();
                 }
 
-                let mode = **mode.load();
+                let mode = RunMode::from_u8(mode.load(Ordering::Relaxed));
                 let key = RouteKey {
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                     dst_addr: packet.dst_addr.clone(),
