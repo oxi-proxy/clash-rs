@@ -37,7 +37,7 @@ use crate::{
     common::{io::join_prefixed, tls::resolve_server_cert_and_key},
     config::internal::listener::InboundUser,
     proxy::{
-        datagram::{PacketDatagram, PacketIo, UdpPacket},
+        datagram::{PacketDatagram, PacketIo, UdpPacket, sink_closed},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::InboundHandlerTrait,
         utils::{AllowLan, SourceFilter, ToCanonical},
@@ -475,13 +475,22 @@ impl UdpSessionInput {
         }
     }
 
-    fn touch(&mut self) {
+    /// A reply keeps the session open. Fails once it has ended, because a new
+    /// session may already use the id.
+    fn on_reply(&mut self) -> std::io::Result<()> {
+        if self.rx.is_closed() {
+            return Err(sink_closed(
+                std::io::ErrorKind::BrokenPipe,
+                "the udp session has ended",
+            ));
+        }
         self.last_active = Instant::now();
+        Ok(())
     }
 
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<HysUdpPacket>> {
         if let Poll::Ready(pkt) = self.rx.poll_recv(cx) {
-            self.touch();
+            self.last_active = Instant::now();
             return Poll::Ready(pkt);
         }
         // The timer moves only when it fires, not with every packet.
@@ -651,7 +660,7 @@ impl PacketIo for Hysteria2InboundIo {
         _cx: &mut Context<'_>,
         pkt: &mut UdpPacket,
     ) -> Poll<std::io::Result<()>> {
-        self.input.touch();
+        self.input.on_reply()?;
         let max_size = self.conn.max_datagram_size().unwrap_or(1200);
         // The client matches replies by the address they come from.
         let frags = Fragments::new(
@@ -687,6 +696,7 @@ impl PacketIo for Hysteria2InboundIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::datagram::is_sink_closed;
 
     fn packet(session_id: u32, data: &'static [u8]) -> HysUdpPacket {
         HysUdpPacket {
@@ -736,7 +746,7 @@ mod tests {
         let half = UDP_IDLE_TIMEOUT / 2;
         for _ in 0..4 {
             assert!(tokio::time::timeout(half, recv(&mut old)).await.is_err());
-            old.touch();
+            old.on_reply()?;
         }
         let idle = Instant::now();
         assert_eq!(recv(&mut old).await, None);
@@ -744,6 +754,8 @@ mod tests {
 
         let mut new = start(&mut sessions, packet(1, b"new"))?;
         assert_eq!(recv(&mut new).await.as_deref(), Some(&b"new"[..]));
+        assert!(old.on_reply().is_err_and(|e| is_sink_closed(&e)));
+        new.on_reply()?;
         Ok(())
     }
 
