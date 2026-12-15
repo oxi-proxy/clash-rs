@@ -103,6 +103,7 @@ impl<S, C> ChunkedStream<S, C> {
         }
     }
 
+    #[cfg(feature = "shadowsocks")]
     pub fn codec(&self) -> &C {
         &self.codec
     }
@@ -116,6 +117,7 @@ impl<S, C> ChunkedStream<S, C> {
         self.passthrough = true;
     }
 
+    #[cfg(any(feature = "shadowsocks", test))]
     /// The inner stream and any raw bytes read from it but not decoded.
     /// Decoded payload not yet read and pending output are dropped.
     pub fn into_parts(mut self) -> (S, BytesMut) {
