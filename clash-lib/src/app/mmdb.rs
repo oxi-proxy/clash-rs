@@ -1,7 +1,6 @@
-use super::http_client::{HttpClient, forces_download};
+use super::http_client::{HttpClient, download, forces_download};
 use crate::{
     Error,
-    app::http_client::download,
     common::errors::{map_io_error, new_io_error},
 };
 use maxminddb::geoip2;
