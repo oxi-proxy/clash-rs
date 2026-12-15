@@ -609,7 +609,7 @@ impl Manager {
     }
 
     /// Test helper: directly populate `user_period_stats` to simulate closed
-    /// connections without going through the full `Tracked` machinery.
+    /// connections without going through the full `Tracker` machinery.
     #[cfg(test)]
     pub async fn inject_closed_user_bytes(
         &self,

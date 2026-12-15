@@ -10,14 +10,18 @@ use futures::{TryFutureExt, future::BoxFuture};
 
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
-    Method, Request, Response, Uri, body::Incoming, server::conn::http1,
-    upgrade::OnUpgrade,
+    Method, Request, Response, Uri,
+    body::Incoming,
+    server::conn::http1,
+    upgrade::{OnUpgrade, Upgraded},
 };
 
 use hyper_util::{
     client::legacy::Client,
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
+
+use tokio::io::AsyncReadExt;
 
 type HttpClient = Client<Connector, Incoming>;
 use tracing::{debug, instrument, warn};
@@ -54,6 +58,17 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
     })
 }
 
+/// Takes the client's stream back from hyper, which may have read ahead.
+fn into_stream(upgraded: Upgraded) -> Option<AnyStream> {
+    let parts = upgraded.downcast::<TokioIo<AnyStream>>().ok()?;
+    let (r, w) = tokio::io::split(parts.io.into_inner());
+    Some(Box::new(tokio::io::join(
+        // a copy, to let go of hyper's whole read buffer
+        std::io::Cursor::new(parts.read_buf.to_vec()).chain(r),
+        w,
+    )))
+}
+
 async fn proxy(
     mut req: Request<hyper::body::Incoming>,
     src: SocketAddr,
@@ -74,6 +89,10 @@ async fn proxy(
                 tokio::task::spawn(async move {
                     match hyper::upgrade::on(req).await {
                         Ok(upgraded) => {
+                            let Some(stream) = into_stream(upgraded) else {
+                                warn!("HTTP CONNECT on an unknown stream");
+                                return;
+                            };
                             let sess = Session {
                                 network: Network::Tcp,
                                 typ: Type::HttpConnect,
@@ -84,12 +103,7 @@ async fn proxy(
                                 ..Default::default()
                             };
 
-                            dispatcher
-                                .dispatch_stream(
-                                    sess,
-                                    Box::new(TokioIo::new(upgraded)),
-                                )
-                                .await
+                            dispatcher.dispatch_stream(sess, stream).await
                         }
                         Err(e) => warn!("HTTP handshake failure, {}", e),
                     }
@@ -154,6 +168,7 @@ async fn tunnel(
         16 * 1024,
         TIMEOUT,
         TIMEOUT,
+        None,
     )
     .await
     .map_err(|e| ProxyError::General(format!("{e:?}")))?;
@@ -224,6 +239,52 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The client may send data right behind its CONNECT request.
+    #[tokio::test]
+    async fn connect_returns_the_client_stream_and_early_data() -> anyhow::Result<()>
+    {
+        use anyhow::Context;
+        use tokio::io::AsyncWriteExt;
+
+        for early in ["", "early"] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let server: AnyStream = Box::new(server);
+            let request = format!("CONNECT a.test:443 HTTP/1.1\r\n\r\n{early}");
+            client.write_all(request.as_bytes()).await?;
+
+            let (tx, mut upgraded) = tokio::sync::mpsc::channel(1);
+            let service = hyper::service::service_fn(move |req| {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(hyper::upgrade::on(req).await).await;
+                });
+                std::future::ready(Ok::<_, std::io::Error>(Response::new(Empty::<
+                    Bytes,
+                >::new(
+                ))))
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(server), service)
+                .with_upgrades()
+                .await?;
+            let upgraded = upgraded.recv().await.context("no upgrade")??;
+            let mut stream = into_stream(upgraded).context("not our stream")?;
+
+            client.write_all(b" data").await?;
+            client.shutdown().await?;
+            let mut received = String::new();
+            stream.read_to_string(&mut received).await?;
+            assert_eq!(received, format!("{early} data"));
+
+            stream.write_all(b"reply").await?;
+            stream.shutdown().await?;
+            let mut received = String::new();
+            client.read_to_string(&mut received).await?;
+            assert!(received.ends_with("\r\n\r\nreply"), "{received}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn ip_literals_are_not_taken_for_domains() -> anyhow::Result<()> {
