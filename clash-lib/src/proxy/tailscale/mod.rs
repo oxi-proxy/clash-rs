@@ -18,7 +18,7 @@ use tailscale::config::{BadFormatBehavior, load_key_file};
 use tokio::sync::Mutex;
 
 use crate::{
-    app::dns::{ThreadSafeDNSResolver, destination_resolver},
+    app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::{Session, SocksAddr},
@@ -282,7 +282,7 @@ impl OutboundHandler for Handler {
             SocksAddr::Ip(addr) => addr.ip(),
             SocksAddr::Domain(host, _) => match resolve_peer(&device, host).await {
                 Some(ip) => ip,
-                None => destination_resolver(&resolver, sess)
+                None => resolver
                     .resolve(host, false)
                     .await
                     .map_err(map_io_error)?
@@ -348,7 +348,6 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        let resolver = destination_resolver(&resolver, sess);
         let d = datagram::new_datagram(udp, device, resolver);
         Ok(Connected::new(Box::new(d), self.name()))
     }
