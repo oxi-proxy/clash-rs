@@ -1,66 +1,40 @@
 use async_trait::async_trait;
-
-use std::{fmt::Debug, io};
-use tracing::debug;
+use std::fmt::Debug;
 
 use crate::{
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::{
-            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
-        },
-    },
+    app::remote_content_manager::ProxyHealth,
     proxy::{
-        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        group::GroupProxyAPIResponse,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        AnyOutboundHandler, OutboundType,
+        group::{Group, GroupProxyAPIResponse, SelectingGroup},
     },
     session::Session,
 };
 
-#[derive(Default, Clone)]
-pub struct HandlerOptions {
-    pub common_opts: HandlerCommonOptions,
-    pub name: String,
-}
-
 pub struct Handler {
-    opts: HandlerOptions,
-    providers: Vec<ArcProxyProvider>,
+    group: Group,
     proxy_health: ProxyHealth,
 }
 
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Fallback")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .finish()
     }
 }
 
 impl Handler {
-    pub fn new(
-        opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-        proxy_health: ProxyHealth,
-    ) -> Self {
+    pub fn new(group: Group, proxy_health: ProxyHealth) -> Self {
         Self {
-            opts,
-            providers,
+            group,
             proxy_health,
         }
     }
 
-    async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
-    }
-
     async fn find_alive_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxies = self.get_proxies(touch).await;
+        let proxies = self.group.proxies(touch).await;
         for proxy in proxies.iter() {
             if self.proxy_health.alive(proxy).await {
-                debug!("`{}` fallback to `{}`", self.name(), proxy.name());
                 return Some(proxy.clone());
             }
         }
@@ -68,96 +42,21 @@ impl Handler {
     }
 }
 
-impl DialWithConnector for Handler {}
+impl SelectingGroup for Handler {
+    const PROTO: OutboundType = OutboundType::Fallback;
 
-#[async_trait]
-impl OutboundHandler for Handler {
-    /// The name of the outbound handler
-    fn name(&self) -> &str {
-        &self.opts.name
-    }
-
-    /// The protocol of the outbound handler
-    /// only contains Type information, do not rely on the underlying value
-    fn proto(&self) -> OutboundType {
-        OutboundType::Fallback
-    }
-
-    /// whether the outbound handler support UDP
-    async fn support_udp(&self) -> bool {
-        match self.find_alive_proxy(false).await {
-            Some(proxy) => proxy.support_udp().await,
-            None => false,
-        }
-    }
-
-    /// connect to remote target via TCP
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let proxy = self.find_alive_proxy(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        let s = proxy.connect_stream(sess, resolver).await?;
-
-        Ok(s.through(self.name()))
-    }
-
-    /// connect to remote target via UDP
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let proxy = self.find_alive_proxy(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        let s = proxy.connect_datagram(sess, resolver).await?;
-
-        Ok(s.through(self.name()))
-    }
-
-    async fn support_connector(&self) -> ConnectorType {
-        ConnectorType::Tcp
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedStream> {
-        let proxy = self.find_alive_proxy(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        let s = proxy
-            .connect_stream_with_connector(sess, resolver, connector)
-            .await?;
-        Ok(s.through_hop(self.name()))
-    }
-
-    fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
-        Some(self as _)
+    async fn pick(&self, _: &Session, _udp: bool) -> Option<AnyOutboundHandler> {
+        self.find_alive_proxy(true).await
     }
 }
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
-        Handler::get_proxies(self, false).await
+    fn group(&self) -> &Group {
+        &self.group
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
-        Handler::find_alive_proxy(self, false).await
-    }
-
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
-    }
-
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
+        self.find_alive_proxy(false).await
     }
 }

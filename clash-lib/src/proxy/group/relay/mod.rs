@@ -4,57 +4,43 @@ use async_trait::async_trait;
 use tracing::debug;
 
 use crate::{
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
-    },
+    app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        group::GroupProxyAPIResponse,
+        DialWithConnector, OutboundHandler, OutboundType,
+        group::{Group, GroupProxyAPIResponse},
         utils::{
-            ProxyConnector, RemoteConnector,
-            provider_helper::{any_provider_empty, get_proxies_from_providers},
+            ProxyConnector, RemoteConnector, provider_helper::any_provider_empty,
         },
     },
     session::Session,
 };
 
-#[derive(Default)]
-pub struct HandlerOptions {
-    pub common_opts: HandlerCommonOptions,
-    pub name: String,
-}
-
 pub struct Handler {
-    opts: HandlerOptions,
-    providers: Vec<ArcProxyProvider>,
+    group: Group,
 }
 
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Relay")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .finish()
     }
 }
 
 impl Handler {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(
-        opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-    ) -> AnyOutboundHandler {
-        Arc::new(Self { opts, providers })
+    pub fn new(group: Group) -> AnyOutboundHandler {
+        Arc::new(Self { group })
     }
 
     async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
         // Never shorten the chain because a provider has not loaded yet.
-        if any_provider_empty(&self.providers).await {
+        if any_provider_empty(&self.group.providers).await {
             return vec![];
         }
-        get_proxies_from_providers(&self.providers, touch).await
+        self.group.proxies(touch).await
     }
 
     /// The last proxy of the chain, and the connector that reaches it through
@@ -82,7 +68,7 @@ impl DialWithConnector for Handler {}
 #[async_trait]
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
-        self.opts.name.as_str()
+        &self.group.name
     }
 
     fn proto(&self) -> OutboundType {
@@ -183,20 +169,16 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn group(&self) -> &Group {
+        &self.group
+    }
+
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
         Handler::get_proxies(self, false).await
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         None
-    }
-
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
-    }
-
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
     }
 }
 
@@ -252,12 +234,12 @@ mod chain_tests {
                     let mut provider = MockDummyProxyProvider::new();
                     provider.expect_proxies().returning(move || members.clone());
                     Arc::new(loadbalance::Handler::new(
-                        loadbalance::HandlerOptions {
-                            common_opts: Default::default(),
+                        Group {
                             name: name.into(),
-                            strategy: Default::default(),
+                            providers: vec![Arc::new(provider)],
+                            ..Default::default()
                         },
-                        vec![Arc::new(provider)],
+                        Default::default(),
                         ProxyHealth::for_test(Arc::new(NoopResolver)),
                     ))
                 }
@@ -293,8 +275,10 @@ mod chain_tests {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let mut provider = MockDummyProxyProvider::new();
             provider.expect_proxies().returning(move || proxies.clone());
-            let relay =
-                Handler::new(HandlerOptions::default(), vec![Arc::new(provider)]);
+            let relay = Handler::new(Group {
+                providers: vec![Arc::new(provider)],
+                ..Default::default()
+            });
             assert_eq!(relay.support_udp().await, expected, "{hops:?}");
         }
         Ok(())
@@ -313,10 +297,10 @@ mod chain_tests {
         empty.expect_touch().returning(|| ());
         empty.expect_proxies().returning(Vec::new);
 
-        let handler = Handler::new(
-            Default::default(),
-            vec![Arc::new(loaded), Arc::new(empty)],
-        );
+        let handler = Handler::new(Group {
+            providers: vec![Arc::new(loaded), Arc::new(empty)],
+            ..Default::default()
+        });
         let error = handler
             .connect_stream(&Session::default(), Arc::new(NoopResolver))
             .await
@@ -393,7 +377,10 @@ mod tests {
             .expect_proxies()
             .returning(move || vec![ss_handler.clone()]);
 
-        let handler = Handler::new(Default::default(), vec![Arc::new(provider)]);
+        let handler = Handler::new(Group {
+            providers: vec![Arc::new(provider)],
+            ..Default::default()
+        });
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 
@@ -429,7 +416,10 @@ mod tests {
             .expect_proxies()
             .returning(move || vec![ss_handler.clone(), ss_handler.clone()]);
 
-        let handler = Handler::new(Default::default(), vec![Arc::new(provider)]);
+        let handler = Handler::new(Group {
+            providers: vec![Arc::new(provider)],
+            ..Default::default()
+        });
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 }

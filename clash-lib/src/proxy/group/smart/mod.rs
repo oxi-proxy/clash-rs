@@ -13,16 +13,11 @@ use std::{collections::HashSet, io, sync::Arc, time::Instant};
 use tracing::{debug, info};
 
 use crate::{
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::{
-            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
-        },
-    },
+    app::{dns::ThreadSafeDNSResolver, remote_content_manager::ProxyHealth},
     proxy::{
-        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        AnyOutboundHandler, ConnectedStream, ConnectorType, OutboundHandler,
+        OutboundType,
+        group::{Group, GroupProxyAPIResponse, SelectingGroup},
     },
     session::Session,
 };
@@ -31,7 +26,6 @@ pub mod penalty;
 pub mod state;
 pub mod stats;
 
-use crate::proxy::group::GroupProxyAPIResponse;
 pub use state::SmartState;
 
 /// Error type for smart group failures
@@ -70,10 +64,6 @@ impl SmartError {
 
 #[derive(Default, Clone)]
 pub struct HandlerOptions {
-    /// Common proxy handler options
-    pub common_opts: HandlerCommonOptions,
-    /// Name of this proxy group
-    pub name: String,
     /// Whether UDP is supported
     pub udp: bool,
     /// Maximum retries for failed connections
@@ -86,10 +76,9 @@ pub struct HandlerOptions {
 
 /// Smart proxy group handler
 pub struct Handler {
+    group: Group,
     /// Configuration options
     opts: HandlerOptions,
-    /// Proxy providers for obtaining available proxies
-    providers: Vec<ArcProxyProvider>,
     /// Health checks and metrics
     proxy_health: ProxyHealth,
     /// Centralized state management
@@ -99,7 +88,7 @@ pub struct Handler {
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SmartHandler")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .field("udp", &self.opts.udp)
             .field("max_retries", &self.opts.max_retries)
             .finish()
@@ -109,12 +98,12 @@ impl std::fmt::Debug for Handler {
 impl Handler {
     /// Create a new smart proxy group handler with persistence support
     pub async fn new(
+        group: Group,
         opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
         proxy_health: ProxyHealth,
         cache_store: crate::app::profile::ThreadSafeCacheFile,
     ) -> Self {
-        let group_name = opts.name.clone();
+        let group_name = group.name.clone();
 
         info!("{} attempting to load smart stats from cache", group_name);
         let stored_data: Option<state::SmartStateData> =
@@ -132,8 +121,8 @@ impl Handler {
         let smart_state = SmartState::new_with_imported_data(stored_data);
 
         let handler = Self {
+            group,
             opts,
-            providers,
             proxy_health,
             smart_state: Arc::new(tokio::sync::Mutex::new(smart_state)),
         };
@@ -174,24 +163,13 @@ impl Handler {
         handler
     }
 
-    /// Get all available proxies from providers
-    ///
-    /// # Arguments
-    /// * `touch` - Whether to update provider statistics
-    ///
-    /// # Returns
-    /// Vector of available proxy handlers
-    async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
-    }
-
     /// [`Self::best_of`] the members that were not `tried` yet
     async fn pick_smart(
         &self,
         sess: &Session,
         tried: &HashSet<String>,
     ) -> Option<AnyOutboundHandler> {
-        let mut proxies = self.get_proxies(true).await;
+        let mut proxies = self.group.proxies(true).await;
         proxies.retain(|proxy| !tried.contains(proxy.name()));
         self.best_of(sess, proxies).await
     }
@@ -204,7 +182,7 @@ impl Handler {
         udp: bool,
     ) -> Option<AnyOutboundHandler> {
         let mut proxies = Vec::new();
-        for proxy in self.get_proxies(true).await {
+        for proxy in self.group.proxies(true).await {
             let capable = if udp {
                 proxy.support_udp().await
             } else {
@@ -539,7 +517,7 @@ impl Handler {
                                 retries + 1
                             );
 
-                            return Ok(stream.through(self.name()));
+                            return Ok(stream);
                         }
                         Err(e) => {
                             debug!(
@@ -644,23 +622,6 @@ impl Handler {
         state_guard.record_connection_result(proxy_name, site, dest_ip, delay, true);
     }
 
-    /// For the paths without retries and statistics: the next pick must not
-    /// prefer a proxy that just failed.
-    async fn forget_on_error<T>(
-        &self,
-        res: io::Result<T>,
-        proxy_name: &str,
-        sess: &Session,
-    ) -> io::Result<T> {
-        if res.is_err() {
-            self.smart_state
-                .lock()
-                .await
-                .forget_last_used(proxy_name, &sess.destination.host());
-        }
-        res
-    }
-
     /// Record failed connection metrics
     async fn record_failure(
         &self,
@@ -675,106 +636,46 @@ impl Handler {
             .record_connection_result(proxy_name, site, dest_ip, 9999.0, false);
     }
 }
-impl DialWithConnector for Handler {}
-#[async_trait]
-impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
-        &self.opts.name
+
+impl SelectingGroup for Handler {
+    const PROTO: OutboundType = OutboundType::Smart;
+
+    async fn pick(&self, sess: &Session, udp: bool) -> Option<AnyOutboundHandler> {
+        self.pick_capable(sess, udp).await
     }
 
-    fn proto(&self) -> OutboundType {
-        OutboundType::Smart
-    }
-
-    async fn support_udp(&self) -> bool {
+    async fn carries_udp(&self) -> bool {
         self.opts.udp
     }
 
-    async fn connect_stream(
+    /// For the paths without retries and statistics: the next pick must not
+    /// prefer a proxy that just failed.
+    async fn report(&self, proxy: &str, sess: &Session, connected: bool) {
+        if !connected {
+            self.smart_state
+                .lock()
+                .await
+                .forget_last_used(proxy, &sess.destination.host());
+        }
+    }
+
+    async fn open_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        debug!("{} starting smart proxy selection", self.name());
-        match self.adaptive_retry(sess, &resolver).await {
-            Ok(stream) => {
-                debug!(
-                    "{} successfully connected using smart selection",
-                    self.name()
-                );
-                Ok(stream)
-            }
-            Err(e) => {
-                debug!(
-                    "{} failed to connect with all available proxies: {:?}",
-                    self.name(),
-                    e
-                );
-                Err(e)
-            }
-        }
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        // For UDP we use the best proxy without retries for simplicity
-        if let Some(proxy) = self.pick_capable(sess, true).await {
-            debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            let res = proxy.connect_datagram(sess, resolver).await;
-            let s = self.forget_on_error(res, proxy.name(), sess).await?;
-
-            Ok(s.through(self.name()))
-        } else {
-            Err(io::Error::other("no available proxy in smart group"))
-        }
-    }
-
-    async fn support_connector(&self) -> ConnectorType {
-        ConnectorType::Tcp
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedStream> {
-        if let Some(proxy) = self.pick_capable(sess, false).await {
-            debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            let res = proxy
-                .connect_stream_with_connector(sess, resolver, connector)
-                .await;
-            let s = self.forget_on_error(res, proxy.name(), sess).await?;
-            Ok(s.through_hop(self.name()))
-        } else {
-            Err(io::Error::other("no available proxy in smart group"))
-        }
-    }
-
-    fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
-        Some(self as _)
+        self.adaptive_retry(sess, &resolver).await
     }
 }
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
-        Handler::get_proxies(self, false).await
+    fn group(&self) -> &Group {
+        &self.group
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         None
-    }
-
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
-    }
-
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
     }
 }
 
@@ -828,13 +729,17 @@ mod selection_tests {
                 .report_delay(proxy, true, Duration::from_millis(delay))
                 .await;
         }
-        let opts = HandlerOptions {
+        let group = Group {
             name: "smart".to_owned(),
+            providers: vec![Arc::new(provider)],
+            ..Default::default()
+        };
+        let opts = HandlerOptions {
             site_stickiness,
             ..Default::default()
         };
         let cache = ThreadSafeCacheFile::new("", false);
-        Handler::new(opts, vec![Arc::new(provider)], health, cache).await
+        Handler::new(group, opts, health, cache).await
     }
 
     fn session() -> Session {
@@ -872,7 +777,7 @@ mod selection_tests {
 
         let dead = group(Some(1.0)).await;
         dead.record_success("slow", SITE, None, 100.0).await;
-        let slow = &dead.get_proxies(false).await[0];
+        let slow = &dead.get_proxies().await[0];
         dead.proxy_health.report_alive(slow, false, None).await;
         assert_eq!(pick(&dead).await?, "fast");
         Ok(())
@@ -993,12 +898,14 @@ mod tests {
         provider
             .expect_proxies()
             .returning(move || vec![ss_handler.clone()]);
-        let thread_safe_provider: ArcProxyProvider = Arc::new(provider);
+        let group = Group {
+            name: "test-smart-group".to_string(),
+            providers: vec![Arc::new(provider)],
+            ..Default::default()
+        };
 
         // Setup HandlerOptions for Smart group
         let smart_opts = super::HandlerOptions {
-            common_opts: Default::default(),
-            name: "test-smart-group".to_string(),
             udp: true,
             max_retries: Some(3),
             site_stickiness: None,
@@ -1019,13 +926,8 @@ mod tests {
 
         let proxy_health = ProxyHealth::for_test(thread_safe_resolver.clone());
 
-        let smart_handler_instance = super::Handler::new(
-            smart_opts,
-            vec![thread_safe_provider],
-            proxy_health,
-            cache_store,
-        )
-        .await;
+        let smart_handler_instance =
+            super::Handler::new(group, smart_opts, proxy_health, cache_store).await;
         let any_smart_handler: AnyOutboundHandler = Arc::new(smart_handler_instance);
 
         run_test_suites_and_cleanup(any_smart_handler, docker_runner, Suite::all())

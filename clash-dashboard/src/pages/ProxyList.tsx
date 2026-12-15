@@ -175,7 +175,7 @@ export function ProxyList() {
   );
 
   const providers = Object.values(providersData?.providers ?? {})
-    .filter((p) => p.name !== 'default' && p.vehicleType !== 'Compatible')
+    .filter((p) => p.vehicleType !== 'Compatible')
     .sort((a, b) => a.name.localeCompare(b.name));
 
   // Provider proxy names to exclude from static list (avoid duplicates)
