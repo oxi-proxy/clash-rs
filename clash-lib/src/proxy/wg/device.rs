@@ -44,7 +44,13 @@ enum Socket {
         Sender<Bytes>,
         Receiver<Bytes>,
     ),
-    Udp(udp::Socket<'static>, Sender<UdpPacket>, Receiver<UdpPacket>),
+    /// The resolver looks up domain destinations; `None` takes only IPs.
+    Udp(
+        udp::Socket<'static>,
+        Sender<UdpPacket>,
+        Receiver<UdpPacket>,
+        Option<ThreadSafeDNSResolver>,
+    ),
 }
 
 enum Transfer {
@@ -292,14 +298,17 @@ enum NextPoll {
 const CLOSE_TIMEOUT: smoltcp::time::Duration =
     smoltcp::time::Duration::from_secs(60);
 
-async fn new_udp_socket(socket_notifier: &Sender<Socket>) -> UdpPair {
+async fn new_udp_socket(
+    socket_notifier: &Sender<Socket>,
+    resolver: Option<ThreadSafeDNSResolver>,
+) -> UdpPair {
     let socket = DeviceManager::new_client_datagram();
     let read_pair = tokio::sync::mpsc::channel(1024);
     let write_pair = tokio::sync::mpsc::channel(1024);
 
     // Refused once the tunnel is closed: the pair is then closed too.
     let _ = socket_notifier
-        .send(Socket::Udp(socket, read_pair.0, write_pair.1))
+        .send(Socket::Udp(socket, read_pair.0, write_pair.1, resolver))
         .await;
     UdpPair::new(write_pair.0, read_pair.1)
 }
@@ -322,17 +331,20 @@ fn deliver_udp(sender: &Sender<UdpPacket>, pkt: UdpPacket) -> bool {
 #[derive(Clone)]
 struct UdpDns {
     addr_v6: Option<Ipv6Addr>,
-    resolver: ThreadSafeDNSResolver,
     dns_servers: Vec<SocketAddr>,
     socket_notifier: Sender<Socket>,
 }
 
 impl UdpDns {
     async fn new_udp_socket(&self) -> UdpPair {
-        new_udp_socket(&self.socket_notifier).await
+        new_udp_socket(&self.socket_notifier, None).await
     }
 
-    async fn resolve(&self, domain: &str) -> Option<IpAddr> {
+    async fn resolve(
+        &self,
+        domain: &str,
+        resolver: Option<&ThreadSafeDNSResolver>,
+    ) -> Option<IpAddr> {
         if let Ok(ip) = domain.parse::<IpAddr>() {
             return Some(ip);
         }
@@ -344,7 +356,7 @@ impl UdpDns {
             }
             ip
         } else {
-            match self.resolver.resolve(domain, false).await {
+            match resolver?.resolve(domain, false).await {
                 Ok(Some(ip)) => {
                     debug!("host {} resolved to {} on local", domain, ip);
                     Some(ip)
@@ -477,7 +489,6 @@ impl UdpDns {
 pub struct DeviceManager {
     addr: Ipv4Addr,
     addr_v6: Option<Ipv6Addr>,
-    resolver: ThreadSafeDNSResolver,
     dns_servers: Vec<SocketAddr>,
 
     socket_set: Arc<Mutex<SocketSet<'static>>>,
@@ -502,7 +513,6 @@ impl DeviceManager {
     pub fn new(
         addr: Ipv4Addr,
         addr_v6: Option<Ipv6Addr>,
-        resolver: ThreadSafeDNSResolver,
         dns_servers: Vec<SocketAddr>,
         packet_notifier: Receiver<()>,
     ) -> Self {
@@ -518,8 +528,6 @@ impl DeviceManager {
         Self {
             addr,
             addr_v6,
-
-            resolver,
             dns_servers,
 
             socket_set,
@@ -553,8 +561,9 @@ impl DeviceManager {
         SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
     }
 
-    pub async fn new_udp_socket(&self) -> UdpPair {
-        new_udp_socket(&self.socket_notifier).await
+    /// `resolver` looks up the domain destinations of this socket.
+    pub async fn new_udp_socket(&self, resolver: ThreadSafeDNSResolver) -> UdpPair {
+        new_udp_socket(&self.socket_notifier, Some(resolver)).await
     }
 
     /// Ends every socket and refuses new ones. For a tunnel that was replaced
@@ -578,7 +587,6 @@ impl DeviceManager {
     fn udp_dns(&self) -> UdpDns {
         UdpDns {
             addr_v6: self.addr_v6,
-            resolver: self.resolver.clone(),
             dns_servers: self.dns_servers.clone(),
             socket_notifier: self.socket_notifier.clone(),
         }
@@ -654,7 +662,7 @@ impl DeviceManager {
                             socket_pairs.insert(handle, SenderType::Tcp(TcpPipe::new(sender, receiver, self.kick.clone())));
 
                         }
-                        Socket::Udp(socket, sender, mut receiver) => {
+                        Socket::Udp(socket, sender, mut receiver, resolver) => {
                             let handle = sockets.add(socket);
 
                             let device_sender = device_sender.clone();
@@ -672,7 +680,7 @@ impl DeviceManager {
                                     if let SocksAddr::Domain(domain, port) = &data.dst_addr {
                                         // Ends with the poller, e.g. when the tunnel is replaced.
                                         let resolved = tokio::select! {
-                                            ip = dns.resolve(domain) => ip,
+                                            ip = dns.resolve(domain, resolver.as_ref()) => ip,
                                             _ = device_sender.closed() => return,
                                         };
                                         let Some(ip) = resolved else {
@@ -1129,16 +1137,15 @@ mod tests {
     use super::*;
     use crate::app::dns::MockClashResolver;
 
+    fn no_lookups() -> ThreadSafeDNSResolver {
+        Arc::new(MockClashResolver::new())
+    }
+
     #[tokio::test]
     async fn a_closed_tunnel_ends_its_sockets() {
         let (_notify, packets) = tokio::sync::mpsc::channel(1);
-        let manager = DeviceManager::new(
-            Ipv4Addr::new(10, 0, 0, 2),
-            None,
-            Arc::new(MockClashResolver::new()),
-            vec![],
-            packets,
-        );
+        let manager =
+            DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![], packets);
         let remote = "192.0.2.1:80".parse().unwrap();
         let mut before = manager.new_tcp_socket(remote).await;
         manager.close().await;
@@ -1156,16 +1163,11 @@ mod tests {
     #[tokio::test]
     async fn a_closed_tunnel_ends_its_udp_sockets() {
         let (_notify, packets) = tokio::sync::mpsc::channel(1);
-        let manager = DeviceManager::new(
-            Ipv4Addr::new(10, 0, 0, 2),
-            None,
-            Arc::new(MockClashResolver::new()),
-            vec![],
-            packets,
-        );
-        let mut before = manager.new_udp_socket().await;
+        let manager =
+            DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![], packets);
+        let mut before = manager.new_udp_socket(no_lookups()).await;
         manager.close().await;
-        let mut after = manager.new_udp_socket().await;
+        let mut after = manager.new_udp_socket(no_lookups()).await;
         for socket in [&mut before, &mut after] {
             let next = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
@@ -1600,7 +1602,6 @@ mod tests {
         let manager = Arc::new(DeviceManager::new(
             Ipv4Addr::new(10, 0, 0, 2),
             None,
-            Arc::new(MockClashResolver::new()),
             vec![],
             notified,
         ));
@@ -1611,7 +1612,7 @@ mod tests {
         let peer = tokio::spawn(echo_peer(from_device, to_device));
 
         let mut tcp = manager.new_tcp_socket("10.0.0.1:80".parse().unwrap()).await;
-        let mut udp = manager.new_udp_socket().await;
+        let mut udp = manager.new_udp_socket(no_lookups()).await;
         let peer_udp: SocketAddr = "10.0.0.1:53".parse().unwrap();
         let wait = Duration::from_secs(2);
         let echo = async |tcp: &mut SocketPair, udp: &mut UdpPair, msg: &[u8]| {
@@ -1654,7 +1655,6 @@ mod tests {
         let manager = Arc::new(DeviceManager::new(
             Ipv4Addr::new(10, 0, 0, 2),
             None,
-            Arc::new(MockClashResolver::new()),
             vec![],
             notified,
         ));
@@ -1694,7 +1694,6 @@ mod tests {
         let manager = Arc::new(DeviceManager::new(
             Ipv4Addr::new(10, 0, 0, 2),
             None,
-            Arc::new(MockClashResolver::new()),
             vec!["10.0.0.1:53".parse().unwrap()],
             notified,
         ));
@@ -1704,7 +1703,7 @@ mod tests {
         });
         let peer = tokio::spawn(echo_peer(from_device, to_device));
 
-        let mut udp = manager.new_udp_socket().await;
+        let mut udp = manager.new_udp_socket(no_lookups()).await;
         let packet = UdpPacket::new(
             b"hello".to_vec(),
             SocksAddr::any_ipv4(),
@@ -1730,15 +1729,10 @@ mod tests {
         tokio::task::JoinHandle<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        tunnel(
-            MockClashResolver::new(),
-            vec!["10.0.0.1:53".parse().unwrap()],
-        )
-        .await
+        tunnel(vec!["10.0.0.1:53".parse().unwrap()]).await
     }
 
     async fn tunnel(
-        resolver: MockClashResolver,
         dns_servers: Vec<SocketAddr>,
     ) -> (
         Arc<DeviceManager>,
@@ -1752,7 +1746,6 @@ mod tests {
         let manager = Arc::new(DeviceManager::new(
             Ipv4Addr::new(10, 0, 0, 2),
             None,
-            Arc::new(resolver),
             dns_servers,
             notified,
         ));
@@ -1774,7 +1767,7 @@ mod tests {
             UdpPacket::new(b.to_vec(), SocksAddr::any_ipv4(), echo.clone())
         };
 
-        let mut stale = manager.new_udp_socket().await;
+        let mut stale = manager.new_udp_socket(no_lookups()).await;
         let slow = UdpPacket::new(
             b"stale".to_vec(),
             SocksAddr::any_ipv4(),
@@ -1785,9 +1778,9 @@ mod tests {
         drop(stale);
         // Registering a socket runs a poll pass, which removes the dropped
         // one; the next socket then reuses its handle.
-        let _spacer = manager.new_udp_socket().await;
+        let _spacer = manager.new_udp_socket(no_lookups()).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut fresh = manager.new_udp_socket().await;
+        let mut fresh = manager.new_udp_socket(no_lookups()).await;
         fresh.send(ping(b"one")).await.unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
             .await
@@ -1812,7 +1805,7 @@ mod tests {
         use futures::{SinkExt, StreamExt};
 
         let (manager, poller, peer) = tunnel_with_dns().await;
-        let mut udp = manager.new_udp_socket().await;
+        let mut udp = manager.new_udp_socket(no_lookups()).await;
         let unresolvable = UdpPacket::new(
             b"x".to_vec(),
             SocksAddr::any_ipv4(),
@@ -1833,7 +1826,7 @@ mod tests {
         use futures::{SinkExt, StreamExt};
 
         let (manager, poller, peer) = tunnel_with_dns().await;
-        let mut udp = manager.new_udp_socket().await;
+        let mut udp = manager.new_udp_socket(no_lookups()).await;
         let packet = UdpPacket::new(
             b"hello".to_vec(),
             SocksAddr::any_ipv4(),
@@ -1861,8 +1854,8 @@ mod tests {
             .expect_resolve()
             .withf(|host, _| host == "echo.test")
             .returning(|_, _| Ok(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))));
-        let (manager, poller, peer) = tunnel(resolver, vec![]).await;
-        let mut udp = manager.new_udp_socket().await;
+        let (manager, poller, peer) = tunnel(vec![]).await;
+        let mut udp = manager.new_udp_socket(Arc::new(resolver)).await;
         let packet = UdpPacket::new(
             b"local".to_vec(),
             SocksAddr::any_ipv4(),
