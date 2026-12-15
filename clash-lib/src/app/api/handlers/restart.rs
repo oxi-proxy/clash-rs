@@ -19,11 +19,23 @@ pub(super) fn refuse_if_embedded(
     })
 }
 
+pub(super) fn refuse_process_change(
+    state: &AppState,
+) -> Option<axum::response::Response> {
+    refuse_if_embedded(&state.process).or_else(|| {
+        let ready = state
+            .components
+            .read()
+            .is_ok_and(|components| components.is_ready());
+        (!ready).then(super::not_ready)
+    })
+}
+
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let control = &state.process;
-    if let Some(response) = refuse_if_embedded(control) {
+    if let Some(response) = refuse_process_change(&state) {
         return response;
     }
+    let control = &state.process;
     // Held until the restart is scheduled, so that no upgrade starts in
     // between.
     let Some(_executable) = control.try_lock_executable() else {

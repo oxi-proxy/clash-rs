@@ -779,6 +779,19 @@ async fn listener_patches_wait_for_activation() -> anyhow::Result<()> {
 
 #[cfg(test)]
 #[tokio::test]
+async fn restart_is_rejected_during_activation() -> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, client, start) = start_test_controller(components.clone()).await?;
+    let reply = client.post(format!("http://{addr}/restart")).send().await?;
+    drop(guard);
+    assert!(start.await?.is_err());
+    assert_eq!(reply.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn finished_tun_task_is_reopened() {
     let runner = invalid_tun_components().await.tun_runner;
     let task = tokio::spawn(async { Ok(()) });
