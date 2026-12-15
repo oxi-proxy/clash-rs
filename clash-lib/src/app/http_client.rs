@@ -4,7 +4,8 @@ use crate::{
         outbound::manager::ThreadSafeOutboundManager,
     },
     common::{
-        domain_name::normalize_domain, errors::map_io_error, tls::GLOBAL_ROOT_STORE,
+        domain_name::normalize_domain, errors::map_io_error,
+        http::DEFAULT_USER_AGENT, tls::GLOBAL_ROOT_STORE,
     },
     config::internal::proxy::PROXY_DIRECT,
     proxy::{AnyStream, direct, utils::OutboundHandlerRegistry},
@@ -18,8 +19,6 @@ use http_body_util::{BodyDataStream, Empty};
 use hyper_util::rt::TokioIo;
 use std::{io, path::Path, pin::pin, sync::Arc};
 use tracing::{debug, trace, warn};
-
-use crate::common::http::DEFAULT_USER_AGENT;
 
 const MAX_REDIRECTS: usize = 10;
 
@@ -315,6 +314,7 @@ pub(crate) fn fragment_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
 pub(crate) fn forces_download(url: &str) -> bool {
     fragment_param(url, "force") == Some("true")
 }
+
 pub async fn download<P>(
     url: &str,
     path: P,

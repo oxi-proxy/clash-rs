@@ -1,9 +1,8 @@
 use std::net::IpAddr;
 
 use crate::config::{
-    config::{Controller, General},
+    config::{Controller, General, Interface},
     def,
-    internal::config::Interface,
 };
 
 pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
