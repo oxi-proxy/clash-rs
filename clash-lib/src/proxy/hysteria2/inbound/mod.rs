@@ -14,8 +14,10 @@ use crate::common::socket_mark::SocketMark;
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -23,7 +25,10 @@ use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{Connection, Endpoint, ServerConfig};
 use quinn_proto::crypto::rustls::QuicServerConfig;
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, Sleep},
+};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, info, trace, warn};
 
@@ -32,7 +37,7 @@ use crate::{
     common::{io::join_prefixed, tls::resolve_server_cert_and_key},
     config::internal::listener::InboundUser,
     proxy::{
-        datagram::{PacketDatagram, PacketIo, UdpPacket},
+        datagram::{PacketDatagram, PacketIo, UdpPacket, sink_closed},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::InboundHandlerTrait,
         utils::{AllowLan, SourceFilter, ToCanonical},
@@ -263,15 +268,10 @@ async fn handle_connection(
         inbound_user
     );
 
-    // UDP session demultiplexer: session_id → per-session state
-    let udp_sessions: Arc<Mutex<HashMap<u32, UdpSession>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
     // Spawn UDP datagram receiver task
     {
         let conn_clone = conn.clone();
         let dispatcher_clone = dispatcher.clone();
-        let udp_sessions_clone = Arc::clone(&udp_sessions);
         let src_addr_clone = src_addr;
         let inbound_user_clone = inbound_user.clone();
         tokio::spawn(async move {
@@ -281,7 +281,6 @@ async fn handle_connection(
                 dispatcher_clone,
                 fw_mark,
                 inbound_user_clone,
-                udp_sessions_clone,
             )
             .await;
         });
@@ -456,15 +455,122 @@ async fn handle_tcp_stream(
     dispatcher.dispatch_stream(sess, stream).await;
 }
 
-/// Per-UDP-session state kept by the datagram demultiplexer: the fragment
-/// reassembler plus (once the first complete packet has been dispatched) the
-/// channel that feeds the dispatched session. Both are dropped together when
-/// the session is removed, so neither leaks.
+/// A UDP session without a packet in either direction for this long ends. The
+/// protocol has no message for it.
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The packets from the client for one UDP session, until it is idle.
+struct UdpSessionInput {
+    rx: mpsc::Receiver<HysUdpPacket>,
+    last_active: Instant,
+    idle: Pin<Box<Sleep>>,
+}
+
+impl UdpSessionInput {
+    fn new(rx: mpsc::Receiver<HysUdpPacket>) -> Self {
+        Self {
+            rx,
+            last_active: Instant::now(),
+            idle: Box::pin(tokio::time::sleep(UDP_IDLE_TIMEOUT)),
+        }
+    }
+
+    /// A reply keeps the session open. Fails once it has ended, because a new
+    /// session may already use the id.
+    fn on_reply(&mut self) -> std::io::Result<()> {
+        if self.rx.is_closed() {
+            return Err(sink_closed(
+                std::io::ErrorKind::BrokenPipe,
+                "the udp session has ended",
+            ));
+        }
+        self.last_active = Instant::now();
+        Ok(())
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<HysUdpPacket>> {
+        if let Poll::Ready(pkt) = self.rx.poll_recv(cx) {
+            self.last_active = Instant::now();
+            return Poll::Ready(pkt);
+        }
+        // The timer moves only when it fires, not with every packet.
+        while self.idle.as_mut().poll(cx).is_ready() {
+            let end = self.last_active + UDP_IDLE_TIMEOUT;
+            if end <= Instant::now() {
+                // The id can start anew at once.
+                self.rx.close();
+                return Poll::Ready(None);
+            }
+            self.idle.as_mut().reset(end);
+        }
+        Poll::Pending
+    }
+}
+
+/// One UDP session of a connection.
+#[derive(Default)]
 struct UdpSession {
     defragger: Defragger,
-    /// `None` until a complete packet has been assembled and the session
-    /// dispatched; `Some` afterwards.
+    /// Feeds the dispatched session; `None` until its first whole packet.
     tx: Option<mpsc::Sender<HysUdpPacket>>,
+}
+
+impl UdpSession {
+    fn is_closed(&self) -> bool {
+        self.tx.as_ref().is_some_and(mpsc::Sender::is_closed)
+    }
+}
+
+/// The UDP sessions of a connection. Dropping it ends them all.
+struct UdpSessions {
+    by_id: HashMap<u32, UdpSession>,
+    next_sweep: Instant,
+}
+
+impl UdpSessions {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            next_sweep: Instant::now() + UDP_IDLE_TIMEOUT,
+        }
+    }
+
+    /// Removes the sessions that ended, and those still without a whole packet.
+    fn sweep_if_due(&mut self) {
+        let now = Instant::now();
+        if now >= self.next_sweep {
+            self.next_sweep = now + UDP_IDLE_TIMEOUT;
+            self.by_id
+                .retain(|_, session| session.tx.is_some() && !session.is_closed());
+        }
+    }
+
+    /// Passes `pkt` to its session. When the packet starts one, returns its
+    /// destination and input for the caller to dispatch.
+    fn feed(&mut self, pkt: HysUdpPacket) -> Option<(SocksAddr, UdpSessionInput)> {
+        self.sweep_if_due();
+        let id = pkt.session_id;
+        let session = self.by_id.entry(id).or_default();
+        if session.is_closed() {
+            *session = UdpSession::default();
+        }
+        let pkt = session.defragger.feed(pkt)?;
+        if let Some(tx) = &session.tx {
+            // Never waits: one stalled destination must not hold up the other
+            // sessions of this connection.
+            if let Err(e) = tx.try_send(pkt) {
+                trace!(
+                    "hysteria2 inbound: dropping packet of udp session {id}: {e}"
+                );
+            }
+            return None;
+        }
+        let dest = pkt.addr.clone();
+        let (tx, rx) = mpsc::channel(64);
+        let _ = tx.try_send(pkt);
+        session.tx = Some(tx);
+        Some((dest, UdpSessionInput::new(rx)))
+    }
 }
 
 /// Handle incoming QUIC datagrams as UDP proxy sessions.
@@ -474,8 +580,8 @@ async fn handle_udp_datagrams(
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<SocketMark>,
     inbound_user: Option<String>,
-    sessions: Arc<Mutex<HashMap<u32, UdpSession>>>,
 ) {
+    let mut sessions = UdpSessions::new();
     loop {
         let data = match conn.read_datagram().await {
             Ok(d) => d,
@@ -499,53 +605,16 @@ async fn handle_udp_datagrams(
 
         let session_id = pkt.session_id;
 
-        // Reassemble under the lock (never held across an await). The defragger
-        // lives in the session entry, so it is evicted together with the
-        // session and cannot leak.
-        let mut guard = sessions.lock().await;
-        let session = guard.entry(session_id).or_insert_with(|| UdpSession {
-            defragger: Defragger::default(),
-            tx: None,
-        });
-
-        let full_pkt = match session.defragger.feed(pkt) {
-            Some(p) => p,
-            None => continue, // still waiting for more fragments
+        let Some((dest, input)) = sessions.feed(pkt) else {
+            continue;
         };
 
-        if let Some(tx) = &session.tx {
-            // Existing dispatched session: `try_send`, not `send().await`, so a
-            // single stalled destination cannot head-of-line-block datagram
-            // delivery for every other session on this connection.
-            match tx.try_send(full_pkt) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    guard.remove(&session_id);
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    trace!(
-                        "hysteria2 inbound {src_addr}: udp session {session_id} \
-                         queue full, dropping datagram"
-                    );
-                }
-            }
-            continue;
-        }
-
-        // First complete packet for this session: dispatch it.
-        let dest = full_pkt.addr.clone();
-        let (tx, rx) = mpsc::channel::<HysUdpPacket>(64);
-        let _ = tx.try_send(full_pkt);
-        session.tx = Some(tx);
-        drop(guard);
-
         let io = Hysteria2InboundIo {
-            rx,
+            input,
             conn: conn.clone(),
             session_id,
             src_addr,
             inbound_user: inbound_user.clone(),
-            sessions: Arc::clone(&sessions),
         };
 
         let sess = Session {
@@ -569,8 +638,7 @@ async fn handle_udp_datagrams(
 
 /// UDP session with a Hysteria2 client.
 struct Hysteria2InboundIo {
-    /// Receives assembled UDP packets from the datagram demultiplexer task.
-    rx: mpsc::Receiver<HysUdpPacket>,
+    input: UdpSessionInput,
     conn: Connection,
     session_id: u32,
     /// Remote address of the QUIC client (source of all packets in this
@@ -578,17 +646,6 @@ struct Hysteria2InboundIo {
     src_addr: SocketAddr,
     /// Authenticated user name for this session (if any).
     inbound_user: Option<String>,
-    sessions: Arc<Mutex<HashMap<u32, UdpSession>>>,
-}
-
-impl Drop for Hysteria2InboundIo {
-    fn drop(&mut self) {
-        let sessions = Arc::clone(&self.sessions);
-        let id = self.session_id;
-        tokio::spawn(async move {
-            sessions.lock().await.remove(&id);
-        });
-    }
 }
 
 impl PacketIo for Hysteria2InboundIo {
@@ -603,6 +660,7 @@ impl PacketIo for Hysteria2InboundIo {
         _cx: &mut Context<'_>,
         pkt: &mut UdpPacket,
     ) -> Poll<std::io::Result<()>> {
+        self.input.on_reply()?;
         let max_size = self.conn.max_datagram_size().unwrap_or(1200);
         // The client matches replies by the address they come from.
         let frags = Fragments::new(
@@ -624,7 +682,7 @@ impl PacketIo for Hysteria2InboundIo {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<UdpPacket>> {
-        let pkt = ready!(self.rx.poll_recv(cx))
+        let pkt = ready!(self.input.poll_recv(cx))
             .ok_or(std::io::ErrorKind::UnexpectedEof)?;
         Poll::Ready(Ok(UdpPacket {
             data: pkt.data,
@@ -632,5 +690,89 @@ impl PacketIo for Hysteria2InboundIo {
             dst_addr: pkt.addr,
             inbound_user: self.inbound_user.clone(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::datagram::is_sink_closed;
+
+    fn packet(session_id: u32, data: &'static [u8]) -> HysUdpPacket {
+        HysUdpPacket {
+            session_id,
+            pkt_id: 0,
+            frag_id: 0,
+            frag_count: 1,
+            addr: SocksAddr::any_ipv4(),
+            data: data.into(),
+        }
+    }
+
+    fn start(
+        sessions: &mut UdpSessions,
+        pkt: HysUdpPacket,
+    ) -> anyhow::Result<UdpSessionInput> {
+        let (_, input) = sessions
+            .feed(pkt)
+            .ok_or_else(|| anyhow::anyhow!("not a new session"))?;
+        Ok(input)
+    }
+
+    async fn recv(input: &mut UdpSessionInput) -> Option<Vec<u8>> {
+        let pkt = std::future::poll_fn(|cx| input.poll_recv(cx)).await;
+        pkt.map(|pkt| pkt.data)
+    }
+
+    #[tokio::test]
+    async fn udp_sessions_end_with_the_connection() -> anyhow::Result<()> {
+        let mut sessions = UdpSessions::new();
+        let mut input = start(&mut sessions, packet(1, b"a"))?;
+        assert!(sessions.feed(packet(1, b"b")).is_none());
+        drop(sessions);
+        assert_eq!(recv(&mut input).await.as_deref(), Some(&b"a"[..]));
+        assert_eq!(recv(&mut input).await.as_deref(), Some(&b"b"[..]));
+        assert_eq!(recv(&mut input).await, None);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_udp_session_ends_and_its_id_can_be_reused() -> anyhow::Result<()> {
+        let mut sessions = UdpSessions::new();
+        let mut old = start(&mut sessions, packet(1, b"old"))?;
+        assert!(recv(&mut old).await.is_some());
+
+        // Replies keep it open too.
+        let half = UDP_IDLE_TIMEOUT / 2;
+        for _ in 0..4 {
+            assert!(tokio::time::timeout(half, recv(&mut old)).await.is_err());
+            old.on_reply()?;
+        }
+        let idle = Instant::now();
+        assert_eq!(recv(&mut old).await, None);
+        assert!(idle.elapsed() >= UDP_IDLE_TIMEOUT);
+
+        let mut new = start(&mut sessions, packet(1, b"new"))?;
+        assert_eq!(recv(&mut new).await.as_deref(), Some(&b"new"[..]));
+        assert!(old.on_reply().is_err_and(|e| is_sink_closed(&e)));
+        new.on_reply()?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_and_incomplete_udp_sessions_are_swept() -> anyhow::Result<()> {
+        let mut sessions = UdpSessions::new();
+        let _open = start(&mut sessions, packet(1, b"a"))?;
+        drop(start(&mut sessions, packet(2, b"a"))?);
+        let fragment = HysUdpPacket {
+            frag_count: 2,
+            ..packet(3, b"a")
+        };
+        assert!(sessions.feed(fragment).is_none());
+
+        tokio::time::advance(UDP_IDLE_TIMEOUT).await;
+        assert!(sessions.feed(packet(1, b"b")).is_none());
+        assert_eq!(sessions.by_id.keys().collect::<Vec<_>>(), [&1]);
+        Ok(())
     }
 }

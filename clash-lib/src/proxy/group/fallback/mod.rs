@@ -59,7 +59,7 @@ impl Handler {
     async fn find_alive_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxies = self.get_proxies(touch).await;
         for proxy in proxies.iter() {
-            if self.proxy_health.alive(proxy.name()).await {
+            if self.proxy_health.alive(proxy).await {
                 debug!("`{}` fallback to `{}`", self.name(), proxy.name());
                 return Some(proxy.clone());
             }

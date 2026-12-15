@@ -97,12 +97,12 @@ impl ProxySetProvider {
                         )
                         .await;
                     }
-                    {
-                        let mut proxies = inner.write().await;
-                        debug!("updating {} proxies for: {}", n, input.len());
-                        proxies.clone_from(&input);
-                    }
-                    hc.update(input).await;
+                    debug!("updating {} proxies for: {}", n, input.len());
+                    // Both lists change together, even if this is cancelled.
+                    let mut proxies = inner.write().await;
+                    hc.update(input.clone()).await;
+                    *proxies = input;
+                    drop(proxies);
                     if hc.auto() {
                         tokio::spawn(async move {
                             hc.cancel_token()
