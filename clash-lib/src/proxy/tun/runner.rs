@@ -655,7 +655,7 @@ fn is_tun_backpressure(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
-async fn invalid_tun_runner() -> TunRunner {
+async fn invalid_tun_components() -> crate::RuntimeComponents {
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
     let mut cfg =
@@ -667,13 +667,59 @@ async fn invalid_tun_runner() -> TunRunner {
     crate::create_components(cwd.path().into(), "cache.db", cfg, None)
         .await
         .unwrap()
-        .tun_runner
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controller_serves_during_tun_start_and_closes_on_failure()
+-> anyhow::Result<()> {
+    use std::{net::TcpListener, sync::RwLock, time::Duration};
+    use tokio::sync::{Mutex, broadcast, mpsc};
+
+    let components = Arc::new(invalid_tun_components().await);
+    let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let api = crate::app::api::ApiRunner::new(
+        crate::config::config::Controller {
+            external_controller: Some(addr.to_string()),
+            ..Default::default()
+        },
+        broadcast::channel(16).0,
+        Arc::new(RwLock::new(components.clone())),
+        Arc::new(Mutex::new(crate::GlobalState {
+            reload_tx: mpsc::channel(1).0,
+            cwd: String::new(),
+            config_path: None,
+        })),
+        crate::app::process::ProcessControl::new(false, None),
+        String::new(),
+        None,
+    );
+    // Hold activation at the state lock without opening a real device.
+    let guard = components.tun_runner.state.lock().await;
+    let mut start = std::pin::pin!(components.start_initial(&api));
+    assert!(futures::poll!(&mut start).is_pending());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(reply) =
+                client.get(format!("http://{addr}/version")).send().await
+            {
+                return reply.error_for_status();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    drop(guard);
+    assert!(start.await.is_err());
+    TcpListener::bind(addr)?;
+    Ok(())
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn finished_tun_task_is_reopened() {
-    let runner = invalid_tun_runner().await;
+    let runner = invalid_tun_components().await.tun_runner;
     let task = tokio::spawn(async { Ok(()) });
     while !task.is_finished() {
         tokio::task::yield_now().await;
@@ -694,7 +740,7 @@ async fn finished_tun_task_is_reopened() {
 #[cfg(test)]
 #[tokio::test]
 async fn interrupted_tun_stop_is_completed_before_reopening() {
-    let runner = invalid_tun_runner().await;
+    let runner = invalid_tun_components().await.tun_runner;
     let cancel = CancellationToken::new();
     let (release, wait_for_release) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async {
@@ -728,7 +774,7 @@ async fn interrupted_tun_stop_is_completed_before_reopening() {
 #[cfg(test)]
 #[tokio::test]
 async fn interrupted_tun_cleanup_is_completed_before_reopening() {
-    let runner = invalid_tun_runner().await;
+    let runner = invalid_tun_components().await.tun_runner;
     let (release, wait_for_release) = tokio::sync::oneshot::channel();
     *runner.state.lock().await = TunState::CleaningUp(tokio::spawn(async {
         wait_for_release.await.unwrap();

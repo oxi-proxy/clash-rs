@@ -58,6 +58,11 @@ impl ApiRunner {
             task_handle: StdMutex::new(None),
         }
     }
+
+    pub(crate) async fn stop(&self) {
+        self.shutdown();
+        let _ = self.join().await;
+    }
 }
 
 impl Runner for ApiRunner {

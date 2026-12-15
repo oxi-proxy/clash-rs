@@ -378,13 +378,6 @@ pub async fn start(
     let components =
         create_components(cwd.clone(), cache_name, config, None).await?;
 
-    #[cfg(feature = "tun")]
-    {
-        let activation = components.tun_runner.start().await;
-        components.stop_on_failed_activation(activation).await?;
-    }
-    components.apply_runtime_settings().await;
-
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let process = app::process::ProcessControl::new(
         overrides.standalone,
@@ -413,11 +406,11 @@ pub async fn start(
         Some(stop_token.child_token()),
     ));
 
-    // api_runner is not part of components because it requires components to be
-    // initialized before it can be initialized. start it manually.
-    api_runner.run_async();
-
-    shared_components.read().unwrap().start_listeners();
+    // Keep reloads queued until the initial activation finishes.
+    {
+        let components = shared_components.read().unwrap().clone();
+        components.start_initial(&api_runner).await?;
+    }
 
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
@@ -551,8 +544,7 @@ pub async fn start(
 
             if new_controller_cfg != current_controller_cfg {
                 info!("controller config changed, restarting API server");
-                api_runner.shutdown();
-                let _ = api_runner.join().await;
+                api_runner.stop().await;
                 let new_api_runner = Arc::new(app::api::ApiRunner::new(
                     new_controller_cfg.clone(),
                     log_tx.clone(),
@@ -571,8 +563,7 @@ pub async fn start(
         }
         // Release the API listener before the process restarts or `start`
         // returns.
-        api_runner.shutdown();
-        let _ = api_runner.join().await;
+        api_runner.stop().await;
         Ok::<(), Error>(())
     });
 
@@ -649,6 +640,23 @@ pub struct RuntimeComponents {
 }
 
 impl RuntimeComponents {
+    async fn start_initial(&self, api: &app::api::ApiRunner) -> Result<()> {
+        // Recreating a Wintun adapter can exceed the service manager's
+        // deadline for opening the controller pipe.
+        api.run_async();
+        #[cfg(feature = "tun")]
+        {
+            let activation = self.tun_runner.start().await;
+            if let Err(e) = self.stop_on_failed_activation(activation).await {
+                api.stop().await;
+                return Err(e);
+            }
+        }
+        self.apply_runtime_settings().await;
+        self.start_listeners();
+        Ok(())
+    }
+
     async fn stop_on_failed_activation(&self, activation: Result<()>) -> Result<()> {
         if activation.is_err() {
             self.stop_listeners().await;
