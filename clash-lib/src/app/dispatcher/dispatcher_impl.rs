@@ -2062,6 +2062,53 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn sessions_without_an_interface_get_the_default() -> anyhow::Result<()> {
+        use crate::app::{
+            dns::MockClashResolver,
+            net::{InterfaceInfo, OutboundInterface},
+            router::Router,
+        };
+
+        let iface = |index| {
+            Some(OutboundInterface::Explicit(InterfaceInfo {
+                name: index.to_string(),
+                addr_v4: None,
+                netmask_v4: None,
+                broadcast_v4: None,
+                addr_v6: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                index,
+                mac_addr: None,
+            }))
+        };
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let router: ArcRouter = Arc::new(Router::new(
+            vec![],
+            HashMap::new(),
+            resolver,
+            None,
+            None,
+            None,
+            ".".to_owned(),
+        )?);
+        let default = SharedOutboundInterface::default();
+        let route = async |iface| {
+            let mut sess = Session {
+                iface,
+                ..Default::default()
+            };
+            route_session(&mut sess, RunMode::Direct, &router, &default, None).await;
+            sess.iface.map(|iface| iface.index)
+        };
+        assert_eq!(route(None).await, None);
+        *default.write().await = iface(1);
+        assert_eq!(route(None).await, Some(1));
+        assert_eq!(route(iface(2)).await, Some(2));
+        Ok(())
+    }
+
     fn cached_route(mode: RunMode) -> CachedRoute {
         CachedRoute {
             mode,
