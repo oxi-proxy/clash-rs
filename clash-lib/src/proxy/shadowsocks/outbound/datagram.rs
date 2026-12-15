@@ -19,7 +19,7 @@ use tracing::{error, trace};
 use crate::{
     common::errors::new_io_error,
     proxy::{
-        AnyOutboundDatagram,
+        AnyDatagram,
         datagram::{PacketIo, UdpPacket, check_sent, sink_closed},
     },
     session::SocksAddr,
@@ -164,7 +164,7 @@ pub(crate) struct ShadowsocksUdpIo {
 }
 
 struct UdpIoInner {
-    datagram: AnyOutboundDatagram,
+    datagram: AnyDatagram,
     /// A packet was handed to the datagram but its flush returned `Pending`.
     ///
     /// `ProxySocket::poll_send_to_with_ctrl` re-encrypts the payload and
@@ -174,7 +174,7 @@ struct UdpIoInner {
 }
 
 impl ShadowsocksUdpIo {
-    pub fn new(datagram: AnyOutboundDatagram) -> Self {
+    pub fn new(datagram: AnyDatagram) -> Self {
         Self {
             inner: Mutex::new(UdpIoInner {
                 datagram,

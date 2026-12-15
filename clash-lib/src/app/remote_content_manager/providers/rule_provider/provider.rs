@@ -11,7 +11,7 @@ use super::cidr_trie::CidrTrie;
 use crate::{
     Error,
     app::{
-        dns::{ThreadSafeDNSResolver, normalize_domain},
+        dns::{ThreadSafeDNSResolver, normalize_domain, punycode, unicode_domain},
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
@@ -119,7 +119,9 @@ impl FastClassicalRules {
                 return true;
             }
             if let Some(ref ac) = self.domain_keywords_ac
-                && ac.is_match(domain)
+                && (ac.is_match(domain)
+                    || unicode_domain(domain)
+                        .is_some_and(|domain| ac.is_match(&domain)))
             {
                 return true;
             }
@@ -544,23 +546,8 @@ fn make_rules(
 fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error> {
     let mut trie = trie::StringTrie::new();
     for rule in rules {
-        // Connections carry other names in Punycode. Each label on its own:
-        // a wildcard is not valid next to a right-to-left label.
-        let dots = ['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'];
-        let labels = rule.split(dots).map(|label| {
-            if label.is_ascii() {
-                return Some(label.to_owned());
-            }
-            // STD3 rejects symbols: a full-width one must not become a
-            // wildcard.
-            let deny = idna::AsciiDenyList::STD3;
-            let ascii = idna::domain_to_ascii_cow(label.as_bytes(), deny).ok()?;
-            // Invisible characters alone convert to nothing.
-            (!ascii.is_empty()).then(|| ascii.into_owned())
-        });
-        let domain = labels.collect::<Option<Vec<_>>>();
-        if !domain.is_some_and(|labels| {
-            trie.insert(&normalize_domain(&labels.join(".")), Arc::new(true))
+        if !punycode(&rule).is_some_and(|domain| {
+            trie.insert(&normalize_domain(&domain), Arc::new(true))
         }) {
             warn!("ignoring invalid domain in rule set: {rule}");
         }
@@ -619,7 +606,7 @@ fn make_classical_rules(
         let options = rule_type.options();
         let indexed = match rule_type.kind() {
             RuleKind::Domain { domain, .. } => {
-                exact_domains.insert(domain.to_ascii_lowercase());
+                exact_domains.insert(domain.clone());
                 true
             }
             RuleKind::DomainSuffix { domain_suffix, .. } => {
@@ -1159,6 +1146,30 @@ mod tests {
         };
         assert!(rules.search(&sess(443)));
         assert!(!rules.search(&sess(80)));
+        Ok(())
+    }
+
+    #[test]
+    fn classical_keywords_match_unicode_and_ascii() -> anyhow::Result<()> {
+        let rules = super::make_classical_rules(
+            vec![
+                "DOMAIN-KEYWORD,b\u{fc}cher".to_owned(),
+                "DOMAIN-KEYWORD,shop".to_owned(),
+            ],
+            None,
+            None,
+        )?;
+        for (domain, expected) in [
+            ("xn--meinbcher-u9a.test", true),
+            ("my-SHOP.test", true),
+            ("other.test", false),
+        ] {
+            let sess = Session {
+                destination: SocksAddr::Domain(domain.into(), 443),
+                ..Default::default()
+            };
+            assert_eq!(rules.search(&sess), expected, "{domain}");
+        }
         Ok(())
     }
 

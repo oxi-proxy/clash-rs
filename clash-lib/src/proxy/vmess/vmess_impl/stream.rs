@@ -2,13 +2,13 @@ use std::{io, time::SystemTime};
 
 use bytes::{BufMut, BytesMut};
 use md5::Md5;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{
     common::{
         crypto::{self, AeadAlgorithm},
         errors::map_io_error,
-        io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame},
+        io::chunked::{ChunkDecoder, ChunkEncoder, Frame},
         utils,
     },
     proxy::vmess::vmess_impl::MAX_CHUNK_SIZE,
@@ -28,8 +28,6 @@ use super::{
     },
     user::ID,
 };
-
-pub type VmessStream<S> = ChunkedStream<S, VmessCodec>;
 
 /// Encrypted response-header length: u16 plus the GCM tag.
 const AEAD_RESP_LEN_SIZE: usize = 18;
@@ -52,7 +50,6 @@ pub struct VmessCodec {
     resp_body_key: Vec<u8>,
     resp_body_iv: Vec<u8>,
     resp_v: u8,
-    is_udp: bool,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -71,6 +68,11 @@ impl VmessCodec {
             return Err(invalid("invalid response - dynamic port not supported"));
         }
         Ok(())
+    }
+
+    /// Largest UDP packet; it has a chunk of its own.
+    pub(super) fn max_packet(&self) -> usize {
+        CHUNK_SIZE - self.overhead(&self.write_cipher)
     }
 
     fn overhead(&self, c: &Option<AeadCipher>) -> usize {
@@ -171,11 +173,6 @@ impl ChunkDecoder for VmessCodec {
         }
     }
 
-    fn frame_per_read(&self) -> bool {
-        // a UDP chunk is one datagram
-        self.is_udp
-    }
-
     fn read_reserve(&self) -> usize {
         // room for several chunks per inner read
         64 * 1024
@@ -189,11 +186,9 @@ impl ChunkDecoder for VmessCodec {
 
 impl ChunkEncoder for VmessCodec {
     fn max_payload(&self) -> usize {
-        // For TCP, keep the whole chunk, length prefix included, within
-        // CHUNK_SIZE so one chunk fills one TLS record; a UDP chunk is one
-        // datagram and keeps the full CHUNK_SIZE payload.
-        let framing = if self.is_udp { 0 } else { 2 };
-        CHUNK_SIZE - framing - self.overhead(&self.write_cipher)
+        // Keep the whole chunk, length prefix included, within CHUNK_SIZE so
+        // one chunk fills one TLS record.
+        self.max_packet() - 2
     }
 
     fn encode(&mut self, payload: &[u8], dst: &mut BytesMut) -> io::Result<()> {
@@ -211,16 +206,17 @@ impl ChunkEncoder for VmessCodec {
     }
 }
 
-pub(crate) async fn connect<S>(
-    mut stream: S,
+/// Sends the request header; the codec carries the body that follows.
+pub(crate) async fn handshake<S>(
+    stream: &mut S,
     id: &ID,
     dst: &SocksAddr,
     security: &Security,
     is_aead: bool,
     is_udp: bool,
-) -> io::Result<VmessStream<S>>
+) -> io::Result<VmessCodec>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncWrite + Unpin,
 {
     // the header carries the domain length in one byte
     if let SocksAddr::Domain(domain, _) = dst
@@ -288,7 +284,7 @@ where
     };
 
     send_handshake_request(
-        &mut stream,
+        stream,
         id,
         dst,
         req_body_key,
@@ -300,7 +296,7 @@ where
     )
     .await?;
 
-    let codec = VmessCodec {
+    Ok(VmessCodec {
         read_cipher,
         write_cipher,
         phase: if is_aead {
@@ -311,9 +307,7 @@ where
         resp_body_key,
         resp_body_iv,
         resp_v,
-        is_udp,
-    };
-    Ok(ChunkedStream::new(stream, codec))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,19 +405,22 @@ fn hash_timestamp(timestamp: u64) -> [u8; 16] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         pin::Pin,
         task::{Context, Poll},
     };
 
     use futures::task::noop_waker;
-    use tokio::io::{AsyncReadExt, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
     use super::*;
     use crate::common::{
         crypto::RustCryptoAead,
-        io::chunked::tests::{Scripted, Step},
+        io::chunked::{
+            ChunkedStream,
+            tests::{Scripted, Step},
+        },
     };
 
     const IV: [u8; 16] = [7u8; 16];
@@ -431,13 +428,13 @@ mod tests {
     const CHACHA_KEY: [u8; 32] = [2u8; 32];
 
     #[derive(Clone, Copy)]
-    enum Sec {
+    pub(in super::super) enum Sec {
         None,
         Aes,
         ChaCha,
     }
 
-    fn cipher(sec: Sec) -> Option<AeadCipher> {
+    pub(in super::super) fn cipher(sec: Sec) -> Option<AeadCipher> {
         match sec {
             Sec::None => None,
             Sec::Aes => Some(
@@ -454,31 +451,27 @@ mod tests {
         inner: Scripted,
         read: Option<AeadCipher>,
         write: Option<AeadCipher>,
-    ) -> VmessStream<Scripted> {
-        udp_stream(inner, read, write, false)
+    ) -> ChunkedStream<Scripted, VmessCodec> {
+        ChunkedStream::new(inner, codec(read, write))
     }
 
-    fn udp_stream(
-        inner: Scripted,
+    pub(in super::super) fn codec(
         read: Option<AeadCipher>,
         write: Option<AeadCipher>,
-        is_udp: bool,
-    ) -> VmessStream<Scripted> {
-        let codec = VmessCodec {
+    ) -> VmessCodec {
+        VmessCodec {
             read_cipher: read,
             write_cipher: write,
             phase: ReadPhase::Body,
             resp_body_key: vec![],
             resp_body_iv: vec![],
             resp_v: 0,
-            is_udp,
-        };
-        ChunkedStream::new(inner, codec)
+        }
     }
 
     /// Encode chunks with the RustCrypto reference implementation, so
     /// reading them back also checks wire compatibility of the backend.
-    fn encode(sec: Sec, chunks: &[&[u8]]) -> Vec<u8> {
+    pub(in super::super) fn encode(sec: Sec, chunks: &[&[u8]]) -> Vec<u8> {
         let reference = match sec {
             Sec::None => None,
             Sec::Aes => Some(
@@ -518,47 +511,12 @@ mod tests {
     }
 
     fn poll_once(
-        s: &mut VmessStream<Scripted>,
+        s: &mut ChunkedStream<Scripted, VmessCodec>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         Pin::new(s).poll_read(&mut cx, buf)
-    }
-
-    #[tokio::test]
-    async fn udp_chunks_are_read_one_at_a_time() {
-        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
-            let wire = encode(sec, &[b"abc", b"def"]);
-            let mut s = udp_stream(
-                Scripted::new(vec![Step::Data(wire)]),
-                cipher(sec),
-                None,
-                true,
-            );
-
-            let mut mem = [0u8; 64];
-            for want in [b"abc", b"def"] {
-                let mut buf = ReadBuf::new(&mut mem);
-                assert!(matches!(poll_once(&mut s, &mut buf), Poll::Ready(Ok(()))));
-                assert_eq!(buf.filled(), want);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn udp_write_keeps_a_full_size_packet_in_one_chunk() {
-        for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
-            let tag = match sec {
-                Sec::None => 0,
-                _ => 16,
-            };
-            // The largest payload of one chunk: CHUNK_SIZE including the tag.
-            let packet: Vec<u8> = (0..CHUNK_SIZE - tag).map(|i| i as u8).collect();
-            let mut w = udp_stream(Scripted::new(vec![]), None, cipher(sec), true);
-            assert_eq!(w.write(&packet).await.unwrap(), packet.len());
-            assert_eq!(w.get_mut().written, encode(sec, &[&packet]));
-        }
     }
 
     #[tokio::test]
@@ -780,7 +738,7 @@ mod tests {
             let dst = SocksAddr::Domain("a".repeat(len), 443);
             for aead in [true, false] {
                 let mut inner = Scripted::new(vec![]);
-                let res = connect(
+                let res = handshake(
                     &mut inner,
                     &id,
                     &dst,
@@ -804,7 +762,7 @@ mod tests {
     const RESP_KEY: [u8; 16] = [3u8; 16];
     const RESP_IV: [u8; 16] = [4u8; 16];
 
-    fn resp_header(aead: bool, resp_v: u8) -> Vec<u8> {
+    pub(in super::super) fn resp_header(aead: bool, resp_v: u8) -> Vec<u8> {
         let plain = [resp_v, 0, 0, 0];
         if !aead {
             let mut h = plain.to_vec();
@@ -832,8 +790,9 @@ mod tests {
         out
     }
 
-    fn header_stream(inner: Scripted, aead: bool) -> VmessStream<Scripted> {
-        let codec = VmessCodec {
+    /// Expects a response header with `resp_v` 42 first.
+    pub(in super::super) fn header_codec(aead: bool) -> VmessCodec {
+        VmessCodec {
             read_cipher: cipher(Sec::Aes),
             write_cipher: None,
             phase: if aead {
@@ -844,9 +803,14 @@ mod tests {
             resp_body_key: RESP_KEY.to_vec(),
             resp_body_iv: RESP_IV.to_vec(),
             resp_v: 42,
-            is_udp: false,
-        };
-        ChunkedStream::new(inner, codec)
+        }
+    }
+
+    fn header_stream(
+        inner: Scripted,
+        aead: bool,
+    ) -> ChunkedStream<Scripted, VmessCodec> {
+        ChunkedStream::new(inner, header_codec(aead))
     }
 
     #[tokio::test]

@@ -111,6 +111,18 @@ impl OutboundManager {
         let provider_registry = HashMap::new();
         let selector_control = HashMap::new();
 
+        // Before the providers load, which writes their caches.
+        if let Some(group) = groups.iter().find(|group| {
+            group.proxies().is_some_and(|x| !x.is_empty())
+                && proxy_providers.contains_key(group.name())
+        }) {
+            return Err(Error::InvalidConfig(format!(
+                "proxy group `{}` lists `proxies`, so it can't have the same name \
+                 as a proxy provider: rename one of them",
+                group.name()
+            )));
+        }
+
         let mut m = Self {
             registry: outbound_registry,
             proxy_health,
@@ -487,6 +499,7 @@ impl OutboundManager {
                     let url_test = urltest::Handler::new(
                         urltest::HandlerOptions {
                             name: proto.name.clone(),
+                            selected: cache_store.get_selected(&proto.name).await,
                             common_opts: crate::proxy::HandlerCommonOptions {
                                 icon: proto.icon.clone(),
                                 url: Some(proto.url.clone()),
@@ -583,6 +596,7 @@ impl OutboundManager {
                                         },
                                     udp: proto.udp.unwrap_or(true),
                                     max_retries: proto.max_retries,
+                                    site_stickiness: proto.site_stickiness,
                                     bandwidth_weight: proto.bandwidth_weight,
                                 },
                                 providers,
@@ -992,6 +1006,45 @@ mod tests {
         Ok(())
     }
 
+    /// The provider of a group's own `proxies` used to replace the configured
+    /// one, whose proxies then disappeared.
+    #[tokio::test]
+    async fn group_with_proxies_cannot_take_the_name_of_a_provider()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nodes.yaml");
+        std::fs::write(&path, "proxies: [{name: node, type: direct}]")?;
+        let names = |x: &[&str]| x.iter().map(|x| x.to_string()).collect();
+        let load = async |proxies: &[&str], uses: &[&str]| {
+            let definition = serde_yaml::from_str(&format!(
+                "{{name: same, type: file, path: '{}', health-check: {{enable: \
+                 false}}}}",
+                path.display()
+            ))?;
+            let mgr = OutboundManager::new(OutboundManagerOptions {
+                plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+                proxy_providers: HashMap::from([("same".to_owned(), definition)]),
+                groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+                    name: "same".to_owned(),
+                    proxies: Some(names(proxies)),
+                    use_provider: Some(names(uses)),
+                    ..Default::default()
+                })],
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..options()
+            })
+            .await?;
+            anyhow::Ok(mgr.get_outbound("node").await.is_some())
+        };
+
+        assert!(load(&[], &["same"]).await?);
+        for uses in [&["same"][..], &[]] {
+            let error = load(&[PROXY_DIRECT], uses).await;
+            assert!(error.is_err_and(|e| e.to_string().contains("`same`")));
+        }
+        Ok(())
+    }
+
     /// A proxy provider whose first load fails must not fail the config. Its
     /// proxies, and the stored selection, appear once a retry succeeds.
     #[tokio::test(start_paused = true)]
@@ -1004,14 +1057,23 @@ mod tests {
             true,
         );
         cache_store.set_selected("group", "b").await;
+        cache_store.set_selected("auto", "b").await;
         let mgr = OutboundManager::new(OutboundManagerOptions {
             plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
-            groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
-                name: "group".to_owned(),
-                proxies: Some(vec![PROXY_DIRECT.to_owned()]),
-                use_provider: Some(vec!["late".to_owned()]),
-                ..Default::default()
-            })],
+            groups: vec![
+                OutboundGroupProtocol::Select(OutboundGroupSelect {
+                    name: "group".to_owned(),
+                    proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                    use_provider: Some(vec!["late".to_owned()]),
+                    ..Default::default()
+                }),
+                OutboundGroupProtocol::UrlTest(OutboundGroupUrlTest {
+                    name: "auto".to_owned(),
+                    proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                    use_provider: Some(vec!["late".to_owned()]),
+                    ..Default::default()
+                }),
+            ],
             proxy_providers: HashMap::from([(
                 "late".to_owned(),
                 OutboundProxyProviderDef::File(OutboundFileProvider {
@@ -1034,6 +1096,12 @@ mod tests {
         .unwrap();
         let group = mgr.get_selector_control("group").unwrap();
         assert_eq!(group.current().await, "<none>");
+        let auto_uses = async || {
+            let auto = mgr.get_outbound("auto").await?;
+            let proxy = auto.try_as_group_handler()?.get_active_proxy().await?;
+            Some(proxy.name().to_owned())
+        };
+        assert_eq!(auto_uses().await.as_deref(), Some(PROXY_DIRECT));
 
         std::fs::create_dir(cwd.path().join("sub")).unwrap();
         std::fs::write(
@@ -1044,6 +1112,7 @@ mod tests {
         .unwrap();
         for _ in 0..60 {
             if group.current().await == "b" {
+                assert_eq!(auto_uses().await.as_deref(), Some("b"));
                 return;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;

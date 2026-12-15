@@ -2,11 +2,8 @@ use async_trait::async_trait;
 use rustls::{ClientConfig, client::RealityConfig, pki_types::ServerName};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
-use std::{
-    io,
-    ops::Deref,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{io, ops::Deref, sync::Arc};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     common::tls::GLOBAL_ROOT_STORE,
@@ -14,7 +11,7 @@ use crate::{
         AnyStream,
         transport::{
             Transport, VisionOptions,
-            splice_tls::{RecordChunkIo, SplicableTlsStream},
+            splice_tls::{SplicableTlsStream, record_reads},
         },
     },
 };
@@ -44,10 +41,10 @@ impl Client {
     /// Connect with Reality TLS and return the concrete `TlsStream` (not
     /// boxed).  Used by XTLS-Vision splice mode so VisionStream can later
     /// bypass the TLS layer for raw-copy.
-    pub async fn connect_tls(
+    pub async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        stream: AnyStream,
-    ) -> io::Result<TlsStream<AnyStream>> {
+        stream: S,
+    ) -> io::Result<TlsStream<S>> {
         let reality = RealityConfig::new(self.public_key, self.short_id.clone())
             .map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
@@ -90,7 +87,7 @@ impl Transport for Client {
     ///    └─ VlessStream      (VLESS framing)
     ///        └─ SplicableTlsStream  (reads the flag; reads raw when set)
     ///            └─ Reality TLS
-    ///                └─ RecordChunkIo   (one TLS record per read until the flag)
+    ///                └─ RecordReads     (one TLS record per read until then)
     ///                    └─ TCP
     /// ```
     ///
@@ -123,12 +120,8 @@ impl Transport for Client {
         &self,
         stream: AnyStream,
     ) -> io::Result<(AnyStream, Option<VisionOptions>)> {
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let chunked: AnyStream =
-            Box::new(RecordChunkIo::new(stream, Arc::clone(&read_flag)));
-        let tls_stream = self.connect_tls(chunked).await?;
-        let splicable = SplicableTlsStream::new(tls_stream, Arc::clone(&read_flag));
-        let opts = VisionOptions { read_flag };
+        let tls_stream = self.connect_tls(record_reads(stream)).await?;
+        let (splicable, opts) = SplicableTlsStream::new(tls_stream);
         Ok((Box::new(splicable), Some(opts)))
     }
 }

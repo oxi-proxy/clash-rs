@@ -3,21 +3,17 @@ use std::{
     io::{self, Error, ErrorKind},
     os::unix::io::{AsRawFd, RawFd},
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite, Interest},
-    net::{TcpStream, UnixStream},
-};
+use tokio::{io::Interest, net::TcpStream};
 
 use super::{
     CopyBidirectionalError,
-    copy::{CopyBidirectional, DEFAULT_IDLE_TIMEOUT, Transfer},
+    copy::{CopyBidirectional, Transfer},
 };
-use crate::app::dispatcher::TrackCopy;
+use crate::app::dispatcher::Tracker;
 
 /// the size of PIPE_BUF
 const PIPE_SIZE: usize = 65536;
@@ -161,35 +157,32 @@ fn splice_io(fd_in: RawFd, fd_out: RawFd, size: usize) -> io::Result<usize> {
     }
 }
 
-/// Kernel pipe as the copy buffer; drained bytes are accounted immediately so
-/// statistics survive errors and cancellation.
+/// Kernel pipe as the copy buffer.
 struct SplicePipe {
     pipe: Pipe,
     len: usize,
-    tracker: Arc<dyn TrackCopy + Send + Sync>,
 }
 
 impl SplicePipe {
-    fn new(tracker: Arc<dyn TrackCopy + Send + Sync>) -> io::Result<Self> {
+    fn new() -> io::Result<Self> {
         Ok(Self {
             pipe: Pipe::new()?,
             len: 0,
-            tracker,
         })
     }
 }
 
-impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
+impl Transfer<TcpStream, TcpStream> for SplicePipe {
     fn poll_fill(
         &mut self,
         cx: &mut Context<'_>,
-        r: Pin<&mut R>,
+        r: Pin<&mut TcpStream>,
     ) -> Poll<io::Result<usize>> {
         let r = &*r;
         loop {
-            ready!(r.poll_read_ready_n(cx))?;
+            ready!(r.poll_read_ready(cx))?;
             let fd_out = self.pipe.write_fd();
-            match r.try_io_n(Interest::READABLE, || {
+            match r.try_io(Interest::READABLE, || {
                 splice_io(r.as_raw_fd(), fd_out, isize::MAX as usize)
             }) {
                 Ok(n) => {
@@ -205,20 +198,19 @@ impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
     fn poll_drain(
         &mut self,
         cx: &mut Context<'_>,
-        w: Pin<&mut W>,
+        w: Pin<&mut TcpStream>,
         max: usize,
     ) -> Poll<io::Result<usize>> {
         let w = &*w;
         loop {
-            ready!(w.poll_write_ready_n(cx))?;
+            ready!(w.poll_write_ready(cx))?;
             let fd_in = self.pipe.read_fd();
             let len = self.len.min(max);
-            match w.try_io_n(Interest::WRITABLE, || {
-                splice_io(fd_in, w.as_raw_fd(), len)
-            }) {
+            match w
+                .try_io(Interest::WRITABLE, || splice_io(fd_in, w.as_raw_fd(), len))
+            {
                 Ok(n) => {
                     self.len -= n;
-                    self.tracker.track(n);
                     return Poll::Ready(Ok(n));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
@@ -232,97 +224,46 @@ impl<R: Stream, W: Stream> Transfer<R, W> for SplicePipe {
     }
 }
 
-/// `AsyncRead` + `AsyncWrite` + `AsRawFd` Wrapper for stream.
-/// This trait is auto implemented for `TcpStream` and `UnixStream`.
-pub trait Stream: AsyncRead + AsyncWrite + AsRawFd + Unpin {
-    fn poll_read_ready_n(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    fn poll_write_ready_n(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
-    fn try_io_n<R>(
-        &self,
-        interest: Interest,
-        f: impl FnOnce() -> io::Result<R>,
-    ) -> io::Result<R>;
-}
-
-macro_rules! impl_stream_for {
-    ($stream:ident) => {
-        impl Stream for $stream {
-            #[inline]
-            fn poll_read_ready_n(
-                &self,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                self.poll_read_ready(cx)
-            }
-
-            #[inline]
-            fn poll_write_ready_n(
-                &self,
-                cx: &mut Context<'_>,
-            ) -> Poll<io::Result<()>> {
-                self.poll_write_ready(cx)
-            }
-
-            #[inline]
-            fn try_io_n<R>(
-                &self,
-                interest: Interest,
-                f: impl FnOnce() -> io::Result<R>,
-            ) -> io::Result<R> {
-                self.try_io(interest, f)
-            }
-        }
-    };
-}
-
-impl_stream_for!(TcpStream);
-impl_stream_for!(UnixStream);
-
 /// Copies data in both directions between `a` and `b` through kernel pipes.
-///
-/// `write_tracker` accounts `a -> b` (upload), `read_tracker` `b -> a`.
-pub async fn zero_copy_bidirectional<A, B>(
-    a: &mut A,
-    b: &mut B,
-    read_tracker: Arc<dyn TrackCopy + Send + Sync>,
-    write_tracker: Arc<dyn TrackCopy + Send + Sync>,
+pub async fn zero_copy_bidirectional(
+    a: &mut TcpStream,
+    b: &mut TcpStream,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
-) -> std::result::Result<(u64, u64), CopyBidirectionalError>
-where
-    A: Stream,
-    B: Stream,
-{
+    tracker: &Tracker,
+) -> std::result::Result<(u64, u64), CopyBidirectionalError> {
     CopyBidirectional::new(
         a,
         b,
-        SplicePipe::new(write_tracker)?,
-        SplicePipe::new(read_tracker)?,
+        SplicePipe::new()?,
+        SplicePipe::new()?,
         a_to_b_timeout_duration,
         b_to_a_timeout_duration,
-        DEFAULT_IDLE_TIMEOUT,
+        Some(tracker),
     )
     .await
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
-    use super::*;
+    use super::{super::copy::DEFAULT_IDLE_TIMEOUT, *};
+    use crate::{app::dispatcher::StatisticsManager, session::Session};
 
-    #[derive(Default)]
-    struct Counter(AtomicUsize);
-
-    impl TrackCopy for Counter {
-        fn track(&self, n: usize) {
-            self.0.fetch_add(n, Ordering::Relaxed);
-        }
+    fn tracker() -> Tracker {
+        Tracker::new(
+            Vec::new(),
+            StatisticsManager::new(),
+            Session::default(),
+            None,
+        )
+        .0
     }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -336,18 +277,16 @@ mod tests {
     async fn splice_counts_both_directions_on_error() {
         let (mut client, mut a) = tcp_pair().await;
         let (mut b, server) = tcp_pair().await;
-        let up = Arc::new(Counter::default());
-        let down = Arc::new(Counter::default());
+        let tracker = tracker();
+        let info = tracker.info().clone();
 
-        let (u, d) = (up.clone(), down.clone());
         let copy = tokio::spawn(async move {
             zero_copy_bidirectional(
                 &mut a,
                 &mut b,
-                d,
-                u,
                 Duration::from_secs(10),
                 Duration::from_secs(10),
+                &tracker,
             )
             .await
         });
@@ -368,8 +307,8 @@ mod tests {
             matches!(err, CopyBidirectionalError::RightClosed(_)),
             "{err}"
         );
-        assert_eq!(up.0.load(Ordering::Relaxed), 5);
-        assert_eq!(down.0.load(Ordering::Relaxed), 7);
+        assert_eq!(info.upload_total.load(Ordering::Relaxed), 5);
+        assert_eq!(info.download_total.load(Ordering::Relaxed), 7);
     }
 
     #[tokio::test(start_paused = true)]
@@ -381,10 +320,9 @@ mod tests {
         let res = zero_copy_bidirectional(
             &mut a,
             &mut b,
-            Arc::new(Counter::default()),
-            Arc::new(Counter::default()),
             Duration::from_secs(10),
             Duration::from_secs(10),
+            &tracker(),
         )
         .await
         .unwrap();

@@ -27,7 +27,7 @@ use crate::{
     Error,
     app::dns::ThreadSafeDNSResolver,
     proxy::{
-        AnyOutboundDatagram,
+        AnyDatagram,
         datagram::UdpPacket,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
@@ -47,8 +47,8 @@ pub struct WireguardTunnel {
     reserved_bits: [u8; 3],
 
     // UDP socket to the remote WireGuard endpoint
-    tx: tokio::sync::Mutex<SplitSink<AnyOutboundDatagram, UdpPacket>>,
-    rx: tokio::sync::Mutex<SplitStream<AnyOutboundDatagram>>,
+    tx: tokio::sync::Mutex<SplitSink<AnyDatagram, UdpPacket>>,
+    rx: tokio::sync::Mutex<SplitStream<AnyDatagram>>,
 
     // send side packet going out of the tunnel
     packet_writer: Sender<(PortProtocol, Bytes)>,

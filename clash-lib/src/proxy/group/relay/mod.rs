@@ -61,6 +61,7 @@ impl Handler {
     /// the others. A single proxy needs no connector.
     async fn last_hop(
         &self,
+        sess: &Session,
     ) -> io::Result<(AnyOutboundHandler, Option<Box<dyn RemoteConnector>>)> {
         let mut proxies = self.get_proxies(true).await;
         let last = proxies
@@ -69,7 +70,7 @@ impl Handler {
         let mut connector: Option<Box<dyn RemoteConnector>> = None;
         for proxy in proxies {
             debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
-            connector = Some(Box::new(ProxyConnector::new(proxy, connector)));
+            connector = Some(Box::new(ProxyConnector::new(proxy, connector, sess)));
         }
         debug!("relay `{}` via proxy `{}`", self.name(), last.name());
         Ok((last, connector))
@@ -144,7 +145,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        let (last, connector) = self.last_hop().await?;
+        let (last, connector) = self.last_hop(sess).await?;
         let Some(connector) = connector else {
             let stream = last.connect_stream(sess, resolver).await?;
             return Ok(stream.through(self.name()));
@@ -160,7 +161,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        let (last, connector) = self.last_hop().await?;
+        let (last, connector) = self.last_hop(sess).await?;
         let Some(connector) = connector else {
             let datagram = last.connect_datagram(sess, resolver).await?;
             return Ok(datagram.through(self.name()));

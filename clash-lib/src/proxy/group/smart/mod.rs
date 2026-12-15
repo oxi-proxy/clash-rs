@@ -78,6 +78,8 @@ pub struct HandlerOptions {
     pub udp: bool,
     /// Maximum retries for failed connections
     pub max_retries: Option<u32>,
+    /// How strongly a site keeps its proxy, from 0 to 1
+    pub site_stickiness: Option<f64>,
     /// Bandwidth consideration weight
     pub bandwidth_weight: Option<f64>,
 }
@@ -183,6 +185,38 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
+    /// [`Self::best_of`] the members that were not `tried` yet
+    async fn pick_smart(
+        &self,
+        sess: &Session,
+        tried: &HashSet<String>,
+    ) -> Option<AnyOutboundHandler> {
+        let mut proxies = self.get_proxies(true).await;
+        proxies.retain(|proxy| !tried.contains(proxy.name()));
+        self.best_of(sess, proxies).await
+    }
+
+    /// [`Self::best_of`] the members that carry UDP, or that can connect
+    /// through another proxy
+    async fn pick_capable(
+        &self,
+        sess: &Session,
+        udp: bool,
+    ) -> Option<AnyOutboundHandler> {
+        let mut proxies = Vec::new();
+        for proxy in self.get_proxies(true).await {
+            let capable = if udp {
+                proxy.support_udp().await
+            } else {
+                !matches!(proxy.support_connector().await, ConnectorType::None)
+            };
+            if capable {
+                proxies.push(proxy);
+            }
+        }
+        self.best_of(sess, proxies).await
+    }
+
     /// Smart proxy selection considering all available metrics
     ///
     /// Implements comprehensive proxy selection algorithm that considers:
@@ -194,16 +228,15 @@ impl Handler {
     ///
     /// # Arguments
     /// * `sess` - Session information for the connection
-    /// * `excluded` - Set of proxy names to skip (already tried in this round)
+    /// * `proxies` - The candidates
     ///
     /// # Returns
     /// Selected proxy handler, or None if no suitable proxy available
-    async fn pick_smart(
+    async fn best_of(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        proxies: Vec<AnyOutboundHandler>,
     ) -> Option<AnyOutboundHandler> {
-        let proxies = self.get_proxies(true).await;
         if proxies.is_empty() {
             debug!("{} no proxies available", self.name());
             return None;
@@ -213,11 +246,10 @@ impl Handler {
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
 
         debug!(
-            "{} selecting proxy for site: {}, ip: {:?}, excluded: {:?}",
+            "{} selecting proxy for site: {}, ip: {:?}",
             self.name(),
             site,
-            dest_ip,
-            excluded
+            dest_ip
         );
 
         // Phase 1: Batch-fetch all proxy metrics from proxy_health WITHOUT
@@ -235,10 +267,6 @@ impl Handler {
         let mut metrics_list: Vec<ProxyMetrics> = Vec::new();
         for proxy in proxies {
             let name = proxy.name().to_string();
-            if excluded.contains(&name) {
-                continue;
-            }
-
             let health = self.proxy_health.health_metrics(&name).await;
             let delay = health
                 .last_delay
@@ -269,11 +297,6 @@ impl Handler {
             });
         }
 
-        if metrics_list.is_empty() {
-            debug!("{} no candidates after exclusion filter", self.name());
-            return None;
-        }
-
         let site_tuning = self.proxy_health.get_site_tuning(sess);
 
         let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
@@ -296,6 +319,8 @@ impl Handler {
         // Phase 2: Lock smart_state for pure in-memory scoring computation.
         let mut state_guard = self.smart_state.lock().await;
         state_guard.cleanup_stale_if_due();
+        let stickiness = self.opts.site_stickiness.unwrap_or(0.8).clamp(0.0, 1.0);
+        let last_used = state_guard.last_used_for(&site);
 
         let mut candidates: Vec<(f64, AnyOutboundHandler, String)> = Vec::new();
 
@@ -414,7 +439,11 @@ impl Handler {
             }
 
             // TODO: custom weight multiplier
-            let final_score = base_score;
+            let final_score = if m.alive && last_used == Some(name.as_str()) {
+                base_score * (1.0 - stickiness)
+            } else {
+                base_score
+            };
 
             debug!(
                 "{} proxy {} final score: {:.1}",
@@ -427,9 +456,7 @@ impl Handler {
         }
 
         // Sort by score (lower is better)
-        candidates.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-        });
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         if candidates.is_empty() {
             debug!("{} no candidates after filtering", self.name());
@@ -617,6 +644,23 @@ impl Handler {
         state_guard.record_connection_result(proxy_name, site, dest_ip, delay, true);
     }
 
+    /// For the paths without retries and statistics: the next pick must not
+    /// prefer a proxy that just failed.
+    async fn forget_on_error<T>(
+        &self,
+        res: io::Result<T>,
+        proxy_name: &str,
+        sess: &Session,
+    ) -> io::Result<T> {
+        if res.is_err() {
+            self.smart_state
+                .lock()
+                .await
+                .forget_last_used(proxy_name, &sess.destination.host());
+        }
+        res
+    }
+
     /// Record failed connection metrics
     async fn record_failure(
         &self,
@@ -677,9 +721,10 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         // For UDP we use the best proxy without retries for simplicity
-        if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
+        if let Some(proxy) = self.pick_capable(sess, true).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            let s = proxy.connect_datagram(sess, resolver).await?;
+            let res = proxy.connect_datagram(sess, resolver).await;
+            let s = self.forget_on_error(res, proxy.name(), sess).await?;
 
             Ok(s.through(self.name()))
         } else {
@@ -697,11 +742,12 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        if let Some(proxy) = self.pick_smart(sess, &HashSet::new()).await {
+        if let Some(proxy) = self.pick_capable(sess, false).await {
             debug!("{} use proxy {} (smart)", self.name(), proxy.name());
-            let s = proxy
+            let res = proxy
                 .connect_stream_with_connector(sess, resolver, connector)
-                .await?;
+                .await;
+            let s = self.forget_on_error(res, proxy.name(), sess).await?;
             Ok(s.through_hop(self.name()))
         } else {
             Err(io::Error::other("no available proxy in smart group"))
@@ -729,6 +775,155 @@ impl GroupProxyAPIResponse for Handler {
 
     fn icon(&self) -> Option<String> {
         self.opts.common_opts.icon.clone()
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        app::profile::ThreadSafeCacheFile,
+        proxy::{
+            mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+            utils::test_utils::noop::NoopResolver,
+        },
+        session::SocksAddr,
+    };
+
+    const SITE: &str = "site.test";
+
+    /// A member that carries UDP and connects through other proxies, or
+    /// neither of them.
+    fn member(name: &'static str, capable: bool) -> AnyOutboundHandler {
+        let mut proxy = MockDummyOutboundHandler::new();
+        proxy.expect_name().return_const(name.to_owned());
+        proxy.expect_support_udp().return_const(capable);
+        proxy.expect_support_connector().returning(move || {
+            if capable {
+                ConnectorType::All
+            } else {
+                ConnectorType::None
+            }
+        });
+        proxy
+            .expect_connect_datagram()
+            .returning(|_, _| Err(io::Error::other("refused")));
+        Arc::new(proxy)
+    }
+
+    async fn group(site_stickiness: Option<f64>) -> Handler {
+        group_of(site_stickiness, true).await
+    }
+
+    async fn group_of(site_stickiness: Option<f64>, slow_capable: bool) -> Handler {
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_touch().returning(|| ());
+        provider.expect_proxies().returning(move || {
+            vec![member("slow", slow_capable), member("fast", true)]
+        });
+        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        for (name, delay) in [("slow", 100), ("fast", 50)] {
+            health
+                .report_delay(name, true, Duration::from_millis(delay))
+                .await;
+        }
+        let opts = HandlerOptions {
+            name: "smart".to_owned(),
+            site_stickiness,
+            ..Default::default()
+        };
+        let cache = ThreadSafeCacheFile::new("", false);
+        Handler::new(opts, vec![Arc::new(provider)], health, cache).await
+    }
+
+    fn session() -> Session {
+        Session {
+            destination: SocksAddr::Domain(SITE.to_owned(), 443),
+            ..Default::default()
+        }
+    }
+
+    async fn pick(group: &Handler) -> anyhow::Result<String> {
+        let proxy = group.pick_smart(&session(), &HashSet::new()).await;
+        let proxy = proxy.ok_or_else(|| anyhow::anyhow!("no proxy"))?;
+        Ok(proxy.name().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_site_keeps_its_proxy() -> anyhow::Result<()> {
+        for (stickiness, expected) in
+            [(Some(0.0), "fast"), (None, "slow"), (Some(1.0), "slow")]
+        {
+            let group = group(stickiness).await;
+            assert_eq!(pick(&group).await?, "fast");
+            group.record_success("slow", SITE, None, 100.0).await;
+            assert_eq!(pick(&group).await?, expected, "{stickiness:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_dead_proxy_is_not_kept() -> anyhow::Result<()> {
+        let failing = group(Some(1.0)).await;
+        failing.record_success("slow", SITE, None, 100.0).await;
+        failing.record_failure("slow", SITE, None).await;
+        assert_eq!(pick(&failing).await?, "fast");
+
+        let dead = group(Some(1.0)).await;
+        dead.record_success("slow", SITE, None, 100.0).await;
+        dead.proxy_health.report_alive("slow", false, None).await;
+        assert_eq!(pick(&dead).await?, "fast");
+        Ok(())
+    }
+
+    /// "slow" sorts after "fast", and all this is within one second.
+    #[tokio::test]
+    async fn only_the_last_proxy_of_a_site_is_kept() -> anyhow::Result<()> {
+        let group = group(None).await;
+        let last = async || {
+            let state = group.smart_state.lock().await;
+            state.last_used_for(SITE).map(str::to_owned)
+        };
+        group.record_success("slow", SITE, None, 100.0).await;
+        group.record_success("fast", SITE, None, 50.0).await;
+        assert_eq!(last().await.as_deref(), Some("fast"));
+        // A late failure of another proxy changes nothing.
+        group.record_failure("slow", SITE, None).await;
+        assert_eq!(last().await.as_deref(), Some("fast"));
+        // The one before it is not used again when it fails.
+        group.record_failure("fast", SITE, None).await;
+        assert_eq!(last().await, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_udp_session_ends_the_preference() -> anyhow::Result<()> {
+        let group = group(Some(1.0)).await;
+        group.record_success("slow", SITE, None, 100.0).await;
+        let res = group
+            .connect_datagram(&session(), Arc::new(NoopResolver))
+            .await;
+        assert!(res.is_err());
+        assert_eq!(pick(&group).await?, "fast");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn members_that_cannot_carry_the_session_are_skipped() -> anyhow::Result<()>
+    {
+        for (slow_capable, expected) in [(true, "slow"), (false, "fast")] {
+            let group = group_of(Some(1.0), slow_capable).await;
+            group.record_success("slow", SITE, None, 100.0).await;
+            assert_eq!(pick(&group).await?, "slow");
+            for udp in [true, false] {
+                let proxy = group.pick_capable(&session(), udp).await;
+                let name = proxy.as_ref().map(|proxy| proxy.name());
+                assert_eq!(name, Some(expected), "udp: {udp}");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -807,6 +1002,7 @@ mod tests {
             name: "test-smart-group".to_string(),
             udp: true,
             max_retries: Some(3),
+            site_stickiness: None,
             bandwidth_weight: Some(0.1),
         };
 

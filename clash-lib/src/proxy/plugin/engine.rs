@@ -14,12 +14,10 @@ use std::{
 
 use futures::{SinkExt, StreamExt};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, ReadBuf},
     sync::{mpsc, oneshot},
 };
-use tokio_util::sync::{
-    CancellationToken, DropGuard, WaitForCancellationFutureOwned,
-};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{debug, error, info, trace, warn};
 use wasmtime::{
     Config, Engine, ResourceLimiter, Store, UpdateDeadline,
@@ -32,9 +30,10 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use super::io::{PacketConsumer, PacketProducer, ReadProducer, WriteConsumer};
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, SocketMark},
     },
+    common::io::Guarded,
     proxy::{
         AnyStream, Connected,
         datagram::{UdpPacket, is_sink_closed},
@@ -155,12 +154,6 @@ impl OpenConn {
 impl Drop for OpenConn {
     fn drop(&mut self) {
         self.0.open.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl std::fmt::Debug for OpenConn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OpenConn")
     }
 }
 
@@ -571,7 +564,9 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
         if let Err(e) = check_host(&host) {
             return Ok(Err(e));
         }
-        Ok(match d.resolver.resolve_all(&host, false).await {
+        // As for its dials: what a plugin looks up counts as its server.
+        let resolver = proxy_server_resolver(&d.resolver);
+        Ok(match resolver.resolve_all(&host, false).await {
             Ok(ips) if ips.is_empty() => Err(format!("no address for {host}")),
             Ok(ips) => Ok(ips.iter().map(ToString::to_string).collect()),
             Err(e) => Err(e.to_string()),
@@ -695,13 +690,14 @@ impl Instance {
         &self,
         dialer: DialerInner,
         target: &SocksAddr,
-    ) -> std::io::Result<AppStream> {
+    ) -> std::io::Result<AnyStream> {
         let (app, ours) = tokio::io::duplex(64 * 1024);
-        let app = AppStream {
-            inner: app,
-            _closed: dialer.closed.clone().drop_guard(),
-            _open: OpenConn::new(&self.usage),
-        };
+        // Dropping the app's end closes the connection.
+        let guard = (
+            dialer.closed.clone().drop_guard(),
+            OpenConn::new(&self.usage),
+        );
+        let app = Guarded::new(app, guard);
         let (done, rx) = oneshot::channel();
         self.send(Command::Stream {
             dialer: DialerCtx(Arc::new(dialer)),
@@ -710,7 +706,7 @@ impl Instance {
             done,
         })?;
         wait(rx).await?;
-        Ok(app)
+        Ok(Box::new(app))
     }
 
     pub async fn connect_datagram(
@@ -786,8 +782,9 @@ async fn drive(
             } => {
                 let closed = dialer.0.closed.clone();
                 let (app_r, app_w) = tokio::io::split(app);
-                let (app_r, app_w) =
-                    (Guarded(app_r, live.clone()), Guarded(app_w, live));
+                // Each half keeps the instance running.
+                let app_r = Guarded::new(app_r, live.clone());
+                let app_w = Guarded::new(app_w, live);
                 let (dialer, tx) = accessor.with(|mut a| {
                     let dialer = a.get().table.push(dialer)?;
                     let tx = StreamReader::new(&mut a, ReadProducer::new(app_r))?;
@@ -870,84 +867,3 @@ async fn drive(
     let _ = idle.recv().await;
     Ok(())
 }
-
-/// Keeps the instance running while the wrapped half of a connection lives.
-struct Guarded<T>(T, #[allow(dead_code)] mpsc::Sender<()>);
-
-impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Guarded<T> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Guarded<T> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-/// The app's end of a plugin stream. Dropping it closes the connection.
-#[derive(Debug)]
-pub struct AppStream {
-    inner: tokio::io::DuplexStream,
-    _closed: DropGuard,
-    _open: OpenConn,
-}
-
-impl AsyncRead for AppStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for AppStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-impl crate::proxy::ProxyStream for AppStream {}

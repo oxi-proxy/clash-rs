@@ -115,19 +115,15 @@ pub enum ProxyError {
 /// This trait is intentionally NOT blanket-implemented: the `underlying_socket`
 /// capability requires `TcpStream` to override the default, which coherence
 /// forbids under a blanket impl. Each concrete stream type impls it explicitly
-/// (the impl is empty for everything except `TcpStream`).
-///
-/// `Send`/`Sync` are NOT trait bounds here — they are expressed at the boxed
-/// use sites (`AnyStream = Box<dyn ProxyStream + Sync>`) so inbound streams
-/// that are `Send` but not `Sync` (e.g. `TokioIo<Upgraded>`) can still be
-/// `ProxyStream`.
-pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
+/// (the impl is empty for everything except `TcpStream` and the box).
+pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Sync + Unpin {
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
         None
     }
 }
-pub type AnyStream = Box<dyn ProxyStream + Sync>;
+/// Any stream: from a client, to a server, or one layer on top of another.
+pub type AnyStream = Box<dyn ProxyStream>;
 
 /// The one stream that IS a raw OS socket: overrides the capability to yield
 /// its fd for the splice fast path.
@@ -138,53 +134,43 @@ impl ProxyStream for tokio::net::TcpStream {
     }
 }
 
-/// Inbound-side streams with a transform/mux above the socket: inherit `None`.
-impl ProxyStream for tokio::io::DuplexStream {}
-#[cfg(feature = "tun")]
-impl ProxyStream for watfaq_netstack::TcpStream {}
-impl ProxyStream for hyper_util::rt::TokioIo<hyper::upgrade::Upgraded> {}
-
-/// Boxed trait-object wrappers: delegate through the box.
-impl ProxyStream for Box<dyn ProxyStream + Sync> {
+impl ProxyStream for AnyStream {
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
         (**self).underlying_socket()
     }
 }
-impl ProxyStream for Box<dyn ProxyStream + Send + Sync> {
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
-        (**self).underlying_socket()
-    }
+
+/// Streams with a transform/mux above the socket: inherit `None`.
+impl ProxyStream for tokio::io::DuplexStream {}
+#[cfg(feature = "tun")]
+impl ProxyStream for watfaq_netstack::TcpStream {}
+impl<R, W> ProxyStream for tokio::io::Join<R, W>
+where
+    R: AsyncRead + Send + Sync + Unpin,
+    W: AsyncWrite + Send + Sync + Unpin,
+{
 }
 
 /// Test helper: tokio_test::io::Mock used in unit tests.
 #[cfg(test)]
 impl ProxyStream for tokio_test::io::Mock {}
 
-pub trait InboundDatagram<Item>:
-    Stream<Item = Item> + Sink<Item, Error = io::Error> + Send + Sync + Unpin + Debug
+/// Sends and receives UDP packets.
+pub trait ProxyDatagram:
+    Stream<Item = UdpPacket> + Sink<UdpPacket, Error = io::Error> + Send + Sync + Unpin
 {
 }
-impl<T, U> InboundDatagram<U> for T where
-    T: Stream<Item = U> + Sink<U, Error = io::Error> + Send + Sync + Unpin + Debug
+impl<T> ProxyDatagram for T where
+    T: Stream<Item = UdpPacket>
+        + Sink<UdpPacket, Error = io::Error>
+        + Send
+        + Sync
+        + Unpin
 {
 }
-pub type AnyInboundDatagram =
-    Box<dyn InboundDatagram<UdpPacket, Error = io::Error, Item = UdpPacket>>;
-
-pub trait OutboundDatagram<Item>:
-    Stream<Item = Item> + Sink<Item, Error = io::Error> + Send + Sync + Unpin + 'static
-{
-}
-
-impl<T, U> OutboundDatagram<U> for T where
-    T: Stream<Item = U> + Sink<U, Error = io::Error> + Send + Sync + Unpin + 'static
-{
-}
-
-pub type AnyOutboundDatagram =
-    Box<dyn OutboundDatagram<UdpPacket, Item = UdpPacket, Error = io::Error>>;
+/// Any datagram: from a client or to a server.
+pub type AnyDatagram = Box<dyn ProxyDatagram>;
 
 /// An opened stream or datagram, and the proxies it goes through: the one that
 /// reaches the destination first, then each hop and group back to the client.
@@ -237,7 +223,7 @@ impl<T> Connected<T> {
 }
 
 pub type ConnectedStream = Connected<AnyStream>;
-pub type ConnectedDatagram = Connected<AnyOutboundDatagram>;
+pub type ConnectedDatagram = Connected<AnyDatagram>;
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub enum OutboundType {

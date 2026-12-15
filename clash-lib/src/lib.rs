@@ -482,7 +482,7 @@ pub async fn start(
                 cwd_clone.clone(),
                 cache_name,
                 config,
-                Some(old_components.dispatcher.clone()),
+                Some(&old_components),
             )
             .await
             {
@@ -593,6 +593,7 @@ pub async fn start(
         #[cfg(feature = "tun")]
         components.tun_runner.stop().await;
         components.stop_listeners().await;
+        components.statistics_manager.stop().await;
         components.cache_store.flush().await;
     });
     if tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut stop)
@@ -670,11 +671,9 @@ impl RuntimeComponents {
         use crate::proxy::anytls;
         proxy::utils::set_tcp_keepalive_disabled(self.disable_keep_alive);
         let settings = &self.experimental;
-        crate::app::dispatcher::set_closed_flows_cap(
-            settings
-                .closed_flows_cap
-                .unwrap_or(crate::app::dispatcher::DEFAULT_CLOSED_FLOWS_CAP),
-        );
+        self.statistics_manager
+            .activate(&self.dns_resolver, settings.closed_flows_cap)
+            .await;
         anytls::set_buffer_config(
             settings
                 .anytls_duplex_buffer_size
@@ -717,7 +716,6 @@ impl RuntimeComponents {
         let _ = self.dns_listener.join().await;
         self.inbound_manager.shutdown();
         let _ = self.inbound_manager.join().await;
-        self.statistics_manager.stop().await;
         // Health checks, provider refreshes and group persistence of a
         // replaced configuration would otherwise keep running.
         self.outbound_manager.stop();
@@ -776,7 +774,7 @@ async fn create_components(
     cwd: PathBuf,
     cache_name: &str,
     config: InternalConfig,
-    active_dispatcher: Option<Arc<Dispatcher>>,
+    active: Option<&RuntimeComponents>,
 ) -> Result<RuntimeComponents> {
     let config_facts = Arc::new(config::internal::facts::ConfigFacts::from(&config));
     let (selection, default_interface) = if config.tun.enable {
@@ -958,9 +956,12 @@ async fn create_components(
     // reload the current dispatcher remains available for these downloads.
     let geo_client =
         |dispatcher| client.for_geodata(outbound_manager.clone(), dispatcher);
-    let geo_databases =
-        GeoDatabases::load(&cwd, &config.general, &geo_client(active_dispatcher))
-            .await?;
+    let geo_databases = GeoDatabases::load(
+        &cwd,
+        &config.general,
+        &geo_client(active.map(|x| x.dispatcher.clone())),
+    )
+    .await?;
     let country_mmdb = geo_databases.mmdb(Database::Country);
     if let (Some(pending), Some(mmdb)) = (pending_country_mmdb, &country_mmdb) {
         let _ = pending.set(mmdb.clone());
@@ -999,13 +1000,11 @@ async fn create_components(
         );
     }
 
-    let statistics_manager = StatisticsManager::new();
-
-    // Inject the DNS resolver so statistics_manager can clear DNS caches
-    // under memory pressure (see check_memory_pressure).
-    statistics_manager
-        .set_dns_resolver(dns_resolver.clone())
-        .await;
+    // Connections outlive a reload, so their statistics must too.
+    let statistics_manager = match active {
+        Some(active) => active.statistics_manager.clone(),
+        None => StatisticsManager::new(),
+    };
 
     debug!("initializing dispatcher");
     let dispatcher = Arc::new(Dispatcher::new(
@@ -1173,6 +1172,34 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_millis(500), pending).await;
         let check = tokio::time::timeout(Duration::from_secs(2), target.accept());
         assert!(check.await.is_err(), "still checked");
+        Ok(())
+    }
+
+    /// Connections opened before a reload keep running.
+    #[tokio::test(start_paused = true)]
+    async fn reload_keeps_the_statistics() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let create = async |active: Option<&super::RuntimeComponents>| {
+            let config = Config::Str("mode: direct".into()).try_parse()?;
+            super::create_components(cwd.path().into(), "cache.db", config, active)
+                .await
+        };
+        let old = create(None).await?;
+        let manager = old.statistics_manager.clone();
+
+        let new = create(Some(&old)).await?;
+        old.stop_listeners().await;
+        drop(old);
+        assert!(std::sync::Arc::ptr_eq(&manager, &new.statistics_manager));
+        manager.push_uploaded(7);
+        // The speed is still sampled.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.now().0 != 7 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
         Ok(())
     }
 

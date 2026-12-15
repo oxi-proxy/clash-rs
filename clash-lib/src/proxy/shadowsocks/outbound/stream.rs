@@ -146,4 +146,37 @@ mod tests {
         )
         .await;
     }
+
+    /// `SendHeader` relies on this.
+    #[tokio::test]
+    async fn an_empty_write_sends_the_address() -> anyhow::Result<()> {
+        for (method, password) in [
+            (CipherKind::AES_256_GCM, "FzcLbKs2dY9mhL"),
+            (
+                CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+                "3SYJ/f8nmVuzKvKglykRQDSgg10e/ADilkdRWrrY9HU=",
+            ),
+        ] {
+            let cfg = ServerConfig::new(("127.0.0.1", 8388), password, method)?;
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let addr = Address::DomainNameAddress("example.org".to_owned(), 22);
+            let mut client = ShadowSocksStream::new(ProxyClientStream::from_stream(
+                Context::new_shared(ServerType::Local),
+                Box::new(client_io) as _,
+                &cfg,
+                addr.clone(),
+            ));
+            assert_eq!(client.write(b"").await?, 0);
+            client.flush().await?;
+
+            let mut server = ProxyServerStream::from_stream(
+                Context::new_shared(ServerType::Server),
+                server_io,
+                method,
+                cfg.key(),
+            );
+            assert_eq!(server.handshake().await?, addr);
+        }
+        Ok(())
+    }
 }

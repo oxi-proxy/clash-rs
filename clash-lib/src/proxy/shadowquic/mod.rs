@@ -7,7 +7,7 @@ use async_trait::async_trait;
 
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, PerBinding},
     },
     common::errors::new_io_error,
@@ -117,7 +117,7 @@ impl Handler {
         tracing::info!("resolving host:{:?}", sock_addr);
         match sock_addr {
             SocksAddr::Domain(host, port) => {
-                match resolver.resolve(&host, false).await {
+                match proxy_server_resolver(&resolver).resolve(&host, false).await {
                     Ok(Some(ip)) => Ok(SocketAddr::new(ip, port)),
                     result => last_peer.ok_or_else(|| {
                         io::Error::new(
@@ -479,8 +479,10 @@ log-level: "trace"
     }
 }
 
-impl<S: tokio::io::AsyncWrite + Unpin + Send, R: tokio::io::AsyncRead + Unpin + Send>
-    crate::proxy::ProxyStream for shadowquic::squic::inbound::Unsplit<S, R>
+impl<
+    S: tokio::io::AsyncWrite + Unpin + Send + Sync,
+    R: tokio::io::AsyncRead + Unpin + Send + Sync,
+> crate::proxy::ProxyStream for shadowquic::squic::inbound::Unsplit<S, R>
 {
 }
 
@@ -557,6 +559,7 @@ mod connection_tests {
                 .expect_resolve()
                 .once()
                 .return_once(move |_, _| Ok(ip));
+            resolver.expect_proxy_server_resolver().returning(|| None);
             Arc::new(resolver)
         }
 

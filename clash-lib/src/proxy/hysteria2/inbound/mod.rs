@@ -14,13 +14,12 @@ use crate::app::net::SocketMark;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream, StreamExt, stream::FuturesUnordered};
+use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{Connection, Endpoint, ServerConfig};
 use quinn_proto::crypto::rustls::QuicServerConfig;
@@ -30,10 +29,10 @@ use tracing::{debug, info, trace, warn};
 
 use crate::{
     Dispatcher,
-    common::tls::resolve_server_cert_and_key,
+    common::{io::join_prefixed, tls::resolve_server_cert_and_key},
     config::internal::listener::InboundUser,
     proxy::{
-        datagram::UdpPacket,
+        datagram::{PacketDatagram, PacketIo, UdpPacket},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
         inbound::InboundHandlerTrait,
         utils::{AllowLan, SourceFilter, ToCanonical},
@@ -41,10 +40,7 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 
-use super::{
-    codec::{Defragger, Fragments, HysUdpPacket, padding},
-    stream::HystStream,
-};
+use super::codec::{Defragger, Fragments, HysUdpPacket, padding};
 
 /// The `h3` server connection type over a Quinn transport. Held for the
 /// lifetime of a QUIC connection so its `Drop` (which closes the connection)
@@ -54,7 +50,7 @@ type H3ServerConnection = h3::server::Connection<H3QuinnConnection, Bytes>;
 /// Build a QUIC `ServerConfig` (TLS + h3 ALPN) from optional PEM cert/key.
 ///
 /// When both are `None`, an ephemeral self-signed certificate is used.
-fn build_quic_server_config(
+pub(super) fn build_quic_server_config(
     certificate: Option<&str>,
     private_key: Option<&str>,
 ) -> std::io::Result<ServerConfig> {
@@ -325,7 +321,7 @@ async fn handle_connection(
 /// for the duration of the QUIC connection: `h3::server::Connection`'s `Drop`
 /// closes the underlying QUIC connection, which would otherwise tear down every
 /// subsequent proxy stream/datagram immediately after auth.
-async fn authenticate(
+pub(super) async fn authenticate(
     conn: &Connection,
     user_map: &HashMap<String, String>,
 ) -> anyhow::Result<(Option<String>, H3ServerConnection)> {
@@ -445,11 +441,7 @@ async fn handle_tcp_stream(
     // the same read as the request frame; `into_inner` would discard them and
     // corrupt the first bytes of the proxied connection.
     let parts = framed_recv.into_parts();
-    let recv = parts.io;
-    let prefix = parts.read_buf.freeze();
-    let send = framed_send.into_inner();
-
-    let stream = HystStream::with_prefix(send, recv, prefix);
+    let stream = join_prefixed(&parts.read_buf, parts.io, framed_send.into_inner());
 
     let sess = Session {
         network: Network::Tcp,
@@ -461,7 +453,7 @@ async fn handle_tcp_stream(
         ..Default::default()
     };
 
-    dispatcher.dispatch_stream(sess, Box::new(stream)).await;
+    dispatcher.dispatch_stream(sess, stream).await;
 }
 
 /// Per-UDP-session state kept by the datagram demultiplexer: the fragment
@@ -547,7 +539,7 @@ async fn handle_udp_datagrams(
         session.tx = Some(tx);
         drop(guard);
 
-        let datagram = Hysteria2InboundDatagram {
+        let io = Hysteria2InboundIo {
             rx,
             conn: conn.clone(),
             session_id,
@@ -568,17 +560,15 @@ async fn handle_udp_datagrams(
 
         let dispatcher = dispatcher.clone();
         tokio::spawn(async move {
-            let _ = dispatcher.dispatch_datagram(sess, Box::new(datagram)).await;
+            let _ = dispatcher
+                .dispatch_datagram(sess, Box::new(PacketDatagram::new(io)))
+                .await;
         });
     }
 }
 
-/// Inbound datagram abstraction for Hysteria2 UDP proxying.
-///
-/// - `Stream` side: yields `UdpPacket`s received from the QUIC client for this
-///   session.
-/// - `Sink` side: sends `UdpPacket`s back to the QUIC client as QUIC datagrams.
-struct Hysteria2InboundDatagram {
+/// UDP session with a Hysteria2 client.
+struct Hysteria2InboundIo {
     /// Receives assembled UDP packets from the datagram demultiplexer task.
     rx: mpsc::Receiver<HysUdpPacket>,
     conn: Connection,
@@ -591,16 +581,7 @@ struct Hysteria2InboundDatagram {
     sessions: Arc<Mutex<HashMap<u32, UdpSession>>>,
 }
 
-impl std::fmt::Debug for Hysteria2InboundDatagram {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Hysteria2InboundDatagram")
-            .field("session_id", &self.session_id)
-            .field("src_addr", &self.src_addr)
-            .finish()
-    }
-}
-
-impl Drop for Hysteria2InboundDatagram {
+impl Drop for Hysteria2InboundIo {
     fn drop(&mut self) {
         let sessions = Arc::clone(&self.sessions);
         let id = self.session_id;
@@ -610,67 +591,46 @@ impl Drop for Hysteria2InboundDatagram {
     }
 }
 
-impl Stream for Hysteria2InboundDatagram {
-    type Item = UdpPacket;
+impl PacketIo for Hysteria2InboundIo {
+    type Outgoing = UdpPacket;
 
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(pkt)) => Poll::Ready(Some(UdpPacket {
-                data: pkt.data,
-                src_addr: SocksAddr::Ip(self.src_addr),
-                dst_addr: pkt.addr,
-                inbound_user: self.inbound_user.clone(),
-            })),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+    fn prepare(&mut self, pkt: UdpPacket) -> std::io::Result<UdpPacket> {
+        Ok(pkt)
     }
-}
 
-impl Sink<UdpPacket> for Hysteria2InboundDatagram {
-    type Error = std::io::Error;
-
-    fn poll_ready(
-        self: Pin<&mut Self>,
+    fn poll_send(
+        &mut self,
         _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
-        let this = self.get_mut();
-        // The address embedded in the reply datagram must be the *upstream*
-        // source (where the packet came from), which the dispatcher places in
-        // `src_addr`. `dst_addr` here is the QUIC client itself; sending that
-        // would make every reply look like it originated from the client and
-        // break client-side UDP session correlation (e.g. DNS).
-        let reply_addr = item.src_addr;
-        let max_size = this.conn.max_datagram_size().unwrap_or(1200);
-        let pkt_id: u16 = rand::random();
-        let frags =
-            Fragments::new(this.session_id, pkt_id, reply_addr, max_size, item.data);
+        pkt: &mut UdpPacket,
+    ) -> Poll<std::io::Result<()>> {
+        let max_size = self.conn.max_datagram_size().unwrap_or(1200);
+        // The client matches replies by the address they come from.
+        let frags = Fragments::new(
+            self.session_id,
+            rand::random(),
+            pkt.src_addr.clone(),
+            max_size,
+            std::mem::take(&mut pkt.data),
+        );
         for frag in frags {
-            this.conn
+            self.conn
                 .send_datagram(frag)
                 .map_err(std::io::Error::other)?;
         }
-        Ok(())
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_close(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<UdpPacket>> {
+        let pkt = ready!(self.rx.poll_recv(cx))
+            .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        Poll::Ready(Ok(UdpPacket {
+            data: pkt.data,
+            src_addr: SocksAddr::Ip(self.src_addr),
+            dst_addr: pkt.addr,
+            inbound_user: self.inbound_user.clone(),
+        }))
     }
 }

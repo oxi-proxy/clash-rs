@@ -1,10 +1,5 @@
 use bytes::{BufMut, BytesMut};
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use std::io;
 
 use super::{prelude::*, utils::*};
 use crate::common::io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame};
@@ -27,9 +22,8 @@ fn record_body_len(header: &[u8]) -> usize {
 /// random and unwrapping records the shadow-tls server signed.
 pub struct HandshakeCodec {
     password: String,
-    certs: Option<Certs>,
-    authorized: bool,
-    tls13: bool,
+    pub certs: Option<Certs>,
+    pub authorized: bool,
 }
 
 impl ChunkDecoder for HandshakeCodec {
@@ -61,7 +55,6 @@ impl ChunkDecoder for HandshakeCodec {
                     hmac,
                     key,
                 });
-                self.tls13 = support_tls13(body);
             }
             APPLICATION_DATA => {
                 self.authorized = false;
@@ -92,80 +85,13 @@ impl ChunkDecoder for HandshakeCodec {
     }
 }
 
-/// Raw stream seen by rustls during the shadow-tls handshake; writes pass
-/// through untouched.
-pub struct ProxyTlsStream<S>(ChunkedStream<S, HandshakeCodec>);
-
-impl<S> ProxyTlsStream<S> {
-    pub fn new(raw: S, password: &str) -> Self {
-        Self(ChunkedStream::new(
-            raw,
-            HandshakeCodec {
-                password: password.to_string(),
-                certs: None,
-                authorized: false,
-                tls13: false,
-            },
-        ))
-    }
-
-    #[inline(always)]
-    pub fn authorized(&self) -> bool {
-        self.0.codec().authorized
-    }
-
-    #[inline(always)]
-    pub fn state(&self) -> &Option<Certs> {
-        &self.0.codec().certs
-    }
-
-    #[allow(dead_code)]
-    pub fn tls13(&self) -> bool {
-        self.0.codec().tls13
-    }
-
-    /// Stop unwrapping records; the stream becomes a plain wrapper.
-    pub fn set_fake_request(&mut self) {
-        self.0.set_passthrough();
-    }
-
-    /// The raw stream and bytes read from it past the last record.
-    pub fn into_parts(self) -> (S, BytesMut) {
-        self.0.into_parts()
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ProxyTlsStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyTlsStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(self.0.get_mut()).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(self.0.get_mut()).poll_shutdown(cx)
+impl HandshakeCodec {
+    pub fn new(password: &str) -> Self {
+        Self {
+            password: password.to_string(),
+            certs: None,
+            authorized: false,
+        }
     }
 }
 
@@ -341,7 +267,6 @@ mod tests {
                 key: kdf("password", &server_random),
             }),
             authorized: false,
-            tls13: false,
         };
         let plain = b"encrypted handshake";
         let mut body = plain.to_vec();
@@ -403,14 +328,16 @@ mod tests {
         enc.flush().await.unwrap();
         wire.extend_from_slice(&enc.get_mut().written);
 
-        let mut hs =
-            ProxyTlsStream::new(Scripted::new(vec![Step::Data(wire)]), "password");
+        let mut hs = ChunkedStream::new(
+            Scripted::new(vec![Step::Data(wire)]),
+            HandshakeCodec::new("password"),
+        );
         let mut mem = [0u8; 1024];
         let n = hs.read(&mut mem).await.unwrap();
         assert_eq!(mem[0], HANDSHAKE);
-        assert!(hs.state().is_some());
+        assert!(hs.codec().certs.is_some());
         let n2 = hs.read(&mut mem[n..]).await.unwrap();
-        assert!(hs.authorized());
+        assert!(hs.codec().authorized);
         assert_eq!(&mem[n + TLS_HEADER_SIZE..n + n2], b"finished");
 
         let (raw, leftover) = hs.into_parts();
@@ -429,13 +356,13 @@ mod tests {
         let wire = handshake_wire(server_random);
         let hello_len =
             TLS_HEADER_SIZE + u16::from_be_bytes([wire[3], wire[4]]) as usize;
-        let mut hs = ProxyTlsStream::new(
+        let mut hs = ChunkedStream::new(
             Scripted::new(vec![Step::Data(wire.clone())]),
-            "password",
+            HandshakeCodec::new("password"),
         );
         let mut mem = [0u8; 1024];
         assert_eq!(hs.read(&mut mem).await.unwrap(), hello_len);
-        hs.set_fake_request();
+        hs.set_passthrough();
         let mut out = Vec::new();
         hs.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, &wire[hello_len..]);

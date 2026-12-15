@@ -23,7 +23,10 @@ use crate::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
         group::{GroupProxyAPIResponse, selector::SelectorControl},
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{
+            RemoteConnector,
+            provider_helper::{any_provider_empty, get_proxies_from_providers},
+        },
     },
     session::Session,
 };
@@ -212,6 +215,8 @@ impl AdaptiveState {
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
+    /// The stored manual selection, locked from the start.
+    pub selected: Option<String>,
 }
 
 pub struct Handler {
@@ -251,11 +256,13 @@ impl std::fmt::Debug for Handler {
 
 impl Handler {
     pub fn new(
-        opts: HandlerOptions,
+        mut opts: HandlerOptions,
         tolerance: u16,
         providers: Vec<ArcProxyProvider>,
         proxy_health: ProxyHealth,
     ) -> Self {
+        // Stored as an empty name after a return to automatic.
+        let selected = opts.selected.take().filter(|name| !name.is_empty());
         Self {
             opts,
             base_tolerance: tolerance,
@@ -264,7 +271,7 @@ impl Handler {
             current: Mutex::new(None),
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
             force_switch: AtomicBool::new(false),
-            manual_lock: Mutex::new(None),
+            manual_lock: Mutex::new(selected),
             circuit_breaker: Mutex::new(CircuitBreakerState::new()),
         }
     }
@@ -335,6 +342,9 @@ impl Handler {
     async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxy_health = self.proxy_health.clone();
 
+        // Checked first, so a load finishing meanwhile keeps the lock.
+        let loading = self.manual_lock.lock().is_ok_and(|lock| lock.is_some())
+            && any_provider_empty(&self.providers).await;
         let proxies = self.get_proxies(touch).await;
         if proxies.is_empty() {
             return None;
@@ -351,7 +361,7 @@ impl Handler {
                 self.set_current(&locked_name);
                 self.force_switch.swap(false, Ordering::Relaxed);
                 return Some(proxy.clone());
-            } else {
+            } else if !loading {
                 *lock = None;
                 warn!(
                     locked_name = locked_name,

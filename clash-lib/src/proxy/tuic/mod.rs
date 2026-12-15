@@ -109,11 +109,6 @@ impl Drop for Handler {
 
 impl DialWithConnector for Handler {}
 
-type TuicTcpStream =
-    tokio::io::Join<wind_quic::quinn::QuinnRecv, wind_quic::quinn::QuinnSend>;
-
-impl crate::proxy::ProxyStream for TuicTcpStream {}
-
 #[async_trait]
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
@@ -510,7 +505,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?.io;
@@ -562,7 +557,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         // First connection: full handshake, which also caches a ticket.
@@ -666,7 +661,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         let result = handler.connect_stream(&session, resolver).await;
@@ -732,7 +727,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?.io;
@@ -789,7 +784,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         let mut stream = handler.connect_stream(&session, resolver).await?.io;
@@ -869,7 +864,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         let mut datagram = handler
@@ -930,7 +925,7 @@ mod tests {
             asn: None,
             asn_number: None,
             inbound_user: None,
-            process: Default::default(),
+            ..Default::default()
         };
 
         let mut datagram = handler

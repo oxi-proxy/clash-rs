@@ -2,7 +2,7 @@ mod datagram;
 
 use super::socks5::{client_handshake, socks_command};
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::errors::new_io_error,
     impl_default_connector,
     proxy::{
@@ -109,7 +109,7 @@ impl Handler {
         let relay_ip = (!bind_ip.is_unspecified()).then_some(bind_ip);
         let bind_ip = if bind_ip.is_unspecified() {
             trace!("bind address is unspecified, resolving server address");
-            let remote_addr = resolver
+            let remote_addr = proxy_server_resolver(&resolver)
                 .resolve(&self.opts.server, false)
                 .await
                 .map_err(|x| new_io_error(x.to_string().as_str()))?;

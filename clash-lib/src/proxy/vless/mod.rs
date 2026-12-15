@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::io::SendHeader,
     impl_default_connector,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream,
@@ -70,7 +71,7 @@ impl Handler {
             !is_udp && self.opts.flow.as_deref() == Some("xtls-rprx-vision");
 
         // Only Vision can trigger a splice; everything else takes the plain
-        // TLS path so it doesn't pay for per-record reads in `RecordChunkIo`.
+        // TLS path so it doesn't pay for per-record reads in `RecordReads`.
         let (s, vision_opts) = match self.opts.tls.as_ref() {
             Some(tls) if use_vision => tls.wrap_spliced(s).await?,
             Some(tls) => (tls.wrap(s).await?, None),
@@ -83,7 +84,7 @@ impl Handler {
             s
         };
 
-        let vless_stream = VlessStream::new(
+        let vless_stream = SendHeader::new(VlessStream::new(
             s,
             &self.opts.uuid,
             &sess.destination,
@@ -93,7 +94,7 @@ impl Handler {
             } else {
                 None
             },
-        )?;
+        )?);
 
         if use_vision {
             Ok(Box::new(new_vision_stream(

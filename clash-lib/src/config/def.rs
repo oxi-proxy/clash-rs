@@ -149,7 +149,7 @@ impl TunConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Default, Copy, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum RunMode {
     #[serde(alias = "Global")]

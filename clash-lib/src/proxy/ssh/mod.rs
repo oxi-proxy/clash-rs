@@ -1,6 +1,4 @@
-use std::{
-    borrow::Cow, collections::HashMap, io, pin::Pin, sync::Arc, time::Duration,
-};
+use std::{borrow::Cow, collections::HashMap, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -25,7 +23,6 @@ use russh::{
     kex::*,
     keys::Algorithm,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -41,50 +38,8 @@ use super::{
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 
-/// Wrapper for `ChannelStream` for `Debug` trait
-struct ChannelStreamWrapper {
-    inner: ChannelStream<Msg>,
-}
+impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
 
-impl std::fmt::Debug for ChannelStreamWrapper {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChannelStreamWrapper").finish()
-    }
-}
-
-impl AsyncRead for ChannelStreamWrapper {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ChannelStreamWrapper {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<Result<usize, io::Error>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), io::Error>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), io::Error>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
 #[derive(Debug)]
 pub struct HandlerOptions {
     pub name: String,
@@ -352,10 +307,11 @@ impl OutboundHandler for Handler {
             io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
         })?
         .map_err(io::Error::other)?;
-        let s: crate::proxy::AnyStream = Box::new(ChannelStreamWrapper {
-            inner: channel.into_stream(),
-        });
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(
+            Box::new(channel.into_stream()),
+            self.name(),
+            chain,
+        ))
     }
 
     /// connect to remote target via UDP
@@ -409,7 +365,7 @@ async fn auth0(
 
 #[cfg(all(test, docker_test))]
 mod tests {
-    use std::{future::Future, path::PathBuf};
+    use std::{future::Future, path::PathBuf, pin::Pin};
 
     use rand_chacha::rand_core::SeedableRng;
     use russh::keys::HashAlg;
@@ -738,5 +694,3 @@ mod tests {
         Ok(())
     }
 }
-
-impl crate::proxy::ProxyStream for ChannelStreamWrapper {}

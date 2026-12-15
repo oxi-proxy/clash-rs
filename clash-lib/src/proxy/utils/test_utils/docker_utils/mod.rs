@@ -1,7 +1,7 @@
 use self::docker_runner::RunAndCleanup;
 use crate::{
     app::remote_content_manager::ProxyHealth,
-    proxy::{AnyOutboundDatagram, AnyStream, OutboundHandler, datagram::UdpPacket},
+    proxy::{AnyDatagram, AnyStream, OutboundHandler, datagram::UdpPacket},
     session::{Session, SocksAddr},
 };
 use anyhow::{anyhow, bail};
@@ -317,7 +317,7 @@ pub async fn ping_pong_udp_test(
     info!("target local server started at: {}", listener.local_addr()?);
 
     async fn proxy_fn(
-        mut datagram: AnyOutboundDatagram,
+        mut datagram: AnyDatagram,
         src_addr: SocksAddr,
         dst_addr: SocksAddr,
     ) -> anyhow::Result<()> {

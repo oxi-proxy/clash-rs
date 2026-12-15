@@ -1073,7 +1073,7 @@ impl ClashMcp {
         let filter = a.filter.unwrap_or_default();
         let mut failures: Vec<DialFailure> = self
             .comps()
-            .statistics_manager
+            .dispatcher
             .dial_failures()
             .into_iter()
             .filter(|f| f.host.contains(&filter))
@@ -1102,7 +1102,7 @@ impl ClashMcp {
         Parameters(a): Parameters<SuggestRulesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let c = self.comps();
-        let failures = c.statistics_manager.dial_failures();
+        let failures = c.dispatcher.dial_failures();
         let closed = c.statistics_manager.closed_flows_snapshot().await;
         let om = c.outbound_manager.clone();
         let groups = om.get_groups().await;

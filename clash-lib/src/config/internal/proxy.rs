@@ -805,7 +805,9 @@ impl OutboundGroupProtocol {
             OutboundGroupProtocol::LoadBalance(g) => {
                 (Some(g.url.as_str()), g.interval, g.lazy)
             }
-            OutboundGroupProtocol::Smart(g) => (g.url.as_deref(), 0, g.lazy),
+            OutboundGroupProtocol::Smart(g) => {
+                (g.url.as_deref(), g.interval, g.lazy)
+            }
             OutboundGroupProtocol::Select(g) => (g.url.as_deref(), 0, Some(true)),
         };
         GroupHealthCheck {
@@ -904,6 +906,10 @@ pub enum LoadBalanceStrategy {
     StickySession,
 }
 
+fn default_smart_interval() -> u64 {
+    300
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 pub struct OutboundGroupSmart {
     pub name: String,
@@ -916,13 +922,21 @@ pub struct OutboundGroupSmart {
     pub lazy: Option<bool>,
     pub icon: Option<String>,
     pub url: Option<String>,
+    /// Seconds between latency tests of `proxies` (default: 300, 0 turns them
+    /// off). The providers in `use` have their own `health-check`.
+    #[serde(
+        default = "default_smart_interval",
+        deserialize_with = "utils::deserialize_u64"
+    )]
+    pub interval: u64,
 
     /// Maximum retries for failed connections (default: 3)
     #[serde(rename = "max-retries")]
     pub max_retries: Option<u32>,
 
     /// Site stickiness factor (0.0-1.0, default: 0.8)
-    /// Higher values make the same site more likely to use the same proxy
+    /// Higher values make the same site more likely to use the same proxy:
+    /// at 0.8 another one must score five times better to take over
     #[serde(rename = "site-stickiness")]
     pub site_stickiness: Option<f64>,
 
@@ -1271,6 +1285,27 @@ mod tests {
         let config: OutboundWireguard = serde_yaml::from_str(yaml_no_psk)
             .expect("should parse without pre-shared-key");
         assert!(config.pre_shared_key.is_none());
+    }
+}
+
+#[cfg(test)]
+mod smart_tests {
+    use super::OutboundGroupProtocol;
+
+    #[test]
+    fn smart_groups_are_tested_periodically() -> anyhow::Result<()> {
+        for (interval, expected) in [
+            ("", 300),
+            (", interval: 60", 60),
+            (", interval: '60'", 60),
+            (", interval: 0", 0),
+        ] {
+            let group: OutboundGroupProtocol = serde_yaml::from_str(&format!(
+                "{{type: smart, name: s, proxies: [DIRECT]{interval}}}"
+            ))?;
+            assert_eq!(group.health_check().interval, expected, "{interval}");
+        }
+        Ok(())
     }
 }
 

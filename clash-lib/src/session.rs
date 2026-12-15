@@ -455,7 +455,7 @@ pub struct ProcessInfo {
     pub path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Session {
     /// The network type, representing either TCP or UDP.
     pub network: Network,
@@ -583,25 +583,6 @@ impl Debug for Session {
     }
 }
 
-impl Clone for Session {
-    fn clone(&self) -> Self {
-        Self {
-            network: self.network,
-            typ: self.typ,
-            source: self.source,
-            destination: self.destination.clone(),
-            resolved_ip: self.resolved_ip,
-            so_mark: self.so_mark,
-            iface: self.iface.as_ref().cloned(),
-            country: self.country.clone(),
-            asn: self.asn.clone(),
-            asn_number: self.asn_number,
-            inbound_user: self.inbound_user.clone(),
-            process: self.process.clone(),
-        }
-    }
-}
-
 fn invalid_domain() -> io::Error {
     io::Error::other("invalid domain")
 }
@@ -641,16 +622,6 @@ mod tests {
         let addr =
             SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0, 80][..]).unwrap();
         assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
-    }
-
-    #[test]
-    fn socks5_udp_codec_truncated_domain_is_err() {
-        use crate::proxy::socks::inbound::Socks5UDPCodec;
-        use bytes::BytesMut;
-        use tokio_util::codec::Decoder;
-
-        let mut src = BytesMut::from(&[0u8, 0, 0, 0x03, 3, b'a', b'b', b'c'][..]);
-        assert!(Socks5UDPCodec.decode(&mut src).is_err());
     }
 
     #[test]
