@@ -558,6 +558,8 @@ impl DeviceManager {
         pending.close();
         // Also takes registrations that were mid-send when it closed.
         while pending.recv().await.is_some() {}
+        // `poll_sockets` takes these two locks in the other order.
+        drop(pending);
         self.socket_pairs.lock().await.clear();
     }
 
@@ -864,9 +866,6 @@ impl DeviceManager {
                         };
                     }
 
-                    let mut tcp_port_to_release = Vec::new();
-                    let mut udp_port_to_release = Vec::new();
-
                     socket_pairs.retain(|handle, sender_type| {
                         match sender_type {
                             SenderType::Tcp(pipe) => {
@@ -875,7 +874,7 @@ impl DeviceManager {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
-                                        tcp_port_to_release.push(port);
+                                        tcp_port_pool.release(port);
                                     }
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
@@ -896,7 +895,7 @@ impl DeviceManager {
                                     true
                                 } else {
                                     if let Some(port) = bound_ports.remove(handle) {
-                                        udp_port_to_release.push(port);
+                                        udp_port_pool.release(port);
                                     }
 
                                     trace!("socket {} closed, shutting down connection and releasing resources", handle);
@@ -910,13 +909,6 @@ impl DeviceManager {
                             }
                         }
                     });
-
-                    for port in tcp_port_to_release {
-                        tcp_port_pool.release(port);
-                    }
-                    for port in udp_port_to_release {
-                        udp_port_pool.release(port);
-                    }
 
                     let pipe_delay = pipe_deadline.map(|d| d - timestamp);
                     let delay = match (iface.poll_delay(timestamp, &sockets), pipe_delay) {

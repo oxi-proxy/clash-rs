@@ -67,9 +67,13 @@ pub fn geo_routes(global_state: Arc<GlobalState>) -> Router<Arc<AppState>> {
 }
 
 async fn update_geo(State(global): State<Arc<GlobalState>>) -> impl IntoResponse {
-    let tx = global.reload_tx.clone();
     let (done, wait) = tokio::sync::oneshot::channel();
-    let result = if tx.send(ConfigCommand::UpdateGeo(done)).await.is_ok() {
+    let result = if global
+        .reload_tx
+        .send(ConfigCommand::UpdateGeo(done))
+        .await
+        .is_ok()
+    {
         wait.await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("GeoData update interrupted")))
     } else {

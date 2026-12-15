@@ -211,8 +211,6 @@ impl WireguardTunnel {
             let tun_result = self.peer().update_timers(&mut send_buf);
 
             self.handle_routine_result(tun_result).await;
-            // Errors return at once: don't starve the other loops.
-            tokio::task::consume_budget().await;
         }
     }
 
@@ -341,9 +339,11 @@ impl WireguardTunnel {
     }
 
     async fn handle_routine_result(&self, result: TunnResult<'_>) {
+        // Also after errors: this shares a task with the other loops.
+        const PAUSE: Duration = Duration::from_millis(100);
         match result {
             TunnResult::Done => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(PAUSE).await;
             }
             TunnResult::Err(WireGuardError::ConnectionExpired) => {
                 warn!("wireguard connection expired");
@@ -353,7 +353,7 @@ impl WireguardTunnel {
 
                 match tun_result {
                     TunnResult::Done => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(PAUSE).await;
                     }
                     TunnResult::WriteToNetwork(packet) => {
                         if let Err(e) = self.udp_send(packet.to_vec()).await {
@@ -362,14 +362,17 @@ impl WireguardTunnel {
                     }
                     TunnResult::Err(e) => {
                         error!("wireguard error: {e:?}");
+                        tokio::time::sleep(PAUSE).await;
                     }
                     _ => {
                         error!("unexpected result from wireguard");
+                        tokio::time::sleep(PAUSE).await;
                     }
                 }
             }
             TunnResult::Err(e) => {
                 error!("wireguard error: {e:?}");
+                tokio::time::sleep(PAUSE).await;
             }
             TunnResult::WriteToNetwork(packet) => {
                 if let Err(e) = self.udp_send(packet.to_vec()).await {
@@ -378,6 +381,7 @@ impl WireguardTunnel {
             }
             _ => {
                 error!("unexpected result from wireguard");
+                tokio::time::sleep(PAUSE).await;
             }
         }
     }

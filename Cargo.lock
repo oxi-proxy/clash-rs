@@ -1349,7 +1349,6 @@ dependencies = [
  "aes-gcm 0.11.1",
  "aho-corasick",
  "anyhow",
- "arc-swap",
  "arti-client",
  "async-trait",
  "aws-lc-rs",

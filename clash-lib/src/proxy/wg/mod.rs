@@ -88,7 +88,7 @@ pub struct Handler {
     /// endpoint per peer key, so two tunnels would steal each other's replies.
     inner: Mutex<Option<(Arc<Inner>, Option<OutboundInterface>)>>,
 
-    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -173,7 +173,7 @@ impl Handler {
             .transpose()?
             .unwrap_or_default();
 
-        let connector = self.connector.read().await.clone();
+        let connector = self.connector.get().cloned();
         let (mut wg, rx) = wireguard::WireguardTunnel::new(
             Config {
                 private_key: self.opts.private_key.0.into(),

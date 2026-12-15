@@ -1,6 +1,10 @@
-use std::{collections::HashMap, fmt::Display, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    sync::{Arc, PoisonError, RwLock},
+    time::Duration,
+};
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
@@ -185,9 +189,9 @@ type RuleParser =
 pub struct RuleProviderImpl {
     name: String,
     fetcher: Option<Fetcher<RuleUpdater, RuleParser>>,
-    /// Swapped wholesale on refresh, so `search` always sees a complete rule
-    /// set: a lock here made matches fail while a refresh held it.
-    inner: Arc<ArcSwap<RuleSet>>,
+    /// Replaced as a whole. Only locked to copy or replace the `Arc`, so a
+    /// refresh never holds up matching.
+    inner: Arc<RwLock<Arc<RuleSet>>>,
     behavior: RuleSetBehavior,
     format: RuleSetFormat,
     inline_rules: Option<Vec<String>>,
@@ -229,7 +233,23 @@ impl RuleProviderOptions {
     }
 }
 
+fn install(inner: &RwLock<Arc<RuleSet>>, rules: RuleSet) {
+    let rules = Arc::new(rules);
+    // The old rules are freed after the lock is released.
+    let _old = std::mem::replace(
+        &mut *inner.write().unwrap_or_else(PoisonError::into_inner),
+        rules,
+    );
+}
+
 impl RuleProviderImpl {
+    fn rules(&self) -> Arc<RuleSet> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn new(
         RuleProviderOptions {
             name,
@@ -243,7 +263,7 @@ impl RuleProviderImpl {
             resolver,
         }: RuleProviderOptions,
     ) -> Self {
-        let inner = Arc::new(ArcSwap::from_pointee(RuleSet {
+        let inner = Arc::new(RwLock::new(Arc::new(RuleSet {
             rule_count: 0,
             content: match behavior {
                 RuleSetBehavior::Domain => {
@@ -254,7 +274,7 @@ impl RuleProviderImpl {
                 }
                 RuleSetBehavior::Classical => RuleContent::Classical(Box::default()),
             },
-        }));
+        })));
 
         let inner_clone = inner.clone();
 
@@ -266,7 +286,7 @@ impl RuleProviderImpl {
                 let inner = inner_clone.clone();
                 let resolver = updater_resolver.clone();
                 Box::pin(async move {
-                    inner.store(Arc::new(input));
+                    install(&inner, input);
                     if let Some(resolver) = resolver {
                         resolver.rule_set_loaded(&n).await;
                     }
@@ -388,7 +408,7 @@ impl RuleProviderImpl {
 #[async_trait]
 impl RuleProvider for RuleProviderImpl {
     fn search(&self, sess: &Session) -> bool {
-        match &self.inner.load().content {
+        match &self.rules().content {
             RuleContent::Domain(set) => set.has(&sess.destination.host()),
             RuleContent::Ipcidr(trie) => sess
                 .resolved_ip
@@ -403,7 +423,7 @@ impl RuleProvider for RuleProviderImpl {
     }
 
     fn should_find_process(&self) -> bool {
-        matches!(&self.inner.load().content, RuleContent::Classical(fast) if fast.find_process)
+        matches!(&self.rules().content, RuleContent::Classical(fast) if fast.find_process)
     }
 
     fn format(&self) -> RuleSetFormat {
@@ -411,7 +431,7 @@ impl RuleProvider for RuleProviderImpl {
     }
 
     async fn list_rules(&self, limit: usize) -> Vec<String> {
-        match &self.inner.load().content {
+        match &self.rules().content {
             RuleContent::Classical(fast) => fast.list_rules(limit),
             _ => vec![],
         }
@@ -459,7 +479,7 @@ impl Provider for RuleProviderImpl {
 
             match rules {
                 Ok(content) => {
-                    self.inner.store(Arc::new(content));
+                    install(&self.inner, content);
                     if let Some(resolver) = &self.resolver {
                         resolver.rule_set_loaded(&self.name).await;
                     }
@@ -510,10 +530,7 @@ impl Provider for RuleProviderImpl {
 
         m.insert("behavior".to_owned(), Box::new(self.behavior().to_string()));
         m.insert("format".to_owned(), Box::new(self.format().to_string()));
-        m.insert(
-            "ruleCount".to_owned(),
-            Box::new(self.inner.load().rule_count),
-        );
+        m.insert("ruleCount".to_owned(), Box::new(self.rules().rule_count));
 
         m
     }

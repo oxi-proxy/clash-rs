@@ -96,7 +96,7 @@ pub struct Handler {
     cfg: OutboundPlugin,
     plugin: Arc<LoadedPlugin>,
     options: String,
-    connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
+    connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
     instance: tokio::sync::Mutex<Option<Arc<Instance>>>,
     /// What the plugin reported, once it has started.
     udp: std::sync::OnceLock<bool>,
@@ -160,18 +160,18 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<DialerInner> {
-        let connector =
-            match (self.connector.read().await.clone(), &self.cfg.connect_via) {
-                (Some(c), _) => c,
-                (None, None) => GLOBAL_DIRECT_CONNECTOR.clone(),
-                // Never dial direct in place of a configured upstream.
-                (None, Some(via)) => {
-                    return Err(std::io::Error::other(format!(
-                        "{}: dialer-proxy `{via}` is not available",
-                        self.cfg.name
-                    )));
-                }
-            };
+        let connector = match (self.connector.get().cloned(), &self.cfg.connect_via)
+        {
+            (Some(c), _) => c,
+            (None, None) => GLOBAL_DIRECT_CONNECTOR.clone(),
+            // Never dial direct in place of a configured upstream.
+            (None, Some(via)) => {
+                return Err(std::io::Error::other(format!(
+                    "{}: dialer-proxy `{via}` is not available",
+                    self.cfg.name
+                )));
+            }
+        };
         Ok(DialerInner {
             connector,
             resolver,
@@ -191,7 +191,7 @@ impl DialWithConnector for Handler {
     }
 
     async fn register_connector(&self, connector: Arc<dyn RemoteConnector>) {
-        *self.connector.write().await = Some(connector);
+        let _ = self.connector.set(connector);
     }
 }
 

@@ -472,20 +472,28 @@ impl Manager {
     }
 
     pub fn close(&self, id: uuid::Uuid) {
-        let mut connections = self.connections.lock().unwrap();
-        if let Some((_, close_notify_opt)) = connections.get_mut(&id)
-            && let Some(close_notify) = close_notify_opt.take()
-        {
+        // Sent after unlocking: the woken connection locks this in `untrack`.
+        let close_notify = self
+            .connections
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .and_then(|(_, close_notify)| close_notify.take());
+        if let Some(close_notify) = close_notify {
             let _ = close_notify.send(());
         }
     }
 
     pub fn close_all(&self) {
-        let mut connections = self.connections.lock().unwrap();
-        for (_, close_notify_opt) in connections.values_mut() {
-            if let Some(close_notify) = close_notify_opt.take() {
-                let _ = close_notify.send(());
-            }
+        let close_notifies: Vec<_> = self
+            .connections
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter_map(|(_, close_notify)| close_notify.take())
+            .collect();
+        for close_notify in close_notifies {
+            let _ = close_notify.send(());
         }
     }
 
@@ -653,10 +661,11 @@ impl Manager {
         if (current as u64) > limit_u64 {
             // 1. Clear closed_flows ring buffer (biggest business-layer cache)
             {
-                let ring = &mut self.closed_flows.lock().unwrap().ring;
+                let ring =
+                    std::mem::take(&mut self.closed_flows.lock().unwrap().ring);
                 let freed = ring.len();
                 if freed > 0 {
-                    ring.clear();
+                    drop(ring);
                     warn!(
                         "memory pressure: cleared {} closed_flows entries ({} \
                          bytes > {} limit)",

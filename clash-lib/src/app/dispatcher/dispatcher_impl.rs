@@ -52,7 +52,7 @@ pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
     resolver: ThreadSafeDNSResolver,
-    /// A `RunMode`.
+    /// Holds a [`RunMode`].
     mode: Arc<AtomicU8>,
     manager: Arc<Manager>,
     dial_failures: DialFailures,
@@ -93,11 +93,11 @@ impl Dispatcher {
     pub fn set_mode(&self, mode: RunMode) {
         info!("run mode switched to {}", mode);
 
-        self.mode.store(mode as u8, Ordering::Relaxed);
+        mode.store(&self.mode);
     }
 
     pub fn get_mode(&self) -> RunMode {
-        RunMode::from_u8(self.mode.load(Ordering::Relaxed))
+        RunMode::load(&self.mode)
     }
 
     /// Dial a connection originating in the core using the active routing
@@ -399,7 +399,7 @@ impl Dispatcher {
                     *addr = addr.to_canonical();
                 }
 
-                let mode = RunMode::from_u8(mode.load(Ordering::Relaxed));
+                let mode = RunMode::load(&mode);
                 let key = RouteKey {
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                     dst_addr: packet.dst_addr.clone(),
