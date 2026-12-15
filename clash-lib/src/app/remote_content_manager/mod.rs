@@ -292,7 +292,6 @@ impl ProxyHealth {
         {
             let now = tokio::time::Instant::now();
             let mut state = self.proxy_state.write().await;
-            state.0.retain(|_, (proxy, _)| proxy.strong_count() > 0);
             for (index, outbound) in outbounds.iter().enumerate() {
                 let mut entry = state.entry(outbound);
                 let cf = entry.consecutive_failures;
@@ -365,22 +364,24 @@ impl ProxyHealth {
 
     /// Makes each proxy of `new` share the state of the proxy with the same
     /// name in `old`, the previous version of the list. So the result of a test
-    /// still running on the old one counts for both.
+    /// still running on the old one counts for both. Proxies sharing a name are
+    /// matched in order. Also forgets the proxies that no longer exist.
     async fn carry_over(
         &self,
         old: &[AnyOutboundHandler],
         new: &[AnyOutboundHandler],
     ) {
         let mut states = self.proxy_state.write().await;
-        let mut by_name = HashMap::new();
+        states.0.retain(|_, (proxy, _)| proxy.strong_count() > 0);
+        let mut by_name = HashMap::<_, VecDeque<_>>::new();
         for proxy in old {
-            by_name
-                .entry(proxy.name())
-                .or_insert_with(|| states.shared(proxy).clone());
+            let state = states.shared(proxy).clone();
+            by_name.entry(proxy.name()).or_default().push_back(state);
         }
         for proxy in new {
-            if let Some(state) = by_name.get(proxy.name()) {
-                *states.shared(proxy) = state.clone();
+            let state = by_name.get_mut(proxy.name()).and_then(VecDeque::pop_front);
+            if let Some(state) = state {
+                *states.shared(proxy) = state;
             }
         }
     }
@@ -899,10 +900,19 @@ mod tests {
         health.report_alive(&old[0], false, None).await;
         assert!(!health.alive(&new[1]).await);
 
-        // The next check forgets what was dropped.
+        // The next update forgets what was dropped.
         drop(old);
-        health.check(&vec![], "", None, false).await;
-        assert_eq!(health.proxy_state.read().await.0.len(), 3);
+        health.carry_over(&new, &new).await;
+        assert_eq!(health.proxy_state.read().await.0.len(), 4);
+
+        // Proxies sharing a name stay apart.
+        let old = ["same", "same"].map(proxy);
+        health.report_alive(&old[1], false, None).await;
+        let new = ["same", "same", "same"].map(proxy);
+        health.carry_over(&old, &new).await;
+        assert!(health.alive(&new[0]).await);
+        assert!(!health.alive(&new[1]).await);
+        assert!(health.alive(&new[2]).await);
     }
 
     #[tokio::test]
