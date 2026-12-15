@@ -542,18 +542,19 @@ async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<(
 
     let first = load("mode: rule", None).await?;
     first.apply_runtime_settings().await;
-    let other_instance = load("mode: rule", None).await?;
     let bound = format!("interface: '{name}'");
+    let other_instance = load(&bound, None).await?;
+    assert_eq!(used(&other_instance).await.as_ref(), Some(&name));
     let second = load(&bound, Some(&first)).await?;
     assert_eq!(used(&first).await, None, "not active yet");
 
     second.apply_runtime_settings().await;
     assert_eq!(used(&first).await.as_ref(), Some(&name));
     assert_eq!(used(&second).await.as_ref(), Some(&name));
-    assert_eq!(used(&other_instance).await, None);
 
     let third = load("mode: rule", Some(&second)).await?;
     third.apply_runtime_settings().await;
     assert_eq!(used(&first).await, None);
+    assert_eq!(used(&other_instance).await.as_ref(), Some(&name));
     Ok(())
 }
