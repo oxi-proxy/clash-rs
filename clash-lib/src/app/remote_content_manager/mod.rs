@@ -857,8 +857,9 @@ mod tests {
 
     #[tokio::test]
     async fn proxies_with_the_same_name_have_their_own_health() {
-        let health =
+        let mut health =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        health.backoff_rounds = 12;
         let (mine, other) = (proxy("node"), proxy("node"));
         health.report_alive(&mine, false, None).await;
         assert!(!health.alive(&mine).await);
@@ -1111,6 +1112,7 @@ mod tests {
             .await;
         manager.report_delay(down, false, Duration::ZERO).await;
         let batch = manager.alive_and_last_delays(&proxies).await;
+        assert_eq!(batch.len(), proxies.len());
         for (proxy, pair) in proxies.iter().zip(batch) {
             assert_eq!(manager.alive_and_last_delay(proxy).await, pair);
             let m = manager.health_metrics(proxy).await;

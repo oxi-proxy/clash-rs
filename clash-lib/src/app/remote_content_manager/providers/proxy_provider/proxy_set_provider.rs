@@ -98,9 +98,11 @@ impl ProxySetProvider {
                         .await;
                     }
                     debug!("updating {} proxies for: {}", n, input.len());
-                    // First, so the groups never see proxies without health.
+                    // Both lists change together, even if this is cancelled.
+                    let mut proxies = inner.write().await;
                     hc.update(input.clone()).await;
-                    *inner.write().await = input;
+                    *proxies = input;
+                    drop(proxies);
                     if hc.auto() {
                         tokio::spawn(async move {
                             hc.cancel_token()
