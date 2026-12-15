@@ -60,6 +60,13 @@ impl ApiRunner {
     }
 }
 
+impl Drop for ApiRunner {
+    fn drop(&mut self) {
+        // An embedding host can drop the startup future before it can join us.
+        self.cancellation_token.cancel();
+    }
+}
+
 impl Runner for ApiRunner {
     fn run_async(&self) {
         let components = self.components.clone();

@@ -670,13 +670,16 @@ async fn invalid_tun_components() -> crate::RuntimeComponents {
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn controller_serves_during_tun_start_and_closes_on_failure()
--> anyhow::Result<()> {
+async fn start_test_controller(
+    components: Arc<crate::RuntimeComponents>,
+) -> anyhow::Result<(
+    std::net::SocketAddr,
+    reqwest::Client,
+    tokio::task::JoinHandle<crate::Result<()>>,
+)> {
     use std::{net::TcpListener, sync::RwLock, time::Duration};
     use tokio::sync::{Mutex, broadcast, mpsc};
 
-    let components = Arc::new(invalid_tun_components().await);
     let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let api = crate::app::api::ApiRunner::new(
         crate::config::config::Controller {
@@ -690,15 +693,13 @@ async fn controller_serves_during_tun_start_and_closes_on_failure()
             cwd: String::new(),
             config_path: None,
         })),
-        crate::app::process::ProcessControl::new(false, None),
+        crate::app::process::ProcessControl::new(true, None),
         String::new(),
         None,
     );
-    // Hold activation at the state lock without opening a real device.
-    let guard = components.tun_runner.state.lock().await;
-    let mut start =
-        std::pin::pin!(crate::start_controller_and_activate(&api, &components));
-    assert!(futures::poll!(&mut start).is_pending());
+    let start = tokio::spawn(async move {
+        crate::start_controller_and_activate(&api, &components).await
+    });
     let client = reqwest::Client::builder().no_proxy().build()?;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -711,9 +712,38 @@ async fn controller_serves_during_tun_start_and_closes_on_failure()
         }
     })
     .await??;
+    Ok((addr, client, start))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controller_serves_during_tun_start_and_closes_on_failure()
+-> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    // Hold activation at the state lock without opening a real device.
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, _client, start) = start_test_controller(components.clone()).await?;
     drop(guard);
-    assert!(start.await.is_err());
-    TcpListener::bind(addr)?;
+    assert!(start.await?.is_err());
+    std::net::TcpListener::bind(addr)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelling_start_releases_the_controller() -> anyhow::Result<()> {
+    use std::{net::TcpListener, time::Duration};
+    let components = Arc::new(invalid_tun_components().await);
+    let _guard = components.tun_runner.state.lock().await;
+    let (addr, _client, start) = start_test_controller(components.clone()).await?;
+    start.abort();
+    assert!(matches!(start.await, Err(e) if e.is_cancelled()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while TcpListener::bind(addr).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
