@@ -35,8 +35,9 @@ jobs:
       rust-toolchain: "1.99.1"
       packages: "clash-rs"
       target-config-file: >-
-        ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && !contains(github.event.pull_request.labels.*.name, 'ci:full')
-            && '.github/target-pr.toml' || '.github/target.toml' }}
+        ${{ github.event_name == 'merge_group' && '.github/target-queue.toml'
+            || github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full') && '.github/target-pr.toml'
+            || '.github/target.toml' }}
       rustflags: ""
       enable-tmate: false
       enable-sccache: true
