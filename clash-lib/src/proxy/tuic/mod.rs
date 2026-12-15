@@ -339,7 +339,7 @@ impl Handler {
         self.outbound
             .get_or_dial(
                 sess.iface.as_ref(),
-                // Wind reconnects by itself: one outbound per binding is enough.
+                // Wind reconnects by itself.
                 |_| true,
                 |retired| retired.ctx.token.cancel(),
                 || async {
