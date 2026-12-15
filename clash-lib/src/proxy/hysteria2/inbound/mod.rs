@@ -488,6 +488,8 @@ impl UdpSessionInput {
         while self.idle.as_mut().poll(cx).is_ready() {
             let end = self.last_active + UDP_IDLE_TIMEOUT;
             if end <= Instant::now() {
+                // The id can start anew at once.
+                self.rx.close();
                 return Poll::Ready(None);
             }
             self.idle.as_mut().reset(end);
@@ -740,7 +742,6 @@ mod tests {
         assert_eq!(recv(&mut old).await, None);
         assert!(idle.elapsed() >= UDP_IDLE_TIMEOUT);
 
-        drop(old);
         let mut new = start(&mut sessions, packet(1, b"new"))?;
         assert_eq!(recv(&mut new).await.as_deref(), Some(&b"new"[..]));
         Ok(())
