@@ -39,6 +39,8 @@ enum WriteState {
         request: BytesMut,
         /// A write, flush or shutdown returned Pending and drives it.
         parked: bool,
+        /// Kept for the next write, flush or shutdown.
+        err: Option<io::Error>,
     },
     Open,
 }
@@ -115,8 +117,22 @@ impl HTTPObfs {
         Poll::Ready(Ok(()))
     }
 
+    /// `poll_send_request` for a caller that can't report its error.
+    fn try_send_request(&mut self, cx: &mut Context<'_>) {
+        if let Poll::Ready(Err(e)) = self.poll_send_request(cx)
+            && let WriteState::Sending { err, .. } = &mut self.write_state
+        {
+            *err = Some(e);
+        }
+    }
+
     /// `poll_send_request` for the write side, which waits for it.
     fn poll_finish_request(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let WriteState::Sending { err, .. } = &mut self.write_state
+            && let Some(e) = err.take()
+        {
+            return Poll::Ready(Err(e));
+        }
         let res = self.poll_send_request(cx);
         if let WriteState::Sending { parked, .. } = &mut self.write_state {
             *parked = res.is_pending();
@@ -139,12 +155,11 @@ impl AsyncWrite for HTTPObfs {
             this.write_state = WriteState::Sending {
                 request: this.build_request(buf),
                 parked: false,
+                err: None,
             };
             // The request owns the bytes now, so they count as written even
             // if it is not out yet: the caller may never retry with `buf`.
-            if let Poll::Ready(Err(e)) = this.poll_send_request(cx) {
-                return Poll::Ready(Err(e));
-            }
+            this.try_send_request(cx);
             return Poll::Ready(Ok(buf.len()));
         }
         ready!(this.poll_finish_request(cx))?;
@@ -179,10 +194,15 @@ impl AsyncRead for HTTPObfs {
         let this = self.get_mut();
         // The caller may wait for the reply without a flush. A parked writer
         // sends the request on its own waker.
-        if matches!(this.write_state, WriteState::Sending { parked: false, .. })
-            && let Poll::Ready(Err(e)) = this.poll_send_request(cx)
-        {
-            return Poll::Ready(Err(e));
+        if matches!(
+            this.write_state,
+            WriteState::Sending {
+                parked: false,
+                err: None,
+                ..
+            }
+        ) {
+            this.try_send_request(cx);
         }
         loop {
             match &mut this.read_state {
@@ -324,7 +344,7 @@ mod tests {
             expected.extend_from_slice(&b"hello"[..n?]);
         }
         let n = obfs.write(b"x").await?;
-        assert!(n <= 1, "accepted {n} of 1 byte");
+        assert_eq!(n, 1);
         expected.extend_from_slice(&b"x"[..n]);
         obfs.shutdown().await?;
         drop(obfs);
@@ -374,6 +394,49 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), flush).await???;
         reader.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_does_not_hide_the_response() -> io::Result<()> {
+        let (mut obfs, mut peer) = pair(32);
+        assert_eq!(obfs.write(b"hello").await?, 5);
+        peer.write_all(b"HTTP/1.1 101 OK\r\n\r\nreply").await?;
+        drop(peer);
+
+        let mut reply = [0; 5];
+        obfs.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"reply");
+        let err = obfs.flush().await.err().map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::BrokenPipe));
+        Ok(())
+    }
+
+    /// An error would claim that the request did not take the bytes.
+    #[tokio::test]
+    async fn the_next_operation_reports_a_failed_first_write() -> io::Result<()> {
+        let (mut obfs, peer) = pair(16);
+        drop(peer);
+        assert_eq!(obfs.write(b"hello").await?, 5);
+        let err = obfs.write(b"x").await.err().map(|e| e.kind());
+        assert_eq!(err, Some(io::ErrorKind::BrokenPipe));
+        Ok(())
+    }
+
+    #[test]
+    fn request_header() -> anyhow::Result<()> {
+        for (port, host) in [(80, "example.com"), (8080, "example.com:8080")] {
+            let (io, _) = tokio::io::duplex(1);
+            let obfs = HTTPObfs::new(Box::new(io), "example.com".into(), port);
+            let request = String::from_utf8(obfs.build_request(b"hello").to_vec())?;
+            let start =
+                format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/7.");
+            assert!(request.starts_with(&start), "{request}");
+            assert!(
+                request.ends_with("\r\nContent-Length: 5\r\n\r\nhello"),
+                "{request}"
+            );
+        }
         Ok(())
     }
 }
