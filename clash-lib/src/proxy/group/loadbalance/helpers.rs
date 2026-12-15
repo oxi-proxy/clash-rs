@@ -18,23 +18,19 @@ use crate::{
 };
 
 /// Picks a proxy for a session. Strategies prefer alive proxies and fall back
-/// to the whole list when none is alive. The returned future borrows nothing,
-/// so no lock is held while it runs.
+/// to the whole list when none is alive; `None` if the list is empty. The
+/// returned future borrows nothing, so no lock is held while it runs.
 pub type StrategyFn = Box<
     dyn Fn(
             Vec<AnyOutboundHandler>,
             &Session,
-        ) -> BoxFuture<'static, std::io::Result<AnyOutboundHandler>>
+        ) -> BoxFuture<'static, Option<AnyOutboundHandler>>
         + Send
         + Sync,
 >;
 
 /// How many alternative hash slots to try before scanning for any alive proxy.
 const MAX_RETRY: u64 = 5;
-
-fn no_proxy() -> std::io::Error {
-    std::io::Error::other("no proxy found")
-}
 
 fn get_key(sess: &Session) -> String {
     match &sess.destination {
@@ -93,7 +89,7 @@ pub fn strategy_rr(proxy_health: ProxyHealth) -> StrategyFn {
         Box::pin(async move {
             let len = proxies.len();
             if len == 0 {
-                return Err(no_proxy());
+                return None;
             }
             let start = next.fetch_add(1, Ordering::Relaxed);
             for offset in 0..len {
@@ -106,11 +102,11 @@ pub fn strategy_rr(proxy_health: ProxyHealth) -> StrategyFn {
                             Ordering::Relaxed,
                         );
                     }
-                    return Ok(proxies[index].clone());
+                    return Some(proxies[index].clone());
                 }
             }
             // None alive: plain round robin over all of them.
-            Ok(proxies[start % len].clone())
+            Some(proxies[start % len].clone())
         })
     })
 }
@@ -121,7 +117,7 @@ pub fn strategy_consistent_hashring(proxy_health: ProxyHealth) -> StrategyFn {
         let proxy_health = proxy_health.clone();
         Box::pin(async move {
             if proxies.is_empty() {
-                return Err(no_proxy());
+                return None;
             }
             let buckets = proxies.len() as i32;
             // jump_hash with buckets > 0 returns an index in [0, buckets).
@@ -132,7 +128,7 @@ pub fn strategy_consistent_hashring(proxy_health: ProxyHealth) -> StrategyFn {
                 if let Some(proxy) = proxies.get(index)
                     && proxy_health.alive(proxy).await
                 {
-                    return Ok(proxy.clone());
+                    return Some(proxy.clone());
                 }
             }
             let index = match first_alive(&proxy_health, &proxies).await {
@@ -140,7 +136,7 @@ pub fn strategy_consistent_hashring(proxy_health: ProxyHealth) -> StrategyFn {
                 // None alive: use the hashed proxy anyway.
                 None => jump_hash(key, buckets) as usize,
             };
-            proxies.get(index).cloned().ok_or_else(no_proxy)
+            proxies.get(index).cloned()
         })
     })
 }
@@ -177,7 +173,7 @@ pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
 
         Box::pin(async move {
             if proxies.is_empty() {
-                return Err(no_proxy());
+                return None;
             }
             let buckets = proxies.len() as i32;
             let cached = lru_cache_clone
@@ -224,7 +220,7 @@ pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
                             );
                         }
                     }
-                    return Ok(proxy.clone());
+                    return Some(proxy.clone());
                 }
                 // the cached proxy is dead, change the key by a new timestamp
                 // and try again
@@ -241,7 +237,7 @@ pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
                     TEST_LRU_STATE
                         .store(CACHE_UPDATE, std::sync::atomic::Ordering::Relaxed);
                 }
-                return Ok(proxies[index].clone());
+                return Some(proxies[index].clone());
             }
 
             // None alive: don't pin the session to a dead proxy; pick by hash.
@@ -251,10 +247,7 @@ pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
                 TEST_LRU_STATE
                     .store(CACHE_MISS, std::sync::atomic::Ordering::Relaxed);
             }
-            proxies
-                .get(jump_hash(key, buckets) as usize)
-                .cloned()
-                .ok_or_else(no_proxy)
+            proxies.get(jump_hash(key, buckets) as usize).cloned()
         })
     })
 }
@@ -320,9 +313,9 @@ mod tests {
         assert!(
             strategy_fn(proxies.clone(), &Session::default())
                 .await
-                .is_ok()
+                .is_some()
         );
-        assert!(strategy_fn(vec![], &Session::default()).await.is_err());
+        assert!(strategy_fn(vec![], &Session::default()).await.is_none());
     }
 
     #[tokio::test]
@@ -352,11 +345,11 @@ mod tests {
             manager.report_alive(p, false, None).await;
         }
         let sess = session_to(Ipv4Addr::new(1, 1, 1, 1));
-        assert!(strategy_fn(proxies.clone(), &sess).await.is_ok());
+        assert!(strategy_fn(proxies.clone(), &sess).await.is_some());
     }
 
     #[tokio::test]
-    async fn test_sticky_session() -> std::io::Result<()> {
+    async fn test_sticky_session() -> anyhow::Result<()> {
         let resolver = Arc::new(NoopResolver);
         let proxies = proxies(&["a", "b", "c"]);
         let manager = ProxyHealth::for_test(resolver);
@@ -370,7 +363,7 @@ mod tests {
 
         // No proxy is alive: fall back to one of them without caching it.
         let res = strategy_fn(proxies.clone(), &Session::default()).await;
-        assert!(res.is_ok());
+        assert!(res.is_some());
         assert_cache_state!(CACHE_MISS);
 
         // Only "b" alive: retries end on the alive one.
@@ -419,14 +412,18 @@ mod tests {
         // 1.5.1 a reordered list keeps the proxy
         let mut reordered = proxies.clone();
         reordered.rotate_left(1);
-        let res = strategy_fn(reordered, &session1).await?;
+        let res = strategy_fn(reordered, &session1)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no proxy"))?;
         assert_eq!(res.name(), session1_outbound_name_2);
         assert_cache_state!(CACHE_HIT);
 
         // 1.5.2 a list without it is a miss
         let mut others = proxies.clone();
         others.retain(|p| p.name() != session1_outbound_name_2);
-        let res = strategy_fn(others, &session1).await?;
+        let res = strategy_fn(others, &session1)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no proxy"))?;
         assert_ne!(res.name(), session1_outbound_name_2);
         assert_cache_state!(CACHE_UPDATE);
 

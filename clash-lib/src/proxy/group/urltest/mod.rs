@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    io,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -13,20 +12,13 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     Error,
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::{
-            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
-        },
-    },
+    app::remote_content_manager::ProxyHealth,
     proxy::{
-        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        group::{GroupProxyAPIResponse, selector::SelectorControl},
-        utils::{
-            RemoteConnector,
-            provider_helper::{any_provider_empty, get_proxies_from_providers},
+        AnyOutboundHandler, OutboundHandler, OutboundType,
+        group::{
+            Group, GroupProxyAPIResponse, SelectingGroup, selector::SelectorControl,
         },
+        utils::provider_helper::any_provider_empty,
     },
     session::Session,
 };
@@ -211,19 +203,10 @@ impl AdaptiveState {
     }
 }
 
-#[derive(Default)]
-pub struct HandlerOptions {
-    pub common_opts: HandlerCommonOptions,
-    pub name: String,
-    /// The stored manual selection, locked from the start.
-    pub selected: Option<String>,
-}
-
 pub struct Handler {
-    opts: HandlerOptions,
+    group: Group,
     /// Base tolerance (configured value, e.g. 30ms), restored upon switching
     base_tolerance: u16,
-    providers: Vec<ArcProxyProvider>,
     proxy_health: ProxyHealth,
     /// Name of the proxy currently in use; `None` until the first selection.
     /// Stored by name so a provider refresh that reorders its proxies keeps
@@ -248,25 +231,25 @@ pub struct Handler {
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UrlTest")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .field("base_tolerance", &self.base_tolerance)
             .finish()
     }
 }
 
 impl Handler {
+    /// `selected` is the stored manual selection, locked from the start.
     pub fn new(
-        mut opts: HandlerOptions,
+        group: Group,
         tolerance: u16,
-        providers: Vec<ArcProxyProvider>,
+        selected: Option<String>,
         proxy_health: ProxyHealth,
     ) -> Self {
         // Stored as an empty name after a return to automatic.
-        let selected = opts.selected.take().filter(|name| !name.is_empty());
+        let selected = selected.filter(|name| !name.is_empty());
         Self {
-            opts,
+            group,
             base_tolerance: tolerance,
-            providers,
             proxy_health,
             current: Mutex::new(None),
             adaptive_state: Mutex::new(AdaptiveState::new(tolerance)),
@@ -305,10 +288,6 @@ impl Handler {
         }
     }
 
-    async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
-    }
-
     fn current_name(&self) -> Option<String> {
         self.current
             .lock()
@@ -344,8 +323,8 @@ impl Handler {
 
         // Checked first, so a load finishing meanwhile keeps the lock.
         let loading = self.manual_lock.lock().is_ok_and(|lock| lock.is_some())
-            && any_provider_empty(&self.providers).await;
-        let proxies = self.get_proxies(touch).await;
+            && any_provider_empty(&self.group.providers).await;
+        let proxies = self.group.proxies(touch).await;
         if proxies.is_empty() {
             return None;
         }
@@ -569,141 +548,31 @@ impl Handler {
     }
 }
 
-impl DialWithConnector for Handler {}
+impl SelectingGroup for Handler {
+    const PROTO: OutboundType = OutboundType::UrlTest;
+    const RELAYS_UDP: bool = true;
 
-#[async_trait]
-impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
-        &self.opts.name
+    async fn pick(&self, _: &Session, _udp: bool) -> Option<AnyOutboundHandler> {
+        self.fastest(true).await
     }
 
-    fn proto(&self) -> OutboundType {
-        OutboundType::UrlTest
-    }
-
-    async fn support_udp(&self) -> bool {
-        match self.fastest(false).await {
-            Some(fastest) => fastest.support_udp().await,
-            None => false,
+    async fn report(&self, proxy: &str, _: &Session, connected: bool) {
+        if connected {
+            self.record_success(proxy);
+        } else {
+            self.record_failure(proxy);
         }
-    }
-
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let fastest = self.fastest(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        match fastest.connect_stream(sess, resolver).await {
-            Ok(s) => {
-                self.record_success(fastest.name());
-                Ok(s.through(self.name()))
-            }
-            Err(e) => {
-                self.record_failure(fastest.name());
-                Err(e)
-            }
-        }
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let fastest = self.fastest(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        match fastest.connect_datagram(sess, resolver).await {
-            Ok(d) => {
-                self.record_success(fastest.name());
-                Ok(d.through(self.name()))
-            }
-            Err(e) => {
-                self.record_failure(fastest.name());
-                Err(e)
-            }
-        }
-    }
-
-    async fn support_connector(&self) -> ConnectorType {
-        match self.fastest(false).await {
-            Some(fastest) => fastest.support_connector().await,
-            None => ConnectorType::None,
-        }
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedStream> {
-        let fastest = self.fastest(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        match fastest
-            .connect_stream_with_connector(sess, resolver, connector)
-            .await
-        {
-            Ok(s) => {
-                self.record_success(fastest.name());
-                Ok(s.through_hop(self.name()))
-            }
-            Err(e) => {
-                self.record_failure(fastest.name());
-                Err(e)
-            }
-        }
-    }
-
-    async fn connect_datagram_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedDatagram> {
-        let fastest = self.fastest(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        match fastest
-            .connect_datagram_with_connector(sess, resolver, connector)
-            .await
-        {
-            Ok(d) => {
-                self.record_success(fastest.name());
-                Ok(d.through_hop(self.name()))
-            }
-            Err(e) => {
-                self.record_failure(fastest.name());
-                Err(e)
-            }
-        }
-    }
-
-    fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
-        Some(self as _)
     }
 }
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
-        Handler::get_proxies(self, false).await
+    fn group(&self) -> &Group {
+        &self.group
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         self.fastest(false).await
-    }
-
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
-    }
-
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
     }
 
     /// Set force switch flag after manual healthcheck.
@@ -723,7 +592,7 @@ impl SelectorControl for Handler {
     /// auto-switching. Pass empty string "" or non-existent
     /// "auto"/"default" to restore automatic mode.
     async fn select(&self, name: &str) -> Result<(), Error> {
-        let proxies = self.get_proxies(false).await;
+        let proxies = self.group.proxies(false).await;
         if name.is_empty()
             || (!proxies.iter().any(|p| p.name() == name)
                 && (name.eq_ignore_ascii_case("auto")
@@ -754,7 +623,7 @@ impl SelectorControl for Handler {
 
     #[cfg(test)]
     async fn current(&self) -> String {
-        let proxies = self.get_proxies(false).await;
+        let proxies = self.group.proxies(false).await;
         self.current_name()
             .filter(|name| proxies.iter().any(|p| p.name() == name))
             .or_else(|| proxies.first().map(|p| p.name().to_owned()))
@@ -770,7 +639,7 @@ mod tests {
         app::remote_content_manager::ProxyHealth,
         proxy::{
             AnyOutboundHandler,
-            group::GroupProxyAPIResponse,
+            group::{Group, GroupProxyAPIResponse},
             mocks::MockDummyProxyProvider,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
@@ -784,12 +653,13 @@ mod tests {
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "test".to_owned(),
+                providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
             0,
-            vec![Arc::new(provider)],
+            None,
             proxy_health,
         );
 
@@ -816,12 +686,13 @@ mod tests {
             .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "url-test".to_owned(),
+                providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
             20,
-            vec![Arc::new(provider)],
+            None,
             proxy_health.clone(),
         );
 
@@ -884,12 +755,13 @@ mod tests {
             .report_delay(&proxies[2], true, Duration::from_millis(100))
             .await;
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "url-test".to_owned(),
+                providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
             30,
-            vec![Arc::new(provider)],
+            None,
             proxy_health.clone(),
         );
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
@@ -927,12 +799,13 @@ mod tests {
             .report_delay(&proxies[1], true, Duration::from_millis(110))
             .await;
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "url-test".to_owned(),
+                providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
             50,
-            vec![Arc::new(provider)],
+            None,
             proxy_health.clone(),
         );
 
@@ -973,12 +846,13 @@ mod tests {
             .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "url-test".to_owned(),
+                providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
             20,
-            vec![Arc::new(provider)],
+            None,
             proxy_health.clone(),
         );
 
@@ -1019,12 +893,13 @@ mod tests {
             .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "url-test".to_owned(),
+                providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
             20,
-            vec![Arc::new(provider)],
+            None,
             proxy_health.clone(),
         );
 

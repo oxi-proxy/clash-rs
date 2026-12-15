@@ -1,39 +1,22 @@
 mod helpers;
 
 use async_trait::async_trait;
-use helpers::strategy_sticky_session;
-use std::io;
-use tracing::debug;
 
-use self::helpers::{StrategyFn, strategy_consistent_hashring, strategy_rr};
+use self::helpers::{
+    StrategyFn, strategy_consistent_hashring, strategy_rr, strategy_sticky_session,
+};
 use crate::{
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::{
-            ProxyHealth, providers::proxy_provider::ArcProxyProvider,
-        },
-    },
+    app::remote_content_manager::ProxyHealth,
     config::internal::proxy::LoadBalanceStrategy,
     proxy::{
-        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        group::GroupProxyAPIResponse,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        AnyOutboundHandler, OutboundType,
+        group::{Group, GroupProxyAPIResponse, SelectingGroup},
     },
     session::Session,
 };
 
-#[derive(Default, Clone)]
-pub struct HandlerOptions {
-    pub common_opts: HandlerCommonOptions,
-    pub name: String,
-    pub strategy: LoadBalanceStrategy,
-}
-
 pub struct Handler {
-    opts: HandlerOptions,
-
-    providers: Vec<ArcProxyProvider>,
+    group: Group,
 
     /// Keeps its own state, so concurrent connections don't serialize on a
     /// lock while a strategy waits on proxy liveness.
@@ -43,18 +26,18 @@ pub struct Handler {
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoadBalance")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .finish()
     }
 }
 
 impl Handler {
     pub fn new(
-        opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
+        group: Group,
+        strategy: LoadBalanceStrategy,
         proxy_health: ProxyHealth,
     ) -> Self {
-        let strategy_fn = match opts.strategy {
+        let strategy_fn = match strategy {
             LoadBalanceStrategy::ConsistentHashing => {
                 strategy_consistent_hashring(proxy_health)
             }
@@ -64,112 +47,35 @@ impl Handler {
             }
         };
 
-        Self {
-            opts,
-            providers,
-            strategy_fn,
-        }
-    }
-
-    async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
+        Self { group, strategy_fn }
     }
 }
 
-impl DialWithConnector for Handler {}
+impl SelectingGroup for Handler {
+    const PROTO: OutboundType = OutboundType::LoadBalance;
 
-#[async_trait]
-impl OutboundHandler for Handler {
-    /// The name of the outbound handler
-    fn name(&self) -> &str {
-        &self.opts.name
+    async fn pick(&self, sess: &Session, _udp: bool) -> Option<AnyOutboundHandler> {
+        let proxies = self.group.proxies(true).await;
+        (self.strategy_fn)(proxies, sess).await
     }
 
-    /// The protocol of the outbound handler
-    /// only contains Type information, do not rely on the underlying value
-    fn proto(&self) -> OutboundType {
-        OutboundType::LoadBalance
-    }
-
-    /// whether the outbound handler support UDP
-    async fn support_udp(&self) -> bool {
-        for proxy in self.get_proxies(false).await {
+    async fn carries_udp(&self) -> bool {
+        for proxy in self.group.proxies(false).await {
             if proxy.support_udp().await {
                 return true;
             }
         }
         false
     }
-
-    /// connect to remote target via TCP
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let proxies = self.get_proxies(true).await;
-        let proxy = (self.strategy_fn)(proxies, sess).await?;
-        debug!("{} use proxy {}", self.name(), proxy.name());
-
-        let s = proxy.connect_stream(sess, resolver).await?;
-
-        Ok(s.through(self.name()))
-    }
-
-    /// connect to remote target via UDP
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let proxies = self.get_proxies(true).await;
-        let proxy = (self.strategy_fn)(proxies, sess).await?;
-        debug!("{} use proxy {}", self.name(), proxy.name());
-
-        let s = proxy.connect_datagram(sess, resolver).await?;
-
-        Ok(s.through(self.name()))
-    }
-
-    async fn support_connector(&self) -> ConnectorType {
-        ConnectorType::Tcp
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedStream> {
-        let proxies = self.get_proxies(true).await;
-        let proxy = (self.strategy_fn)(proxies, sess).await?;
-        debug!("{} use proxy {}", self.name(), proxy.name());
-        let s = proxy
-            .connect_stream_with_connector(sess, resolver, connector)
-            .await?;
-        Ok(s.through_hop(self.name()))
-    }
-
-    fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
-        Some(self as _)
-    }
 }
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
-        Handler::get_proxies(self, false).await
+    fn group(&self) -> &Group {
+        &self.group
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         None
-    }
-
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
-    }
-
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
     }
 }

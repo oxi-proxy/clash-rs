@@ -793,6 +793,17 @@ impl OutboundGroupProtocol {
         }
     }
 
+    pub fn icon(&self) -> Option<&String> {
+        match &self {
+            OutboundGroupProtocol::Relay(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::UrlTest(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::Fallback(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::LoadBalance(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::Smart(g) => g.icon.as_ref(),
+            OutboundGroupProtocol::Select(g) => g.icon.as_ref(),
+        }
+    }
+
     pub fn health_check(&self) -> GroupHealthCheck<'_> {
         let (url, interval, lazy) = match self {
             OutboundGroupProtocol::Relay(g) => (g.url.as_deref(), 0, Some(true)),

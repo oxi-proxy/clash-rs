@@ -1687,7 +1687,9 @@ mod tests {
                 remote_content_manager::{ProxyHealth, providers},
             },
             proxy::{
-                group::{loadbalance, relay, selector, selector::SelectorControl},
+                group::{
+                    Group, loadbalance, relay, selector, selector::SelectorControl,
+                },
                 mocks::MockDummyProxyProvider,
                 trojan, vmess,
             },
@@ -1735,18 +1737,18 @@ mod tests {
             provider.expect_proxies().returning(move || members.clone());
             let provider = Arc::new(provider);
             let balance: AnyOutboundHandler = Arc::new(loadbalance::Handler::new(
-                loadbalance::HandlerOptions {
-                    common_opts: Default::default(),
+                Group {
                     name: "balance".to_owned(),
-                    strategy: Default::default(),
+                    providers: vec![provider.clone()],
+                    ..Default::default()
                 },
-                vec![provider.clone()],
+                Default::default(),
                 ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
             ));
-            let relay = relay::Handler::new(
-                relay::HandlerOptions::default(),
-                vec![provider],
-            );
+            let relay = relay::Handler::new(Group {
+                providers: vec![provider],
+                ..Default::default()
+            });
             assert_eq!(single_udp_destination(&balance).await, balanced);
             assert_eq!(single_udp_destination(&relay).await, relayed);
         }
@@ -1760,11 +1762,12 @@ mod tests {
         let select = async |name: &str, members, selected: &str| {
             Arc::new(
                 selector::Handler::new(
-                    selector::HandlerOptions {
+                    Group {
                         name: name.to_owned(),
+                        providers: vec![provider(members)],
                         ..Default::default()
                     },
-                    vec![provider(members)],
+                    false,
                     Some(selected.to_owned()),
                 )
                 .await,
@@ -1773,10 +1776,10 @@ mod tests {
         let inner =
             select("inner", vec![trojan.clone(), direct.clone()], "trojan").await;
         let members = vec![vmess.clone(), inner.clone() as AnyOutboundHandler];
-        let relay = relay::Handler::new(
-            relay::HandlerOptions::default(),
-            vec![provider(members)],
-        );
+        let relay = relay::Handler::new(Group {
+            providers: vec![provider(members)],
+            ..Default::default()
+        });
         assert!(!single_udp_destination(&relay).await);
 
         // A switch in a nested group or relay hop retires the associations made

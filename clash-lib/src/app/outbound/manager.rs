@@ -21,10 +21,10 @@ use crate::{
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
     proxy::{
-        AnyOutboundHandler, Plugins, fallback,
-        group::smart,
+        AnyOutboundHandler, OutboundHandler, Plugins, fallback,
+        group::{Group, smart},
         loadbalance, reject, relay,
-        selector::{self, ThreadSafeSelectorControl},
+        selector::{self, SelectorControl, ThreadSafeSelectorControl},
         urltest,
         utils::{DialerConnector, OutboundHandlerRegistry},
     },
@@ -205,24 +205,18 @@ impl OutboundManager {
     }
 
     pub async fn get_groups(&self) -> Vec<AnyOutboundHandler> {
-        // The default provider contains static handlers in profile order.
-        let mut groups = if let Some(provider) =
-            self.get_proxy_provider(RESERVED_PROVIDER_NAME)
-        {
-            provider
-                .proxies()
-                .await
-                .into_iter()
-                .filter(|p| {
-                    p.name() != PROXY_GLOBAL && p.try_as_group_handler().is_some()
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let Some(global) = self.get_outbound(PROXY_GLOBAL).await else {
+            return vec![];
         };
-        if let Some(global) = self.get_outbound(PROXY_GLOBAL).await {
-            groups.push(global);
-        }
+        // GLOBAL lists the static handlers in profile order.
+        let mut groups = match global.try_as_group_handler() {
+            Some(group) => group.get_proxies().await,
+            None => vec![],
+        };
+        groups.retain(|p| {
+            p.name() != PROXY_GLOBAL && p.try_as_group_handler().is_some()
+        });
+        groups.push(global);
         groups
     }
 
@@ -442,27 +436,37 @@ impl OutboundManager {
             }
         }
 
-        let h = selector::Handler::new(
-            selector::HandlerOptions {
+        let global = selector::Handler::new(
+            Group {
                 name: PROXY_GLOBAL.to_owned(),
-                udp: true,
-                common_opts: crate::proxy::HandlerCommonOptions {
-                    icon: None,
-                    ..Default::default()
-                },
+                providers,
+                ..Default::default()
             },
-            providers,
+            true,
             stored_selection,
         )
         .await;
+        self.insert_selectable(handlers, Arc::new(global));
 
+        // A configured provider of this name stays.
         self.proxy_providers
-            .insert(RESERVED_PROVIDER_NAME.to_owned(), pd);
-        handlers.insert(PROXY_GLOBAL.to_owned(), Arc::new(h.clone()));
-        self.selector_control
-            .insert(PROXY_GLOBAL.to_owned(), Arc::new(h));
+            .entry(RESERVED_PROVIDER_NAME.to_owned())
+            .or_insert(pd);
 
         Ok(())
+    }
+
+    /// Adds a group in which the user can pick the proxy.
+    fn insert_selectable<G>(
+        &mut self,
+        handlers: &mut HashMap<String, AnyOutboundHandler>,
+        group: Arc<G>,
+    ) where
+        G: OutboundHandler + SelectorControl + 'static,
+    {
+        let name = group.name().to_owned();
+        self.selector_control.insert(name.clone(), group.clone());
+        handlers.insert(name, group);
     }
 
     async fn load_group_outbounds(
@@ -477,137 +481,64 @@ impl OutboundManager {
 
         // Initialize handlers for each outbound group protocol
         for outbound_group in outbound_groups.iter() {
-            let providers = self.build_group_providers(outbound_group, handlers)?;
-            match outbound_group {
-                OutboundGroupProtocol::Relay(proto) => {
-                    handlers.insert(
-                        proto.name.clone(),
-                        relay::Handler::new(
-                            relay::HandlerOptions {
-                                name: proto.name.clone(),
-                                common_opts: crate::proxy::HandlerCommonOptions {
-                                    icon: proto.icon.clone(),
-                                    url: proto.url.clone(),
-                                    connector: None,
-                                },
-                            },
-                            providers,
-                        ),
-                    );
-                }
-                OutboundGroupProtocol::UrlTest(proto) => {
-                    let url_test = urltest::Handler::new(
-                        urltest::HandlerOptions {
-                            name: proto.name.clone(),
-                            selected: cache_store.get_selected(&proto.name).await,
-                            common_opts: crate::proxy::HandlerCommonOptions {
-                                icon: proto.icon.clone(),
-                                url: Some(proto.url.clone()),
-                                connector: None,
-                            },
-                        },
-                        proto.tolerance.unwrap_or_default(),
-                        providers,
-                        self.proxy_health.clone(),
-                    );
-
-                    // Also selectable: `PUT /proxies/<group>` pins a node and
-                    // stops the automatic switching.
-                    let url_test_arc: Arc<urltest::Handler> = Arc::new(url_test);
-                    handlers.insert(
-                        proto.name.clone(),
-                        url_test_arc.clone() as AnyOutboundHandler,
-                    );
-                    self.selector_control.insert(
-                        proto.name.clone(),
-                        url_test_arc as ThreadSafeSelectorControl,
-                    );
-                }
-                OutboundGroupProtocol::Fallback(proto) => {
-                    handlers.insert(
-                        proto.name.clone(),
-                        Arc::new(fallback::Handler::new(
-                            fallback::HandlerOptions {
-                                name: proto.name.clone(),
-                                common_opts: crate::proxy::HandlerCommonOptions {
-                                    icon: proto.icon.clone(),
-                                    url: Some(proto.url.clone()),
-                                    connector: None,
-                                },
-                            },
-                            providers,
-                            self.proxy_health.clone(),
-                        )),
-                    );
+            let name = outbound_group.name().to_owned();
+            let group = Group {
+                name: name.clone(),
+                icon: outbound_group.icon().cloned(),
+                test_url: outbound_group.health_check().url.map(str::to_owned),
+                providers: self.build_group_providers(outbound_group, handlers)?,
+            };
+            let proxy_health = self.proxy_health.clone();
+            let handler: AnyOutboundHandler = match outbound_group {
+                OutboundGroupProtocol::Relay(_) => relay::Handler::new(group),
+                OutboundGroupProtocol::Fallback(_) => {
+                    Arc::new(fallback::Handler::new(group, proxy_health))
                 }
                 OutboundGroupProtocol::LoadBalance(proto) => {
-                    handlers.insert(
-                        proto.name.clone(),
-                        Arc::new(loadbalance::Handler::new(
-                            loadbalance::HandlerOptions {
-                                name: proto.name.clone(),
-                                common_opts: crate::proxy::HandlerCommonOptions {
-                                    icon: proto.icon.clone(),
-                                    url: Some(proto.url.clone()),
-                                    connector: None,
-                                },
-                                strategy: proto.strategy.unwrap_or_default(),
-                            },
-                            providers,
-                            self.proxy_health.clone(),
-                        )),
+                    Arc::new(loadbalance::Handler::new(
+                        group,
+                        proto.strategy.unwrap_or_default(),
+                        proxy_health,
+                    ))
+                }
+                OutboundGroupProtocol::Smart(proto) => Arc::new(
+                    smart::Handler::new(
+                        group,
+                        smart::HandlerOptions {
+                            udp: proto.udp.unwrap_or(true),
+                            max_retries: proto.max_retries,
+                            site_stickiness: proto.site_stickiness,
+                            bandwidth_weight: proto.bandwidth_weight,
+                        },
+                        proxy_health,
+                        cache_store.clone(),
+                    )
+                    .await,
+                ),
+                // `PUT /proxies/<group>` pins a node and stops the automatic
+                // switching.
+                OutboundGroupProtocol::UrlTest(proto) => {
+                    let url_test = urltest::Handler::new(
+                        group,
+                        proto.tolerance.unwrap_or_default(),
+                        cache_store.get_selected(&name).await,
+                        proxy_health,
                     );
+                    self.insert_selectable(handlers, Arc::new(url_test));
+                    continue;
                 }
                 OutboundGroupProtocol::Select(proto) => {
-                    let stored_selection =
-                        cache_store.get_selected(&proto.name).await;
-
                     let selector = selector::Handler::new(
-                        selector::HandlerOptions {
-                            name: proto.name.clone(),
-                            udp: proto.udp.unwrap_or(true),
-                            common_opts: crate::proxy::HandlerCommonOptions {
-                                icon: proto.icon.clone(),
-                                url: proto.url.clone(),
-                                connector: None,
-                            },
-                        },
-                        providers,
-                        stored_selection,
+                        group,
+                        proto.udp.unwrap_or(true),
+                        cache_store.get_selected(&name).await,
                     )
                     .await;
-
-                    handlers.insert(proto.name.clone(), Arc::new(selector.clone()));
-                    self.selector_control
-                        .insert(proto.name.clone(), Arc::new(selector));
+                    self.insert_selectable(handlers, Arc::new(selector));
+                    continue;
                 }
-                OutboundGroupProtocol::Smart(proto) => {
-                    handlers.insert(
-                        proto.name.clone(),
-                        Arc::new(
-                            smart::Handler::new(
-                                smart::HandlerOptions {
-                                    name: proto.name.clone(),
-                                    common_opts:
-                                        crate::proxy::HandlerCommonOptions {
-                                            icon: proto.icon.clone(),
-                                            url: proto.url.clone(),
-                                            connector: None,
-                                        },
-                                    udp: proto.udp.unwrap_or(true),
-                                    max_retries: proto.max_retries,
-                                    site_stickiness: proto.site_stickiness,
-                                    bandwidth_weight: proto.bandwidth_weight,
-                                },
-                                providers,
-                                self.proxy_health.clone(),
-                                cache_store.clone(),
-                            )
-                            .await,
-                        ),
-                    );
-                }
-            }
+            };
+            handlers.insert(name, handler);
         }
 
         Ok(())
@@ -1042,6 +973,39 @@ mod tests {
             let error = load(&[PROXY_DIRECT], uses).await;
             assert!(error.is_err_and(|e| e.to_string().contains("`same`")));
         }
+        Ok(())
+    }
+
+    /// The built-in provider of that name used to replace it.
+    #[tokio::test]
+    async fn provider_named_default_is_kept() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nodes.yaml");
+        std::fs::write(&path, "proxies: [{name: node, type: direct}]")?;
+        let definition = serde_yaml::from_str(&format!(
+            "{{type: file, path: '{}', health-check: {{enable: false}}}}",
+            path.display()
+        ))?;
+        let mgr = OutboundManager::new(OutboundManagerOptions {
+            plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            proxy_providers: HashMap::from([(
+                RESERVED_PROVIDER_NAME.to_owned(),
+                definition,
+            )]),
+            groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+                name: "group".to_owned(),
+                use_provider: Some(vec![RESERVED_PROVIDER_NAME.to_owned()]),
+                ..Default::default()
+            })],
+            cwd: dir.path().to_string_lossy().into_owned(),
+            ..options()
+        })
+        .await?;
+
+        assert!(mgr.get_outbound("node").await.is_some());
+        let groups = mgr.get_groups().await;
+        let names: Vec<_> = groups.iter().map(|group| group.name()).collect();
+        assert_eq!(names, ["group", PROXY_GLOBAL]);
         Ok(())
     }
 

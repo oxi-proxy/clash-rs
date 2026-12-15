@@ -1,25 +1,14 @@
-use std::{
-    io,
-    sync::{Arc, PoisonError, RwLock},
-};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use tracing::warn;
 
 use crate::{
     Error,
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
-    },
     proxy::{
-        AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        group::GroupProxyAPIResponse,
-        utils::{
-            RemoteConnector,
-            provider_helper::{any_provider_empty, get_proxies_from_providers},
-        },
+        AnyOutboundHandler, OutboundType,
+        group::{Group, GroupProxyAPIResponse, SelectingGroup},
+        utils::provider_helper::any_provider_empty,
     },
     session::Session,
 };
@@ -33,48 +22,36 @@ pub trait SelectorControl {
 
 pub type ThreadSafeSelectorControl = Arc<dyn SelectorControl + Send + Sync>;
 
-#[derive(Default, Clone)]
-pub struct HandlerOptions {
-    pub common_opts: HandlerCommonOptions,
-    pub name: String,
-    pub udp: bool,
-}
-
-#[derive(Clone)]
 pub struct Handler {
-    opts: HandlerOptions,
-    providers: Vec<ArcProxyProvider>,
+    group: Group,
+    udp: bool,
     /// Name of the selected proxy; `None` means the first one. Stored by name
     /// so a provider refresh that reorders its proxies keeps the selection.
-    selected: Arc<RwLock<Option<String>>>,
+    selected: RwLock<Option<String>>,
 }
 
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Selector")
-            .field("name", &self.opts.name)
+            .field("name", &self.group.name)
             .finish()
     }
 }
 
 impl Handler {
-    pub async fn new(
-        opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-        selected: Option<String>,
-    ) -> Self {
+    pub async fn new(group: Group, udp: bool, selected: Option<String>) -> Self {
         // Checked first, so a load finishing meanwhile keeps the selection.
-        let loading = any_provider_empty(&providers).await;
-        let proxies = get_proxies_from_providers(&providers, false).await;
+        let loading = any_provider_empty(&group.providers).await;
+        let proxies = group.proxies(false).await;
         // A stored selection that no longer exists falls back to the first
         // proxy, unless a provider that may have it is still loading.
         let selected =
             selected.filter(|s| loading || proxies.iter().any(|p| p.name() == s));
 
         Self {
-            opts,
-            providers,
-            selected: Arc::new(RwLock::new(selected)),
+            group,
+            udp,
+            selected: RwLock::new(selected),
         }
     }
 
@@ -86,14 +63,14 @@ impl Handler {
     }
 
     async fn selected_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxies = get_proxies_from_providers(&self.providers, touch).await;
+        let proxies = self.group.proxies(touch).await;
         let Some(name) = self.selected_name() else {
             return proxies.first().cloned();
         };
         if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
             return Some(proxy.clone());
         }
-        if any_provider_empty(&self.providers).await {
+        if any_provider_empty(&self.group.providers).await {
             // Fail rather than send traffic through a proxy (or DIRECT) the
             // user did not select.
             warn!("selected proxy `{}` not loaded yet", name);
@@ -109,7 +86,7 @@ impl Handler {
 #[async_trait]
 impl SelectorControl for Handler {
     async fn select(&self, name: &str) -> Result<(), Error> {
-        let proxies = get_proxies_from_providers(&self.providers, false).await;
+        let proxies = self.group.proxies(false).await;
         if proxies.iter().any(|x| x.name() == name) {
             *self
                 .selected
@@ -130,20 +107,16 @@ impl SelectorControl for Handler {
     }
 }
 
-impl DialWithConnector for Handler {}
+impl SelectingGroup for Handler {
+    const PROTO: OutboundType = OutboundType::Selector;
+    const RELAYS_UDP: bool = true;
 
-#[async_trait]
-impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
-        &self.opts.name
+    async fn pick(&self, _: &Session, _udp: bool) -> Option<AnyOutboundHandler> {
+        self.selected_proxy(true).await
     }
 
-    fn proto(&self) -> OutboundType {
-        OutboundType::Selector
-    }
-
-    async fn support_udp(&self) -> bool {
-        if !self.opts.udp {
+    async fn carries_udp(&self) -> bool {
+        if !self.udp {
             return false;
         }
         match self.selected_proxy(false).await {
@@ -151,97 +124,16 @@ impl OutboundHandler for Handler {
             None => false,
         }
     }
-
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let selected = self.selected_proxy(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        let s = selected.connect_stream(sess, resolver).await?;
-
-        Ok(s.through(self.name()))
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let selected = self.selected_proxy(true).await.ok_or_else(|| {
-            io::Error::other(format!("no proxy found for {}", self.name()))
-        })?;
-        let s = selected.connect_datagram(sess, resolver).await?;
-
-        Ok(s.through(self.name()))
-    }
-
-    async fn support_connector(&self) -> ConnectorType {
-        match self.selected_proxy(false).await {
-            Some(selected) => selected.support_connector().await,
-            None => ConnectorType::None,
-        }
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedStream> {
-        let s = self
-            .selected_proxy(true)
-            .await
-            .ok_or_else(|| {
-                io::Error::other(format!("no proxy found for {}", self.name()))
-            })?
-            .connect_stream_with_connector(sess, resolver, connector)
-            .await?;
-
-        Ok(s.through_hop(self.name()))
-    }
-
-    async fn connect_datagram_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedDatagram> {
-        let d = self
-            .selected_proxy(true)
-            .await
-            .ok_or_else(|| {
-                io::Error::other(format!("no proxy found for {}", self.name()))
-            })?
-            .connect_datagram_with_connector(sess, resolver, connector)
-            .await?;
-
-        Ok(d.through_hop(self.name()))
-    }
-
-    fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
-        Some(self as _)
-    }
 }
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, false).await
+    fn group(&self) -> &Group {
+        &self.group
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
-        Handler::selected_proxy(self, false).await
-    }
-
-    fn get_latency_test_url(&self) -> Option<String> {
-        self.opts.common_opts.url.clone()
-    }
-
-    fn icon(&self) -> Option<String> {
-        self.opts.common_opts.icon.clone()
+        self.selected_proxy(false).await
     }
 }
 
@@ -250,7 +142,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::proxy::{
-        group::selector::ThreadSafeSelectorControl,
+        group::{Group, selector::ThreadSafeSelectorControl},
         mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
     };
 
@@ -270,19 +162,18 @@ mod tests {
         });
 
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "test".to_owned(),
-                udp: false,
+                providers: vec![Arc::new(mock_provider)],
                 ..Default::default()
             },
-            vec![Arc::new(mock_provider)],
+            false,
             None,
         )
         .await;
 
-        let selector_control =
-            Arc::new(handler.clone()) as ThreadSafeSelectorControl;
         let outbound_handler = Arc::new(handler);
+        let selector_control: ThreadSafeSelectorControl = outbound_handler.clone();
 
         assert_eq!(selector_control.current().await, "provider1".to_owned());
         assert_eq!(
@@ -330,11 +221,12 @@ mod tests {
         });
 
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "test".to_owned(),
+                providers: vec![Arc::new(mock_provider)],
                 ..Default::default()
             },
-            vec![Arc::new(mock_provider)],
+            false,
             Some("b".to_owned()),
         )
         .await;
@@ -375,14 +267,15 @@ mod tests {
         };
         let loaded = Arc::new(AtomicBool::new(false));
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "test".to_owned(),
+                providers: vec![
+                    provider(&["DIRECT"], Arc::new(AtomicBool::new(true))),
+                    provider(&["a", "b"], loaded.clone()),
+                ],
                 ..Default::default()
             },
-            vec![
-                provider(&["DIRECT"], Arc::new(AtomicBool::new(true))),
-                provider(&["a", "b"], loaded.clone()),
-            ],
+            false,
             Some("b".to_owned()),
         )
         .await;
@@ -401,18 +294,18 @@ mod tests {
         mock_provider.expect_proxies().returning(Vec::new);
 
         let handler = super::Handler::new(
-            super::HandlerOptions {
+            Group {
                 name: "test-empty".to_owned(),
-                udp: true,
+                providers: vec![Arc::new(mock_provider)],
                 ..Default::default()
             },
-            vec![Arc::new(mock_provider)],
+            true,
             None,
         )
         .await;
 
-        let selector_control =
-            Arc::new(handler.clone()) as ThreadSafeSelectorControl;
+        let handler = Arc::new(handler);
+        let selector_control: ThreadSafeSelectorControl = handler.clone();
 
         assert_eq!(selector_control.current().await, "<none>".to_owned());
         assert!(handler.selected_proxy(false).await.is_none());
