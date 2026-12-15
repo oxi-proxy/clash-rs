@@ -386,9 +386,7 @@ impl Handler {
         let mut current_alive = false;
         let mut current_tripped = false;
         let mut current_delay = Duration::MAX;
-        let health = proxy_health
-            .alive_and_last_delays(proxies.iter().map(|p| p.name()))
-            .await;
+        let health = proxy_health.alive_and_last_delays(&proxies).await;
         let tripped: Vec<bool> = {
             let circuit_breaker = self.circuit_breaker.lock().ok();
             proxies
@@ -473,9 +471,7 @@ impl Handler {
         };
 
         // --- Detect whether this is a new round of healthcheck ---
-        let current_round = proxy_health
-            .last_test_round_for(proxies.iter().map(|p| p.name()))
-            .await;
+        let current_round = proxy_health.last_test_round_for(&proxies).await;
         let is_new_round = if current_round > 0 {
             if let Ok(mut state) = self.adaptive_state.lock() {
                 if current_round != state.last_seen_round {
@@ -814,10 +810,10 @@ mod tests {
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         proxy_health
-            .report_delay("a", true, Duration::from_millis(100))
+            .report_delay(&proxies[0], true, Duration::from_millis(100))
             .await;
         proxy_health
-            .report_delay("b", true, Duration::from_millis(50))
+            .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -832,22 +828,22 @@ mod tests {
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
 
         proxy_health
-            .report_delay("a", true, Duration::from_millis(40))
+            .report_delay(&proxies[0], true, Duration::from_millis(40))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
 
         proxy_health
-            .report_delay("a", true, Duration::from_millis(20))
+            .report_delay(&proxies[0], true, Duration::from_millis(20))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
         proxy_health
-            .report_delay("a", false, Duration::from_millis(20))
+            .report_delay(&proxies[0], false, Duration::from_millis(20))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
 
         proxy_health
-            .report_delay("b", false, Duration::from_millis(50))
+            .report_delay(&proxies[1], false, Duration::from_millis(50))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
     }
@@ -879,13 +875,13 @@ mod tests {
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         proxy_health
-            .report_delay("a", true, Duration::from_millis(50))
+            .report_delay(&proxies[0], true, Duration::from_millis(50))
             .await;
         proxy_health
-            .report_delay("b", true, Duration::from_millis(60))
+            .report_delay(&proxies[1], true, Duration::from_millis(60))
             .await;
         proxy_health
-            .report_delay("c", true, Duration::from_millis(100))
+            .report_delay(&proxies[2], true, Duration::from_millis(100))
             .await;
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -900,7 +896,7 @@ mod tests {
 
         // b becomes faster, but not by more than the tolerance: keep a.
         proxy_health
-            .report_delay("b", true, Duration::from_millis(40))
+            .report_delay(&proxies[1], true, Duration::from_millis(40))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
@@ -925,10 +921,10 @@ mod tests {
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         // a=100ms, b=110ms, tolerance=50ms -> normal: no switch, pick a
         proxy_health
-            .report_delay("a", true, Duration::from_millis(100))
+            .report_delay(&proxies[0], true, Duration::from_millis(100))
             .await;
         proxy_health
-            .report_delay("b", true, Duration::from_millis(110))
+            .report_delay(&proxies[1], true, Duration::from_millis(110))
             .await;
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -945,7 +941,7 @@ mod tests {
 
         // b becomes 95ms (diff 5ms < tolerance 50ms, normal: no switch)
         proxy_health
-            .report_delay("b", true, Duration::from_millis(95))
+            .report_delay(&proxies[1], true, Duration::from_millis(95))
             .await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
@@ -971,10 +967,10 @@ mod tests {
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         // a=100ms, b=50ms -> b is faster
         proxy_health
-            .report_delay("a", true, Duration::from_millis(100))
+            .report_delay(&proxies[0], true, Duration::from_millis(100))
             .await;
         proxy_health
-            .report_delay("b", true, Duration::from_millis(50))
+            .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -1017,10 +1013,10 @@ mod tests {
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         // a=20ms, b=50ms -> a is faster
         proxy_health
-            .report_delay("a", true, Duration::from_millis(20))
+            .report_delay(&proxies[0], true, Duration::from_millis(20))
             .await;
         proxy_health
-            .report_delay("b", true, Duration::from_millis(50))
+            .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
             super::HandlerOptions {

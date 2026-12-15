@@ -8,7 +8,7 @@ use crate::{
         tls::GLOBAL_ROOT_STORE,
         utils::serialize_duration,
     },
-    proxy::{AnyOutboundHandler, AnyStream, OutboundType},
+    proxy::{AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType},
     session::Session,
 };
 use anyhow::Context;
@@ -23,7 +23,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -50,9 +50,9 @@ pub struct DelayHistory {
     delay: Duration,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProxyState {
-    alive: AtomicBool,
+    alive: bool,
     delay_history: VecDeque<DelayHistory>,
     /// Consecutive failure count for fixed-interval backoff.
     /// Incremented on failure, reset to 0 on success.
@@ -73,12 +73,35 @@ struct ProxyState {
     last_round_at: Option<tokio::time::Instant>,
 }
 
+/// The state of each proxy by handler, since proxies of different providers can
+/// have the same name. The `Weak` keeps an address from being reused.
+#[derive(Default)]
+struct ProxyStates(HashMap<usize, (Weak<dyn OutboundHandler>, ProxyState)>);
+
+impl ProxyStates {
+    fn get(&self, proxy: &AnyOutboundHandler) -> Option<&ProxyState> {
+        self.0.get(&handler_id(proxy)).map(|(_, state)| state)
+    }
+
+    fn entry(&mut self, proxy: &AnyOutboundHandler) -> &mut ProxyState {
+        let (_, state) = self
+            .0
+            .entry(handler_id(proxy))
+            .or_insert_with(|| (Arc::downgrade(proxy), ProxyState::default()));
+        state
+    }
+}
+
+fn handler_id(proxy: &AnyOutboundHandler) -> usize {
+    Arc::as_ptr(proxy) as *const () as usize
+}
+
 /// Liveness and latency of every proxy, and the URL tests that measure them.
 #[derive(Clone)]
 pub struct ProxyHealth {
     pub(crate) unified_delay: Arc<AtomicBool>,
     default_interface: Arc<RwLock<Option<OutboundInterface>>>,
-    proxy_state: Arc<RwLock<HashMap<String, ProxyState>>>,
+    proxy_state: Arc<RwLock<ProxyStates>>,
     dns_resolver: ThreadSafeDNSResolver,
     /// Firewall Mark for url test
     fw_mark: Option<SocketMark>,
@@ -240,17 +263,13 @@ impl ProxyHealth {
 
         // Determine which proxies to test vs skip (exponential backoff)
         let mut to_test = Vec::with_capacity(outbounds.len());
-        let mut skip_results: HashMap<
-            String,
-            std::io::Result<(Duration, Duration)>,
-        > = HashMap::new();
+        let mut results = Vec::with_capacity(outbounds.len());
 
         {
             let now = tokio::time::Instant::now();
             let mut state = self.proxy_state.write().await;
-            for outbound in outbounds {
-                let name = outbound.name();
-                let entry = state.entry(name.to_owned()).or_default();
+            for (index, outbound) in outbounds.iter().enumerate() {
+                let entry = state.entry(outbound);
                 let cf = entry.consecutive_failures;
                 if !force && cf >= 3 {
                     // Fixed-interval backoff: a consistently-failing proxy is
@@ -275,22 +294,22 @@ impl ProxyHealth {
                             entry.rounds_since_test = elapsed;
                             entry.last_round_at = Some(now);
                         }
-                        skip_results.insert(
-                            name.to_owned(),
+                        results.push((
+                            index,
                             Err(new_io_error(format!(
                                 "healthcheck skipped (backoff: {} consecutive \
                                  failures, next test in {} round(s))",
                                 cf,
                                 backoff - elapsed
                             ))),
-                        );
+                        ));
                         continue;
                     }
                 }
                 entry.rounds_since_test = 0;
                 entry.last_round_at = Some(now);
                 entry.last_test_round = round;
-                to_test.push(outbound.clone());
+                to_test.push((index, outbound.clone()));
             }
         }
 
@@ -298,8 +317,7 @@ impl ProxyHealth {
         // Limit concurrency to avoid burst resource consumption on low-RAM
         // routers. Configurable via CLASH_RS_HEALTHCHECK_CONCURRENCY
         // env var (default 8).
-        for outbound in to_test {
-            let outbound = outbound.clone();
+        for (index, outbound) in to_test {
             let url = url.to_owned();
             let manager = self.clone();
             futs.push(async move {
@@ -310,86 +328,90 @@ impl ProxyHealth {
                 let result = into_io_result(result).inspect_err(|e| {
                     warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
                 });
-                (proxy_name, result)
+                (index, result)
             });
         }
 
         let futs: FuturesUnordered<_> = futs.into_iter().collect();
-        let r: Vec<_> = futs.collect().await;
+        results.extend(futs.collect::<Vec<_>>().await);
+        results.sort_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
+    }
 
-        let mut tested_results: HashMap<
-            String,
-            std::io::Result<(Duration, Duration)>,
-        > = r.into_iter().collect();
-
-        // Merge results in original outbound order, including skipped proxies
-        let mut results = vec![];
-        for outbound in outbounds {
-            let name = outbound.name();
-            if let Some(r) = skip_results.remove(name) {
-                results.push(r);
-            } else {
-                results.push(tested_results.remove(name).unwrap_or_else(|| {
-                    Err(new_io_error("healthcheck result missing".to_string()))
-                }));
+    /// Gives each proxy of `new` the state of the proxy with the same name in
+    /// `old`, the previous version of the list.
+    async fn carry_over(
+        &self,
+        old: &[AnyOutboundHandler],
+        new: &[AnyOutboundHandler],
+    ) {
+        let mut states = self.proxy_state.write().await;
+        states.0.retain(|_, (proxy, _)| proxy.strong_count() > 0);
+        let mut by_name = HashMap::new();
+        for proxy in old {
+            if let Some(state) = states.get(proxy) {
+                by_name.entry(proxy.name()).or_insert_with(|| state.clone());
             }
         }
-        results
+        for proxy in new {
+            if states.get(proxy).is_none()
+                && let Some(state) = by_name.get(proxy.name())
+            {
+                *states.entry(proxy) = state.clone();
+            }
+        }
     }
 
     pub fn check_round(&self) -> u64 {
         self.check_round.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub async fn last_test_round_for<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a str>,
-    ) -> u64 {
+    pub async fn last_test_round_for(&self, proxies: &[AnyOutboundHandler]) -> u64 {
         let state = self.proxy_state.read().await;
-        names
-            .into_iter()
-            .filter_map(|name| state.get(name).map(|s| s.last_test_round))
+        proxies
+            .iter()
+            .filter_map(|proxy| state.get(proxy).map(|s| s.last_test_round))
             .max()
             .unwrap_or(0)
     }
 
-    pub async fn alive(&self, name: &str) -> bool {
+    pub async fn alive(&self, proxy: &AnyOutboundHandler) -> bool {
         self.proxy_state
             .read()
             .await
-            .get(name)
-            .map(|x| x.alive.load(Ordering::Relaxed))
+            .get(proxy)
+            .map(|x| x.alive)
             .unwrap_or(true) // if not found, assume it's alive
     }
 
     pub(crate) async fn alive_and_last_delay(
         &self,
-        name: &str,
+        proxy: &AnyOutboundHandler,
     ) -> (bool, Option<Duration>) {
         self.proxy_state
             .read()
             .await
-            .get(name)
+            .get(proxy)
             .map_or((true, None), |state| {
                 (
-                    state.alive.load(Ordering::Relaxed),
+                    state.alive,
                     state.delay_history.back().map(|history| history.delay),
                 )
             })
     }
 
-    /// [`Self::alive_and_last_delay`] for each name, under one lock.
-    pub(crate) async fn alive_and_last_delays<'a>(
+    /// [`Self::alive_and_last_delay`] for each proxy, under one lock.
+    pub(crate) async fn alive_and_last_delays(
         &self,
-        names: impl IntoIterator<Item = &'a str>,
+        proxies: &[AnyOutboundHandler],
     ) -> Vec<(bool, Option<Duration>)> {
         let state = self.proxy_state.read().await;
-        names
-            .into_iter()
-            .map(|name| {
-                state.get(name).map_or((true, None), |state| {
+        proxies
+            .iter()
+            .map(|proxy| {
+                state.get(proxy).map_or((true, None), |state| {
                     (
-                        state.alive.load(Ordering::Relaxed),
+                        state.alive,
                         state.delay_history.back().map(|history| history.delay),
                     )
                 })
@@ -399,15 +421,18 @@ impl ProxyHealth {
 
     /// [`Self::alive`], [`Self::last_delay`], packet loss and RTT in one
     /// lookup.
-    pub(crate) async fn health_metrics(&self, name: &str) -> HealthMetrics {
+    pub(crate) async fn health_metrics(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> HealthMetrics {
         let state = self.proxy_state.read().await;
-        let Some(state) = state.get(name) else {
+        let Some(state) = state.get(proxy) else {
             return HealthMetrics {
                 alive: true,
                 ..Default::default()
             };
         };
-        let alive = state.alive.load(Ordering::Relaxed);
+        let alive = state.alive;
         HealthMetrics {
             alive,
             last_delay: state
@@ -422,27 +447,25 @@ impl ProxyHealth {
 
     /// Liveness and delay history read together, so a check finishing in
     /// between cannot pair a stale `alive` with fresh history.
-    pub async fn alive_and_history(&self, name: &str) -> (bool, Vec<DelayHistory>) {
-        self.proxy_state.read().await.get(name).map_or_else(
+    pub async fn alive_and_history(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> (bool, Vec<DelayHistory>) {
+        self.proxy_state.read().await.get(proxy).map_or_else(
             || (true, Vec::new()),
-            |state| {
-                (
-                    state.alive.load(Ordering::Relaxed),
-                    state.delay_history.iter().cloned().collect(),
-                )
-            },
+            |state| (state.alive, state.delay_history.iter().cloned().collect()),
         )
     }
 
     pub async fn report_alive(
         &self,
-        name: &str,
+        proxy: &AnyOutboundHandler,
         alive: bool,
         history: Option<DelayHistory>,
     ) {
         let mut state = self.proxy_state.write().await;
-        let entry = state.entry(name.to_owned()).or_default();
-        entry.alive.store(alive, Ordering::Relaxed);
+        let entry = state.entry(proxy);
+        entry.alive = alive;
         // Reset consecutive failures on success
         if alive {
             entry.consecutive_failures = 0;
@@ -458,12 +481,12 @@ impl ProxyHealth {
     #[cfg(test)]
     pub(crate) async fn report_delay(
         &self,
-        name: &str,
+        proxy: &AnyOutboundHandler,
         alive: bool,
         delay: Duration,
     ) {
         self.report_alive(
-            name,
+            proxy,
             alive,
             Some(DelayHistory {
                 time: Utc::now(),
@@ -473,18 +496,21 @@ impl ProxyHealth {
         .await;
     }
 
-    pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
+    pub async fn delay_history(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> Vec<DelayHistory> {
         self.proxy_state
             .read()
             .await
-            .get(name)
+            .get(proxy)
             .map(|x| x.delay_history.clone())
             .unwrap_or_default()
             .into()
     }
 
-    pub async fn last_delay(&self, name: &str) -> Option<Duration> {
-        let (alive, delay) = self.alive_and_last_delay(name).await;
+    pub async fn last_delay(&self, proxy: &AnyOutboundHandler) -> Option<Duration> {
+        let (alive, delay) = self.alive_and_last_delay(proxy).await;
         if alive { delay } else { None }
     }
 
@@ -516,7 +542,7 @@ impl ProxyHealth {
     ) -> UrlTestResult {
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
         let key = (
-            Arc::as_ptr(&outbound) as *const () as usize,
+            handler_id(&outbound),
             outbound.name().to_owned(),
             url.to_owned(),
             timeout,
@@ -542,12 +568,12 @@ impl ProxyHealth {
                     None => None,
                 };
                 let result = self
-                    .run_url_test(outbound, &key.2, key.3)
+                    .run_url_test(&outbound, &key.2, key.3)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()));
                 if result.is_err() && health_check == Some(true) {
                     let mut state = self.proxy_state.write().await;
-                    let entry = state.entry(key.1.clone()).or_default();
+                    let entry = state.entry(&outbound);
                     entry.consecutive_failures =
                         entry.consecutive_failures.saturating_add(1);
                 }
@@ -565,7 +591,7 @@ impl ProxyHealth {
     #[instrument(skip(self, outbound))]
     async fn run_url_test(
         &self,
-        outbound: AnyOutboundHandler,
+        outbound: &AnyOutboundHandler,
         url: &str,
         timeout: Duration,
     ) -> std::io::Result<(Duration, Duration)> {
@@ -739,7 +765,7 @@ impl ProxyHealth {
         let result = tester.await;
 
         self.report_alive(
-            &name,
+            outbound,
             result.is_ok(),
             Some(DelayHistory {
                 time: Utc::now(),
@@ -795,12 +821,65 @@ mod tests {
     use crate::{
         app::{dns::MockClashResolver, remote_content_manager},
         config::internal::proxy::PROXY_DIRECT,
-        proxy::{direct, mocks::MockDummyOutboundHandler},
+        proxy::{
+            AnyOutboundHandler, direct,
+            mocks::MockDummyOutboundHandler,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        },
         tests::initialize,
     };
     use futures::TryFutureExt;
     use httpmock::{Method::GET, MockServer};
     use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+
+    fn proxy(name: &str) -> AnyOutboundHandler {
+        Arc::new(NoopOutboundHandler { name: name.into() })
+    }
+
+    #[tokio::test]
+    async fn proxies_with_the_same_name_have_their_own_health() {
+        let health =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let (mine, other) = (proxy("node"), proxy("node"));
+        health.report_alive(&mine, false, None).await;
+        assert!(!health.alive(&mine).await);
+        assert!(health.alive(&other).await);
+
+        // Both in one check, as in GLOBAL: each keeps its own result.
+        let url = "http://www.gstatic.com/generate_204";
+        let proxies = vec![mine, other];
+        for _ in 0..3 {
+            health.check(&proxies[..1].to_vec(), url, None, false).await;
+        }
+        let results = health.check(&proxies, url, None, false).await;
+        let skipped = results
+            .iter()
+            .map(|r| r.as_ref().is_err_and(|e| e.to_string().contains("backoff")));
+        assert_eq!(skipped.collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn refreshed_proxies_keep_their_health() {
+        let health =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let old = ["a", "b"].map(proxy);
+        let other_provider = proxy("c");
+        let delay = Duration::from_millis(50);
+        health.report_delay(&old[0], true, delay).await;
+        health.report_alive(&old[1], false, None).await;
+        health.report_alive(&other_provider, false, None).await;
+
+        let new = ["b", "a", "c"].map(proxy);
+        health.carry_over(&old, &new).await;
+        drop(old);
+        assert!(!health.alive(&new[0]).await);
+        assert_eq!(health.last_delay(&new[1]).await, Some(delay));
+        assert!(health.alive(&new[2]).await);
+
+        // What was dropped is forgotten with the next refresh.
+        health.carry_over(&new, &new).await;
+        assert_eq!(health.proxy_state.read().await.0.len(), 3);
+    }
 
     #[tokio::test]
     async fn url_test_rejects_an_overlong_host() {
@@ -836,7 +915,8 @@ mod tests {
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
 
-        let mock_handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
+        let mock_handler: AnyOutboundHandler =
+            Arc::new(direct::Handler::new(PROXY_DIRECT));
 
         manager
             .unified_delay
@@ -856,17 +936,17 @@ mod tests {
             .await
             .expect("test failed");
 
-        assert!(manager.alive(PROXY_DIRECT).await);
+        assert!(manager.alive(&mock_handler).await);
         assert!(
             manager
-                .last_delay(PROXY_DIRECT)
+                .last_delay(&mock_handler)
                 .await
                 .is_some_and(|x| x.as_nanos() > 0)
         );
-        assert!(!manager.delay_history(PROXY_DIRECT).await.is_empty());
+        assert!(!manager.delay_history(&mock_handler).await.is_empty());
 
-        manager.report_alive(PROXY_DIRECT, false, None).await;
-        assert!(!manager.alive(PROXY_DIRECT).await);
+        manager.report_alive(&mock_handler, false, None).await;
+        assert!(!manager.alive(&mock_handler).await);
 
         for _ in 0..10 {
             manager
@@ -875,14 +955,14 @@ mod tests {
                 .expect("test failed");
         }
 
-        assert!(manager.alive(PROXY_DIRECT).await);
+        assert!(manager.alive(&mock_handler).await);
         assert!(
             manager
-                .last_delay(PROXY_DIRECT)
+                .last_delay(&mock_handler)
                 .await
                 .is_some_and(|x| x.as_nanos() > 0)
         );
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 10);
+        assert_eq!(manager.delay_history(&mock_handler).await.len(), 10);
     }
 
     #[tokio::test]
@@ -911,7 +991,7 @@ mod tests {
             Ok(crate::proxy::Connected::new(Box::new(io), "test"))
         });
 
-        let mock_handler = Arc::new(mock_handler);
+        let mock_handler: AnyOutboundHandler = Arc::new(mock_handler);
 
         let result = manager
             .url_test(
@@ -923,29 +1003,20 @@ mod tests {
             .await;
 
         assert!(result.is_err());
-        assert!(!manager.alive(PROXY_DIRECT).await);
-        assert_eq!(manager.last_delay(PROXY_DIRECT).await, None);
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+        assert!(!manager.alive(&mock_handler).await);
+        assert_eq!(manager.last_delay(&mock_handler).await, None);
+        assert_eq!(manager.delay_history(&mock_handler).await.len(), 1);
     }
 
     /// Backoff for a dead proxy is counted in checks that include it, not in
     /// checks of any group.
     #[tokio::test]
     async fn backoff_is_not_shortened_by_other_groups() {
-        use crate::proxy::{
-            AnyOutboundHandler,
-            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
-        };
-
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let backoff = manager.backoff_rounds;
-        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
-            name: "dead".into(),
-        })];
-        let other: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
-            name: "other".into(),
-        })];
+        let dead: Vec<AnyOutboundHandler> = vec![proxy("dead")];
+        let other: Vec<AnyOutboundHandler> = vec![proxy("other")];
         let url = "http://www.gstatic.com/generate_204";
         let skipped = |r: &std::io::Result<_>| {
             r.as_ref().is_err_and(|e| e.to_string().contains("backoff"))
@@ -973,17 +1044,10 @@ mod tests {
     /// one group: checks within `max_age` of each other are one round.
     #[tokio::test(start_paused = true)]
     async fn backoff_counts_one_round_for_groups_sharing_a_proxy() {
-        use crate::proxy::{
-            AnyOutboundHandler,
-            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
-        };
-
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let backoff = manager.backoff_rounds;
-        let dead: Vec<AnyOutboundHandler> = vec![Arc::new(NoopOutboundHandler {
-            name: "dead".into(),
-        })];
+        let dead: Vec<AnyOutboundHandler> = vec![proxy("dead")];
         let url = "http://www.gstatic.com/generate_204";
         let max_age = Duration::from_secs(60);
         let skipped = |r: &std::io::Result<_>| {
@@ -1012,46 +1076,44 @@ mod tests {
 
     #[tokio::test]
     async fn batched_health_lookups_match_single_ones() {
-        use crate::proxy::utils::test_utils::noop::NoopResolver;
-
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let proxies = ["up", "down", "unknown"].map(proxy);
+        let [up, down, _] = &proxies;
         manager
-            .report_delay("up", true, Duration::from_millis(100))
+            .report_delay(up, true, Duration::from_millis(100))
             .await;
         manager
-            .report_delay("down", true, Duration::from_millis(50))
+            .report_delay(down, true, Duration::from_millis(50))
             .await;
-        manager.report_delay("down", false, Duration::ZERO).await;
-        let names = ["up", "down", "unknown"];
-        let batch = manager.alive_and_last_delays(names).await;
-        for (name, pair) in names.into_iter().zip(batch) {
-            assert_eq!(manager.alive_and_last_delay(name).await, pair);
-            let m = manager.health_metrics(name).await;
-            assert_eq!(m.alive, manager.alive(name).await);
-            assert_eq!(m.last_delay, manager.last_delay(name).await);
+        manager.report_delay(down, false, Duration::ZERO).await;
+        let batch = manager.alive_and_last_delays(&proxies).await;
+        for (proxy, pair) in proxies.iter().zip(batch) {
+            assert_eq!(manager.alive_and_last_delay(proxy).await, pair);
+            let m = manager.health_metrics(proxy).await;
+            assert_eq!(m.alive, manager.alive(proxy).await);
+            assert_eq!(m.last_delay, manager.last_delay(proxy).await);
         }
     }
 
     #[tokio::test]
     async fn rtt_excludes_failed_tests() {
-        use crate::proxy::utils::test_utils::noop::NoopResolver;
-
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let [p, q] = &["p", "q"].map(proxy);
         manager
-            .report_delay("p", true, Duration::from_millis(100))
+            .report_delay(p, true, Duration::from_millis(100))
             .await;
-        manager.report_delay("p", false, Duration::ZERO).await;
+        manager.report_delay(p, false, Duration::ZERO).await;
         manager
-            .report_delay("p", true, Duration::from_millis(300))
+            .report_delay(p, true, Duration::from_millis(300))
             .await;
-        let metrics = manager.health_metrics("p").await;
+        let metrics = manager.health_metrics(p).await;
         assert_eq!(metrics.rtt, Some(200.0));
         assert_eq!(metrics.packet_loss, Some(1.0 / 3.0));
 
-        manager.report_delay("q", false, Duration::ZERO).await;
-        assert_eq!(manager.health_metrics("q").await.rtt, None);
+        manager.report_delay(q, false, Duration::ZERO).await;
+        assert_eq!(manager.health_metrics(q).await.rtt, None);
     }
 
     #[tokio::test]
@@ -1072,7 +1134,7 @@ mod tests {
         mock_resolver.expect_ipv6().return_const(false);
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(mock_resolver));
-        let handler: crate::proxy::AnyOutboundHandler =
+        let handler: AnyOutboundHandler =
             Arc::new(direct::Handler::new(PROXY_DIRECT));
 
         let results = futures::future::join_all(
@@ -1081,7 +1143,7 @@ mod tests {
         .await;
         assert!(results.iter().all(|r| r.is_ok()));
         mock.assert_calls(1);
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+        assert_eq!(manager.delay_history(&handler).await.len(), 1);
 
         // A finished test is reused only by checks that accept its age.
         let proxies = vec![handler];
@@ -1102,7 +1164,7 @@ mod tests {
         mock.assert_calls(3);
 
         // A replacement handler with the same name gets its own test.
-        let replacement: crate::proxy::AnyOutboundHandler =
+        let replacement: AnyOutboundHandler =
             Arc::new(direct::Handler::new(PROXY_DIRECT));
         let (a, b) = tokio::join!(
             manager.url_test(proxies[0].clone(), &url, None),
@@ -1114,10 +1176,6 @@ mod tests {
 
     #[tokio::test]
     async fn overlapping_checks_count_one_failure() {
-        use crate::proxy::{
-            AnyOutboundHandler, utils::test_utils::noop::NoopResolver,
-        };
-
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
         let mut handler = MockDummyOutboundHandler::new();
@@ -1141,6 +1199,6 @@ mod tests {
         );
         assert!(a[0].is_err() && b[0].is_err());
         let state = manager.proxy_state.read().await;
-        assert_eq!(state["dead"].consecutive_failures, 1);
+        assert_eq!(state.get(&dead[0]).map(|s| s.consecutive_failures), Some(1));
     }
 }

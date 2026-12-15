@@ -167,8 +167,11 @@ impl HealthCheck {
             .await;
     }
 
+    /// Replaces the proxies. Those with a name from before keep their health.
     pub async fn update(&self, proxies: Vec<AnyOutboundHandler>) {
-        self.inner.write().await.proxies = proxies;
+        let mut inner = self.inner.write().await;
+        self.proxy_health.carry_over(&inner.proxies, &proxies).await;
+        inner.proxies = proxies;
     }
 
     pub fn auto(&self) -> bool {

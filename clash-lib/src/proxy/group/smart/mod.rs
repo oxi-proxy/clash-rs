@@ -267,7 +267,7 @@ impl Handler {
         let mut metrics_list: Vec<ProxyMetrics> = Vec::new();
         for proxy in proxies {
             let name = proxy.name().to_string();
-            let health = self.proxy_health.health_metrics(&name).await;
+            let health = self.proxy_health.health_metrics(&proxy).await;
             let delay = health
                 .last_delay
                 .map(|d| d.as_millis_f64())
@@ -820,13 +820,12 @@ mod selection_tests {
     async fn group_of(site_stickiness: Option<f64>, slow_capable: bool) -> Handler {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider.expect_proxies().returning(move || {
-            vec![member("slow", slow_capable), member("fast", true)]
-        });
+        let proxies = [member("slow", slow_capable), member("fast", true)];
+        provider.expect_proxies().return_const(proxies.to_vec());
         let health = ProxyHealth::for_test(Arc::new(NoopResolver));
-        for (name, delay) in [("slow", 100), ("fast", 50)] {
+        for (proxy, delay) in proxies.iter().zip([100, 50]) {
             health
-                .report_delay(name, true, Duration::from_millis(delay))
+                .report_delay(proxy, true, Duration::from_millis(delay))
                 .await;
         }
         let opts = HandlerOptions {
@@ -873,7 +872,8 @@ mod selection_tests {
 
         let dead = group(Some(1.0)).await;
         dead.record_success("slow", SITE, None, 100.0).await;
-        dead.proxy_health.report_alive("slow", false, None).await;
+        let slow = &dead.get_proxies(false).await[0];
+        dead.proxy_health.report_alive(slow, false, None).await;
         assert_eq!(pick(&dead).await?, "fast");
         Ok(())
     }
