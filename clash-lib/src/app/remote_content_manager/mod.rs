@@ -333,6 +333,7 @@ impl ProxyHealth {
         results
     }
 
+    #[cfg(test)]
     pub fn check_round(&self) -> u64 {
         self.check_round.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -358,6 +359,7 @@ impl ProxyHealth {
             .unwrap_or(true) // if not found, assume it's alive
     }
 
+    #[cfg(test)]
     pub(crate) async fn alive_and_last_delay(
         &self,
         name: &str,
@@ -469,6 +471,7 @@ impl ProxyHealth {
         .await;
     }
 
+    #[cfg(test)]
     pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
         self.proxy_state
             .read()
@@ -479,6 +482,7 @@ impl ProxyHealth {
             .into()
     }
 
+    #[cfg(test)]
     pub async fn last_delay(&self, name: &str) -> Option<Duration> {
         let (alive, delay) = self.alive_and_last_delay(name).await;
         if alive { delay } else { None }
@@ -486,6 +490,7 @@ impl ProxyHealth {
 
     /// returns (actual_http_round_trip_time,
     /// overall_round_trip_time_including_tls_handshake)
+    #[cfg(test)]
     pub async fn url_test(
         &self,
         outbound: AnyOutboundHandler,

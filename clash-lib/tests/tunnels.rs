@@ -1,6 +1,6 @@
 mod common;
 
-use clash_lib::{ClashConfigDef, Config, Options, config::listener::InboundOpts};
+use clash_lib::{ClashConfigDef, Config, InboundOpts, Options};
 use common::{ClashInstance, send_http_request, wait_port_ready};
 use std::{net::Ipv4Addr, time::Duration};
 use tokio::{

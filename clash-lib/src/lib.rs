@@ -4,11 +4,7 @@
 #[cfg(feature = "tun")]
 use crate::proxy::tun;
 use crate::{
-    app::{
-        dispatcher::Dispatcher,
-        dns,
-        logging,
-    },
+    app::{dispatcher::Dispatcher, dns, logging},
     config::{InternalConfig, def},
     runner::Runner,
 };
@@ -30,9 +26,9 @@ mod proxy;
 mod runner;
 mod session;
 
+pub use app::logging::{EventCollector, LogEvent, setup_logging};
 pub use components::RuntimeComponents;
 use components::create_components;
-pub use app::logging::{EventCollector, LogEvent, setup_logging};
 pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
     def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef, LogLevel},

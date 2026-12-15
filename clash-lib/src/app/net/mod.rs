@@ -1,3 +1,5 @@
+// Only the TUN watches for changes.
+#[cfg_attr(not(feature = "tun"), allow(dead_code, unused_imports))]
 pub mod sys;
 #[cfg(feature = "tun")]
 pub(crate) use sys::ReceivingTun;

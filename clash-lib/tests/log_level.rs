@@ -1,7 +1,5 @@
 use clash_lib::{
-    Config, Options,
-    app::logging::{EventCollector, LogEvent, setup_logging},
-    config::def::LogLevel,
+    Config, EventCollector, LogEvent, LogLevel, Options, setup_logging,
 };
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;

@@ -11,7 +11,6 @@ use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
 };
-use uuid::Uuid;
 
 pub const PROXY_DIRECT: &str = "DIRECT";
 pub const PROXY_REJECT: &str = "REJECT";
@@ -341,6 +340,7 @@ pub struct OutboundReject {
     pub name: String,
 }
 
+#[cfg(feature = "shadowsocks")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundShadowsocks {
@@ -542,12 +542,13 @@ pub struct OutboundTor {
     pub routing_mark: Option<crate::common::socket_mark::SocketMark>,
 }
 
+#[cfg(feature = "tuic")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
-    pub uuid: Uuid,
+    pub uuid: uuid::Uuid,
     pub password: String,
     /// override field 'server' dns record
     pub ip: Option<String>,

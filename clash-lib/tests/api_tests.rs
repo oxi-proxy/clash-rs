@@ -3,11 +3,7 @@ use crate::common::{
     wait_port_ready,
 };
 use bytes::{Buf, Bytes};
-use clash_lib::{
-    Config, Options,
-    app::logging::{EventCollector, setup_logging},
-    config::def::LogLevel,
-};
+use clash_lib::{Config, EventCollector, LogLevel, Options, setup_logging};
 use http_body_util::BodyExt;
 use std::{path::PathBuf, time::Duration};
 
