@@ -451,7 +451,14 @@ pub(crate) async fn create_components(
             active.statistics_manager.clone(),
             active.dispatcher.default_interface().clone(),
         ),
-        None => (StatisticsManager::new(), Default::default()),
+        None => {
+            // The API can dial before activation.
+            let interface = default_interface.read().await.clone();
+            (
+                StatisticsManager::new(),
+                Arc::new(tokio::sync::RwLock::new(interface)),
+            )
+        }
     };
 
     debug!("initializing dispatcher");
