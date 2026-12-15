@@ -544,7 +544,8 @@ pub async fn start(
 
             if new_controller_cfg != current_controller_cfg {
                 info!("controller config changed, restarting API server");
-                api_runner.stop().await;
+                api_runner.shutdown();
+                let _ = api_runner.join().await;
                 let new_api_runner = Arc::new(app::api::ApiRunner::new(
                     new_controller_cfg.clone(),
                     log_tx.clone(),
@@ -563,7 +564,8 @@ pub async fn start(
         }
         // Release the API listener before the process restarts or `start`
         // returns.
-        api_runner.stop().await;
+        api_runner.shutdown();
+        let _ = api_runner.join().await;
         Ok::<(), Error>(())
     });
 
@@ -648,7 +650,8 @@ impl RuntimeComponents {
         {
             let activation = self.tun_runner.start().await;
             if let Err(e) = self.stop_on_failed_activation(activation).await {
-                api.stop().await;
+                api.shutdown();
+                let _ = api.join().await;
                 return Err(e);
             }
         }
