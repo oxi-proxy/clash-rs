@@ -78,7 +78,7 @@ async fn first_alive(
     proxies: &[AnyOutboundHandler],
 ) -> Option<usize> {
     for (index, proxy) in proxies.iter().enumerate() {
-        if proxy_health.alive(proxy.name()).await {
+        if proxy_health.alive(proxy).await {
             return Some(index);
         }
     }
@@ -98,7 +98,7 @@ pub fn strategy_rr(proxy_health: ProxyHealth) -> StrategyFn {
             let start = next.fetch_add(1, Ordering::Relaxed);
             for offset in 0..len {
                 let index = start.wrapping_add(offset) % len;
-                if proxy_health.alive(proxies[index].name()).await {
+                if proxy_health.alive(&proxies[index]).await {
                     if offset > 0 {
                         // Continue after the proxy we skipped to.
                         next.store(
@@ -130,7 +130,7 @@ pub fn strategy_consistent_hashring(proxy_health: ProxyHealth) -> StrategyFn {
             for attempt in 0..MAX_RETRY {
                 let index = jump_hash(key.wrapping_add(attempt), buckets) as usize;
                 if let Some(proxy) = proxies.get(index)
-                    && proxy_health.alive(proxy.name()).await
+                    && proxy_health.alive(proxy).await
                 {
                     return Ok(proxy.clone());
                 }
@@ -204,7 +204,7 @@ pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
             let mut index = start_index;
             for _ in 0..MAX_RETRY {
                 if let Some(proxy) = proxies.get(index)
-                    && proxy_health_clone.alive(proxy.name()).await
+                    && proxy_health_clone.alive(proxy).await
                 {
                     // now it's a valid proxy
                     // check if it's the same as the last one(likely)
@@ -304,7 +304,7 @@ mod tests {
     async fn round_robin_skips_dead_proxies() {
         let manager = ProxyHealth::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c"]);
-        manager.report_alive("b", false, None).await;
+        manager.report_alive(&proxies[1], false, None).await;
 
         let strategy_fn = strategy_rr(manager.clone());
         for _ in 0..10 {
@@ -315,8 +315,8 @@ mod tests {
         }
 
         // None alive: still hands out proxies instead of failing.
-        manager.report_alive("a", false, None).await;
-        manager.report_alive("c", false, None).await;
+        manager.report_alive(&proxies[0], false, None).await;
+        manager.report_alive(&proxies[2], false, None).await;
         assert!(
             strategy_fn(proxies.clone(), &Session::default())
                 .await
@@ -334,22 +334,22 @@ mod tests {
         for i in 1..50 {
             let sess = session_to(Ipv4Addr::new(10, 0, 0, i));
             for p in &proxies {
-                manager.report_alive(p.name(), true, None).await;
+                manager.report_alive(p, true, None).await;
             }
             let first = strategy_fn(proxies.clone(), &sess).await.unwrap();
             // Stable while alive.
             let again = strategy_fn(proxies.clone(), &sess).await.unwrap();
             assert_eq!(first.name(), again.name());
 
-            manager.report_alive(first.name(), false, None).await;
+            manager.report_alive(&first, false, None).await;
             let moved = strategy_fn(proxies.clone(), &sess).await.unwrap();
             assert_ne!(moved.name(), first.name());
-            assert!(manager.alive(moved.name()).await);
+            assert!(manager.alive(&moved).await);
         }
 
         // None alive: falls back to the hashed proxy.
         for p in &proxies {
-            manager.report_alive(p.name(), false, None).await;
+            manager.report_alive(p, false, None).await;
         }
         let sess = session_to(Ipv4Addr::new(1, 1, 1, 1));
         assert!(strategy_fn(proxies.clone(), &sess).await.is_ok());
@@ -362,9 +362,9 @@ mod tests {
         let manager = ProxyHealth::for_test(resolver);
         // if the proxy alive state isn't set, will return true by default
         // so we need to clear the alive states first
-        manager.report_alive("a", false, None).await;
-        manager.report_alive("b", false, None).await;
-        manager.report_alive("c", false, None).await;
+        manager.report_alive(&proxies[0], false, None).await;
+        manager.report_alive(&proxies[1], false, None).await;
+        manager.report_alive(&proxies[2], false, None).await;
 
         let strategy_fn = strategy_sticky_session(manager.clone());
 
@@ -374,13 +374,13 @@ mod tests {
         assert_cache_state!(CACHE_MISS);
 
         // Only "b" alive: retries end on the alive one.
-        manager.report_alive("b", true, None).await;
+        manager.report_alive(&proxies[1], true, None).await;
         let res = strategy_fn(proxies.clone(), &Session::default()).await;
         assert_eq!(res.unwrap().name(), "b");
         assert_cache_state!(CACHE_UPDATE);
 
-        manager.report_alive("a", true, None).await;
-        manager.report_alive("c", true, None).await;
+        manager.report_alive(&proxies[0], true, None).await;
+        manager.report_alive(&proxies[2], true, None).await;
 
         let mut session1 = Session::default();
         let src1 = Ipv4Addr::new(127, 0, 0, 1);
