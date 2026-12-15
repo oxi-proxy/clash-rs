@@ -23,7 +23,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Weak,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -36,10 +36,12 @@ pub mod healthcheck;
 pub mod providers;
 
 type UrlTestResult = Result<(Duration, Duration), (std::io::ErrorKind, String)>;
-/// Handler identity, proxy name, URL, timeout. The identity keeps a
-/// replacement handler with the same name from joining the old one's test.
-type UrlTestKey = (usize, String, String, Duration);
-type FinishedUrlTest = (std::time::Instant, UrlTestResult);
+/// Handler identity, URL, timeout. The identity keeps a replacement handler
+/// with the same name from joining the old one's test.
+type UrlTestKey = (usize, String, Duration);
+/// The `Weak` keeps the address in the key from being reused.
+type FinishedUrlTest =
+    (std::time::Instant, Weak<dyn OutboundHandler>, UrlTestResult);
 
 /// Finished tests are kept this long so automatic checks can reuse them.
 const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
@@ -50,7 +52,6 @@ pub struct DelayHistory {
     delay: Duration,
 }
 
-#[derive(Clone, Default)]
 struct ProxyState {
     alive: bool,
     delay_history: VecDeque<DelayHistory>,
@@ -73,21 +74,44 @@ struct ProxyState {
     last_round_at: Option<tokio::time::Instant>,
 }
 
+impl Default for ProxyState {
+    fn default() -> Self {
+        Self {
+            // Until a test fails.
+            alive: true,
+            delay_history: VecDeque::new(),
+            consecutive_failures: 0,
+            last_test_round: 0,
+            rounds_since_test: 0,
+            last_round_at: None,
+        }
+    }
+}
+
+type SharedProxyState = Arc<Mutex<ProxyState>>;
+
 /// The state of each proxy by handler, since proxies of different providers can
 /// have the same name. The `Weak` keeps an address from being reused.
 #[derive(Default)]
-struct ProxyStates(HashMap<usize, (Weak<dyn OutboundHandler>, ProxyState)>);
+struct ProxyStates(HashMap<usize, (Weak<dyn OutboundHandler>, SharedProxyState)>);
 
 impl ProxyStates {
-    fn get(&self, proxy: &AnyOutboundHandler) -> Option<&ProxyState> {
-        self.0.get(&handler_id(proxy)).map(|(_, state)| state)
+    fn get(&self, proxy: &AnyOutboundHandler) -> Option<MutexGuard<'_, ProxyState>> {
+        let (_, state) = self.0.get(&handler_id(proxy))?;
+        Some(state.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn entry(&mut self, proxy: &AnyOutboundHandler) -> &mut ProxyState {
+    fn entry(&mut self, proxy: &AnyOutboundHandler) -> MutexGuard<'_, ProxyState> {
+        self.shared(proxy)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn shared(&mut self, proxy: &AnyOutboundHandler) -> &mut SharedProxyState {
         let (_, state) = self
             .0
             .entry(handler_id(proxy))
-            .or_insert_with(|| (Arc::downgrade(proxy), ProxyState::default()));
+            .or_insert_with(|| (Arc::downgrade(proxy), Default::default()));
         state
     }
 }
@@ -123,7 +147,7 @@ pub struct ProxyHealth {
     /// See [`ProxyHealth::shutdown_token`].
     shutdown: CancellationToken,
     url_tests: Arc<SingleFlight<UrlTestKey, UrlTestResult>>,
-    finished_url_tests: Arc<std::sync::Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
+    finished_url_tests: Arc<Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
 }
 
 #[derive(Clone, Default)]
@@ -268,8 +292,9 @@ impl ProxyHealth {
         {
             let now = tokio::time::Instant::now();
             let mut state = self.proxy_state.write().await;
+            state.0.retain(|_, (proxy, _)| proxy.strong_count() > 0);
             for (index, outbound) in outbounds.iter().enumerate() {
-                let entry = state.entry(outbound);
+                let mut entry = state.entry(outbound);
                 let cf = entry.consecutive_failures;
                 if !force && cf >= 3 {
                     // Fixed-interval backoff: a consistently-failing proxy is
@@ -338,26 +363,24 @@ impl ProxyHealth {
         results.into_iter().map(|(_, result)| result).collect()
     }
 
-    /// Gives each proxy of `new` the state of the proxy with the same name in
-    /// `old`, the previous version of the list.
+    /// Makes each proxy of `new` share the state of the proxy with the same
+    /// name in `old`, the previous version of the list. So the result of a test
+    /// still running on the old one counts for both.
     async fn carry_over(
         &self,
         old: &[AnyOutboundHandler],
         new: &[AnyOutboundHandler],
     ) {
         let mut states = self.proxy_state.write().await;
-        states.0.retain(|_, (proxy, _)| proxy.strong_count() > 0);
         let mut by_name = HashMap::new();
         for proxy in old {
-            if let Some(state) = states.get(proxy) {
-                by_name.entry(proxy.name()).or_insert_with(|| state.clone());
-            }
+            by_name
+                .entry(proxy.name())
+                .or_insert_with(|| states.shared(proxy).clone());
         }
         for proxy in new {
-            if states.get(proxy).is_none()
-                && let Some(state) = by_name.get(proxy.name())
-            {
-                *states.entry(proxy) = state.clone();
+            if let Some(state) = by_name.get(proxy.name()) {
+                *states.shared(proxy) = state.clone();
             }
         }
     }
@@ -464,7 +487,7 @@ impl ProxyHealth {
         history: Option<DelayHistory>,
     ) {
         let mut state = self.proxy_state.write().await;
-        let entry = state.entry(proxy);
+        let mut entry = state.entry(proxy);
         entry.alive = alive;
         // Reset consecutive failures on success
         if alive {
@@ -541,13 +564,8 @@ impl ProxyHealth {
         health_check: Option<bool>,
     ) -> UrlTestResult {
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
-        let key = (
-            handler_id(&outbound),
-            outbound.name().to_owned(),
-            url.to_owned(),
-            timeout,
-        );
-        if let Some((at, result)) = self
+        let key = (handler_id(&outbound), url.to_owned(), timeout);
+        if let Some((at, _, result)) = self
             .finished_url_tests
             .lock()
             .expect("finished_url_tests poisoned")
@@ -568,12 +586,12 @@ impl ProxyHealth {
                     None => None,
                 };
                 let result = self
-                    .run_url_test(&outbound, &key.2, key.3)
+                    .run_url_test(&outbound, &key.1, key.2)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()));
                 if result.is_err() && health_check == Some(true) {
                     let mut state = self.proxy_state.write().await;
-                    let entry = state.entry(&outbound);
+                    let mut entry = state.entry(&outbound);
                     entry.consecutive_failures =
                         entry.consecutive_failures.saturating_add(1);
                 }
@@ -581,8 +599,12 @@ impl ProxyHealth {
                     .finished_url_tests
                     .lock()
                     .expect("finished_url_tests poisoned");
-                finished.retain(|_, (at, _)| at.elapsed() < URL_TEST_RETENTION);
-                finished.insert(key, (std::time::Instant::now(), result.clone()));
+                finished.retain(|_, (at, proxy, _)| {
+                    proxy.strong_count() > 0 && at.elapsed() < URL_TEST_RETENTION
+                });
+                let now = std::time::Instant::now();
+                finished
+                    .insert(key, (now, Arc::downgrade(&outbound), result.clone()));
                 result
             })
             .await
@@ -596,13 +618,10 @@ impl ProxyHealth {
         timeout: Duration,
     ) -> std::io::Result<(Duration, Duration)> {
         trace!("started");
-        let name = outbound.name().to_owned();
-        let name_clone = name.clone();
+        let name = outbound.name();
 
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
-            let name = name_clone;
-
             let uri = url
                 .parse::<http::Uri>()
                 .map_err(|e| new_io_error(format!("invalid url: {url}: {e}")))?;
@@ -845,7 +864,7 @@ mod tests {
         assert!(!health.alive(&mine).await);
         assert!(health.alive(&other).await);
 
-        // Both in one check, as in GLOBAL: each keeps its own result.
+        // Both in one check: each keeps its own result.
         let url = "http://www.gstatic.com/generate_204";
         let proxies = vec![mine, other];
         for _ in 0..3 {
@@ -871,13 +890,17 @@ mod tests {
 
         let new = ["b", "a", "c"].map(proxy);
         health.carry_over(&old, &new).await;
-        drop(old);
         assert!(!health.alive(&new[0]).await);
         assert_eq!(health.last_delay(&new[1]).await, Some(delay));
         assert!(health.alive(&new[2]).await);
 
-        // What was dropped is forgotten with the next refresh.
-        health.carry_over(&new, &new).await;
+        // A test that was still running on the old handler.
+        health.report_alive(&old[0], false, None).await;
+        assert!(!health.alive(&new[1]).await);
+
+        // The next check forgets what was dropped.
+        drop(old);
+        health.check(&vec![], "", None, false).await;
         assert_eq!(health.proxy_state.read().await.0.len(), 3);
     }
 
