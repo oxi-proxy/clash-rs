@@ -43,9 +43,12 @@ impl Group {
 pub trait SelectingGroup: GroupProxyAPIResponse {
     const PROTO: OutboundType;
     /// Whether it can send datagrams through the hops before it in a relay.
+    /// Only for groups with an active proxy, whose connector support they
+    /// then have.
     const RELAYS_UDP: bool = false;
 
-    /// The proxy for a new session.
+    /// The proxy for a new session. A group with its own `open_stream` is only
+    /// asked for datagrams, and for streams through another hop.
     fn pick(
         &self,
         sess: &Session,
@@ -71,33 +74,32 @@ pub trait SelectingGroup: GroupProxyAPIResponse {
         async {}
     }
 
-    fn picked(
-        &self,
-        sess: &Session,
-        udp: bool,
-    ) -> impl Future<Output = io::Result<AnyOutboundHandler>> + Send {
-        async move {
-            let name = self.name();
-            let proxy = self.pick(sess, udp).await.ok_or_else(|| {
-                io::Error::other(format!("no proxy found for {name}"))
-            })?;
-            debug!("{name} use proxy {}", proxy.name());
-            Ok(proxy)
-        }
-    }
-
     fn open_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> impl Future<Output = io::Result<ConnectedStream>> + Send {
         async move {
-            let proxy = self.picked(sess, false).await?;
+            let proxy = picked(self, sess, false).await?;
             let res = proxy.connect_stream(sess, resolver).await;
             self.report(proxy.name(), sess, res.is_ok()).await;
             res
         }
     }
+}
+
+async fn picked<G: SelectingGroup + ?Sized>(
+    group: &G,
+    sess: &Session,
+    udp: bool,
+) -> io::Result<AnyOutboundHandler> {
+    let name = group.name();
+    let proxy = group
+        .pick(sess, udp)
+        .await
+        .ok_or_else(|| io::Error::other(format!("no proxy found for {name}")))?;
+    debug!("{name} use proxy {}", proxy.name());
+    Ok(proxy)
 }
 
 impl<G: SelectingGroup> DialWithConnector for G {}
@@ -130,7 +132,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        let proxy = self.picked(sess, true).await?;
+        let proxy = picked(self, sess, true).await?;
         let res = proxy.connect_datagram(sess, resolver).await;
         self.report(proxy.name(), sess, res.is_ok()).await;
         Ok(res?.through(self.name()))
@@ -152,7 +154,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        let proxy = self.picked(sess, false).await?;
+        let proxy = picked(self, sess, false).await?;
         let res = proxy
             .connect_stream_with_connector(sess, resolver, connector)
             .await;
@@ -172,7 +174,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
                 self.proto()
             )));
         }
-        let proxy = self.picked(sess, true).await?;
+        let proxy = picked(self, sess, true).await?;
         let res = proxy
             .connect_datagram_with_connector(sess, resolver, connector)
             .await;

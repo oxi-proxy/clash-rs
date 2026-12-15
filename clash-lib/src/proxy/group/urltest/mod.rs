@@ -638,11 +638,12 @@ mod tests {
     use crate::{
         app::remote_content_manager::ProxyHealth,
         proxy::{
-            AnyOutboundHandler,
+            AnyOutboundHandler, OutboundHandler,
             group::{Group, GroupProxyAPIResponse},
             mocks::MockDummyProxyProvider,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
+        session::Session,
     };
 
     #[tokio::test]
@@ -879,6 +880,7 @@ mod tests {
             Arc::new(NoopOutboundHandler { name: "b".into() }),
         ];
         let mut provider = MockDummyProxyProvider::new();
+        provider.expect_touch().returning(|| ());
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
             move || proxies.clone()
@@ -907,18 +909,25 @@ mod tests {
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
         assert!(!handler.is_tripped("a"));
 
+        // The members refuse all connections.
+        let sess = Session::default();
+        let connect = async || {
+            let res = handler.connect_stream(&sess, Arc::new(NoopResolver)).await;
+            assert!(res.is_err());
+        };
+
         // Simulate 2 passive failures on "a" - threshold is 3, so not tripped
         // yet
-        handler.record_failure("a");
+        connect().await;
         assert!(!handler.is_tripped("a"));
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
-        handler.record_failure("a");
+        connect().await;
         assert!(!handler.is_tripped("a"));
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
 
         // 3rd failure trips the circuit breaker on "a"
-        handler.record_failure("a");
+        connect().await;
         assert!(handler.is_tripped("a"));
 
         // Now "a" is tripped, so fastest() bypasses "a" and selects "b"!

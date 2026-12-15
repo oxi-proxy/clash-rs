@@ -208,9 +208,13 @@ impl OutboundManager {
         let Some(global) = self.get_outbound(PROXY_GLOBAL).await else {
             return vec![];
         };
-        // GLOBAL lists the static handlers in profile order.
-        let mut groups = match global.try_as_group_handler() {
-            Some(group) => group.get_proxies().await,
+        // The first provider of GLOBAL has the static handlers in profile
+        // order.
+        let mut groups = match global
+            .try_as_group_handler()
+            .and_then(|group| group.group().providers.first())
+        {
+            Some(provider) => provider.proxies().await,
             None => vec![],
         };
         groups.retain(|p| {
@@ -976,6 +980,56 @@ mod tests {
         Ok(())
     }
 
+    /// Alone and as the last hop of a relay.
+    #[tokio::test]
+    async fn every_group_connects_through_its_proxy() -> anyhow::Result<()> {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let sess = Session {
+            destination: server.local_addr()?.into(),
+            ..Default::default()
+        };
+        for (kind, relays_udp) in [
+            ("select", true),
+            ("url-test", true),
+            ("fallback", false),
+            ("load-balance", false),
+            ("smart", false),
+        ] {
+            let mgr = OutboundManager::new(OutboundManagerOptions {
+                plain_outbounds: [PROXY_DIRECT, "a", "b"]
+                    .map(|name| Arc::new(direct::Handler::new(name)) as _)
+                    .into(),
+                groups: serde_yaml::from_str(&format!(
+                    "[{{name: group, type: {kind}, proxies: [b], url:                      'http://a.test', interval: 0, icon: pic}}, {{name: relay,                      type: relay, proxies: [a, group]}}]"
+                ))?,
+                ..options()
+            })
+            .await?;
+            for (name, udp, expected) in [
+                ("group", true, vec!["b", "group"]),
+                ("relay", relays_udp, vec!["b", "group", "a", "relay"]),
+            ] {
+                let group = mgr
+                    .get_outbound(name)
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("no group {name}"))?;
+                let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+                let stream = group.connect_stream(&sess, resolver.clone()).await?;
+                assert_eq!(stream.chain, expected, "{kind}");
+                assert_eq!(group.support_udp().await, udp, "{kind}");
+                match group.connect_datagram(&sess, resolver).await {
+                    Ok(datagram) => assert_eq!(datagram.chain, expected, "{kind}"),
+                    Err(e) => assert!(!udp, "{kind}: {e}"),
+                }
+            }
+            let all = serde_json::to_value(mgr.get_proxies().await)?;
+            assert_eq!(all["group"]["icon"], "pic");
+            assert_eq!(all["group"]["testUrl"], "http://a.test");
+            assert_eq!(all["group"]["all"], serde_json::json!(["b"]));
+        }
+        Ok(())
+    }
+
     /// The built-in provider of that name used to replace it.
     #[tokio::test]
     async fn provider_named_default_is_kept() -> anyhow::Result<()> {
@@ -1003,6 +1057,11 @@ mod tests {
         .await?;
 
         assert!(mgr.get_outbound("node").await.is_some());
+        let provider = mgr.get_proxy_provider(RESERVED_PROVIDER_NAME);
+        assert!(provider.is_some_and(|provider| matches!(
+            provider.vehicle_type(),
+            ProviderVehicleType::File
+        )));
         let groups = mgr.get_groups().await;
         let names: Vec<_> = groups.iter().map(|group| group.name()).collect();
         assert_eq!(names, ["group", PROXY_GLOBAL]);

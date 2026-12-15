@@ -37,7 +37,6 @@ pub async fn group_url_test(
     let group = proxy.try_as_group_handler().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "proxy is not a group")
     })?;
-    let latency_test_url = group.group().test_url.clone();
     let members = group.get_proxies().await;
     let active_proxy = group.get_active_proxy().await;
     let active_idx = active_proxy
@@ -51,7 +50,10 @@ pub async fn group_url_test(
     let results = outbound_manager
         .url_test(
             &[vec![proxy_for_test], members].concat(),
-            resolve_latency_test_url(latency_test_url.as_deref(), fallback_url),
+            resolve_latency_test_url(
+                group.group().test_url.as_deref(),
+                fallback_url,
+            ),
             timeout,
             true,
         )
