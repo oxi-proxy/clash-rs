@@ -11,11 +11,12 @@ use hyper_util::rt::TokioIo;
 
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver, outbound::manager::ThreadSafeOutboundManager,
+        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver,
+        outbound::manager::ThreadSafeOutboundManager,
     },
     common::{http::DEFAULT_USER_AGENT, tls::GLOBAL_ROOT_STORE},
     proxy::AnyOutboundHandler,
-    session::{Session, SocksAddr, Type},
+    session::Session,
 };
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -67,6 +68,7 @@ pub async fn get_public_https(
     url: &url::Url,
     resolver: ThreadSafeDNSResolver,
     outbounds: ThreadSafeOutboundManager,
+    dispatcher: &Dispatcher,
     max: usize,
 ) -> Result<Vec<u8>, String> {
     if url.scheme() != "https" {
@@ -113,12 +115,7 @@ pub async fn get_public_https(
     };
     https_get_via(
         &direct,
-        Session {
-            typ: Type::Http,
-            destination: SocksAddr::from((ip, port)),
-            iface: outbounds.default_interface().await,
-            ..Default::default()
-        },
+        dispatcher.internal_session((ip, port).into()).await,
         server_name,
         &authority,
         &path,

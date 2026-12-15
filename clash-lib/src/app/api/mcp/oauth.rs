@@ -626,13 +626,23 @@ async fn fetch_client(
     }
     let host = url.host_str().unwrap_or_default().to_owned();
 
-    let (resolver, outbounds) = {
+    let (resolver, outbounds, dispatcher) = {
         let c = shared.components.read().unwrap();
-        (c.dns_resolver.clone(), c.outbound_manager.clone())
+        (
+            c.dns_resolver.clone(),
+            c.outbound_manager.clone(),
+            c.dispatcher.clone(),
+        )
     };
     let body = tokio::time::timeout(
         Duration::from_secs(10),
-        super::fetch::get_public_https(&url, resolver, outbounds, CIMD_MAX_BYTES),
+        super::fetch::get_public_https(
+            &url,
+            resolver,
+            outbounds,
+            &dispatcher,
+            CIMD_MAX_BYTES,
+        ),
     )
     .await
     .map_err(|_| "timed out fetching client metadata".to_owned())?
