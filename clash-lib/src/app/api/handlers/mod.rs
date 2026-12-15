@@ -14,3 +14,13 @@ pub mod upgrade;
 pub mod user_stats;
 pub mod utils;
 pub mod version;
+
+fn not_ready() -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    (
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({"message": "core is not ready"})),
+    )
+        .into_response()
+}

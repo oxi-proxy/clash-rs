@@ -658,10 +658,11 @@ fn is_tun_backpressure(e: &std::io::Error) -> bool {
 async fn invalid_tun_components() -> crate::RuntimeComponents {
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
-    let mut cfg =
-        crate::Config::Str("tun: {enable: false, device: 'invalid://test'}".into())
-            .try_parse()
-            .unwrap();
+    let mut cfg = crate::Config::Str(
+        "port: 7890\ntun: {enable: false, device: 'invalid://test'}".into(),
+    )
+    .try_parse()
+    .unwrap();
     // Exercise activation after profile validation has completed.
     cfg.tun.enable = true;
     crate::create_components(cwd.path().into(), "cache.db", cfg, None)
@@ -744,6 +745,35 @@ async fn cancelling_start_releases_the_controller() -> anyhow::Result<()> {
         }
     })
     .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn listener_patches_wait_for_activation() -> anyhow::Result<()> {
+    let components = Arc::new(invalid_tun_components().await);
+    let guard = components.tun_runner.state.lock().await;
+    let (addr, client, start) = start_test_controller(components.clone()).await?;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    for body in [
+        format!(r#"{{"port":{port}}}"#),
+        r#"{"bind-address":"127.0.0.1"}"#.into(),
+    ] {
+        let reply = client
+            .patch(format!("http://{addr}/configs"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+        assert_eq!(reply.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let manager = &components.inbound_manager;
+    assert_eq!(manager.get_ports().await.port, Some(7890));
+    assert!(manager.get_listeners().await.iter().all(|l| !l.active));
+    drop(guard);
+    assert!(start.await?.is_err());
     Ok(())
 }
 

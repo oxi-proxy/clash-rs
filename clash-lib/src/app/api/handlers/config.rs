@@ -315,6 +315,9 @@ async fn patch_configs(
     Json(payload): Json<PatchConfigRequest>,
 ) -> impl IntoResponse {
     let components = state.components.read().unwrap().clone();
+    if payload.rebuild_listeners() && !components.is_ready() {
+        return super::not_ready();
+    }
     let inbound_manager = components.inbound_manager.clone();
     let mut need_restart = false;
     let bind_address = if let Some(addr) = &payload.bind_address {
