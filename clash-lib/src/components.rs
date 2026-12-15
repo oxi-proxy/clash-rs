@@ -53,6 +53,7 @@ pub struct RuntimeComponents {
 
     #[cfg(feature = "tun")]
     pub(crate) tun_runner: tun::TunRunner,
+    pub(crate) default_interface: SharedOutboundInterface,
     disable_keep_alive: bool,
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
@@ -118,6 +119,10 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
+        // Hold the handle while publishing, so a network watcher replacing the
+        // interface meanwhile publishes after this, not before.
+        let interface = self.default_interface.read().await;
+        *self.dispatcher.default_interface().write().await = interface.clone();
     }
 
     pub(crate) fn start_listeners(&self) {
@@ -439,10 +444,14 @@ pub(crate) async fn create_components(
         );
     }
 
-    // Connections outlive a reload, so their statistics must too.
-    let statistics_manager = match active {
-        Some(active) => active.statistics_manager.clone(),
-        None => StatisticsManager::new(),
+    // Connections outlive a reload, so their statistics and the interface they
+    // dial from must too.
+    let (statistics_manager, dispatch_interface) = match active {
+        Some(active) => (
+            active.statistics_manager.clone(),
+            active.dispatcher.default_interface().clone(),
+        ),
+        None => (StatisticsManager::new(), Default::default()),
     };
 
     debug!("initializing dispatcher");
@@ -453,6 +462,7 @@ pub(crate) async fn create_components(
         config.general.mode,
         statistics_manager.clone(),
         config.experimental.as_ref().and_then(|e| e.tcp_buffer_size),
+        dispatch_interface,
     ));
 
     debug!("initializing authenticator");
@@ -494,6 +504,7 @@ pub(crate) async fn create_components(
     stop_on_error.disarm();
     info!("all components initialized");
     Ok(RuntimeComponents {
+        default_interface,
         disable_keep_alive: config.general.disable_keep_alive,
         geo_databases,
         geo_client: geo_client(Some(dispatcher.clone())),

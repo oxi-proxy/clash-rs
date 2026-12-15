@@ -145,7 +145,7 @@ fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {
 }
 
 impl ProxyHealth {
-    /// Without a routing mark, on the default interface.
+    /// Without a routing mark or an interface.
     #[cfg(test)]
     pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
         Self::new(dns_resolver, None, false, Default::default())
@@ -186,11 +186,6 @@ impl ProxyHealth {
     /// refreshes, group persistence) built for this configuration.
     pub fn shutdown_token(&self) -> &CancellationToken {
         &self.shutdown
-    }
-
-    /// The interface for connections that no rule binds to another one.
-    pub(crate) async fn default_interface(&self) -> Option<OutboundInterface> {
-        self.default_interface.read().await.clone()
     }
 
     /// Stop the background tasks built for this configuration. Called when a
@@ -601,7 +596,7 @@ impl ProxyHealth {
 
             let sess = Session {
                 destination: (host.to_owned(), port).try_into()?,
-                iface: self.default_interface().await,
+                iface: self.default_interface.read().await.clone(),
                 so_mark: self.fw_mark,
                 ..Default::default()
             };
