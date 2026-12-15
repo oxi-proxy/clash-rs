@@ -696,7 +696,8 @@ async fn controller_serves_during_tun_start_and_closes_on_failure()
     );
     // Hold activation at the state lock without opening a real device.
     let guard = components.tun_runner.state.lock().await;
-    let mut start = std::pin::pin!(components.start_initial(&api));
+    let mut start =
+        std::pin::pin!(crate::start_controller_and_activate(&api, &components));
     assert!(futures::poll!(&mut start).is_pending());
     let client = reqwest::Client::builder().no_proxy().build()?;
     tokio::time::timeout(Duration::from_secs(5), async {
