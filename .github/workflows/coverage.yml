@@ -6,6 +6,7 @@ on:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+  merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         os: >-
-          ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')
+          ${{ contains(fromJSON('["pull_request", "merge_group"]'), github.event_name) && !contains(github.event.pull_request.labels.*.name, 'ci:full')
               && fromJSON('["ubuntu-latest"]') || fromJSON('["macos-15-intel", "windows-latest", "ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
