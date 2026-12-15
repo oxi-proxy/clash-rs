@@ -932,8 +932,7 @@ mod selection_tests {
 mod tests {
     use super::*;
     use crate::{
-        SystemResolver,
-        profile::ThreadSafeCacheFile,
+        app::{dns::SystemResolver, profile::ThreadSafeCacheFile},
         proxy::{
             mocks::MockDummyProxyProvider,
             utils::test_utils::{

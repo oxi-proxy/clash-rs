@@ -4,7 +4,7 @@ use futures::{SinkExt, StreamExt};
 use smoltcp::phy::Device;
 use tokio::io::AsyncReadExt;
 
-use super::*;
+use super::{tcp_pipe::CLOSE_TIMEOUT, *};
 use crate::{app::dns::MockClashResolver, proxy::wg::events::PortProtocol};
 
 fn no_lookups() -> ThreadSafeDNSResolver {

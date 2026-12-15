@@ -12,7 +12,8 @@ use tokio::sync::{
 };
 use tracing::{error, trace, warn};
 
-use super::CLOSE_TIMEOUT;
+pub(super) const CLOSE_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(60);
 
 /// The device end of a TCP `SocketPair`.
 pub(super) struct TcpPipe {
@@ -32,7 +33,7 @@ pub(super) struct TcpPipe {
     waker: Waker,
 }
 
-pub(super) struct Kick(Arc<Notify>);
+struct Kick(Arc<Notify>);
 
 impl Wake for Kick {
     fn wake(self: Arc<Self>) {

@@ -83,9 +83,6 @@ enum NextPoll {
     Idle,
 }
 
-const CLOSE_TIMEOUT: smoltcp::time::Duration =
-    smoltcp::time::Duration::from_secs(60);
-
 async fn new_udp_socket(
     socket_notifier: &Sender<Socket>,
     resolver: Option<ThreadSafeDNSResolver>,
