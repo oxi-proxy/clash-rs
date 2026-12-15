@@ -679,7 +679,7 @@ async fn start_test_controller(
     tokio::task::JoinHandle<crate::Result<()>>,
 )> {
     use std::{net::TcpListener, sync::RwLock, time::Duration};
-    use tokio::sync::{Mutex, broadcast, mpsc};
+    use tokio::sync::{broadcast, mpsc};
 
     let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let api = crate::app::api::ApiRunner::new(
@@ -689,11 +689,11 @@ async fn start_test_controller(
         },
         broadcast::channel(16).0,
         Arc::new(RwLock::new(components.clone())),
-        Arc::new(Mutex::new(crate::GlobalState {
+        Arc::new(crate::GlobalState {
             reload_tx: mpsc::channel(1).0,
             cwd: String::new(),
             config_path: None,
-        })),
+        }),
         crate::app::process::ProcessControl::new(true, None),
         String::new(),
         None,
