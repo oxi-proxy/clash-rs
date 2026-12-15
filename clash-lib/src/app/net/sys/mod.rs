@@ -93,6 +93,11 @@ pub struct LinkEvent {
     pub kind: LinkEventKind,
 }
 
+// The other platforms have no event source.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkEventKind {
     /// The link went up or down, or its flags changed.
