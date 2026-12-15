@@ -45,6 +45,16 @@ jobs:
       only-clippy-tests-on-pr: ${{ github.event_name != 'merge_group' }}
       cross-docker-tests: true
 
+  # Required by the master ruleset. `always()` matters: a skipped job counts
+  # as passed.
+  passed:
+    name: CI passed
+    if: always()
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.build.result }}" = success
+
   release:
     name: Release
     if: *publishes-release

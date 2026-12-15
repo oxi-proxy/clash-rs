@@ -50,3 +50,13 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: codecov.json
           fail_ci_if_error: true
+
+  # Required by the master ruleset. `always()` matters: a skipped job counts
+  # as passed.
+  passed:
+    name: Coverage passed
+    if: always()
+    needs: [compile]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.compile.result }}" = success
