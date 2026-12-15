@@ -11,8 +11,7 @@ use tracing::{debug, trace};
 
 use crate::{
     proxy::{
-        AnyOutboundDatagram, AnyStream, datagram::UdpPacket,
-        socks::inbound::Socks5UDPCodec,
+        AnyDatagram, AnyStream, datagram::UdpPacket, socks::inbound::Socks5UDPCodec,
     },
     session::SocksAddr,
 };
@@ -24,7 +23,7 @@ pub(crate) struct Socks5Datagram {
     // None: the server returned an unspecified BND.ADDR, so only the port is
     // checked.
     relay_ip: Option<IpAddr>,
-    inner: AnyOutboundDatagram,
+    inner: AnyDatagram,
 }
 
 impl Socks5Datagram {
@@ -32,7 +31,7 @@ impl Socks5Datagram {
         socket: AnyStream,
         remote: SocketAddr,
         relay_ip: Option<IpAddr>,
-        inner: AnyOutboundDatagram,
+        inner: AnyDatagram,
     ) -> Self {
         Self {
             _socket: socket,

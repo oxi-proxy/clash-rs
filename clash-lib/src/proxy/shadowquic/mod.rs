@@ -479,8 +479,10 @@ log-level: "trace"
     }
 }
 
-impl<S: tokio::io::AsyncWrite + Unpin + Send, R: tokio::io::AsyncRead + Unpin + Send>
-    crate::proxy::ProxyStream for shadowquic::squic::inbound::Unsplit<S, R>
+impl<
+    S: tokio::io::AsyncWrite + Unpin + Send + Sync,
+    R: tokio::io::AsyncRead + Unpin + Send + Sync,
+> crate::proxy::ProxyStream for shadowquic::squic::inbound::Unsplit<S, R>
 {
 }
 

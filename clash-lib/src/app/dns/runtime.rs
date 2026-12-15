@@ -1,6 +1,6 @@
 use crate::{
     app::net::SocketMark,
-    proxy::{AnyOutboundDatagram, AnyStream},
+    proxy::{AnyDatagram, AnyStream},
 };
 use std::{
     io,
@@ -205,7 +205,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
 pub struct DnsProxyUdpSocket(std::sync::Mutex<ProxyDatagramState>);
 
 impl DnsProxyUdpSocket {
-    fn new(datagram: AnyOutboundDatagram) -> Self {
+    fn new(datagram: AnyDatagram) -> Self {
         Self(std::sync::Mutex::new(ProxyDatagramState {
             datagram,
             flush_pending: false,
@@ -214,7 +214,7 @@ impl DnsProxyUdpSocket {
 }
 
 struct ProxyDatagramState {
-    datagram: AnyOutboundDatagram,
+    datagram: AnyDatagram,
     /// A packet was handed to the sink but its flush returned `Pending`.
     /// The retry of `poll_send_to` must only finish that flush rather than
     /// queue the same query a second time.

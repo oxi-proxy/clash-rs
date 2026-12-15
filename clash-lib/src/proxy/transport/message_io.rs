@@ -93,6 +93,7 @@ impl<T> crate::proxy::ProxyStream for MessageIo<T> where
     T: Stream<Item = io::Result<Bytes>>
         + Sink<Bytes, Error = io::Error>
         + Send
+        + Sync
         + Unpin
 {
 }

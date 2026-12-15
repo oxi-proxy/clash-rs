@@ -10,10 +10,9 @@ pub use splice::zero_copy_bidirectional;
 
 pub use copy::copy_buf_bidirectional_with_timeout;
 
-use crate::{
-    app::dispatcher::Tracked,
-    proxy::{AnyStream, ProxyStream},
-};
+use tokio::sync::oneshot::Receiver;
+
+use crate::{app::dispatcher::Tracker, proxy::AnyStream};
 
 #[derive(Debug)]
 pub enum CopyBidirectionalError {
@@ -54,38 +53,33 @@ impl From<std::io::Error> for CopyBidirectionalError {
     }
 }
 
+/// Relays between the client `a` and the outbound `b`, counting into `tracker`,
+/// until both end or `closed` resolves.
 pub async fn copy_bidirectional(
-    mut a: Box<dyn ProxyStream>,
-    mut b: Tracked<AnyStream>,
+    mut a: AnyStream,
+    mut b: AnyStream,
+    tracker: Tracker,
+    closed: Receiver<()>,
     size: usize,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
 ) -> Result<(u64, u64), CopyBidirectionalError> {
-    // zero copy is only available on linux
-    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
-    {
-        // splice when both ends are raw TcpStreams: a socks5/http listener on
-        // one side, a direct outbound on the other
+    let copy = async {
+        // splice when both ends are raw TcpStreams: a socks5 listener on one
+        // side, a direct outbound on the other
+        #[cfg(all(target_os = "linux", feature = "zero_copy"))]
         if let Some(a) = a.underlying_socket()
-            && let Some(b) = b.splice_parts()
+            && let Some(b) = b.underlying_socket()
         {
             tracing::trace!("using zero copy for bidirectional copy");
-            return tokio::select! {
-                biased;
-                // the wrapper's close-notify is not polled on this path
-                _ = b.closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "connection closed",
-                ))),
-                res = zero_copy_bidirectional(
-                    a,
-                    b.socket,
-                    b.download,
-                    b.upload,
-                    a_to_b_timeout_duration,
-                    b_to_a_timeout_duration,
-                ) => res,
-            };
+            return zero_copy_bidirectional(
+                a,
+                b,
+                a_to_b_timeout_duration,
+                b_to_a_timeout_duration,
+                &tracker,
+            )
+            .await;
         }
         copy_buf_bidirectional_with_timeout(
             &mut a,
@@ -93,67 +87,97 @@ pub async fn copy_bidirectional(
             size,
             a_to_b_timeout_duration,
             b_to_a_timeout_duration,
+            Some(&tracker),
         )
         .await
-    }
-    #[cfg(not(all(target_os = "linux", feature = "zero_copy")))]
-    {
-        copy_buf_bidirectional_with_timeout(
-            &mut a,
-            &mut b,
-            size,
-            a_to_b_timeout_duration,
-            b_to_a_timeout_duration,
-        )
-        .await
+    };
+    tokio::select! {
+        biased;
+        _ = closed => Err(CopyBidirectionalError::Other(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "connection closed",
+        ))),
+        res = copy => res,
     }
 }
 
-#[cfg(all(test, target_os = "linux", feature = "zero_copy"))]
+#[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::atomic::Ordering, time::Duration};
 
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
     use crate::{
-        app::dispatcher::StatisticsManager as Manager, proxy::Connected,
-        session::Session,
+        app::dispatcher::StatisticsManager, proxy::ProxyStream, session::Session,
     };
 
-    async fn tcp_pair() -> (TcpStream, TcpStream) {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-        let (s, _) = l.accept().await.unwrap();
-        (c, s)
-    }
-
-    #[tokio::test]
-    async fn splice_ends_on_manager_close() {
-        let (_client, a) = tcp_pair().await;
-        let (b, _server) = tcp_pair().await;
-        let manager = Manager::new();
-        let b = Connected::new(Box::new(b) as AnyStream, "test");
-        let b = Tracked::new(b, manager.clone(), Session::default(), None);
-        let id = b.info().uuid;
-
+    /// Sends 10 bytes up, of which `b` has room for `accepted`, and 3 down,
+    /// then closes the connection through the manager.
+    async fn count_then_close(
+        (mut client, a): (impl ProxyStream, impl ProxyStream + 'static),
+        (b, mut server): (impl ProxyStream + 'static, impl ProxyStream),
+        accepted: u64,
+    ) -> anyhow::Result<()> {
+        let manager = StatisticsManager::new();
+        let (tracker, closed) =
+            Tracker::new(Vec::new(), manager.clone(), Session::default(), None);
+        let info = tracker.info().clone();
         let copy = tokio::spawn(copy_bidirectional(
             Box::new(a),
-            b,
+            Box::new(b),
+            tracker,
+            closed,
             4096,
             Duration::from_secs(10),
             Duration::from_secs(10),
         ));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        manager.close(id).await;
 
-        let res = tokio::time::timeout(Duration::from_secs(5), copy)
-            .await
-            .expect("spliced connection ignored close")
-            .unwrap();
+        client.write_all(b"0123456789").await?;
+        server.write_all(b"abc").await?;
+        client.read_exact(&mut [0; 3]).await?;
+        let up = || info.upload_total.load(Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while up() < accepted {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        manager.close(info.uuid).await;
+        let res = tokio::time::timeout(Duration::from_secs(5), copy).await??;
         assert!(
             matches!(&res, Err(CopyBidirectionalError::Other(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
             "{res:?}"
         );
+        assert_eq!(up(), accepted);
+        assert_eq!(info.download_total.load(Ordering::Relaxed), 3);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !manager.active_connections_snapshot().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_copy_counts_and_ends_on_manager_close() -> anyhow::Result<()> {
+        count_then_close(duplex(64), duplex(64), 10).await?;
+        // The write to the outbound is stuck when the manager closes.
+        count_then_close(duplex(64), duplex(4), 4).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
+    #[tokio::test]
+    async fn splice_counts_and_ends_on_manager_close() -> anyhow::Result<()> {
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn tcp_pair() -> std::io::Result<(TcpStream, TcpStream)> {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            let c = TcpStream::connect(l.local_addr()?).await?;
+            Ok((c, l.accept().await?.0))
+        }
+        count_then_close(tcp_pair().await?, tcp_pair().await?, 10).await
     }
 }

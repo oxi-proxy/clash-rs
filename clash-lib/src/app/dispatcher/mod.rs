@@ -2,14 +2,11 @@ mod dispatcher_impl;
 #[cfg(feature = "mcp")]
 pub(crate) use dispatcher_impl::reverse_lookup;
 mod statistics_manager;
-mod tracked;
+mod tracker;
 
 pub use dispatcher_impl::Dispatcher;
 pub use statistics_manager::{
     ClosedFlowInfo, DEFAULT_CLOSED_FLOWS_CAP, DialFailure,
     Manager as StatisticsManager, MemLimitMode, set_closed_flows_cap,
 };
-pub use tracked::Tracked;
-
-#[cfg(all(target_os = "linux", feature = "zero_copy"))]
-pub use tracked::TrackCopy;
+pub use tracker::Tracker;

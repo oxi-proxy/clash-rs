@@ -355,8 +355,8 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
 
 impl<S, C> crate::proxy::ProxyStream for ChunkedStream<S, C>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-    C: ChunkDecoder + ChunkEncoder + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync,
+    C: ChunkDecoder + ChunkEncoder + Unpin + Send + Sync,
 {
 }
 
