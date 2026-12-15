@@ -452,10 +452,15 @@ impl OutboundManager {
         .await;
         self.insert_selectable(handlers, Arc::new(global));
 
-        // A configured provider of this name stays.
-        self.proxy_providers
-            .entry(RESERVED_PROVIDER_NAME.to_owned())
-            .or_insert(pd);
+        // A configured provider of this name stays, the proxies of a group not.
+        let configured = self
+            .proxy_providers
+            .get(RESERVED_PROVIDER_NAME)
+            .is_some_and(|p| p.vehicle_type() != ProviderVehicleType::Compatible);
+        if !configured {
+            self.proxy_providers
+                .insert(RESERVED_PROVIDER_NAME.to_owned(), pd);
+        }
 
         Ok(())
     }
@@ -1017,9 +1022,10 @@ mod tests {
                 let stream = group.connect_stream(&sess, resolver.clone()).await?;
                 assert_eq!(stream.chain, expected, "{kind}");
                 assert_eq!(group.support_udp().await, udp, "{kind}");
-                match group.connect_datagram(&sess, resolver).await {
-                    Ok(datagram) => assert_eq!(datagram.chain, expected, "{kind}"),
-                    Err(e) => assert!(!udp, "{kind}: {e}"),
+                let datagram = group.connect_datagram(&sess, resolver).await;
+                assert_eq!(datagram.is_ok(), udp, "{kind}");
+                if let Ok(datagram) = datagram {
+                    assert_eq!(datagram.chain, expected, "{kind}");
                 }
             }
             let all = serde_json::to_value(mgr.get_proxies().await)?;
@@ -1065,6 +1071,25 @@ mod tests {
         let groups = mgr.get_groups().await;
         let names: Vec<_> = groups.iter().map(|group| group.name()).collect();
         assert_eq!(names, ["group", PROXY_GLOBAL]);
+
+        // The proxies of a group with this name are not a configured provider.
+        let mgr = OutboundManager::new(OutboundManagerOptions {
+            plain_outbounds: [PROXY_DIRECT, "node"]
+                .map(|name| Arc::new(direct::Handler::new(name)) as _)
+                .into(),
+            groups: vec![OutboundGroupProtocol::Select(OutboundGroupSelect {
+                name: RESERVED_PROVIDER_NAME.to_owned(),
+                proxies: Some(vec![PROXY_DIRECT.to_owned()]),
+                ..Default::default()
+            })],
+            ..options()
+        })
+        .await?;
+        let provider = mgr
+            .get_proxy_provider(RESERVED_PROVIDER_NAME)
+            .ok_or_else(|| anyhow::anyhow!("no default provider"))?;
+        let listed = provider.proxies().await;
+        assert!(listed.iter().any(|proxy| proxy.name() == "node"));
         Ok(())
     }
 
