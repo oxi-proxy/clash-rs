@@ -14,8 +14,10 @@ use crate::app::net::SocketMark;
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -23,7 +25,10 @@ use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{Connection, Endpoint, ServerConfig};
 use quinn_proto::crypto::rustls::QuicServerConfig;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, Sleep},
+};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, info, trace, warn};
 
@@ -450,6 +455,47 @@ async fn handle_tcp_stream(
     dispatcher.dispatch_stream(sess, stream).await;
 }
 
+/// A UDP session without a packet in either direction for this long ends. The
+/// protocol has no message for it.
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The packets from the client for one UDP session, until it is idle.
+struct UdpSessionInput {
+    rx: mpsc::Receiver<HysUdpPacket>,
+    last_active: Instant,
+    idle: Pin<Box<Sleep>>,
+}
+
+impl UdpSessionInput {
+    fn new(rx: mpsc::Receiver<HysUdpPacket>) -> Self {
+        Self {
+            rx,
+            last_active: Instant::now(),
+            idle: Box::pin(tokio::time::sleep(UDP_IDLE_TIMEOUT)),
+        }
+    }
+
+    fn touch(&mut self) {
+        self.last_active = Instant::now();
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<HysUdpPacket>> {
+        if let Poll::Ready(pkt) = self.rx.poll_recv(cx) {
+            self.touch();
+            return Poll::Ready(pkt);
+        }
+        // The timer moves only when it fires, not with every packet.
+        while self.idle.as_mut().poll(cx).is_ready() {
+            let end = self.last_active + UDP_IDLE_TIMEOUT;
+            if end <= Instant::now() {
+                return Poll::Ready(None);
+            }
+            self.idle.as_mut().reset(end);
+        }
+        Poll::Pending
+    }
+}
+
 /// One UDP session of a connection.
 #[derive(Default)]
 struct UdpSession {
@@ -469,9 +515,9 @@ impl UdpSession {
 struct UdpSessions(HashMap<u32, UdpSession>);
 
 impl UdpSessions {
-    /// Passes `pkt` to its session. Returns the receiving end when the packet
-    /// starts a session, which the caller then has to dispatch.
-    fn feed(&mut self, pkt: HysUdpPacket) -> Option<mpsc::Receiver<HysUdpPacket>> {
+    /// Passes `pkt` to its session. When the packet starts one, returns its
+    /// destination and input for the caller to dispatch.
+    fn feed(&mut self, pkt: HysUdpPacket) -> Option<(SocksAddr, UdpSessionInput)> {
         let id = pkt.session_id;
         if self.0.get(&id).is_none_or(UdpSession::is_closed) {
             self.0.retain(|_, session| !session.is_closed());
@@ -488,10 +534,11 @@ impl UdpSessions {
             }
             return None;
         }
+        let dest = pkt.addr.clone();
         let (tx, rx) = mpsc::channel(64);
         let _ = tx.try_send(pkt);
         session.tx = Some(tx);
-        Some(rx)
+        Some((dest, UdpSessionInput::new(rx)))
     }
 }
 
@@ -527,13 +574,12 @@ async fn handle_udp_datagrams(
 
         let session_id = pkt.session_id;
 
-        let dest = pkt.addr.clone();
-        let Some(rx) = sessions.feed(pkt) else {
+        let Some((dest, input)) = sessions.feed(pkt) else {
             continue;
         };
 
         let io = Hysteria2InboundIo {
-            rx,
+            input,
             conn: conn.clone(),
             session_id,
             src_addr,
@@ -561,8 +607,7 @@ async fn handle_udp_datagrams(
 
 /// UDP session with a Hysteria2 client.
 struct Hysteria2InboundIo {
-    /// Receives assembled UDP packets from the datagram demultiplexer task.
-    rx: mpsc::Receiver<HysUdpPacket>,
+    input: UdpSessionInput,
     conn: Connection,
     session_id: u32,
     /// Remote address of the QUIC client (source of all packets in this
@@ -584,6 +629,7 @@ impl PacketIo for Hysteria2InboundIo {
         _cx: &mut Context<'_>,
         pkt: &mut UdpPacket,
     ) -> Poll<std::io::Result<()>> {
+        self.input.touch();
         let max_size = self.conn.max_datagram_size().unwrap_or(1200);
         // The client matches replies by the address they come from.
         let frags = Fragments::new(
@@ -605,7 +651,7 @@ impl PacketIo for Hysteria2InboundIo {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<UdpPacket>> {
-        let pkt = ready!(self.rx.poll_recv(cx))
+        let pkt = ready!(self.input.poll_recv(cx))
             .ok_or(std::io::ErrorKind::UnexpectedEof)?;
         Poll::Ready(Ok(UdpPacket {
             data: pkt.data,
@@ -631,32 +677,54 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn udp_sessions_end_with_the_connection() -> anyhow::Result<()> {
-        let mut sessions = UdpSessions::default();
-        let mut rx = sessions
-            .feed(packet(1, b"a"))
+    fn start(
+        sessions: &mut UdpSessions,
+        pkt: HysUdpPacket,
+    ) -> anyhow::Result<UdpSessionInput> {
+        let (_, input) = sessions
+            .feed(pkt)
             .ok_or_else(|| anyhow::anyhow!("not a new session"))?;
-        assert!(sessions.feed(packet(1, b"b")).is_none());
-        drop(sessions);
-        assert!(rx.recv().await.is_some_and(|p| p.data[..] == *b"a"));
-        assert!(rx.recv().await.is_some_and(|p| p.data[..] == *b"b"));
-        assert!(rx.recv().await.is_none());
-        Ok(())
+        Ok(input)
+    }
+
+    async fn recv(input: &mut UdpSessionInput) -> Option<Vec<u8>> {
+        let pkt = std::future::poll_fn(|cx| input.poll_recv(cx)).await;
+        pkt.map(|pkt| pkt.data)
     }
 
     #[tokio::test]
-    async fn reused_udp_session_id_starts_anew() -> anyhow::Result<()> {
+    async fn udp_sessions_end_with_the_connection() -> anyhow::Result<()> {
         let mut sessions = UdpSessions::default();
-        drop(sessions.feed(packet(1, b"old")));
-        drop(sessions.feed(packet(2, b"old")));
-        let mut rx = sessions
-            .feed(packet(1, b"new"))
-            .ok_or_else(|| anyhow::anyhow!("not a new session"))?;
-        assert_eq!(sessions.0.len(), 1);
-        assert!(rx.recv().await.is_some_and(|p| p.data[..] == *b"new"));
-        assert!(sessions.feed(packet(1, b"next")).is_none());
-        assert!(rx.recv().await.is_some_and(|p| p.data[..] == *b"next"));
+        let mut input = start(&mut sessions, packet(1, b"a"))?;
+        assert!(sessions.feed(packet(1, b"b")).is_none());
+        drop(sessions);
+        assert_eq!(recv(&mut input).await.as_deref(), Some(&b"a"[..]));
+        assert_eq!(recv(&mut input).await.as_deref(), Some(&b"b"[..]));
+        assert_eq!(recv(&mut input).await, None);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_udp_session_ends_and_its_id_can_be_reused() -> anyhow::Result<()> {
+        let mut sessions = UdpSessions::default();
+        let mut old = start(&mut sessions, packet(1, b"old"))?;
+        assert!(recv(&mut old).await.is_some());
+
+        // Replies keep it open too.
+        let half = UDP_IDLE_TIMEOUT / 2;
+        for _ in 0..4 {
+            assert!(tokio::time::timeout(half, recv(&mut old)).await.is_err());
+            old.touch();
+        }
+        let idle = Instant::now();
+        assert_eq!(recv(&mut old).await, None);
+        assert!(idle.elapsed() >= UDP_IDLE_TIMEOUT);
+
+        let _other = start(&mut sessions, packet(2, b"other"))?;
+        drop(old);
+        let mut new = start(&mut sessions, packet(1, b"new"))?;
+        assert_eq!(sessions.0.len(), 2);
+        assert_eq!(recv(&mut new).await.as_deref(), Some(&b"new"[..]));
         Ok(())
     }
 }
