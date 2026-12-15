@@ -8,13 +8,13 @@ use async_trait::async_trait;
 use crate::{
     app::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-        net::{OutboundInterface, PerBinding},
+        net::OutboundInterface,
     },
     common::errors::new_io_error,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream,
         datagram::{ChannelDatagram, UdpPacket},
-        utils::must_bind_socket_on_interface,
+        utils::{DialCache, must_bind_socket_on_interface},
     },
     session::{Session, SocksAddr},
 };
@@ -27,7 +27,6 @@ use shadowquic::{
     shadowquic::{EndClient, outbound::ShadowQuicClient},
     utils::socket_opt::SocketFactory,
 };
-use tokio::sync::RwLock;
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
@@ -77,19 +76,10 @@ struct CachedConnection {
     connection: SQConn,
 }
 
-impl CachedConnection {
-    fn live(&self) -> Option<SQConn> {
-        self.connection
-            .close_reason()
-            .is_none()
-            .then(|| self.connection.clone())
-    }
-}
-
 pub struct Handler {
     name: String,
     opts: HandlerOptions,
-    conn: RwLock<PerBinding<CachedConnection>>,
+    conn: DialCache<Arc<CachedConnection>, (io::ErrorKind, String)>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -168,40 +158,39 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<SQConn> {
         let iface = sess.iface.as_ref();
-        if let Some(conn) = self
+        let cached = self
             .conn
-            .read()
+            .get_or_dial(
+                iface,
+                |c| c.connection.close_reason().is_none(),
+                |retired| {
+                    retired
+                        .connection
+                        .close(0u32.into(), b"outbound interface gone")
+                },
+                || async {
+                    let last_peer = self.conn.get(iface).map(|c| c.peer);
+                    let peer = self
+                        .resolve_peer(resolver, last_peer)
+                        .await
+                        .map_err(|e| (e.kind(), e.to_string()))?;
+                    let endpoint = self.prepare_endpoint(sess, peer);
+                    let connection = endpoint.get_conn().await.map_err(|e| {
+                        (
+                            io::ErrorKind::Other,
+                            format!("can't open shadowquic connection due to:{e}"),
+                        )
+                    })?;
+                    Ok(Arc::new(CachedConnection {
+                        _endpoint: endpoint,
+                        peer,
+                        connection,
+                    }))
+                },
+            )
             .await
-            .get(iface)
-            .and_then(CachedConnection::live)
-        {
-            return Ok(conn);
-        }
-        let mut cached = self.conn.write().await;
-        if let Some(conn) = cached.get(iface).and_then(CachedConnection::live) {
-            return Ok(conn);
-        }
-        let addr = self
-            .resolve_peer(resolver, cached.get(iface).map(|c| c.peer))
-            .await?;
-        let ep = self.prepare_endpoint(sess, addr);
-        let newconn = ep.get_conn().await.map_err(|x| {
-            io::Error::other(format!("can't open shadowquic connection due to:{x}"))
-        })?;
-        let retired = cached.insert(
-            sess.iface.clone(),
-            CachedConnection {
-                _endpoint: ep,
-                peer: addr,
-                connection: newconn.clone(),
-            },
-        );
-        for retired in retired {
-            retired
-                .connection
-                .close(0u32.into(), b"outbound interface gone");
-        }
-        Ok(newconn)
+            .map_err(|(kind, msg)| io::Error::new(kind, msg))?;
+        Ok(cached.connection.clone())
     }
 }
 
@@ -534,12 +523,9 @@ mod connection_tests {
             std::pin::pin!(handler.prepare_conn(&sess, resolver.clone()));
         let mut second = std::pin::pin!(handler.prepare_conn(&sess, resolver));
 
-        // Queue both readers so both observe the cold cache before either can
-        // write.
-        let guard = handler.conn.write().await;
+        // Both see the cold cache before either connects.
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut second).is_pending());
-        drop(guard);
         let (a, b) =
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::try_join!(first, second)

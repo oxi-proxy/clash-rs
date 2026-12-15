@@ -4,13 +4,9 @@ use super::{
     datagram::UdpSession,
 };
 use crate::{
-    app::{
-        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-        net::{OutboundInterface, PerBinding},
-    },
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::{
         io::{Guarded, join_prefixed},
-        singleflight::SingleFlight,
         tls::{DefaultTlsVerifier, build_tls_client_config},
     },
     proxy::{
@@ -22,7 +18,7 @@ use crate::{
             Deferral,
             quinn011::{DeferredClientConfig, OffloadSocket},
         },
-        utils::new_udp_socket,
+        utils::{DialCache, new_udp_socket},
     },
     session::{Session, SocksAddr},
 };
@@ -46,7 +42,10 @@ use std::{
     num::ParseIntError,
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, RwLock, Weak, atomic::AtomicU32},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, warn};
@@ -114,13 +113,10 @@ pub struct Handler {
     // Each connection wraps these in its own deferred-crypto client config.
     quic_config: Arc<QuicClientConfig>,
     transport: Arc<TransportConfig>,
-    /// The connection and the interface it was made through.
-    conn: std::sync::Mutex<PerBinding<Arc<HysteriaConnection>>>,
-    /// The dial in flight for each binding, shared by its callers.
-    dials: SingleFlight<BindingKey, Result<Arc<HysteriaConnection>, String>>,
+    conn: DialCache<Arc<HysteriaConnection>>,
     next_session_id: AtomicU32,
     // support udp is decided by server
-    support_udp: RwLock<bool>,
+    support_udp: AtomicBool,
 }
 
 impl Debug for Handler {
@@ -183,8 +179,7 @@ impl Handler {
             transport,
             next_session_id: AtomicU32::new(0),
             conn: Default::default(),
-            dials: Default::default(),
-            support_udp: RwLock::new(true),
+            support_udp: AtomicBool::new(true),
         })
     }
 
@@ -286,7 +281,7 @@ impl Handler {
         let (guard, cc_rx, udp) =
             Self::auth(&session, &self.opts.passwd, down_bps).await?;
         tracing::trace!("hysteria2 authentication successful, udp={}", udp);
-        *self.support_udp.write().unwrap() = udp;
+        self.support_udp.store(udp, Ordering::Relaxed);
 
         // Mirror the reference (sing-quic) client: when the server
         // names a fixed receive rate and a local `up` is configured,
@@ -393,96 +388,38 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<Arc<HysteriaConnection>> {
         let iface = sess.iface.as_ref();
-        get_or_dial(
-            &self.conn,
-            &self.dials,
-            iface,
-            |c| match c.conn.close_reason() {
-                Some(reason) => {
-                    tracing::debug!("old connection closed: {:?}", reason);
-                    false
-                }
-                None => true,
-            },
-            |retired| retired.conn.close(0u32.into(), b"outbound interface gone"),
-            || async {
-                let (session, (driver, guard)) = self
-                    .new_authed_connection_inner(sess, resolver)
-                    .await
-                    .map_err(|e| {
-                        format!("connect to {} failed: {}", self.opts.addr, e)
-                    })?;
-                let session = Arc::new(session);
-                Ok(HysteriaConnection::new(
-                    session,
-                    self.opts.udp_mtu,
-                    Some(driver),
-                    Some(guard),
-                ))
-            },
-        )
-        .await
-        .map_err(std::io::Error::other)
+        self.conn
+            .get_or_dial(
+                iface,
+                |c| match c.conn.close_reason() {
+                    Some(reason) => {
+                        tracing::debug!("old connection closed: {:?}", reason);
+                        false
+                    }
+                    None => true,
+                },
+                |retired| {
+                    retired.conn.close(0u32.into(), b"outbound interface gone")
+                },
+                || async {
+                    let (session, (driver, guard)) = self
+                        .new_authed_connection_inner(sess, resolver)
+                        .await
+                        .map_err(|e| {
+                            format!("connect to {} failed: {}", self.opts.addr, e)
+                        })?;
+                    let session = Arc::new(session);
+                    Ok(HysteriaConnection::new(
+                        session,
+                        self.opts.udp_mtu,
+                        Some(driver),
+                        Some(guard),
+                    ))
+                },
+            )
+            .await
+            .map_err(std::io::Error::other)
     }
-}
-
-/// What identifies a binding for `PerBinding`: explicit or detected, the
-/// interface index and name.
-type BindingKey = Option<(bool, u32, String)>;
-
-fn binding_key(iface: Option<&OutboundInterface>) -> BindingKey {
-    iface.map(|i| {
-        (
-            matches!(i, OutboundInterface::Explicit(_)),
-            i.index,
-            i.name.clone(),
-        )
-    })
-}
-
-/// Returns the live cached value for `iface`, or else joins the dial in
-/// flight for its binding (starting one if there is none) and caches its
-/// result. The cache lock is never held across an await.
-async fn get_or_dial<T, F, Fut>(
-    cache: &std::sync::Mutex<PerBinding<T>>,
-    dials: &SingleFlight<BindingKey, Result<T, String>>,
-    iface: Option<&OutboundInterface>,
-    is_alive: impl Fn(&T) -> bool,
-    retire: impl Fn(T),
-    dial: F,
-) -> Result<T, String>
-where
-    T: Clone,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T, String>>,
-{
-    let cached = || {
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(iface)
-            .filter(|c| is_alive(c))
-            .cloned()
-    };
-    if let Some(c) = cached() {
-        return Ok(c);
-    }
-    dials
-        .work(binding_key(iface), || async {
-            // A dial that finished just before this one started may have
-            // cached a connection already.
-            if let Some(c) = cached() {
-                return Ok(c);
-            }
-            let value = dial().await?;
-            let retired = cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(iface.cloned(), value.clone());
-            retired.into_iter().for_each(&retire);
-            Ok(value)
-        })
-        .await
 }
 
 impl DialWithConnector for Handler {}
@@ -502,7 +439,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        *self.support_udp.read().unwrap()
+        self.support_udp.load(Ordering::Relaxed)
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -580,8 +517,8 @@ pub struct HysteriaConnection {
     // config
     pub udp_mtu: Option<usize>,
 
-    pub _h3_conn: tokio::sync::Mutex<Option<H3ClientConnection>>,
-    pub _h3_guard: tokio::sync::Mutex<Option<SendRequest<OpenStreams, Bytes>>>,
+    pub _h3_conn: Option<H3ClientConnection>,
+    pub _h3_guard: Option<SendRequest<OpenStreams, Bytes>>,
 }
 
 impl HysteriaConnection {
@@ -597,8 +534,8 @@ impl HysteriaConnection {
             conn,
             udp_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             udp_mtu: udp_mtu.map(|x| x as usize),
-            _h3_conn: tokio::sync::Mutex::new(h3_conn),
-            _h3_guard: tokio::sync::Mutex::new(h3_guard),
+            _h3_conn: h3_conn,
+            _h3_guard: h3_guard,
         });
         tokio::spawn(Self::receive_datagrams(s.conn.clone(), Arc::downgrade(&s)));
 
@@ -799,10 +736,7 @@ impl HysteriaConnection {
 impl Drop for HysteriaConnection {
     fn drop(&mut self) {
         let conn = self.conn.clone();
-        let h3 = (
-            self._h3_conn.get_mut().take(),
-            self._h3_guard.get_mut().take(),
-        );
+        let h3 = (self._h3_conn.take(), self._h3_guard.take());
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -1018,116 +952,6 @@ mod resolve_tests {
 }
 
 #[cfg(test)]
-mod dial_tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-    };
-
-    use tokio::sync::Notify;
-
-    use super::*;
-
-    type Conn = Arc<AtomicBool>; // alive flag
-
-    struct Fixture {
-        cache: Mutex<PerBinding<Conn>>,
-        dials: SingleFlight<BindingKey, Result<Conn, String>>,
-        runs: AtomicUsize,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Self {
-                cache: Default::default(),
-                dials: Default::default(),
-                runs: AtomicUsize::new(0),
-            }
-        }
-
-        async fn get(
-            &self,
-            gate: Option<&Notify>,
-            result: Result<(), &str>,
-        ) -> Result<Conn, String> {
-            get_or_dial(
-                &self.cache,
-                &self.dials,
-                None,
-                |c| c.load(SeqCst),
-                |_| {},
-                || async {
-                    self.runs.fetch_add(1, SeqCst);
-                    if let Some(gate) = gate {
-                        gate.notified().await;
-                    }
-                    result
-                        .map(|_| Arc::new(AtomicBool::new(true)))
-                        .map_err(str::to_owned)
-                },
-            )
-            .await
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_callers_share_one_dial() {
-        let f = Fixture::new();
-        let gate = Notify::new();
-        let (a, b, c, _) = tokio::join!(
-            f.get(Some(&gate), Ok(())),
-            f.get(Some(&gate), Ok(())),
-            f.get(Some(&gate), Ok(())),
-            async {
-                tokio::task::yield_now().await;
-                gate.notify_one();
-            }
-        );
-        assert_eq!(f.runs.load(SeqCst), 1);
-        let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
-        assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&b, &c));
-    }
-
-    #[tokio::test]
-    async fn concurrent_callers_share_one_failure() {
-        let f = Fixture::new();
-        let gate = Notify::new();
-        let (a, b, _) = tokio::join!(
-            f.get(Some(&gate), Err("boom")),
-            f.get(Some(&gate), Err("boom")),
-            async {
-                tokio::task::yield_now().await;
-                gate.notify_one();
-            }
-        );
-        assert_eq!(f.runs.load(SeqCst), 1);
-        assert_eq!(a.unwrap_err(), "boom");
-        assert_eq!(b.unwrap_err(), "boom");
-    }
-
-    #[tokio::test]
-    async fn live_cached_connection_skips_the_dial() {
-        let f = Fixture::new();
-        let first = f.get(None, Ok(())).await.unwrap();
-        // A pending dial would hang this call if it were joined.
-        let gate = Notify::new();
-        let again = f.get(Some(&gate), Ok(())).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-        assert_eq!(f.runs.load(SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn dead_cached_connection_is_redialed() {
-        let f = Fixture::new();
-        let first = f.get(None, Ok(())).await.unwrap();
-        first.store(false, SeqCst);
-        let second = f.get(None, Ok(())).await.unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(f.runs.load(SeqCst), 2);
-    }
-}
-
-#[cfg(test)]
 mod lifetime_tests {
     use std::time::Duration;
 
@@ -1190,10 +1014,8 @@ mod lifetime_tests {
             .await??;
 
         let client = Arc::downgrade(
-            handler
+            &handler
                 .conn
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(None)
                 .ok_or_else(|| anyhow!("not cached"))?,
         );

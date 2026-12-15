@@ -20,7 +20,7 @@ use wind_tuic::quinn::outbound::{
 use uuid::Uuid;
 
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, net::PerBinding},
+    app::dns::ThreadSafeDNSResolver,
     proxy::{
         DialWithConnector,
         quic_offload::{
@@ -28,12 +28,10 @@ use crate::{
             wind::{DeferredClientConfig, OffloadSocket},
         },
         tuic::types::ServerAddr,
-        utils::new_udp_socket_blocking,
+        utils::{DialCache, new_udp_socket_blocking},
     },
     session::Session,
 };
-
-use tokio::sync::Mutex;
 
 use self::types::{CongestionControl, UdpRelayMode};
 
@@ -83,10 +81,11 @@ pub struct Handler {
     /// Shared with the Wind outbound; cancelling it on drop stops the
     /// reconnect supervisor and closes the connection.
     ctx: Arc<AppContext>,
-    outbound: Mutex<PerBinding<Connected>>,
+    outbound: DialCache<Connected>,
 }
 
-/// An outbound, its context and the interface it was built for.
+/// An outbound and its context.
+#[derive(Clone)]
 struct Connected {
     outbound: Arc<TuicOutbound>,
     /// A child of the handler's: cancelled when the outbound is retired.
@@ -190,7 +189,7 @@ impl Handler {
         Self {
             opts,
             ctx: Arc::new(AppContext::default()),
-            outbound: Mutex::default(),
+            outbound: DialCache::default(),
         }
     }
 
@@ -336,34 +335,31 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
-    ) -> Result<(Arc<TuicOutbound>, Arc<AppContext>)> {
-        // Wind reconnects by itself: one outbound per binding is enough.
-        let mut outbounds = self.outbound.lock().await;
-        if let Some(c) = outbounds.get(sess.iface.as_ref()) {
-            return Ok((c.outbound.clone(), c.ctx.clone()));
-        }
-        let ctx = Arc::new(AppContext {
-            tasks: Default::default(),
-            token: self.ctx.token.child_token(),
-        });
-        let outbound = Self::init_outbound(
-            self.opts.clone(),
-            ctx.clone(),
-            resolver.clone(),
-            sess,
-        )
-        .await?;
-        let retired = outbounds.insert(
-            sess.iface.clone(),
-            Connected {
-                outbound: outbound.clone(),
-                ctx: ctx.clone(),
-            },
-        );
-        for retired in retired {
-            retired.ctx.token.cancel();
-        }
-        Ok((outbound, ctx))
+    ) -> Result<Connected> {
+        self.outbound
+            .get_or_dial(
+                sess.iface.as_ref(),
+                // Wind reconnects by itself: one outbound per binding is enough.
+                |_| true,
+                |retired| retired.ctx.token.cancel(),
+                || async {
+                    let ctx = Arc::new(AppContext {
+                        tasks: Default::default(),
+                        token: self.ctx.token.child_token(),
+                    });
+                    let outbound = Self::init_outbound(
+                        self.opts.clone(),
+                        ctx.clone(),
+                        resolver.clone(),
+                        sess,
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                    Ok(Connected { outbound, ctx })
+                },
+            )
+            .await
+            .map_err(anyhow::Error::msg)
     }
 
     async fn do_connect_stream(
@@ -371,7 +367,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<ConnectedStream> {
-        let (outbound, _) = self.get_outbound(sess, &resolver).await?;
+        let Connected { outbound, .. } = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
             self.opts.request_timeout,
@@ -388,7 +384,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<ConnectedDatagram> {
-        let (outbound, ctx) = self.get_outbound(sess, &resolver).await?;
+        let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
         let quic_udp = datagram::new_datagram(outbound, ctx, sess);
         Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }
@@ -578,12 +574,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let outbound = handler
             .outbound
-            .lock()
-            .await
             .get(None)
             .expect("outbound must be initialized")
-            .outbound
-            .clone();
+            .outbound;
         outbound
             .connection
             .load_full()
@@ -619,6 +612,27 @@ mod tests {
         assert_eq!(&buf, b"world");
 
         drop(echo);
+        Ok(())
+    }
+
+    /// Connections to a dead server wait for one attempt, not for one each.
+    #[tokio::test]
+    async fn dead_server_fails_concurrent_connects_together() -> anyhow::Result<()> {
+        crate::tests::initialize();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut opts = gen_options(silent.local_addr()?.port())?;
+        opts.request_timeout = Duration::from_secs(1);
+        let handler = Handler::new(opts);
+        let sess = Session::default();
+
+        let connects = (0..5)
+            .map(|_| handler.connect_stream(&sess, Arc::new(NoopResolver) as _));
+        let results = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::join_all(connects),
+        )
+        .await?;
+        assert!(results.iter().all(Result::is_err));
         Ok(())
     }
 
@@ -950,12 +964,9 @@ mod tests {
         // default 500ms backoff.
         let outbound = handler
             .outbound
-            .lock()
-            .await
             .get(None)
             .expect("outbound must be initialized")
-            .outbound
-            .clone();
+            .outbound;
         outbound
             .connection
             .load_full()

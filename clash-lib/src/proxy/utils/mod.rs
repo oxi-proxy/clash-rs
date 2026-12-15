@@ -9,6 +9,9 @@ mod acceptor;
 pub use acceptor::is_own_listener;
 pub use acceptor::{AllowLan, SourceFilter, TcpAcceptor};
 
+mod dial_cache;
+pub use dial_cache::DialCache;
+
 mod platform;
 pub(crate) use platform::must_bind_socket_on_interface;
 
