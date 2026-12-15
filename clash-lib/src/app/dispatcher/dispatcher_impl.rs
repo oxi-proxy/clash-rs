@@ -1465,6 +1465,7 @@ mod tests {
                 Session::default(),
                 Arc::new(crate::app::dns::MockClashResolver::new()),
                 manager.clone(),
+                DialFailures::default(),
                 None,
                 packets,
                 local,
