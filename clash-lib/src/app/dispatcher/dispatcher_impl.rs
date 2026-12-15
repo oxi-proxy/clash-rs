@@ -2070,7 +2070,7 @@ mod tests {
             router::Router,
         };
 
-        let iface = |index| {
+        let iface = |index: u32| {
             Some(OutboundInterface::Explicit(InterfaceInfo {
                 name: index.to_string(),
                 addr_v4: None,
