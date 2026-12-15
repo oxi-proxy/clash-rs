@@ -10,7 +10,7 @@ use network_interface::{
 use std::{
     fmt::Display,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,6 @@ use tracing::trace;
 /// An outbound interface that can be replaced while the runtime is active.
 pub type SharedOutboundInterface =
     Arc<tokio::sync::RwLock<Option<OutboundInterface>>>;
-
-pub static DEFAULT_OUTBOUND_INTERFACE: LazyLock<SharedOutboundInterface> =
-    LazyLock::new(Default::default);
 
 /// How the TUN outbound interface is chosen, kept so it can be chosen again
 /// after the network changes.
@@ -42,10 +39,6 @@ impl InterfaceSelection {
             Self::Disabled => None,
         }
     }
-}
-pub(crate) async fn set_net_config(iface: Option<OutboundInterface>) {
-    trace!("default outbound interface: {:?}", iface);
-    *DEFAULT_OUTBOUND_INTERFACE.write().await = iface;
 }
 
 /// A parsed network interface.

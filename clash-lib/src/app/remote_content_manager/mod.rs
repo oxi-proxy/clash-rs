@@ -147,12 +147,7 @@ impl ProxyHealth {
     /// Without a routing mark, on the default interface.
     #[cfg(test)]
     pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
-        Self::new(
-            dns_resolver,
-            None,
-            false,
-            crate::app::net::DEFAULT_OUTBOUND_INTERFACE.clone(),
-        )
+        Self::new(dns_resolver, None, false, Default::default())
     }
 
     pub(crate) fn new(
@@ -190,6 +185,11 @@ impl ProxyHealth {
     /// refreshes, group persistence) built for this configuration.
     pub fn shutdown_token(&self) -> &CancellationToken {
         &self.shutdown
+    }
+
+    /// The interface for connections that no rule binds to another one.
+    pub(crate) async fn default_interface(&self) -> Option<OutboundInterface> {
+        self.default_interface.read().await.clone()
     }
 
     /// Stop the background tasks built for this configuration. Called when a
@@ -600,7 +600,7 @@ impl ProxyHealth {
 
             let sess = Session {
                 destination: (host.to_owned(), port).try_into()?,
-                iface: self.default_interface.read().await.clone(),
+                iface: self.default_interface().await,
                 so_mark: self.fw_mark,
                 ..Default::default()
             };

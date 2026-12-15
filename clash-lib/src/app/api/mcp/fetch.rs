@@ -113,7 +113,12 @@ pub async fn get_public_https(
     };
     https_get_via(
         &direct,
-        SocksAddr::from((ip, port)),
+        Session {
+            typ: Type::Http,
+            destination: SocksAddr::from((ip, port)),
+            iface: outbounds.default_interface().await,
+            ..Default::default()
+        },
         server_name,
         &authority,
         &path,
@@ -123,30 +128,21 @@ pub async fn get_public_https(
     .await
 }
 
-/// GETs `https://{authority}{path}` through `handler`, connecting to
-/// `destination` and verifying the certificate for `server_name`.
+/// GETs `https://{authority}{path}` through `handler`, connecting to the
+/// destination of `sess` and verifying the certificate for `server_name`.
 pub async fn https_get_via(
     handler: &AnyOutboundHandler,
-    destination: SocksAddr,
+    sess: Session,
     server_name: rustls::pki_types::ServerName<'static>,
     authority: &str,
     path: &str,
     resolver: ThreadSafeDNSResolver,
     max: usize,
 ) -> Result<Vec<u8>, String> {
-    let sess = Session {
-        typ: Type::Http,
-        destination: destination.clone(),
-        iface: crate::app::net::DEFAULT_OUTBOUND_INTERFACE
-            .read()
-            .await
-            .clone(),
-        ..Default::default()
-    };
     let tcp = handler
         .connect_stream(&sess, resolver)
         .await
-        .map_err(|e| format!("connect {destination}: {e}"))?;
+        .map_err(|e| format!("connect {}: {e}", sess.destination))?;
 
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(GLOBAL_ROOT_STORE.clone())

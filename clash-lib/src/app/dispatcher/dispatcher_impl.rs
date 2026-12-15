@@ -2,7 +2,7 @@ use super::Tracker;
 use crate::{
     app::{
         dns::ClashResolver,
-        net::{DEFAULT_OUTBOUND_INTERFACE, get_interface_by_name},
+        net::get_interface_by_name,
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
     },
@@ -424,7 +424,7 @@ impl Dispatcher {
                     continue;
                 }
                 let (key, dest, _) = flow.clone();
-                let mut route = Box::pin(route_udp_flow(
+                let routed = route_udp_flow(
                     &sess,
                     key,
                     dest,
@@ -432,7 +432,12 @@ impl Dispatcher {
                     &router,
                     &resolver,
                     proxy.as_deref(),
-                ));
+                );
+                let mut route = Box::pin(async {
+                    let (key, mut route) = routed.await;
+                    set_default_interface(&mut route.sess, &outbound_manager).await;
+                    (key, route)
+                });
                 // Most rules need no lookup, so they never take a place here.
                 if let Some((key, route)) = route.as_mut().now_or_never() {
                     send(&route, packet).await;
@@ -481,6 +486,7 @@ async fn select_outbound<'a>(
 ) -> Option<(String, AnyOutboundHandler, Option<&'a RuleEntry>)> {
     let (outbound_name, rule) = route_session(sess, mode, router, proxy).await;
     let handler = outbound_handler(mgr, &outbound_name, proxy.is_some()).await?;
+    set_default_interface(sess, mgr).await;
     Some((outbound_name, handler, rule))
 }
 
@@ -509,16 +515,19 @@ async fn route_session<'a>(
             ),
         }
     }
-    // Sessions from the proxy listeners carry no interface: in TUN mode
-    // their outbound traffic would otherwise enter the TUN again.
-    if sess.iface.is_none() {
-        sess.iface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
-    }
     let outbound_name = outbound_name.to_string();
 
     debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
     (outbound_name, rule)
+}
+
+/// Sessions from the proxy listeners carry no interface: in TUN mode their
+/// outbound traffic would otherwise enter the TUN again.
+async fn set_default_interface(sess: &mut Session, mgr: &ThreadSafeOutboundManager) {
+    if sess.iface.is_none() {
+        sess.iface = mgr.default_interface().await;
+    }
 }
 
 /// Looks up the handler for `outbound_name`; an unknown name falls back to
@@ -2026,6 +2035,63 @@ mod tests {
         });
         assert_eq!(received().await?, "slow 1");
         assert_eq!(received().await?, "slow 2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sessions_use_the_default_interface_of_their_runtime()
+    -> anyhow::Result<()> {
+        use crate::app::{
+            dns::MockClashResolver,
+            net::{InterfaceInfo, OutboundInterface},
+            outbound::manager::{OutboundManager, OutboundManagerOptions},
+            profile::ThreadSafeCacheFile,
+            remote_content_manager::ProxyHealth,
+        };
+
+        let iface = |name: &str| {
+            OutboundInterface::Explicit(InterfaceInfo {
+                name: name.to_owned(),
+                addr_v4: None,
+                netmask_v4: None,
+                broadcast_v4: None,
+                addr_v6: None,
+                netmask_v6: None,
+                broadcast_v6: None,
+                index: 1,
+                mac_addr: None,
+            })
+        };
+        let name = |sess: &Session| sess.iface.as_ref().map(|i| i.name.clone());
+        for default in [Some("first"), Some("second"), None] {
+            let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+            let shared = Arc::new(tokio::sync::RwLock::new(default.map(iface)));
+            let mgr: ThreadSafeOutboundManager = Arc::new(
+                OutboundManager::new(OutboundManagerOptions {
+                    plain_outbounds: vec![outbound(PROXY_DIRECT)],
+                    groups: vec![],
+                    proxy_providers: HashMap::new(),
+                    proxy_names: vec![],
+                    dns_resolver: resolver.clone(),
+                    cache_store: ThreadSafeCacheFile::new("", false),
+                    cwd: ".".to_owned(),
+                    proxy_health: ProxyHealth::new(resolver, None, false, shared),
+                    outbound_registry: Default::default(),
+                    plugins: Default::default(),
+                })
+                .await?,
+            );
+            let mut sess = Session::default();
+            set_default_interface(&mut sess, &mgr).await;
+            assert_eq!(name(&sess).as_deref(), default);
+
+            let mut bound = Session {
+                iface: Some(iface("rule")),
+                ..Default::default()
+            };
+            set_default_interface(&mut bound, &mgr).await;
+            assert_eq!(name(&bound).as_deref(), Some("rule"));
+        }
         Ok(())
     }
 

@@ -3,6 +3,7 @@ use crate::{
     Error,
     app::{
         dns::ThreadSafeDNSResolver,
+        net::OutboundInterface,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyHealth,
@@ -328,6 +329,11 @@ impl OutboundManager {
     /// connections still in flight.
     pub fn stop(&self) {
         self.proxy_health.stop();
+    }
+
+    /// The interface for connections that no rule binds to another one.
+    pub(crate) async fn default_interface(&self) -> Option<OutboundInterface> {
+        self.proxy_health.default_interface().await
     }
 
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {

@@ -427,10 +427,9 @@ async fn interface_name_binds_outbound_sockets_without_tun() {
                 .await
                 .unwrap();
             components
-                .default_interface
-                .read()
+                .outbound_manager
+                .default_interface()
                 .await
-                .as_ref()
                 .map(|iface| iface.name.clone())
         }
     };

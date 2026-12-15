@@ -6,10 +6,7 @@ use crate::{
         dispatcher::{Dispatcher, StatisticsManager},
         dns::{self, SystemResolver, ThreadSafeDNSResolver, config::DNSListenAddr},
         inbound::manager::InboundManager,
-        net::{
-            InterfaceSelection, OutboundInterface, SharedOutboundInterface,
-            set_net_config,
-        },
+        net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface},
         outbound::manager::{OutboundManager, OutboundManagerOptions},
         profile,
         remote_content_manager::ProxyHealth,
@@ -56,7 +53,6 @@ pub struct RuntimeComponents {
 
     #[cfg(feature = "tun")]
     pub(crate) tun_runner: tun::TunRunner,
-    pub(crate) default_interface: SharedOutboundInterface,
     disable_keep_alive: bool,
     experimental: config::def::Experimental,
     pub dns_listener: ArcRunner,
@@ -122,10 +118,6 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
-        // Hold the handle while publishing, so a network watcher replacing the
-        // interface meanwhile publishes after this, not before.
-        let interface = self.default_interface.read().await;
-        set_net_config(interface.clone()).await;
     }
 
     pub(crate) fn start_listeners(&self) {
@@ -502,7 +494,6 @@ pub(crate) async fn create_components(
     stop_on_error.disarm();
     info!("all components initialized");
     Ok(RuntimeComponents {
-        default_interface,
         disable_keep_alive: config.general.disable_keep_alive,
         geo_databases,
         geo_client: geo_client(Some(dispatcher.clone())),
