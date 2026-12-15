@@ -7,7 +7,7 @@ use crate::{
     app::{
         dispatcher::Dispatcher,
         dns,
-        logging::{self, LogEvent},
+        logging,
     },
     config::{InternalConfig, def},
     runner::Runner,
@@ -22,20 +22,22 @@ use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info, warn};
 
-pub mod app;
-pub mod config;
-
+mod app;
 mod common;
 mod components;
+mod config;
 mod proxy;
 mod runner;
 mod session;
 
 pub use components::RuntimeComponents;
 use components::create_components;
+pub use app::logging::{EventCollector, LogEvent, setup_logging};
 pub use config::{
     DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
-    def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef},
+    def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef, LogLevel},
+    listener::InboundOpts,
+    safe_paths::SafePaths,
 };
 
 #[derive(Error, Debug)]
