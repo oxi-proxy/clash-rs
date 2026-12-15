@@ -485,9 +485,6 @@ pub struct Session {
     /// Set by the router when a rule needs it.
     #[serde(skip)]
     pub process: Option<std::sync::Arc<ProcessInfo>>,
-    /// The destination is the server of a proxy that this connection dials.
-    #[serde(skip)]
-    pub to_proxy_server: bool,
 }
 
 impl Session {
@@ -544,7 +541,6 @@ impl Default for Session {
             asn_number: None,
             inbound_user: None,
             process: None,
-            to_proxy_server: false,
         }
     }
 }
