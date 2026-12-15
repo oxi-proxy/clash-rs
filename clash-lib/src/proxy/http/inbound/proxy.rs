@@ -21,16 +21,15 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 
-use tokio::io::AsyncReadExt;
-
 type HttpClient = Client<Connector, Incoming>;
 use tracing::{debug, instrument, warn};
 
 use crate::{
     app::dispatcher::Dispatcher,
     common::{
-        auth::ThreadSafeAuthenticator, errors::map_io_error,
-        io::copy_buf_bidirectional_with_timeout,
+        auth::ThreadSafeAuthenticator,
+        errors::map_io_error,
+        io::{copy_buf_bidirectional_with_timeout, join_prefixed},
     },
     proxy::{AnyStream, ProxyError},
     session::{Network, Session, SocksAddr, Type},
@@ -62,11 +61,7 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
 fn into_stream(upgraded: Upgraded) -> Option<AnyStream> {
     let parts = upgraded.downcast::<TokioIo<AnyStream>>().ok()?;
     let (r, w) = tokio::io::split(parts.io.into_inner());
-    Some(Box::new(tokio::io::join(
-        // a copy, to let go of hyper's whole read buffer
-        std::io::Cursor::new(parts.read_buf.to_vec()).chain(r),
-        w,
-    )))
+    Some(join_prefixed(&parts.read_buf, r, w))
 }
 
 async fn proxy(
@@ -245,7 +240,7 @@ mod tests {
     async fn connect_returns_the_client_stream_and_early_data() -> anyhow::Result<()>
     {
         use anyhow::Context;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for early in ["", "early"] {
             let (mut client, server) = tokio::io::duplex(4096);

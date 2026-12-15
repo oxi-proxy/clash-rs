@@ -1,6 +1,7 @@
 use crate::{
     app::{
-        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver,
+        dispatcher::Dispatcher,
+        dns::{ThreadSafeDNSResolver, normalize_domain},
         outbound::manager::ThreadSafeOutboundManager,
     },
     common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
@@ -182,7 +183,7 @@ impl HttpClient {
         let sess = Session {
             network: crate::session::Network::Tcp,
             typ: crate::session::Type::Ignore,
-            destination: SocksAddr::try_from((host.to_owned(), port))?,
+            destination: SocksAddr::try_from((normalize_domain(host), port))?,
             ..Default::default()
         };
         let stream =

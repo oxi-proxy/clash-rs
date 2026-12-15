@@ -241,7 +241,7 @@ impl EnhancedResolver {
         let proxy_server_domains_trie = if !proxy_server_domains.is_empty() {
             let mut domains = trie::StringTrie::new();
             for server in proxy_server_domains {
-                domains.insert(&Self::proxy_domain_key(server), Arc::new(true));
+                domains.insert(&normalize_domain(server), Arc::new(true));
                 debug!("added proxy server domain: {}", server);
             }
             Some(domains)
@@ -586,14 +586,10 @@ impl EnhancedResolver {
         self.pending_lookups.clear();
     }
 
-    fn proxy_domain_key(host: &str) -> String {
-        host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
-    }
-
     fn is_proxy_server_domain(&self, host: &str) -> bool {
-        self.proxy_server_domains.as_ref().is_some_and(|domains| {
-            domains.search(&Self::proxy_domain_key(host)).is_some()
-        })
+        self.proxy_server_domains
+            .as_ref()
+            .is_some_and(|domains| domains.search(&normalize_domain(host)).is_some())
     }
 
     fn hosts_entry(&self, host: &str) -> Option<&[net::IpAddr]> {

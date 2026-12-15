@@ -2,9 +2,10 @@ use crate::{
     Dispatcher,
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
     proxy::{
+        datagram::PacketDatagram,
         socks::{
             SOCKS5_VERSION,
-            inbound::{Socks5UDPCodec, datagram::InboundUdp},
+            inbound::datagram::Socks5InboundIo,
             socks5::{auth_methods, response_code, socks_command},
         },
         utils::new_udp_socket,
@@ -19,7 +20,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use tokio_util::udp::UdpFramed;
 use tracing::{instrument, trace, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -189,7 +189,6 @@ pub async fn handle_tcp(
 
             let (close_handle, close_listener) = tokio::sync::oneshot::channel();
 
-            let framed = UdpFramed::new(udp_inbound, Socks5UDPCodec);
             let so_mark = sess.so_mark;
             let iface = sess.iface.clone();
             let sess = Session {
@@ -200,7 +199,10 @@ pub async fn handle_tcp(
                 ..Default::default()
             };
 
-            let udp = InboundUdp::new(framed, s.peer_addr()?.ip());
+            let udp = PacketDatagram::new(Socks5InboundIo::new(
+                udp_inbound,
+                s.peer_addr()?.ip(),
+            ));
 
             let dispatcher_cloned = dispatcher.clone();
 

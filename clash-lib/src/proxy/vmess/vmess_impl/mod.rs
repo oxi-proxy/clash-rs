@@ -25,7 +25,6 @@ use std::net::SocketAddr;
 
 use bytes::BufMut;
 pub use client::{Builder, VmessOption};
-pub use datagram::OutboundDatagramVmess;
 
 use crate::session::SocksAddr;
 

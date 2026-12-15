@@ -3,6 +3,8 @@ use std::time::Duration;
 
 pub mod chunked;
 mod copy;
+mod guarded;
+pub use guarded::Guarded;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 mod splice;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
@@ -10,7 +12,10 @@ pub use splice::zero_copy_bidirectional;
 
 pub use copy::copy_buf_bidirectional_with_timeout;
 
-use tokio::sync::oneshot::Receiver;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    sync::oneshot::Receiver,
+};
 
 use crate::{app::dispatcher::Tracker, proxy::AnyStream};
 
@@ -99,6 +104,19 @@ pub async fn copy_bidirectional(
         ))),
         res = copy => res,
     }
+}
+
+/// Joins two halves into one stream that first returns `prefix`, the bytes
+/// already read from `r`. They are copied to let go of the read buffer.
+pub fn join_prefixed<R, W>(prefix: &[u8], r: R, w: W) -> AnyStream
+where
+    R: AsyncRead + Send + Sync + Unpin + 'static,
+    W: AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    Box::new(tokio::io::join(
+        std::io::Cursor::new(prefix.to_vec()).chain(r),
+        w,
+    ))
 }
 
 #[cfg(test)]

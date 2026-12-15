@@ -227,11 +227,7 @@ impl OutboundHandler for Handler {
             .connect_stream(dialer, &sess.destination)
             .await?;
         let chain = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(Connected::via(
-            Box::new(s),
-            self.name(),
-            chain.unwrap_or_default(),
-        ))
+        Ok(Connected::via(s, self.name(), chain.unwrap_or_default()))
     }
 
     async fn connect_datagram(

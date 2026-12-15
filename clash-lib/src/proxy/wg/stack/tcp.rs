@@ -7,12 +7,9 @@ use std::{
 
 use bytes::Bytes;
 use futures::{Sink, Stream, ready};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{
-        Notify,
-        mpsc::{Receiver, Sender},
-    },
+use tokio::sync::{
+    Notify,
+    mpsc::{Receiver, Sender},
 };
 use tokio_util::sync::PollSender;
 
@@ -22,41 +19,24 @@ use crate::proxy::transport::message_io::{Duplex, MessageIo};
 ///
 /// Data goes through channels to the device task, which is kicked whenever
 /// it has something new to do: data to send, a FIN, or room to deliver more.
-#[derive(Debug)]
-pub struct SocketPair {
-    io: MessageIo<Duplex<FromDevice, ToDevice>>,
-    tunnel: Option<KeepAlive>,
+pub type SocketPair = MessageIo<Duplex<FromDevice, ToDevice>>;
+
+pub fn socket_pair(
+    read: Receiver<Bytes>,
+    write: Sender<Bytes>,
+    kick: Arc<Notify>,
+) -> SocketPair {
+    MessageIo::wrap(Duplex {
+        read: FromDevice {
+            rx: read,
+            kick: kick.clone(),
+        },
+        write: ToDevice {
+            tx: PollSender::new(write),
+            kick,
+        },
+    })
 }
-
-impl SocketPair {
-    pub fn new(
-        read: Receiver<Bytes>,
-        write: Sender<Bytes>,
-        kick: Arc<Notify>,
-    ) -> Self {
-        Self {
-            io: MessageIo::wrap(Duplex {
-                read: FromDevice {
-                    rx: read,
-                    kick: kick.clone(),
-                },
-                write: ToDevice {
-                    tx: PollSender::new(write),
-                    kick,
-                },
-            }),
-            tunnel: None,
-        }
-    }
-
-    /// Keeps `tunnel` alive for as long as this socket.
-    pub fn keep_alive(&mut self, tunnel: KeepAlive) {
-        self.tunnel = Some(tunnel);
-    }
-}
-
-/// What a socket keeps alive: the tunnel that carries it.
-pub type KeepAlive = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
 #[derive(Debug)]
 pub struct FromDevice {
@@ -143,42 +123,6 @@ impl Drop for ToDevice {
     }
 }
 
-impl AsyncRead for SocketPair {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for SocketPair {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-}
-
-impl crate::proxy::ProxyStream for SocketPair {}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -194,7 +138,7 @@ mod tests {
         let (write, from_local) = tokio::sync::mpsc::channel(cap);
         let kick = Arc::new(Notify::new());
         (
-            SocketPair::new(read, write, kick.clone()),
+            socket_pair(read, write, kick.clone()),
             to_local,
             from_local,
             kick,

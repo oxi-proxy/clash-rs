@@ -1,4 +1,7 @@
-use crate::{Error, app::router::rules::port::PortRange};
+use crate::{
+    Error,
+    app::{dns::normalize_domain, router::rules::port::PortRange},
+};
 use std::{fmt::Display, str::FromStr};
 
 #[derive(Clone, Default)]
@@ -387,7 +390,7 @@ impl RuleType {
 
         let kind = match proto {
             "DOMAIN" => Ok(RuleKind::Domain {
-                domain: payload.to_string(),
+                domain: normalize_domain(payload),
                 target: target.to_string(),
             }),
             "DOMAIN-REGEX" => Ok(RuleKind::DomainRegex {
@@ -398,11 +401,11 @@ impl RuleType {
                 target: target.to_string(),
             }),
             "DOMAIN-SUFFIX" => Ok(RuleKind::DomainSuffix {
-                domain_suffix: payload.to_string(),
+                domain_suffix: normalize_domain(payload),
                 target: target.to_string(),
             }),
             "DOMAIN-KEYWORD" => Ok(RuleKind::DomainKeyword {
-                domain_keyword: payload.to_string(),
+                domain_keyword: normalize_keyword(payload),
                 target: target.to_string(),
             }),
             "GEOSITE" => Ok(RuleKind::GeoSite {
@@ -552,6 +555,18 @@ impl FromStr for RuleType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         s.to_string().try_into()
     }
+}
+
+/// A part of a name, mapped as IDNA maps the names it is compared with.
+fn normalize_keyword(keyword: &str) -> String {
+    if !keyword.is_ascii() {
+        // A part can be invalid as a whole label.
+        let (mapped, result) = idna::domain_to_unicode(keyword);
+        if result.is_ok() && !mapped.is_empty() {
+            return mapped;
+        }
+    }
+    keyword.to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -777,5 +792,37 @@ mod tests {
         assert!(parse_ports("").is_err());
         assert!(RuleType::try_from("DST-PORT,70000,DIRECT".to_string()).is_err());
         assert!(RuleType::try_from("DST-PORT,100-50,DIRECT".to_string()).is_err());
+    }
+
+    #[test]
+    fn domain_rules_have_one_form() -> Result<(), crate::Error> {
+        let payload = |kind, payload| -> Result<String, crate::Error> {
+            Ok(match RuleType::new(kind, payload, "DIRECT", None)?.kind() {
+                RuleKind::Domain { domain, .. } => domain.clone(),
+                RuleKind::DomainSuffix { domain_suffix, .. } => {
+                    domain_suffix.clone()
+                }
+                RuleKind::DomainKeyword { domain_keyword, .. } => {
+                    domain_keyword.clone()
+                }
+                _ => String::new(),
+            })
+        };
+        for kind in ["DOMAIN", "DOMAIN-SUFFIX"] {
+            assert_eq!(payload(kind, "B\u{fc}cher.test.")?, "xn--bcher-kva.test");
+        }
+        for (keyword, expected) in [
+            ("Mail.", "mail."),
+            ("B\u{dc}CHER.", "b\u{fc}cher."),
+            ("bu\u{308}cher", "b\u{fc}cher"),
+            // No final sigma at the end of a part
+            ("\u{39f}\u{3a3}", "\u{3bf}\u{3c3}"),
+            ("\u{301}Bar", "\u{301}bar"),
+            // Must not become empty, which matches everything
+            ("\u{ad}", "\u{ad}"),
+        ] {
+            assert_eq!(payload("DOMAIN-KEYWORD", keyword)?, expected);
+        }
+        Ok(())
     }
 }

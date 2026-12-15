@@ -29,7 +29,11 @@ use crate::{
     session::SocksAddr,
 };
 
-use super::{events::PortProtocol, ports::PortPool, stack::tcp::SocketPair};
+use super::{
+    events::PortProtocol,
+    ports::PortPool,
+    stack::tcp::{SocketPair, socket_pair},
+};
 
 const MAX_PACKET: usize = 65536;
 
@@ -555,7 +559,7 @@ impl DeviceManager {
             .socket_notifier
             .send(Socket::Tcp(socket, remote, read_pair.0, write_pair.1))
             .await;
-        SocketPair::new(read_pair.1, write_pair.0, self.kick.clone())
+        socket_pair(read_pair.1, write_pair.0, self.kick.clone())
     }
 
     /// `resolver` looks up the domain destinations of this socket.

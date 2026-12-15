@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, io, sync::Arc};
 use tracing::debug;
-use vmess_impl::OutboundDatagramVmess;
 
 mod vmess_impl;
 
@@ -56,33 +55,27 @@ impl Handler {
         }
     }
 
-    async fn inner_proxy_stream<'a>(
-        &'a self,
-        s: AnyStream,
-        sess: &'a Session,
-        udp: bool,
-    ) -> io::Result<AnyStream> {
+    async fn wrap_transport(&self, s: AnyStream) -> io::Result<AnyStream> {
         let s = if let Some(tls) = self.opts.tls.as_ref() {
             tls.wrap(s).await?
         } else {
             s
         };
 
-        let s = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(s).await?
+        if let Some(transport) = self.opts.transport.as_ref() {
+            transport.wrap(s).await
         } else {
-            s
-        };
+            Ok(s)
+        }
+    }
 
-        let vmess_builder = vmess_impl::Builder::new(&vmess_impl::VmessOption {
+    fn builder(&self, sess: &Session) -> io::Result<vmess_impl::Builder> {
+        vmess_impl::Builder::new(&vmess_impl::VmessOption {
             uuid: self.opts.uuid.to_owned(),
             alter_id: self.opts.alter_id,
             security: self.opts.security.to_owned(),
-            udp,
             dst: sess.destination.clone(),
-        })?;
-
-        vmess_builder.proxy_stream(s).await
+        })
     }
 }
 
@@ -176,7 +169,8 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let s = self.inner_proxy_stream(stream, sess, false).await?;
+        let stream = self.wrap_transport(stream).await?;
+        let s = self.builder(sess)?.proxy_stream(stream).await?;
         Ok(Connected::via(s, self.name(), chain))
     }
 
@@ -198,10 +192,8 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let stream = self.inner_proxy_stream(stream, sess, true).await?;
-
-        let d = OutboundDatagramVmess::new(stream, sess.destination.clone());
-
+        let stream = self.wrap_transport(stream).await?;
+        let d = self.builder(sess)?.proxy_datagram(stream).await?;
         Ok(Connected::via(Box::new(d), self.name(), chain))
     }
 

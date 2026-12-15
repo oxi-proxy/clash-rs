@@ -799,11 +799,9 @@ fn parse_fallback_rule(
         Ok(FallbackMatcher::Domains(DomainFilter::new(vec![&pattern])))
     };
     let matcher = match rule.into_parts().0 {
-        RuleKind::Domain { domain, .. } => {
-            domains(super::normalize_domain(&domain))?
-        }
+        RuleKind::Domain { domain, .. } => domains(domain)?,
         RuleKind::DomainSuffix { domain_suffix, .. } => {
-            domains(format!("+.{}", super::normalize_domain(&domain_suffix)))?
+            domains(format!("+.{domain_suffix}"))?
         }
         RuleKind::GeoIP { country_code, .. } if country_code.is_empty() => {
             return invalid("missing country code");

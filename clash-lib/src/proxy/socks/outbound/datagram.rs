@@ -4,14 +4,14 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::BytesMut;
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use tokio_util::codec::{Decoder, Encoder};
 use tracing::{debug, trace};
 
 use crate::{
     proxy::{
-        AnyDatagram, AnyStream, datagram::UdpPacket, socks::inbound::Socks5UDPCodec,
+        AnyDatagram, AnyStream,
+        datagram::UdpPacket,
+        socks::inbound::{decode_datagram, encode_datagram},
     },
     session::SocksAddr,
 };
@@ -80,10 +80,9 @@ impl Sink<UdpPacket> for Socks5Datagram {
             remote, item.dst_addr
         );
         let pin = self.get_mut();
-        let mut data = BytesMut::new();
-        Socks5UDPCodec.encode((item.data.into(), item.dst_addr), &mut data)?;
+        let data = encode_datagram(&item.data, &item.dst_addr);
         pin.inner.start_send_unpin(UdpPacket::new(
-            data.into(),
+            data,
             SocksAddr::any_ipv4(),
             remote.into(),
         ))
@@ -120,12 +119,11 @@ impl Stream for Socks5Datagram {
                 trace!("dropping UDP packet from {from}: not the relay");
                 continue;
             }
-            match Socks5UDPCodec.decode(&mut packet.data.as_slice().into()) {
-                Ok(Some((src, data))) => {
+            match decode_datagram(&packet.data) {
+                Ok((src, data)) => {
                     trace!("received UDP packet from {src} to {from}");
                     return Poll::Ready(Some(UdpPacket::new(data, src, from)));
                 }
-                Ok(None) => {}
                 Err(e) => debug!("dropping SOCKS5 UDP packet: {e}"),
             }
         }
