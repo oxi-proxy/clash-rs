@@ -5,30 +5,25 @@ use serde_json::json;
 
 use crate::app::{api::AppState, process};
 
-/// Like Mihomo, refuse to touch the executable of an application that embeds
-/// the library: it is not clash-rs.
-pub(super) fn refuse_if_embedded(
-    process: &process::ProcessControl,
-) -> Option<axum::response::Response> {
-    (!process.standalone()).then(|| {
-        (
-            http::StatusCode::NOT_FOUND,
-            Json(json!({"message": "not available when clash-rs is embedded"})),
-        )
-            .into_response()
-    })
-}
-
+/// Neither endpoint may change an embedding host or promise a restart
+/// before the main loop can take responsibility for it.
 pub(super) fn refuse_process_change(
     state: &AppState,
 ) -> Option<axum::response::Response> {
-    refuse_if_embedded(&state.process).or_else(|| {
-        let ready = state
-            .components
-            .read()
-            .is_ok_and(|components| components.is_ready());
-        (!ready).then(super::not_ready)
-    })
+    if !state.process.standalone() {
+        return Some(
+            (
+                http::StatusCode::NOT_FOUND,
+                Json(json!({"message": "not available when clash-rs is embedded"})),
+            )
+                .into_response(),
+        );
+    }
+    let ready = state
+        .components
+        .read()
+        .is_ok_and(|components| components.is_ready());
+    (!ready).then(super::not_ready)
 }
 
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
