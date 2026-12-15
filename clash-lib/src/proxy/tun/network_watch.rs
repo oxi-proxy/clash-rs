@@ -67,6 +67,8 @@ pub(crate) enum Outcome {
 
 pub(crate) struct NetworkWatch {
     iface: SharedOutboundInterface,
+    /// What the dispatcher uses, published with `iface`.
+    dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
     resolver: ThreadSafeDNSResolver,
     /// The latest DNS reset, which runs beside the watch.
@@ -79,11 +81,13 @@ pub(crate) struct NetworkWatch {
 impl NetworkWatch {
     pub(crate) fn new(
         iface: SharedOutboundInterface,
+        dispatch_iface: SharedOutboundInterface,
         selection: InterfaceSelection,
         resolver: ThreadSafeDNSResolver,
     ) -> Self {
         Self {
             iface,
+            dispatch_iface,
             selection,
             resolver,
             dns_reset: Mutex::new(None),
@@ -194,7 +198,12 @@ impl NetworkWatch {
 
         if rebound {
             info!("network changed, outbound interface is now {next}");
-            *self.iface.write().await = Some(next);
+            // Same lock order as publishing at activation: the handle, then
+            // the dispatcher's.
+            let mut iface = self.iface.write().await;
+            *iface = Some(next.clone());
+            *self.dispatch_iface.write().await = Some(next);
+            drop(iface);
         } else {
             info!("network changed on outbound interface {}", next.name);
         }
@@ -324,7 +333,12 @@ mod tests {
         let selection =
             InterfaceSelection::Explicit(Interface::Name(local.name.clone()));
         let iface = Arc::new(RwLock::new(Some(current)));
-        let watch = NetworkWatch::new(iface.clone(), selection, Arc::new(resolver));
+        let watch = NetworkWatch::new(
+            iface.clone(),
+            Default::default(),
+            selection,
+            Arc::new(resolver),
+        );
         (watch, iface)
     }
 
@@ -382,6 +396,8 @@ mod tests {
         dns_reset_done(&watch).await;
         assert!(started.elapsed() >= QUIET);
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
+        let published = watch.dispatch_iface.read().await.clone();
+        assert!(published.unwrap().same_binding(&local));
     }
 
     #[tokio::test(start_paused = true)]

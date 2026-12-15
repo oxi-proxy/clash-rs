@@ -260,6 +260,7 @@ impl TunRunner {
         let cancel = CancellationToken::new();
         let network = NetworkWatcher::start(NetworkWatch::new(
             self.default_interface.clone(),
+            self.dispatcher.default_interface().clone(),
             self.selection.clone(),
             self.resolver.clone(),
         ));

@@ -26,8 +26,8 @@ use super::{
 use crate::{
     RuntimeComponents,
     app::{
-        api::handlers::flows::build_flow_records, dispatcher::DialFailure,
-        net::OutboundInterface,
+        api::handlers::flows::build_flow_records,
+        dispatcher::{DialFailure, Dispatcher},
     },
     config::{
         def::RunMode,
@@ -139,7 +139,7 @@ async fn probe_connect(
     handler: &crate::proxy::AnyOutboundHandler,
     host: &str,
     port: u16,
-    iface: Option<OutboundInterface>,
+    dispatcher: &Dispatcher,
     resolver: crate::app::dns::ThreadSafeDNSResolver,
 ) -> Value {
     let destination = match host.parse::<IpAddr>() {
@@ -149,12 +149,7 @@ async fn probe_connect(
             Err(e) => return json!({ "ok": false, "error": e.to_string() }),
         },
     };
-    let sess = Session {
-        typ: Type::Http,
-        destination,
-        iface,
-        ..Default::default()
-    };
+    let sess = dispatcher.internal_session(destination).await;
     let start = std::time::Instant::now();
     match tokio::time::timeout(
         Duration::from_secs(5),
@@ -1160,11 +1155,10 @@ impl ClashMcp {
                 let host =
                     cl.hosts.first().cloned().unwrap_or_else(|| cl.key.clone());
                 let resolver = c.dns_resolver.clone();
-                let iface = c.outbound_manager.default_interface().await;
                 probe = json!({
                     "target": format!("{host}:{}", cl.port),
-                    "direct": probe_connect(d, &host, cl.port, iface.clone(), resolver.clone()).await,
-                    "viaTarget": probe_connect(t, &host, cl.port, iface, resolver).await,
+                    "direct": probe_connect(d, &host, cl.port, &c.dispatcher, resolver.clone()).await,
+                    "viaTarget": probe_connect(t, &host, cl.port, &c.dispatcher, resolver).await,
                 });
             }
             let reason = match (
@@ -1472,16 +1466,12 @@ const RESOLVER_ECHO: &str = "whoami.akamai.net";
 
 async fn public_ip_via(
     handler: &crate::proxy::AnyOutboundHandler,
-    iface: Option<OutboundInterface>,
+    dispatcher: &Dispatcher,
     resolver: crate::app::dns::ThreadSafeDNSResolver,
 ) -> Result<IpAddr, String> {
-    let sess = Session {
-        typ: Type::Http,
-        destination: SocksAddr::try_from((IP_ECHO.to_owned(), 443))
-            .map_err(|e| e.to_string())?,
-        iface,
-        ..Default::default()
-    };
+    let dest =
+        SocksAddr::try_from((IP_ECHO.to_owned(), 443)).map_err(|e| e.to_string())?;
+    let sess = dispatcher.internal_session(dest).await;
     let name = rustls::pki_types::ServerName::try_from(IP_ECHO)
         .map_err(|e| e.to_string())?;
     let body = tokio::time::timeout(
@@ -1554,16 +1544,15 @@ async fn leak_probe(
         },
     };
     let resolver = c.dns_resolver.clone();
-    let iface = om.default_interface().await;
     let direct = match om.get_outbound("DIRECT").await {
-        Some(d) => public_ip_via(&d, iface.clone(), resolver.clone()).await,
+        Some(d) => public_ip_via(&d, &c.dispatcher, resolver.clone()).await,
         None => Err("no DIRECT outbound".into()),
     };
     let proxied = if via == "DIRECT" {
         Err("the comparison target is DIRECT; pass `via`".to_owned())
     } else {
         match om.get_outbound(&via).await {
-            Some(h) => public_ip_via(&h, iface, resolver.clone()).await,
+            Some(h) => public_ip_via(&h, &c.dispatcher, resolver.clone()).await,
             None => Err(format!("no proxy or group named {via}")),
         }
     };
