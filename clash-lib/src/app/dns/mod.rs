@@ -154,6 +154,12 @@ pub trait ClashResolver: Sync + Send {
 
     fn kind(&self) -> ResolverKind;
 
+    /// Asks `proxy-server-nameserver`, if it is set. See
+    /// [`proxy_server_resolver`].
+    fn proxy_server_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        None
+    }
+
     /// Clear all in-memory caches (DNS response cache, reverse lookup cache).
     /// Called under memory pressure to free RSS.  Default no-op for resolvers
     /// that don't cache (e.g. SystemResolver).
@@ -168,6 +174,16 @@ pub trait ClashResolver: Sync + Send {
 
     /// Clear all fake-ip mappings. Default no-op for resolvers without fake-ip.
     async fn flush_fakeip(&self) {}
+}
+
+/// The resolver that a proxy uses for the address of its own server, as opposed
+/// to the destinations of its connections.
+pub fn proxy_server_resolver(
+    resolver: &ThreadSafeDNSResolver,
+) -> ThreadSafeDNSResolver {
+    resolver
+        .proxy_server_resolver()
+        .unwrap_or_else(|| resolver.clone())
 }
 
 /// Returns the IP address if `host` is a valid IP literal, otherwise `None`.

@@ -30,7 +30,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use super::io::{PacketConsumer, PacketProducer, ReadProducer, WriteConsumer};
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, SocketMark},
     },
     common::io::Guarded,
@@ -564,7 +564,9 @@ impl<T: Send> host::HostDialerWithStore<T> for PluginHost {
         if let Err(e) = check_host(&host) {
             return Ok(Err(e));
         }
-        Ok(match d.resolver.resolve_all(&host, false).await {
+        // As for its dials: what a plugin looks up counts as its server.
+        let resolver = proxy_server_resolver(&d.resolver);
+        Ok(match resolver.resolve_all(&host, false).await {
             Ok(ips) if ips.is_empty() => Err(format!("no address for {host}")),
             Ok(ips) => Ok(ips.iter().map(ToString::to_string).collect()),
             Err(e) => Err(e.to_string()),

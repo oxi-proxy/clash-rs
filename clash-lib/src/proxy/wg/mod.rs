@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Error,
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::{OutboundInterface, same_binding},
     },
     common::{
@@ -150,7 +150,7 @@ impl Handler {
     ) -> Result<Inner, Error> {
         let recv_pair = tokio::sync::mpsc::channel(1024);
         let send_pair = tokio::sync::mpsc::channel(1024);
-        let server_ip = resolver
+        let server_ip = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
             .await
             .map_err(map_io_error)?
@@ -216,7 +216,6 @@ impl Handler {
         let device_manager = Arc::new(device::DeviceManager::new(
             self.opts.ip,
             self.opts.ipv6,
-            resolver,
             if self.opts.remote_dns_resolve {
                 self.opts
                     .dns
@@ -331,14 +330,14 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         let inner = self
-            .initialize_inner(resolver, sess)
+            .initialize_inner(resolver.clone(), sess)
             .await
             .map_err(map_io_error)?;
 
         let chain = inner.dialer_chain.clone();
         let socket = inner
             .device_manager
-            .new_udp_socket()
+            .new_udp_socket(resolver)
             .await
             .with_guard(inner);
         Ok(Connected::via(Box::new(socket), self.name(), chain))

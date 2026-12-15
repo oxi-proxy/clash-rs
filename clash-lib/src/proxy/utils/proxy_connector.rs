@@ -13,7 +13,10 @@ use tracing::trace;
 
 use super::{new_tcp_stream_happy_eyeballs, new_udp_socket};
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
+    app::{
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+        net::OutboundInterface,
+    },
     common::errors::new_io_error,
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
@@ -75,6 +78,7 @@ impl RemoteConnector for DirectConnector {
         {
             vec![SocketAddr::new(ip, port)]
         } else {
+            let resolver = proxy_server_resolver(&resolver);
             let ips = resolver
                 .resolve_all(address, false)
                 .await
@@ -114,7 +118,12 @@ impl RemoteConnector for DirectConnector {
                 .map(|ip| SocketAddr::new(ip, destination.port())),
         )
         .await
-        .map(|x| PacketDatagram::new(DirectUdpIo::new(x, resolver)))?;
+        .map(|x| {
+            PacketDatagram::new(DirectUdpIo::new(
+                x,
+                proxy_server_resolver(&resolver),
+            ))
+        })?;
 
         Ok(Connected::direct(Box::new(dgram)))
     }
@@ -144,14 +153,35 @@ pub struct ProxyConnector {
     proxy: AnyOutboundHandler,
     /// `None` connects as the proxy does on its own, with its own dialer.
     connector: Option<Box<dyn RemoteConnector>>,
+    /// The destination that the relay carries. The other addresses it dials
+    /// are the servers of its proxies.
+    destination: SocksAddr,
 }
 
 impl ProxyConnector {
     pub fn new(
         proxy: AnyOutboundHandler,
         connector: Option<Box<dyn RemoteConnector>>,
+        relayed: &Session,
     ) -> Self {
-        Self { proxy, connector }
+        Self {
+            proxy,
+            connector,
+            destination: relayed.destination.clone(),
+        }
+    }
+
+    /// The resolver for a hop to `destination`.
+    fn resolver(
+        &self,
+        resolver: ThreadSafeDNSResolver,
+        destination: &SocksAddr,
+    ) -> ThreadSafeDNSResolver {
+        if *destination == self.destination {
+            resolver
+        } else {
+            proxy_server_resolver(&resolver)
+        }
     }
 }
 
@@ -174,6 +204,7 @@ impl RemoteConnector for ProxyConnector {
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
+        let resolver = self.resolver(resolver, &destination);
         let sess = hop_session(Network::Tcp, destination, iface, so_mark);
 
         trace!(
@@ -204,6 +235,7 @@ impl RemoteConnector for ProxyConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedDatagram> {
+        let resolver = self.resolver(resolver, &destination);
         let sess = hop_session(Network::Udp, destination, iface, so_mark);
         match &self.connector {
             Some(connector) => {
@@ -336,6 +368,7 @@ impl RemoteConnector for DialerConnector {
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
         let destination = SocksAddr::try_from((address.to_owned(), port))?;
+        let resolver = proxy_server_resolver(&resolver);
         let sess = hop_session(Network::Tcp, destination, iface, so_mark);
         self.dial(|proxy| {
             async move { proxy.connect_stream(&sess, resolver).await }.boxed()
@@ -350,10 +383,62 @@ impl RemoteConnector for DialerConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedDatagram> {
+        let resolver = proxy_server_resolver(&resolver);
         let sess = hop_session(Network::Udp, destination, iface, so_mark);
         self.dial(|proxy| {
             async move { proxy.connect_datagram(&sess, resolver).await }.boxed()
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::dns::MockClashResolver, config::internal::proxy::PROXY_DIRECT,
+        proxy::direct,
+    };
+
+    #[tokio::test]
+    async fn only_proxy_servers_use_their_own_resolver() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let relay = |destination: &str| {
+            let sess = Session {
+                destination: (destination.to_owned(), addr.port()).try_into()?,
+                ..Default::default()
+            };
+            let direct = Arc::new(direct::Handler::new(PROXY_DIRECT));
+            anyhow::Ok(ProxyConnector::new(direct, None, &sess))
+        };
+        for (connector, to_server) in [
+            (&DirectConnector as &dyn RemoteConnector, true),
+            (&relay("user.test")?, true),
+            (&relay("node.test")?, false),
+        ] {
+            let resolver = move |answers: bool| {
+                let mut resolver = MockClashResolver::new();
+                resolver.expect_resolve_all().returning(move |_, _| {
+                    anyhow::ensure!(answers, "the wrong resolver");
+                    Ok(vec![addr.ip()])
+                });
+                resolver
+            };
+            let mut normal = resolver(!to_server);
+            normal
+                .expect_proxy_server_resolver()
+                .returning(move || Some(Arc::new(resolver(to_server))));
+            connector
+                .connect_stream(
+                    Arc::new(normal),
+                    "node.test",
+                    addr.port(),
+                    None,
+                    None,
+                )
+                .await?;
+        }
+        Ok(())
     }
 }

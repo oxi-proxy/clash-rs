@@ -50,7 +50,7 @@ type H3ServerConnection = h3::server::Connection<H3QuinnConnection, Bytes>;
 /// Build a QUIC `ServerConfig` (TLS + h3 ALPN) from optional PEM cert/key.
 ///
 /// When both are `None`, an ephemeral self-signed certificate is used.
-fn build_quic_server_config(
+pub(super) fn build_quic_server_config(
     certificate: Option<&str>,
     private_key: Option<&str>,
 ) -> std::io::Result<ServerConfig> {
@@ -321,7 +321,7 @@ async fn handle_connection(
 /// for the duration of the QUIC connection: `h3::server::Connection`'s `Drop`
 /// closes the underlying QUIC connection, which would otherwise tear down every
 /// subsequent proxy stream/datagram immediately after auth.
-async fn authenticate(
+pub(super) async fn authenticate(
     conn: &Connection,
     user_map: &HashMap<String, String>,
 ) -> anyhow::Result<(Option<String>, H3ServerConnection)> {

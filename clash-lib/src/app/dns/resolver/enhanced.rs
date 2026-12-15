@@ -9,7 +9,7 @@ use crate::{
     config::def::DNSMode,
     dns::{
         ClashResolver, Config, ResolverKind, RuleDispatch, RuleSets,
-        ThreadSafeDNSClient,
+        ThreadSafeDNSClient, ThreadSafeDNSResolver,
         config::PolicyMatcher,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::{Decision, FallbackFilter, PendingMmdb},
@@ -80,7 +80,7 @@ fn pick_v6(ips: &[net::IpAddr]) -> Option<net::Ipv6Addr> {
 }
 
 pub struct EnhancedResolver {
-    ipv6: AtomicBool,
+    ipv6: Arc<AtomicBool>,
     hosts: Option<trie::StringTrie<Vec<net::IpAddr>>>,
     main: Vec<ThreadSafeDNSClient>,
     pending_lookups: SingleFlight<op::Query, LookupResult>,
@@ -94,7 +94,8 @@ pub struct EnhancedResolver {
     policy: Vec<Policy>,
     rule_sets: RuleSets,
 
-    proxy_resolver: Option<Vec<ThreadSafeDNSClient>>,
+    /// Asks `proxy-server-nameserver`.
+    proxy_resolver: Option<Arc<EnhancedResolver>>,
     /// Upstream proxy names must bypass fake-IP resolution.
     proxy_server_domains: Option<trie::StringTrie<bool>>,
 
@@ -108,37 +109,13 @@ pub struct EnhancedResolver {
 }
 
 impl EnhancedResolver {
-    /// For testing purpose
-    #[cfg(test)]
-    pub async fn new_default() -> Self {
-        use std::net::Ipv4Addr;
-
-        use crate::app::dns::dns_client::DNSNetMode;
-
-        use crate::app::dns::config::NameServer;
-
-        EnhancedResolver {
+    /// Only asks `main`: no policies, cache or fake IPs.
+    fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
+        Self {
             pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(false),
+            ipv6: Default::default(),
             hosts: None,
-            main: make_clients(
-                vec![NameServer {
-                    net: DNSNetMode::Udp,
-                    host: url::Host::Ipv4(Ipv4Addr::from_octets([8, 8, 8, 8])),
-                    port: 53,
-                    interface: None,
-                    proxy: None,
-                }],
-                None,
-                std::sync::Arc::new(tokio::sync::RwLock::new(
-                    std::collections::HashMap::new(),
-                )),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await,
+            main,
             fallback: None,
             fallback_filter: Default::default(),
             mmdb: None,
@@ -156,6 +133,37 @@ impl EnhancedResolver {
         }
     }
 
+    /// For testing purpose
+    #[cfg(test)]
+    pub async fn new_default() -> Self {
+        use std::net::Ipv4Addr;
+
+        use crate::app::dns::dns_client::DNSNetMode;
+
+        use crate::app::dns::config::NameServer;
+
+        Self::with_main(
+            make_clients(
+                vec![NameServer {
+                    net: DNSNetMode::Udp,
+                    host: url::Host::Ipv4(Ipv4Addr::from_octets([8, 8, 8, 8])),
+                    port: 53,
+                    interface: None,
+                    proxy: None,
+                }],
+                None,
+                std::sync::Arc::new(tokio::sync::RwLock::new(
+                    std::collections::HashMap::new(),
+                )),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await,
+        )
+    }
+
     pub(crate) async fn new(
         cfg: Config,
         store: ThreadSafeCacheFile,
@@ -166,11 +174,8 @@ impl EnhancedResolver {
     ) -> Self {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
 
-        let default_resolver = Arc::new(EnhancedResolver {
-            pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(false),
-            hosts: None,
-            main: make_clients(
+        let default_resolver = Arc::new(Self::with_main(
+            make_clients(
                 cfg.default_nameserver.clone(),
                 None,
                 Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -182,22 +187,9 @@ impl EnhancedResolver {
                 interface.clone(),
             )
             .await,
-            fallback: None,
-            fallback_filter: Default::default(),
-            mmdb: None,
-            lru_cache: None,
-            policy: vec![],
-            rule_sets: Default::default(),
+        ));
 
-            proxy_resolver: None,
-            proxy_server_domains: None,
-
-            fake_dns: None,
-
-            reverse_lookup_cache: None,
-            bootstrap: None,
-        });
-
+        let ipv6 = Arc::new(AtomicBool::new(cfg.ipv6));
         let proxy_resolver =
             if let Some(proxy_resolver) = cfg.proxy_server_nameserver {
                 let clients = make_clients(
@@ -220,7 +212,13 @@ impl EnhancedResolver {
                     );
                     None
                 } else {
-                    Some(clients)
+                    Some(Arc::new(Self {
+                        ipv6: ipv6.clone(),
+                        lru_cache: Some(std::sync::RwLock::new(
+                            ResponseCacheState::new(1024),
+                        )),
+                        ..Self::with_main(clients)
+                    }))
                 }
             } else {
                 None
@@ -285,7 +283,7 @@ impl EnhancedResolver {
 
         Self {
             pending_lookups: Default::default(),
-            ipv6: AtomicBool::new(cfg.ipv6),
+            ipv6,
             main: make_clients(
                 cfg.nameserver.clone(),
                 Some(default_resolver.clone()),
@@ -621,19 +619,6 @@ impl EnhancedResolver {
         &self,
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
-        // Check if this is a proxy server domain, use proxy-server-nameserver
-        // if configured
-        if let Some(proxy_resolver) = &self.proxy_resolver
-            && let Some(domain) = EnhancedResolver::domain_name_of_message(message)
-            && self.is_proxy_server_domain(&domain)
-        {
-            debug!(
-                "using proxy-server-nameserver for proxy server domain: {}",
-                domain
-            );
-            return EnhancedResolver::batch_exchange(proxy_resolver, message).await;
-        }
-
         if let Some(matched) = self.match_policy(message) {
             return EnhancedResolver::batch_exchange(matched, message).await;
         }
@@ -731,7 +716,6 @@ impl EnhancedResolver {
     fn clients(&self) -> Vec<ThreadSafeDNSClient> {
         let mut clients = self.main.clone();
         clients.extend(self.fallback.iter().flatten().cloned());
-        clients.extend(self.proxy_resolver.iter().flatten().cloned());
         for policy in &self.policy {
             match policy {
                 Policy::Domains(trie) => trie.traverse(|_, group| {
@@ -743,8 +727,11 @@ impl EnhancedResolver {
                 }
             }
         }
-        if let Some(bootstrap) = &self.bootstrap {
-            clients.extend(bootstrap.clients());
+        for resolver in [&self.proxy_resolver, &self.bootstrap]
+            .into_iter()
+            .flatten()
+        {
+            clients.extend(resolver.clients());
         }
         clients
     }
@@ -903,6 +890,10 @@ impl ClashResolver for EnhancedResolver {
         ResolverKind::Clash
     }
 
+    fn proxy_server_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        Some(self.proxy_resolver.clone()?)
+    }
+
     /// Clear DNS caches under memory pressure.
     /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
     /// - lru_cache: ResponseCache replaced with a clean instance.
@@ -917,6 +908,9 @@ impl ClashResolver for EnhancedResolver {
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
         self.clear_answers();
+        if let Some(resolver) = &self.proxy_resolver {
+            resolver.clear_answers();
+        }
     }
 
     async fn rule_set_loaded(&self, name: &str) {
@@ -1888,6 +1882,8 @@ dns:
         // The domain should resolve successfully through the proxy nameserver
         // path.
         let ip = resolver
+            .proxy_server_resolver()
+            .expect("the proxy nameserver is set")
             .resolve("one.one.one.one", false)
             .await
             .expect("should resolve one.one.one.one")
@@ -2413,6 +2409,32 @@ dns:
                 .match_policy(&a_query("Policy.EXAMPLE.com."))
                 .is_some()
         );
+    }
+
+    /// Other lookups of the same name must not change nameservers.
+    #[tokio::test]
+    async fn only_proxies_ask_the_proxy_nameserver() -> anyhow::Result<()> {
+        const MAIN: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        const PROXY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+        let proxy = FakeUpstream::answer(PROXY, 0);
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![FakeUpstream::answer(MAIN, 0)];
+        resolver.proxy_resolver = Some(Arc::new(EnhancedResolver {
+            ipv6: resolver.ipv6.clone(),
+            ..EnhancedResolver::with_main(vec![proxy])
+        }));
+        let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
+
+        let servers = crate::app::dns::proxy_server_resolver(&resolver);
+        assert_eq!(servers.resolve("a.test", false).await?, Some(PROXY.into()));
+        assert_eq!(resolver.resolve("a.test", false).await?, Some(MAIN.into()));
+        let reply = resolver.exchange(&a_query("a.test.")).await?;
+        assert_eq!(EnhancedResolver::ip_list_of_message(&reply), [MAIN]);
+
+        resolver.set_ipv6(true);
+        assert!(servers.ipv6());
+        Ok(())
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType};
 use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
 };
@@ -236,7 +236,8 @@ async fn resolve_server_rule(
         return None;
     }
 
-    let ips = tokio::time::timeout(timeout, resolver.resolve_all(server, false))
+    let lookup = proxy_server_resolver(resolver);
+    let ips = tokio::time::timeout(timeout, lookup.resolve_all(server, false))
         .await
         .ok()?
         .ok()?;
@@ -537,7 +538,8 @@ mod dns_tests {
     use super::*;
     use crate::app::dns::MockClashResolver;
 
-    fn resolver(mock: MockClashResolver) -> ThreadSafeDNSResolver {
+    fn resolver(mut mock: MockClashResolver) -> ThreadSafeDNSResolver {
+        mock.expect_proxy_server_resolver().returning(|| None);
         Arc::new(mock)
     }
 
@@ -568,6 +570,27 @@ mod dns_tests {
             opts.host_resolver_rules.as_deref(),
             Some("MAP proxy.example 203.0.113.7")
         );
+    }
+
+    /// `proxy-server-nameserver` can lead back to the TUN device, but only the
+    /// main resolver knows the fake IPs.
+    #[tokio::test]
+    async fn a_fake_ip_from_the_proxy_nameserver_is_not_pinned() {
+        let mut main = MockClashResolver::new();
+        main.expect_is_fake_ip().returning(|_| true);
+        main.expect_proxy_server_resolver().returning(|| {
+            let mut servers = MockClashResolver::new();
+            servers
+                .expect_resolve_all()
+                .returning(|_, _| Ok(vec![[198, 18, 0, 5].into()]));
+            servers.expect_is_fake_ip().returning(|_| false);
+            Some(Arc::new(servers))
+        });
+
+        let opts = handler("proxy.example")
+            .wind_opts(&(Arc::new(main) as _))
+            .await;
+        assert!(opts.host_resolver_rules.is_none());
     }
 
     #[tokio::test]
