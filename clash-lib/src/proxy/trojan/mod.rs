@@ -304,7 +304,10 @@ mod tests {
     ],
     "outbounds": [
         {
-            "protocol": "freedom"
+            "protocol": "freedom",
+            "settings": {
+                "finalRules": [{ "action": "allow" }]
+            }
         }
     ],
     "log": {

@@ -254,7 +254,8 @@ mod tests {
     use crate::{
         proxy::{
             transport::{
-                TLSOptions, TlsClient, TransportLayer, WsClient, XhttpClient,
+                RealityClient, TLSOptions, TlsClient, TransportLayer, WsClient,
+                XhttpClient,
             },
             utils::test_utils::{
                 Suite,
@@ -455,18 +456,24 @@ mod tests {
     ],
     "outbounds": [
         {
-            "protocol": "freedom"
+            "protocol": "freedom",
+            "settings": {
+                "finalRules": [{ "action": "allow" }]
+            }
         }
     ]
 }"#;
 
-    async fn get_xhttp_runner(host_port: u16) -> anyhow::Result<DockerTestRunner> {
+    async fn get_xray_runner(
+        config: &str,
+        host_port: u16,
+    ) -> anyhow::Result<DockerTestRunner> {
         let test_config_dir = test_config_base_dir();
         let cert = test_config_dir.join("certs/example.org.pem");
         let key = test_config_dir.join("certs/example.org-key.pem");
 
         let mut tmp = tempfile::NamedTempFile::new()?;
-        tmp.write_all(VLESS_XHTTP_SERVER_CONFIG.as_bytes())?;
+        tmp.write_all(config.as_bytes())?;
 
         let result = DockerTestRunnerBuilder::new()
             .image(IMAGE_XRAY)
@@ -495,7 +502,7 @@ mod tests {
             HashMap::new(),
             None,
         );
-        let runner = get_xhttp_runner(host_port).await?;
+        let runner = get_xray_runner(VLESS_XHTTP_SERVER_CONFIG, host_port).await?;
         let opts = HandlerOptions {
             name: "test-vless-xhttp".into(),
             common_opts: Default::default(),
@@ -508,6 +515,98 @@ mod tests {
             flow: None,
         };
         let handler = Arc::new(Handler::new(opts));
+
+        run_test_suites_and_cleanup(handler, runner, Suite::all()).await
+    }
+
+    /// The second inbound is the site that the server borrows its handshake
+    /// from.
+    const VLESS_REALITY_SERVER_CONFIG: &str = r#"{
+    "log": {
+        "loglevel": "debug"
+    },
+    "inbounds": [
+        {
+            "port": 10002,
+            "protocol": "vless",
+            "settings": {
+                "clients": [
+                    {
+                        "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+                    }
+                ],
+                "decryption": "none"
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "reality",
+                "realitySettings": {
+                    "show": true,
+                    "dest": "127.0.0.1:8444",
+                    "serverNames": ["example.org"],
+                    "privateKey": "CLheGKiHHrFS7BmMTxgRvQsgD8Zow2wbFUjE384OL1k",
+                    "shortIds": ["0123456789abcdef"]
+                }
+            }
+        },
+        {
+            "listen": "127.0.0.1",
+            "port": 8444,
+            "protocol": "vless",
+            "settings": {
+                "clients": [],
+                "decryption": "none"
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                    "certificates": [
+                        {
+                            "certificateFile": "/etc/ssl/v2ray/fullchain.pem",
+                            "keyFile": "/etc/ssl/v2ray/privkey.pem"
+                        }
+                    ]
+                }
+            }
+        }
+    ],
+    "outbounds": [
+        {
+            "protocol": "freedom",
+            "settings": {
+                "finalRules": [{ "action": "allow" }]
+            }
+        }
+    ]
+}"#;
+
+    #[tokio::test]
+    async fn test_vless_reality() -> anyhow::Result<()> {
+        initialize();
+        let host_port = alloc_docker_port();
+        let runner = get_xray_runner(VLESS_REALITY_SERVER_CONFIG, host_port).await?;
+        let mut public_key = [0; 32];
+        hex::decode_to_slice(
+            "30e4e38c5bc6dc661d3cfd853c02e8d74bee5269ae49fb12d857807e1703114b",
+            &mut public_key,
+        )?;
+        let reality = RealityClient::new(
+            "example.org".to_owned(),
+            public_key,
+            hex::decode("0123456789abcdef")?,
+        );
+        let handler = Arc::new(Handler::new(HandlerOptions {
+            name: "test-vless-reality".into(),
+            common_opts: Default::default(),
+            server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
+            port: 10002,
+            uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+            udp: true,
+            tls: Some(TransportLayer::Reality(reality)),
+            transport: None,
+            flow: None,
+        }));
 
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
     }

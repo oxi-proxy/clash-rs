@@ -8026,7 +8026,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/oxi-proxy/rustls.git?branch=watfaq%2F0.23.46#e2812c48a982a3db6a2abec62377ff7ff285046b"
+source = "git+https://github.com/oxi-proxy/rustls.git?branch=fix%2Freality-mlkem768#1bcf3127d57dd83ec4f4b2be3905caf51813a3cf"
 dependencies = [
  "aws-lc-rs",
  "log",

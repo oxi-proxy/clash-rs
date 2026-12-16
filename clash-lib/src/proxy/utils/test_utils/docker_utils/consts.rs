@@ -21,7 +21,7 @@ pub const IMAGE_TROJAN_GO: &str =
      05d55cda063b218aa968086ff91b68c425fa59db1a890391136c56af06374e66";
 pub const IMAGE_VMESS: &str = "v2fly/v2fly-core:v4.45.2";
 pub const IMAGE_VLESS: &str = "v2fly/v2fly-core:v4.45.2";
-pub const IMAGE_XRAY: &str = "teddysun/xray:26.3.27";
+pub const IMAGE_XRAY: &str = "teddysun/xray:26.11.9";
 pub const IMAGE_SOCKS5: &str = "v2fly/v2fly-core:v4.45.2";
 #[cfg(all(feature = "ssh", docker_test))]
 pub const IMAGE_OPENSSH: &str =
