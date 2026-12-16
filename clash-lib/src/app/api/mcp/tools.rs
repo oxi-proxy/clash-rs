@@ -861,31 +861,18 @@ impl ClashMcp {
         annotations(read_only_hint = true)
     )]
     async fn list_proxy_providers(&self) -> Result<CallToolResult, ErrorData> {
-        let res = self
-            .call_api(http::Method::GET, "/providers/proxies", None)
-            .await?;
-        let Some(all) = res
-            .structured_content
-            .as_ref()
-            .filter(|_| res.is_error != Some(true))
-        else {
-            return Ok(res);
-        };
-        let providers: Vec<Value> = all["providers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(name, p)| {
-                json!({
-                    "name": name,
-                    "type": p["type"],
-                    "vehicleType": p["vehicleType"],
-                    "updatedAt": p["updatedAt"],
-                    "proxies": p["proxies"].as_array().map_or(0, Vec::len),
-                    "subscriptionInfo": p["subscriptionInfo"],
-                })
-            })
-            .collect();
+        let mut providers = Vec::new();
+        for (name, provider) in self.comps().outbound_manager.get_proxy_providers() {
+            let info = to_json(&provider.as_map().await)?;
+            providers.push(json!({
+                "name": name,
+                "type": info["type"],
+                "vehicleType": info["vehicleType"],
+                "updatedAt": info["updatedAt"],
+                "proxies": provider.proxies().await.len(),
+                "subscriptionInfo": info["subscriptionInfo"],
+            }));
+        }
         ok(json!({ "providers": providers }))
     }
 
