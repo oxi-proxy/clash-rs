@@ -315,6 +315,8 @@ struct MatchQuery {
 struct MatchResponse {
     #[serde(rename = "match")]
     matched: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
 }
 
 async fn match_rule_provider(
@@ -347,8 +349,10 @@ async fn match_rule_provider(
     };
     router.populate_geo(&mut sess);
 
+    let rule = p.find_rule(&sess);
     axum::response::Json(MatchResponse {
-        matched: p.search(&sess),
+        matched: rule.is_some(),
+        rule,
     })
     .into_response()
 }

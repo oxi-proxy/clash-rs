@@ -18,20 +18,35 @@ pub struct DomainSet {
 }
 
 impl DomainSet {
+    #[cfg(test)]
     pub fn has(&self, key: &str) -> bool {
+        self.find(key).is_some()
+    }
+
+    /// The rule that matches `key`.
+    pub fn find(&self, key: &str) -> Option<String> {
         if self.labels.is_empty() {
-            return false;
+            return None;
         }
         let key = key.as_bytes();
         // The set holds reversed domains.
         let key_at = |i: usize| key[key.len() - 1 - i].to_ascii_lowercase();
 
-        // Branches still to try: a node, and how much of the key led to it.
-        let mut pending = vec![(0, 0)];
-        while let Some((node_id, matched)) = pending.pop() {
+        // The reversed rule up to the current node.
+        let mut path = Vec::with_capacity(key.len());
+        let rule = |path: &[u8]| path.iter().rev().map(|b| *b as char).collect();
+
+        // Branches still to try: a node, how much of the key led to it, and its
+        // label with the length of the path before it.
+        let mut pending = vec![(0, 0, None)];
+        while let Some((node_id, matched, step)) = pending.pop() {
+            if let Some((depth, label)) = step {
+                path.truncate(depth);
+                path.push(label);
+            }
             if matched == key.len() {
                 if get_bit(&self.leaves, node_id as isize) {
-                    return true;
+                    return Some(rule(&path));
                 }
                 continue;
             }
@@ -53,7 +68,8 @@ impl DomainSet {
                 }
                 let label = self.labels[bm_idx - node_id];
                 let matched = if label == COMPLEX_WILDCARD {
-                    return true;
+                    path.push(label);
+                    return Some(rule(&path));
                 } else if label == WILDCARD && key_at(matched) != DOMAIN_STEP {
                     (matched..key.len())
                         .find(|i| key_at(*i) == DOMAIN_STEP)
@@ -64,10 +80,11 @@ impl DomainSet {
                     continue;
                 };
                 // Labels lead to the nodes after the root in order.
-                pending.push((bm_idx - node_id + 1, matched));
+                let step = Some((path.len(), label));
+                pending.push((bm_idx - node_id + 1, matched, step));
             }
         }
-        false
+        None
     }
 
     #[cfg(test)]
@@ -80,7 +97,7 @@ impl DomainSet {
 }
 
 impl DomainSet {
-    /// `None` when the parts do not describe a trie. `has` indexes by them
+    /// `None` when the parts do not describe a trie. `find` indexes by them
     /// without further checks.
     pub(crate) fn from_mrs_parts(
         leaves: Vec<u64>,
@@ -493,7 +510,12 @@ mod tests {
             for _ in 0..10 {
                 let (host, _) = name(&labels[..5], 4);
                 let expected = rules.iter().any(|rule| rule_matches(rule, &host));
-                assert_eq!(set.has(&host), expected, "{rules:?} {host}");
+                let found = set.find(&host);
+                assert_eq!(found.is_some(), expected, "{rules:?} {host}");
+                assert!(
+                    found.iter().all(|rule| rule_matches(rule, &host)),
+                    "{rules:?} {host} {found:?}"
+                );
             }
         }
     }

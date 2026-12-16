@@ -50,7 +50,8 @@ pub enum RuleContent {
 pub struct FastClassicalRules {
     raw_rules: Vec<String>,
     exact_domains: std::collections::HashSet<String>,
-    domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<()>,
+    /// Indexes into `raw_rules`.
+    domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<usize>,
     domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
     ip_cidr: CidrTrie,
     asns: std::collections::HashSet<u32>,
@@ -78,46 +79,54 @@ impl FastClassicalRules {
         }
     }
 
-    pub fn search(&self, sess: &Session) -> bool {
+    /// The rule that matches `sess`, written as in `raw_rules`.
+    pub fn find_rule(&self, sess: &Session) -> Option<String> {
         if let Some(domain) = sess.destination.domain() {
             let domain_lower = domain.to_ascii_lowercase();
             if self.exact_domains.contains(&domain_lower) {
-                return true;
+                return Some(format!("Domain,{domain_lower}"));
             }
-            if self.domain_suffix_trie.search(domain).is_some() {
-                return true;
+            if let Some(&index) = self.domain_suffix_trie.search(domain) {
+                return self.raw_rules.get(index).cloned();
             }
-            if let Some(ref ac) = self.domain_keywords_ac
-                && (ac.is_match(domain)
-                    || unicode_domain(domain)
-                        .is_some_and(|domain| ac.is_match(&domain)))
-            {
-                return true;
+            if let Some(ref ac) = self.domain_keywords_ac {
+                let keyword = |domain: &str| {
+                    let keyword = &domain[ac.find(domain)?.range()];
+                    Some(format!("DomainKeyword,{}", keyword.to_ascii_lowercase()))
+                };
+                if let Some(rule) = keyword(domain)
+                    .or_else(|| keyword(unicode_domain(domain)?.as_ref()))
+                {
+                    return Some(rule);
+                }
             }
         }
 
-        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
-            && self.ip_cidr.contains(ip)
+        if let Some(net) = sess
+            .resolved_ip
+            .or(sess.destination.ip())
+            .and_then(|ip| self.ip_cidr.find(ip))
         {
-            return true;
+            return Some(format!("IPCIDR,{net}"));
         }
 
-        if sess.asn_number.is_some_and(|asn| self.asns.contains(&asn)) {
-            return true;
+        if let Some(asn) = sess.asn_number.filter(|asn| self.asns.contains(asn)) {
+            return Some(format!("IPASN,{asn}"));
         }
 
-        for rule in &self.other_rules {
-            if rule.apply(sess) {
-                return true;
-            }
-        }
-
-        false
+        self.other_rules
+            .iter()
+            .find(|rule| rule.apply(sess))
+            .map(|rule| raw_rule(rule.as_ref()))
     }
 
     pub fn list_rules(&self, limit: usize) -> Vec<String> {
         self.raw_rules.iter().take(limit).cloned().collect()
     }
+}
+
+fn raw_rule(rule: &dyn RuleMatcher) -> String {
+    format!("{},{}", rule.type_name(), rule.payload())
 }
 
 pub(super) struct RuleSet {
@@ -127,7 +136,11 @@ pub(super) struct RuleSet {
 
 #[async_trait]
 pub trait RuleProvider: Provider {
-    fn search(&self, sess: &Session) -> bool;
+    /// The rule that matches `sess`.
+    fn find_rule(&self, sess: &Session) -> Option<String>;
+    fn search(&self, sess: &Session) -> bool {
+        self.find_rule(sess).is_some()
+    }
     fn behavior(&self) -> RuleSetBehavior;
     fn should_find_process(&self) -> bool {
         false
@@ -372,14 +385,15 @@ impl RuleProviderImpl {
 
 #[async_trait]
 impl RuleProvider for RuleProviderImpl {
-    fn search(&self, sess: &Session) -> bool {
+    fn find_rule(&self, sess: &Session) -> Option<String> {
         match &self.rules().content {
-            RuleContent::Domain(set) => set.has(&sess.destination.host()),
+            RuleContent::Domain(set) => set.find(&sess.destination.host()),
             RuleContent::Ipcidr(trie) => sess
                 .resolved_ip
                 .or(sess.destination.ip())
-                .is_some_and(|ip| trie.contains(ip)),
-            RuleContent::Classical(fast) => fast.search(sess),
+                .and_then(|ip| trie.find(ip))
+                .map(|net| net.to_string()),
+            RuleContent::Classical(fast) => fast.find_rule(sess),
         }
     }
 
@@ -592,7 +606,7 @@ fn make_classical_rules(
                 true
             }
             RuleKind::DomainSuffix { domain_suffix, .. } => {
-                domain_suffix_trie.insert(domain_suffix, ());
+                domain_suffix_trie.insert(domain_suffix, raw_rules.len());
                 true
             }
             RuleKind::DomainKeyword { domain_keyword, .. } => {
@@ -612,11 +626,7 @@ fn make_classical_rules(
 
         let rule_matcher =
             map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None)?;
-        raw_rules.push(format!(
-            "{},{}",
-            rule_matcher.type_name(),
-            rule_matcher.payload()
-        ));
+        raw_rules.push(raw_rule(rule_matcher.as_ref()));
         if !indexed {
             other_rules.push(rule_matcher);
         }
@@ -1129,8 +1139,8 @@ mod tests {
             destination: SocksAddr::Domain("a.example.com".to_owned(), port),
             ..Default::default()
         };
-        assert!(rules.search(&sess(443)));
-        assert!(!rules.search(&sess(80)));
+        assert!(rules.find_rule(&sess(443)).is_some());
+        assert!(rules.find_rule(&sess(80)).is_none());
         Ok(())
     }
 
@@ -1145,15 +1155,15 @@ mod tests {
             None,
         )?;
         for (domain, expected) in [
-            ("xn--meinbcher-u9a.test", true),
-            ("my-SHOP.test", true),
-            ("other.test", false),
+            ("xn--meinbcher-u9a.test", Some("DomainKeyword,b\u{fc}cher")),
+            ("my-SHOP.test", Some("DomainKeyword,shop")),
+            ("other.test", None),
         ] {
             let sess = Session {
                 destination: SocksAddr::Domain(domain.into(), 443),
                 ..Default::default()
             };
-            assert_eq!(rules.search(&sess), expected, "{domain}");
+            assert_eq!(rules.find_rule(&sess).as_deref(), expected, "{domain}");
         }
         Ok(())
     }
@@ -1165,10 +1175,65 @@ mod tests {
             None,
             None,
         )?;
-        assert!(rules.search(&Session {
+        let sess = Session {
             destination: SocksAddr::Domain("example.com".to_owned(), 443),
             ..Default::default()
-        }));
+        };
+        assert!(rules.find_rule(&sess).is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_rule_names_the_matching_rule() -> anyhow::Result<()> {
+        for (behavior, rules, target, expected) in [
+            (
+                RuleSetBehavior::Domain,
+                vec!["+.example.com", "*.test.org"],
+                "a.b.example.com:443",
+                "+.example.com",
+            ),
+            (
+                RuleSetBehavior::Domain,
+                vec!["+.example.com", "*.test.org"],
+                "a.test.org:443",
+                "*.test.org",
+            ),
+            (
+                RuleSetBehavior::Ipcidr,
+                vec!["10.0.0.0/8", "10.1.0.0/16"],
+                "10.1.2.3:443",
+                "10.1.0.0/16",
+            ),
+            (
+                RuleSetBehavior::Classical,
+                vec!["DOMAIN,a.com", "DOMAIN-SUFFIX,b.com"],
+                "A.com:443",
+                "Domain,a.com",
+            ),
+            (
+                RuleSetBehavior::Classical,
+                vec!["DOMAIN,a.com", "DOMAIN-SUFFIX,b.com"],
+                "www.b.com:443",
+                "DomainSuffix,b.com",
+            ),
+            (
+                RuleSetBehavior::Classical,
+                vec!["IP-CIDR,10.0.0.0/8", "DST-PORT,80"],
+                "10.1.2.3:443",
+                "IPCIDR,10.0.0.0/8",
+            ),
+        ] {
+            let provider = RuleProviderImpl::new(RuleProviderOptions {
+                inline_rules: Some(rules.into_iter().map(str::to_owned).collect()),
+                ..RuleProviderOptions::for_test("test", behavior)
+            });
+            provider.initialize().await?;
+            let sess = Session {
+                destination: target.parse()?,
+                ..Default::default()
+            };
+            assert_eq!(provider.find_rule(&sess).as_deref(), Some(expected));
+        }
         Ok(())
     }
 }
