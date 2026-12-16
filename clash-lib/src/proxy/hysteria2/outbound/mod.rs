@@ -41,6 +41,7 @@ use std::{
     net::SocketAddr,
     num::ParseIntError,
     path::PathBuf,
+    pin::Pin,
     str::FromStr,
     sync::{
         Arc, Weak,
@@ -523,6 +524,8 @@ pub struct HysteriaConnection {
 
 impl HysteriaConnection {
     const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    const STREAM_DRAIN_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(30);
 
     pub fn new(
         conn: Arc<quinn::Connection>,
@@ -563,6 +566,7 @@ impl HysteriaConnection {
         sess: &Session,
     ) -> std::io::Result<AnyStream> {
         let (mut tx, rx) = self.conn.open_bi().await?;
+        let acknowledged = tx.stopped();
         tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination)
             .await?;
@@ -598,7 +602,14 @@ impl HysteriaConnection {
         // Keep payload bytes read in the same chunk as the response.
         let parts = framed_rx.into_parts();
         let stream = join_prefixed(&parts.read_buf, parts.io, tx);
-        Ok(Box::new(Guarded::new(stream, self)))
+        // Keeps the connection open until the server has all of the stream.
+        let drain = async move {
+            let _ =
+                tokio::time::timeout(Self::STREAM_DRAIN_TIMEOUT, acknowledged).await;
+            drop(self);
+        };
+        let guard = StreamGuard(Some(Box::pin(drain)));
+        Ok(Box::new(Guarded::new(stream, guard)))
     }
 
     pub async fn connect_udp(
@@ -733,6 +744,19 @@ impl HysteriaConnection {
     }
 }
 
+/// Runs its future once the stream it guards was dropped.
+struct StreamGuard(Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Some(drain) = self.0.take()
+        {
+            runtime.spawn(drain);
+        }
+    }
+}
+
 impl Drop for HysteriaConnection {
     fn drop(&mut self) {
         let conn = self.conn.clone();
@@ -741,7 +765,7 @@ impl Drop for HysteriaConnection {
             return;
         };
         runtime.spawn(async move {
-            // Closing discards what the last user wrote but is not sent yet.
+            // Closing discards datagrams that are not sent yet.
             let _ = tokio::time::timeout(Self::DRAIN_TIMEOUT, conn.closed()).await;
             conn.close(0u32.into(), b"");
             drop(h3);
@@ -1040,9 +1064,15 @@ mod lifetime_tests {
         let last = vec![1; 1 << 20];
         stream.write_all(&last).await?;
         drop(stream);
-        assert_eq!(client.strong_count(), 0);
-        let received = timeout(Duration::from_secs(5), rx.read_to_end(last.len()));
+        assert_eq!(client.strong_count(), 1, "closed with data left to send");
+        let received = timeout(Duration::from_secs(30), rx.read_to_end(last.len()));
         assert!(received.await?? == last);
+        timeout(Duration::from_secs(5), async {
+            while client.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
         timeout(Duration::from_secs(10), conn.closed()).await?;
         Ok(())
     }
