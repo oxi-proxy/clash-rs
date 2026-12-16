@@ -455,6 +455,10 @@ impl ClashMcp {
                     .collect();
                 info["members"] = Value::Array(detail);
             }
+            // Delays by test URL are for dashboards, and can be long.
+            if let Some(info) = info.as_object_mut() {
+                info.remove("extra");
+            }
             return ok(info);
         }
         let all = to_json(&om.get_proxies().await)?;
