@@ -12,7 +12,7 @@ use crate::{
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, LazyLock, OnceLock, RwLock},
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -219,9 +219,7 @@ pub fn start_scaffold_with_overrides(
     });
     let config: InternalConfig = opts.config.try_parse()?;
     let cwd = opts.cwd.unwrap_or_else(|| ".".to_string());
-    let (log_tx, _) = broadcast::channel(100);
-
-    let log_collector = app::logging::EventCollector::new(vec![log_tx.clone()]);
+    let log_collector = app::logging::EventCollector::new(vec![LOG_TX.clone()]);
 
     app::logging::setup_logging(
         config.general.log_level,
@@ -236,8 +234,15 @@ pub fn start_scaffold_with_overrides(
         token_guard.push(shutdown_token.clone());
     }
     let result = rt.block_on(async {
-        match start(config, cwd, config_path, log_tx, shutdown_token, overrides)
-            .await
+        match start(
+            config,
+            cwd,
+            config_path,
+            LOG_TX.clone(),
+            shutdown_token,
+            overrides,
+        )
+        .await
         {
             Err(e) => {
                 eprintln!("start error: {e}");
@@ -251,6 +256,11 @@ pub fn start_scaffold_with_overrides(
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     result
 }
+
+/// Log events for the API. Shared by every instance, as the subscriber that
+/// feeds it is installed once per process.
+static LOG_TX: LazyLock<broadcast::Sender<LogEvent>> =
+    LazyLock::new(|| broadcast::channel(100).0);
 
 /// How long to wait for leftover tasks once an instance has stopped.
 const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration =
@@ -291,13 +301,11 @@ pub fn start_scaffold_instance(
         .build()
         .expect("Failed to build runtime");
 
-        let (log_tx, _) = tokio::sync::broadcast::channel(100);
-
         if let Err(e) = rt.block_on(start(
             config,
             cwd,
             config_path,
-            log_tx,
+            LOG_TX.clone(),
             token_clone,
             StartupOverrides::default(),
         )) {

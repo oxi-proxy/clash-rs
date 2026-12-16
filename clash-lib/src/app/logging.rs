@@ -135,12 +135,20 @@ pub(crate) fn effective_log_level() -> LogLevel {
     }
 }
 
+/// Installs the subscriber once per process. Later calls, e.g. when a host
+/// restarts the core, only apply `level`.
 pub fn setup_logging(
     level: LogLevel,
     collector: EventCollector,
     cwd: &str,
     log_file: Option<String>,
 ) {
+    if manages_log_level() {
+        if let Err(e) = set_log_level(level) {
+            eprintln!("Failed to set log level: {e}");
+        }
+        return;
+    }
     LOGGING.get_or_init(|| {
         LogTracer::init().unwrap_or_else(|e| {
             eprintln!(
