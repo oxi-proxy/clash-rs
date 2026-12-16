@@ -169,7 +169,7 @@ pub struct ProxyHealth {
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
     check_semaphore: Arc<Semaphore>,
-    /// Like `check_semaphore`, for tests a user is waiting for.
+    /// Like `check_semaphore`, for tests a user is waiting for (default 100).
     manual_semaphore: Arc<Semaphore>,
     /// See [`ProxyHealth::shutdown_token`].
     shutdown: CancellationToken,
@@ -238,8 +238,7 @@ impl ProxyHealth {
         let concurrency = std::env::var("CLASH_RS_HEALTHCHECK_CONCURRENCY")
             .ok()
             .and_then(|s| s.parse().ok())
-            .filter(|v: &usize| *v > 0)
-            .unwrap_or(8);
+            .filter(|v: &usize| *v > 0);
         Self {
             unified_delay: Arc::new(AtomicBool::new(unified_delay)),
             dns_resolver,
@@ -248,8 +247,10 @@ impl ProxyHealth {
             fw_mark,
             check_round: Arc::new(AtomicU64::new(0)),
             backoff_rounds,
-            check_semaphore: Arc::new(Semaphore::new(concurrency)),
-            manual_semaphore: Arc::new(Semaphore::new(MANUAL_TEST_CONCURRENCY)),
+            check_semaphore: Arc::new(Semaphore::new(concurrency.unwrap_or(8))),
+            manual_semaphore: Arc::new(Semaphore::new(
+                concurrency.unwrap_or(MANUAL_TEST_CONCURRENCY),
+            )),
             shutdown: CancellationToken::new(),
             url_tests: Default::default(),
             finished_url_tests: Default::default(),
