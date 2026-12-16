@@ -27,6 +27,7 @@ Full user documentation — including features, supported platforms, installatio
 - [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/) — Desktop/mobile clients and built-in or external dashboards
 - [Configuration Reference](https://docs.oxi-proxy.dev/clash/en/config/) — [Inbounds](https://docs.oxi-proxy.dev/clash/en/config/inbounds/), [Outbounds](https://docs.oxi-proxy.dev/clash/en/config/outbounds/), [DNS](https://docs.oxi-proxy.dev/clash/en/config/dns/), [TUN](https://docs.oxi-proxy.dev/clash/en/config/tun/), [Proxy Groups](https://docs.oxi-proxy.dev/clash/en/config/proxy-groups/), [Rules](https://docs.oxi-proxy.dev/clash/en/config/rules/), and [Providers](https://docs.oxi-proxy.dev/clash/en/config/providers/)
 - [Mihomo Compatibility & Safe Paths](https://docs.oxi-proxy.dev/clash/en/guides/compatibility/) — Migration guide and path confinement rules
+- [WebAssembly Plugins](https://docs.oxi-proxy.dev/clash/en/config/outbounds/plugin/) — Add custom outbound protocols (needs a build with the `plugin` feature, such as `plus`), and [write your own](https://docs.oxi-proxy.dev/clash/en/development/wasm-plugins/)
 - [REST API & Controller](https://docs.oxi-proxy.dev/clash/en/guides/api/) — HTTP/WebSocket controller API
 - [Developer Guide](https://docs.oxi-proxy.dev/clash/en/development/) — Workspace layout, concurrency, graceful shutdown, and error handling
 
