@@ -46,6 +46,10 @@ type FinishedUrlTest =
 
 /// Finished tests are kept this long so automatic checks can reuse them.
 const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
+const MAX_DELAY_HISTORY: usize = 10;
+/// API clients choose the test URL, so only the latest ones are kept.
+const MAX_TEST_URLS: usize = 10;
+
 #[derive(Clone, Serialize)]
 pub struct DelayHistory {
     time: DateTime<Utc>,
@@ -53,9 +57,25 @@ pub struct DelayHistory {
     delay: Duration,
 }
 
+/// Results of the tests against one URL.
+#[derive(Clone, Default, Serialize)]
+pub struct UrlHealth {
+    alive: bool,
+    history: VecDeque<DelayHistory>,
+}
+
+fn push_delay(history: &mut VecDeque<DelayHistory>, delay: DelayHistory) {
+    if history.len() == MAX_DELAY_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(delay);
+}
+
 struct ProxyState {
     alive: bool,
+    /// Tests against any URL.
     delay_history: VecDeque<DelayHistory>,
+    url_health: hashlink::LruCache<String, UrlHealth>,
     /// Consecutive failure count for fixed-interval backoff.
     /// Incremented on failure, reset to 0 on success.
     /// Used by `check()` to skip dead proxies: after 3+ consecutive
@@ -81,6 +101,7 @@ impl Default for ProxyState {
             // Until a test fails.
             alive: true,
             delay_history: VecDeque::new(),
+            url_health: hashlink::LruCache::new(MAX_TEST_URLS),
             consecutive_failures: 0,
             last_test_round: 0,
             rounds_since_test: 0,
@@ -467,23 +488,35 @@ impl ProxyHealth {
         }
     }
 
-    /// Liveness and delay history read together, so a check finishing in
-    /// between cannot pair a stale `alive` with fresh history.
+    /// Liveness, delay history and the results by test URL read together, so a
+    /// check finishing in between cannot pair a stale `alive` with fresh
+    /// history.
     pub async fn alive_and_history(
         &self,
         proxy: &AnyOutboundHandler,
-    ) -> (bool, Vec<DelayHistory>) {
+    ) -> (bool, Vec<DelayHistory>, HashMap<String, UrlHealth>) {
         self.proxy_state.read().await.get(proxy).map_or_else(
-            || (true, Vec::new()),
-            |state| (state.alive, state.delay_history.iter().cloned().collect()),
+            || (true, Vec::new(), HashMap::new()),
+            |state| {
+                (
+                    state.alive,
+                    state.delay_history.iter().cloned().collect(),
+                    state
+                        .url_health
+                        .iter()
+                        .map(|(url, health)| (url.clone(), health.clone()))
+                        .collect(),
+                )
+            },
         )
     }
 
+    /// `test` is the URL and delay of the test that found `alive`.
     pub async fn report_alive(
         &self,
         proxy: &AnyOutboundHandler,
         alive: bool,
-        history: Option<DelayHistory>,
+        test: Option<(&str, DelayHistory)>,
     ) {
         let mut state = self.proxy_state.write().await;
         let mut entry = state.entry(proxy);
@@ -492,11 +525,13 @@ impl ProxyHealth {
         if alive {
             entry.consecutive_failures = 0;
         }
-        if let Some(ins) = history {
-            entry.delay_history.push_back(ins);
-            if entry.delay_history.len() > 10 {
-                entry.delay_history.pop_front();
-            }
+        if let Some((url, delay)) = test {
+            push_delay(&mut entry.delay_history, delay.clone());
+            // Inserting again marks the URL as the latest one.
+            let mut by_url = entry.url_health.remove(url).unwrap_or_default();
+            by_url.alive = alive;
+            push_delay(&mut by_url.history, delay);
+            entry.url_health.insert(url.to_owned(), by_url);
         }
     }
 
@@ -510,10 +545,13 @@ impl ProxyHealth {
         self.report_alive(
             proxy,
             alive,
-            Some(DelayHistory {
-                time: Utc::now(),
-                delay,
-            }),
+            Some((
+                "http://test/",
+                DelayHistory {
+                    time: Utc::now(),
+                    delay,
+                },
+            )),
         )
         .await;
     }
@@ -788,13 +826,16 @@ impl ProxyHealth {
         self.report_alive(
             outbound,
             result.is_ok(),
-            Some(DelayHistory {
-                time: Utc::now(),
-                delay: result
-                    .as_ref()
-                    .map(|(actual, _)| *actual)
-                    .unwrap_or_default(),
-            }),
+            Some((
+                url,
+                DelayHistory {
+                    time: Utc::now(),
+                    delay: result
+                        .as_ref()
+                        .map(|(actual, _)| *actual)
+                        .unwrap_or_default(),
+                },
+            )),
         )
         .await;
 
@@ -840,7 +881,10 @@ impl ProxyHealth {
 #[cfg(test)]
 mod tests {
     use crate::{
-        app::{dns::MockClashResolver, remote_content_manager},
+        app::{
+            dns::MockClashResolver,
+            remote_content_manager::{self, DelayHistory, MAX_TEST_URLS},
+        },
         config::internal::proxy::PROXY_DIRECT,
         proxy::{
             AnyOutboundHandler, direct,
@@ -849,6 +893,7 @@ mod tests {
         },
         tests::initialize,
     };
+    use chrono::Utc;
     use futures::TryFutureExt;
     use httpmock::{Method::GET, MockServer};
     use std::{net::Ipv4Addr, sync::Arc, time::Duration};
@@ -914,6 +959,44 @@ mod tests {
         assert!(health.alive(&new[0]).await);
         assert!(!health.alive(&new[1]).await);
         assert!(health.alive(&new[2]).await);
+    }
+
+    #[tokio::test]
+    async fn results_are_kept_by_test_url() {
+        let health =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let node = proxy("node");
+        let report = async |url: &str, alive, millis| {
+            let delay = DelayHistory {
+                time: Utc::now(),
+                delay: Duration::from_millis(millis),
+            };
+            health.report_alive(&node, alive, Some((url, delay))).await;
+        };
+        report("http://a/", true, 50).await;
+        report("http://b/", false, 0).await;
+
+        let (alive, history, by_url) = health.alive_and_history(&node).await;
+        assert!(!alive);
+        assert_eq!(history.len(), 2);
+        let result = |url: &str| {
+            by_url.get(url).map(|health| {
+                let delays = health.history.iter().map(|h| h.delay.as_millis());
+                (health.alive, delays.collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(result("http://a/"), Some((true, vec![50])));
+        assert_eq!(result("http://b/"), Some((false, vec![0])));
+
+        // The URLs used longest ago are dropped.
+        report("http://a/", true, 60).await;
+        for i in 1..MAX_TEST_URLS {
+            report(&format!("http://{i}/"), true, 10).await;
+        }
+        let (.., by_url) = health.alive_and_history(&node).await;
+        assert_eq!(by_url.len(), MAX_TEST_URLS);
+        assert!(by_url.contains_key("http://a/"));
+        assert!(!by_url.contains_key("http://b/"));
     }
 
     #[tokio::test]

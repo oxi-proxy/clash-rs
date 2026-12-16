@@ -2096,7 +2096,7 @@ async fn test_patch_mode_does_not_block_get_configs() {
 /// Test `GET /proxies/DIRECT/delay` using a local mock HTTP server as the
 /// target so the result is deterministic and independent of external network.
 #[tokio::test(flavor = "current_thread")]
-async fn test_proxy_delay_direct() {
+async fn test_proxy_delay_direct() -> anyhow::Result<()> {
     let mock_server = httpmock::MockServer::start();
     mock_server.mock(|when, then| {
         when.method(httpmock::Method::GET).path("/");
@@ -2132,6 +2132,14 @@ async fn test_proxy_delay_direct() {
         json.get("overall").and_then(|v| v.as_u64()).is_some(),
         "response should have a numeric 'overall' field"
     );
+
+    let url = format!("http://127.0.0.1:{api_port}/proxies");
+    let response = send_http_request(url.parse()?, auth_get(&url)).await?;
+    let proxies = parse_json(response).await;
+    let by_url = &proxies["proxies"]["DIRECT"]["extra"][mock_server.url("/")];
+    assert_eq!(by_url["alive"], true);
+    assert_eq!(by_url["history"][0]["delay"], json["delay"]);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

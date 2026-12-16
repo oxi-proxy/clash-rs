@@ -277,7 +277,8 @@ impl OutboundManager {
         proxy: &AnyOutboundHandler,
         name: &str,
     ) {
-        let (alive, history) = self.proxy_health.alive_and_history(proxy).await;
+        let (alive, history, extra) =
+            self.proxy_health.alive_and_history(proxy).await;
         let support_udp = proxy.support_udp().await;
 
         let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
@@ -296,10 +297,8 @@ impl OutboundManager {
         m.insert("dialer-proxy".to_string(), Box::new(""));
         m.insert("routing-mark".to_string(), Box::new(0));
         m.insert("provider-name".to_string(), Box::new(""));
-        m.insert(
-            "extra".to_string(),
-            Box::new(HashMap::<String, String>::new()),
-        );
+        // Dashboards read the delays of each group's test URL from here.
+        m.insert("extra".to_string(), Box::new(extra));
     }
 
     /// Wraps [`ProxyHealth::check`] so that `proxy_health` is not exposed.
