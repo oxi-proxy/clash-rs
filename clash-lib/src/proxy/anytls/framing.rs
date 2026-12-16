@@ -11,6 +11,9 @@ pub(crate) const CMD_FIN: u8 = 3;
 pub(crate) const CMD_SETTINGS: u8 = 4;
 pub(crate) const CMD_ALERT: u8 = 5;
 pub(crate) const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
+pub(crate) const CMD_SYNACK: u8 = 7;
+pub(crate) const CMD_HEART_REQUEST: u8 = 8;
+pub(crate) const CMD_HEART_RESPONSE: u8 = 9;
 pub(crate) const CMD_SERVER_SETTINGS: u8 = 10;
 
 /// `CMD(1) | StreamID(u32-BE) | DataLen(u16-BE)`
@@ -35,6 +38,17 @@ pub(crate) async fn read_frame(
     Ok((command, stream_id, data))
 }
 
+pub(crate) fn put_frame_header(
+    buf: &mut impl BufMut,
+    command: u8,
+    stream_id: u32,
+    data_len: u16,
+) {
+    buf.put_u8(command);
+    buf.put_u32(stream_id);
+    buf.put_u16(data_len);
+}
+
 /// Encode one AnyTLS frame.
 pub(crate) fn encode_frame(
     command: u8,
@@ -48,9 +62,7 @@ pub(crate) fn encode_frame(
         ));
     }
     let mut buf = BytesMut::with_capacity(FRAME_HEADER_LEN + data.len());
-    buf.put_u8(command);
-    buf.put_u32(stream_id);
-    buf.put_u16(data.len() as u16);
+    put_frame_header(&mut buf, command, stream_id, data.len() as u16);
     buf.put_slice(data);
     Ok(buf)
 }

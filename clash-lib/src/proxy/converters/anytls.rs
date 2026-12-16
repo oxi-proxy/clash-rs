@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use tracing::warn;
 
 use crate::{
@@ -5,7 +7,7 @@ use crate::{
     config::internal::proxy::OutboundAnytls,
     proxy::{
         HandlerCommonOptions,
-        anytls::{Handler, HandlerOptions},
+        anytls::{Handler, HandlerOptions, PoolOptions},
         transport::{TLSOptions, TlsClient, TransportLayer},
     },
 };
@@ -31,22 +33,6 @@ impl TryFrom<&OutboundAnytls> for Handler {
                 s.common_opts.server
             );
         }
-        if s.fingerprint.is_some() {
-            warn!(
-                "anytls certificate fingerprint pinning is parsed but not applied \
-                 yet for {}",
-                s.common_opts.name
-            );
-        }
-        if s.idle_session_check_interval.is_some()
-            || s.idle_session_timeout.is_some()
-            || s.min_idle_session.is_some()
-        {
-            warn!(
-                "anytls idle-session fields are parsed but not applied yet for {}",
-                s.common_opts.name
-            );
-        }
         Ok(Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
@@ -70,10 +56,20 @@ impl TryFrom<&OutboundAnytls> for Handler {
                         s.client_fingerprint.as_deref(),
                         &s.common_opts.name,
                     ),
+                    fingerprint: s.fingerprint.clone(),
                 })?;
                 Some(TransportLayer::Tls(client))
             },
             transport: None,
+            pool: PoolOptions {
+                check_interval: s
+                    .idle_session_check_interval
+                    .map(Duration::from_secs),
+                idle_timeout: s.idle_session_timeout.map(Duration::from_secs),
+                min_idle: s
+                    .min_idle_session
+                    .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+            },
         }))
     }
 }

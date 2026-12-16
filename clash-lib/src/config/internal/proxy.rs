@@ -417,18 +417,20 @@ pub struct OutboundAnytls {
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
     pub fingerprint: Option<String>,
     /// Make the ClientHello look like a browser's. `chrome`, and the Chromium
     /// based `edge`, `android`, `360` and `qq`, all look like Chrome, as does
     /// `random`. Others are ignored with a warning.
     pub client_fingerprint: Option<String>,
     pub udp: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Seconds between checks for idle sessions. 30 by default and for values
+    /// up to 5.
     pub idle_session_check_interval: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Seconds before an idle session is closed. 30 by default and for values
+    /// up to 5.
     pub idle_session_timeout: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Idle sessions to keep after the timeout. 0 by default.
     pub min_idle_session: Option<u64>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
