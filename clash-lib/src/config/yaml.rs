@@ -166,6 +166,16 @@ mod tests {
     }
 
     #[test]
+    fn unquoted_ipv6_may_end_with_colons() -> Result<(), crate::Error> {
+        let value = super::parse("[{a: 2001:db8::, b: 1}, {a: 2001:db8::}]")?;
+        for item in [&value[0], &value[1]] {
+            assert_eq!(item["a"], "2001:db8::");
+        }
+        assert_eq!(value[0]["b"], 1);
+        Ok(())
+    }
+
+    #[test]
     fn syntax_error_shows_the_line() {
         assert_error(
             "port: 1\nproxies:\n  - name: a\n    type: ss\n   server: x\n",

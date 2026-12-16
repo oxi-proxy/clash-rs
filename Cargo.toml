@@ -47,4 +47,6 @@ needless_collect = "deny"
 [patch.crates-io]
 rustls = { git = "https://github.com/oxi-proxy/rustls.git", branch = "watfaq/0.23.46" }
 tokio-rustls = { git = "https://github.com/oxi-proxy/tokio-rustls.git", branch = "watfaq/0.26.4" }
+# Until https://github.com/yaml/libyaml-rs/pull/1 is released.
+libyaml-rs = { git = "https://github.com/oxi-proxy/libyaml-rs.git", branch = "flow-plain-scalar-colon" }
 

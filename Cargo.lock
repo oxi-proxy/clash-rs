@@ -4965,8 +4965,7 @@ dependencies = [
 [[package]]
 name = "libyaml-rs"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
+source = "git+https://github.com/oxi-proxy/libyaml-rs.git?branch=flow-plain-scalar-colon#957b6b9749b1d0c713663aa21d50ed9c19272740"
 
 [[package]]
 name = "linux-raw-sys"
