@@ -417,7 +417,7 @@ pub struct OutboundAnytls {
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
     pub fingerprint: Option<String>,
     /// Parsed for config compatibility; currently not applied by the runtime.
     pub client_fingerprint: Option<String>,

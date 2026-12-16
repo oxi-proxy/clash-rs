@@ -30,9 +30,9 @@ impl TryFrom<&OutboundAnytls> for Handler {
                 s.common_opts.server
             );
         }
-        if s.fingerprint.is_some() || s.client_fingerprint.is_some() {
+        if s.client_fingerprint.is_some() {
             warn!(
-                "anytls fingerprint fields are parsed but not applied yet for {}",
+                "anytls client-fingerprint is parsed but not applied yet for {}",
                 s.common_opts.name
             );
         }
@@ -64,6 +64,7 @@ impl TryFrom<&OutboundAnytls> for Handler {
                         .unwrap_or_else(|| DEFAULT_ALPN.map(str::to_owned).to_vec()),
                     tls_cert: s.tls_cert.clone(),
                     tls_key: s.tls_key.clone(),
+                    fingerprint: s.fingerprint.clone(),
                 })?;
                 Some(TransportLayer::Tls(client))
             },

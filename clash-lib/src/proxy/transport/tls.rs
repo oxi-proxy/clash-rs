@@ -25,6 +25,8 @@ pub struct TLSOptions {
     /// File path or inline PEM client private key for mTLS.
     /// Must be set together with `tls_cert`.
     pub tls_key: Option<String>,
+    /// SHA-256 of the server's certificate. Replaces the other checks.
+    pub fingerprint: Option<String>,
 }
 
 pub struct Client {
@@ -39,8 +41,10 @@ pub struct Client {
 
 impl Client {
     pub fn new(opts: TLSOptions) -> io::Result<Self> {
-        let verifier =
-            Arc::new(DefaultTlsVerifier::new(None, opts.skip_cert_verify));
+        let verifier = Arc::new(DefaultTlsVerifier::new(
+            opts.fingerprint,
+            opts.skip_cert_verify,
+        ));
         let mut tls_config = build_tls_client_config(
             verifier,
             opts.tls_cert.as_deref(),
@@ -103,4 +107,46 @@ impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream
 impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream
     for tokio_rustls::server::TlsStream<S>
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::{
+            tls::resolve_server_cert_and_key,
+            utils::{encode_hex, sha256},
+        },
+        proxy::transport::Transport,
+    };
+
+    #[tokio::test]
+    async fn fingerprint_pins_the_certificate() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let (certs, key) = resolve_server_cert_and_key(None, None, "test")?;
+        let pin = encode_hex(&sha256(&certs[0]));
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+        for (fingerprint, trusted) in [
+            (Some(pin), true),
+            (Some("00".repeat(32)), false),
+            (None, false),
+        ] {
+            let client = Client::new(TLSOptions {
+                sni: "localhost".to_owned(),
+                fingerprint,
+                ..Default::default()
+            })?;
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (result, _) = tokio::join!(
+                client.proxy_stream(Box::new(near)),
+                acceptor.accept(far)
+            );
+            assert_eq!(result.is_ok(), trusted);
+        }
+        Ok(())
+    }
 }
