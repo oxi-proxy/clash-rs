@@ -1334,13 +1334,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clash-ffi"
-version = "0.12.2"
-dependencies = [
- "clash-lib",
-]
-
-[[package]]
 name = "clash-lib"
 version = "0.12.2"
 dependencies = [

@@ -5,7 +5,6 @@ members = [
     "clash-bin",
     "clash-lib",
     "clash-doc",
-    "clash-ffi",
     "clash-dns",
     "clash-netstack"
 ]

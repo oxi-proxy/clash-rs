@@ -6,11 +6,10 @@ ClashRS is a custom protocol, rule-based network proxy software written in Rust.
 
 ## Workspace Structure
 
-This is a Rust workspace with six main crates:
+This is a Rust workspace with five main crates:
 - `clash-bin/` - Main binary executable
 - `clash-lib/` - Core library containing all proxy logic
 - `clash-doc/` - Documentation generation
-- `clash-ffi/` - FFI bindings for mobile platforms
 - `clash-dns/` - DNS resolution components
 - `clash-netstack/` - Network stack implementation
 
@@ -116,7 +115,6 @@ The commit SHA is also emitted separately as `CLASH_GIT_SHA_SHORT` and exposed v
 
 ## Platform-Specific Notes
 
-- **iOS/macOS**: Use `scripts/build_apple.sh` to build XCFramework
 - **Windows**: TUN embeds Wintun on x86, x64, and ARM64 MSVC targets. Other Windows targets load `wintun.dll` through `tun-rs`.
 - **Linux**: Enhanced with platform-specific UDP socket optimizations
 

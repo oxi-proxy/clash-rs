@@ -54,19 +54,6 @@ mcp:
 
   桌面端客户端与 Web 面板请参阅[图形客户端与 Web 面板](https://docs.oxi-proxy.dev/clash/zh/quick-start/gui/)。
 
-## 🍎 FFI（Apple 平台）
-
-为 iOS 与 macOS 构建 XCFramework：
-
-```shell
-git clone https://github.com/oxi-proxy/clash-rs.git
-cd clash-rs
-chmod +x scripts/build_apple.sh
-./scripts/build_apple.sh
-```
-
-执行后将在 `build` 目录下生成 `build/clashrs.xcframework`。
-
 ## 💰 赞助商
 
 - [Fast Access Cloud](https://fast-access.cloud/)

@@ -9,7 +9,6 @@ target/
 /bazel-*
 /output/
 rust-project.json
-/build/
 /qemu-test/
 docs
 !/.github/docs/

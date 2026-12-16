@@ -54,19 +54,6 @@ mcp:
 
   For desktop clients and Web dashboards, see [GUI Clients & Web Dashboard](https://docs.oxi-proxy.dev/clash/en/quick-start/gui/).
 
-## 🍎 FFI (Apple Platforms)
-
-To build an XCFramework for iOS and macOS:
-
-```shell
-git clone https://github.com/oxi-proxy/clash-rs.git
-cd clash-rs
-chmod +x scripts/build_apple.sh
-./scripts/build_apple.sh
-```
-
-This generates `build/clashrs.xcframework`.
-
 ## 💰 Sponsors
 
 - [Fast Access Cloud](https://fast-access.cloud/)
