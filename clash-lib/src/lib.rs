@@ -257,8 +257,8 @@ pub fn start_scaffold_with_overrides(
     result
 }
 
-/// Log events for the API. Shared by every instance, as the subscriber that
-/// feeds it is installed once per process.
+/// Log events for the API of `start_scaffold`. Kept across restarts, as the
+/// subscriber that feeds it is installed once per process.
 static LOG_TX: LazyLock<broadcast::Sender<LogEvent>> =
     LazyLock::new(|| broadcast::channel(100).0);
 
@@ -301,11 +301,13 @@ pub fn start_scaffold_instance(
         .build()
         .expect("Failed to build runtime");
 
+        let (log_tx, _) = tokio::sync::broadcast::channel(100);
+
         if let Err(e) = rt.block_on(start(
             config,
             cwd,
             config_path,
-            LOG_TX.clone(),
+            log_tx,
             token_clone,
             StartupOverrides::default(),
         )) {
