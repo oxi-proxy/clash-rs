@@ -14,11 +14,20 @@ use crate::Error;
 /// Lines shown before and after the offending one.
 const CONTEXT: usize = 2;
 
+/// Characters shown of a long line.
+const WIDTH: usize = 80;
+
 /// Parse YAML and resolve its merge keys.
 pub fn parse(input: impl AsRef<[u8]>) -> Result<Value, Error> {
     let input = input.as_ref();
     serde_yaml::from_slice(input)
         .and_then(|mut value: Value| {
+            // Such as a base64 subscription; serde's error would quote it all.
+            if value.is_string() {
+                return Err(serde_yaml::Error::custom(
+                    "expected a mapping, found a string",
+                ));
+            }
             value.apply_merge()?;
             Ok(value)
         })
@@ -142,15 +151,22 @@ fn describe(text: &str, error: &str, at: Option<Location>) -> Error {
         let line = at.line().min(count);
         let width = (line + CONTEXT).min(count).to_string().len();
         let first = line.saturating_sub(CONTEXT).max(1);
+        // Cut long lines around the error: the whole file can be one line.
+        let skip = at.column().saturating_sub(WIDTH / 2);
+        let skip = match text.lines().nth(line.saturating_sub(1)) {
+            Some(content) if content.chars().nth(WIDTH).is_some() => skip,
+            _ => 0,
+        };
         for (n, content) in (1..)
             .zip(text.lines())
             .skip(first - 1)
             .take(line + CONTEXT + 1 - first)
         {
             let marker = if n == line { '>' } else { ' ' };
+            let content: String = content.chars().skip(skip).take(WIDTH).collect();
             message += &format!("\n{marker} {n:>width$} | {content}");
             if n == at.line() {
-                let column = at.column();
+                let column = at.column() - skip;
                 message += &format!("\n  {:width$} | {:>column$}", "", '^');
             }
         }
@@ -217,5 +233,21 @@ mod tests {
              proxies:\n> 3 |   - <<: *b\n    |     ^\n  4 |     name: c\n  5 |     \
              type: trojan",
         );
+    }
+
+    #[test]
+    fn long_line_is_cut_around_the_error() {
+        // Past the widest padding that `format!` accepts.
+        let before = "a, ".repeat(30_000);
+        assert_error(
+            &format!("proxies: [{before}\"x\" y, {before}]"),
+            "\n> 1 | , a, a, a, a, a, a, a, a, a, a, a, \"x\" y, a, a, a, a, a, a, \
+             a, a, a, a, a, a, a,\n    |                                        ^",
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_a_mapping_is_not_quoted() {
+        assert_error("c3M6Ly9", "content: expected a mapping, found a string");
     }
 }
