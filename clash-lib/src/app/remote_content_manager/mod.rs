@@ -173,7 +173,7 @@ pub struct ProxyHealth {
     manual_semaphore: Arc<Semaphore>,
     /// See [`ProxyHealth::shutdown_token`].
     shutdown: CancellationToken,
-    url_tests: Arc<SingleFlight<(bool, UrlTestKey), UrlTestResult>>,
+    url_tests: Arc<SingleFlight<UrlTestKey, UrlTestResult>>,
     finished_url_tests: Arc<Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
 }
 
@@ -600,9 +600,8 @@ impl ProxyHealth {
     }
 
     /// Joins a running test of the same handler, URL and timeout, or reuses one
-    /// that finished within `max_age`. Forced tests only join forced ones, so
-    /// they never wait behind a queued automatic test. `timeout` starts once
-    /// the test has its permit.
+    /// that finished within `max_age` or while this one was queued. `timeout`
+    /// doesn't include the queueing.
     async fn shared_url_test(
         &self,
         outbound: AnyOutboundHandler,
@@ -611,6 +610,15 @@ impl ProxyHealth {
         max_age: Duration,
         force: bool,
     ) -> UrlTestResult {
+        let queued = std::time::Instant::now();
+        let semaphore = if force {
+            &self.manual_semaphore
+        } else {
+            &self.check_semaphore
+        };
+        // Taken before joining, so a manual test only joins a running test and
+        // never one that is still queued.
+        let _permit = semaphore.acquire().await.ok(); // Never closed.
         let timeout = timeout.unwrap_or(DEFAULT_URL_TEST_TIMEOUT);
         let key = (handler_id(&outbound), url.to_owned(), timeout);
         if let Some((at, _, result)) = self
@@ -618,18 +626,12 @@ impl ProxyHealth {
             .lock()
             .expect("finished_url_tests poisoned")
             .get(&key)
-            && at.elapsed() < max_age
+            && at.elapsed() < max_age.max(queued.elapsed())
         {
             return result.clone();
         }
         self.url_tests
-            .work((force, key.clone()), || async move {
-                let semaphore = if force {
-                    &self.manual_semaphore
-                } else {
-                    &self.check_semaphore
-                };
-                let _permit = semaphore.acquire().await.ok(); // Never closed.
+            .work(key.clone(), || async move {
                 let result = self
                     .run_url_test(&outbound, &key.1, key.2)
                     .await
