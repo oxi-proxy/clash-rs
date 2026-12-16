@@ -48,7 +48,7 @@ type FinishedUrlTest =
 const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
 const MAX_DELAY_HISTORY: usize = 10;
 /// API clients choose the test URL, so only the latest ones are kept.
-const MAX_TEST_URLS: usize = 10;
+const MAX_TEST_URLS: usize = 32;
 
 #[derive(Clone, Serialize)]
 pub struct DelayHistory {
@@ -58,7 +58,7 @@ pub struct DelayHistory {
 }
 
 /// Results of the tests against one URL.
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct UrlHealth {
     alive: bool,
     history: VecDeque<DelayHistory>,
@@ -527,11 +527,15 @@ impl ProxyHealth {
         }
         if let Some((url, delay)) = test {
             push_delay(&mut entry.delay_history, delay.clone());
-            // Inserting again marks the URL as the latest one.
-            let mut by_url = entry.url_health.remove(url).unwrap_or_default();
-            by_url.alive = alive;
-            push_delay(&mut by_url.history, delay);
-            entry.url_health.insert(url.to_owned(), by_url);
+            if let Some(by_url) = entry.url_health.get_mut(url) {
+                by_url.alive = alive;
+                push_delay(&mut by_url.history, delay);
+            } else {
+                let history = VecDeque::from([delay]);
+                entry
+                    .url_health
+                    .insert(url.to_owned(), UrlHealth { alive, history });
+            }
         }
     }
 
