@@ -8062,7 +8062,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/oxi-proxy/rustls.git?branch=feat%2Fclient-hello-profile#498c9ad4a2f03563291d757de2d4e6a10d43d8b1"
+source = "git+https://github.com/oxi-proxy/rustls.git?branch=watfaq%2F0.23.46#a618f8bca11fae3c357e81cb04453bc04676fff8"
 dependencies = [
  "aws-lc-rs",
  "brotli",
