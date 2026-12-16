@@ -566,7 +566,6 @@ impl HysteriaConnection {
         sess: &Session,
     ) -> std::io::Result<AnyStream> {
         let (mut tx, rx) = self.conn.open_bi().await?;
-        let acknowledged = tx.stopped();
         tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination)
             .await?;
@@ -601,6 +600,7 @@ impl HysteriaConnection {
 
         // Keep payload bytes read in the same chunk as the response.
         let parts = framed_rx.into_parts();
+        let acknowledged = tx.stopped();
         let stream = join_prefixed(&parts.read_buf, parts.io, tx);
         // Keeps the connection open until the server has all of the stream.
         let drain = async move {
@@ -1064,6 +1064,8 @@ mod lifetime_tests {
         let last = vec![1; 1 << 20];
         stream.write_all(&last).await?;
         drop(stream);
+        // Lets the task started by the drop run, but not the whole transfer.
+        tokio::task::yield_now().await;
         assert_eq!(client.strong_count(), 1, "closed with data left to send");
         let received = timeout(Duration::from_secs(30), rx.read_to_end(last.len()));
         assert!(received.await?? == last);
