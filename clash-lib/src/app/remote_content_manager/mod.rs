@@ -44,6 +44,9 @@ type UrlTestKey = (usize, String, Duration);
 type FinishedUrlTest =
     (std::time::Instant, Weak<dyn OutboundHandler>, UrlTestResult);
 
+/// Bounds memory and sockets when a user tests a large group or provider.
+const MANUAL_TEST_CONCURRENCY: usize = 100;
+const DEFAULT_URL_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Finished tests are kept this long so automatic checks can reuse them.
 const URL_TEST_RETENTION: Duration = Duration::from_secs(3600);
 const MAX_DELAY_HISTORY: usize = 10;
@@ -161,14 +164,16 @@ pub struct ProxyHealth {
     /// A dead proxy is tested once every N rounds; if it succeeds,
     /// `consecutive_failures` resets to 0 and normal per-round testing resumes.
     backoff_rounds: u64,
-    /// Shared semaphore limiting concurrent healthcheck requests across all
-    /// groups and providers.
+    /// Shared semaphore limiting concurrent automatic healthcheck requests
+    /// across all groups and providers.
     /// Configurable via `CLASH_RS_HEALTHCHECK_CONCURRENCY` env var (default 8).
     /// Limits CPU/memory burst on low-RAM routers when many proxies are alive.
     check_semaphore: Arc<Semaphore>,
+    /// Like `check_semaphore`, for tests a user is waiting for.
+    manual_semaphore: Arc<Semaphore>,
     /// See [`ProxyHealth::shutdown_token`].
     shutdown: CancellationToken,
-    url_tests: Arc<SingleFlight<UrlTestKey, UrlTestResult>>,
+    url_tests: Arc<SingleFlight<(bool, UrlTestKey), UrlTestResult>>,
     finished_url_tests: Arc<Mutex<HashMap<UrlTestKey, FinishedUrlTest>>>,
 }
 
@@ -244,6 +249,7 @@ impl ProxyHealth {
             check_round: Arc::new(AtomicU64::new(0)),
             backoff_rounds,
             check_semaphore: Arc::new(Semaphore::new(concurrency)),
+            manual_semaphore: Arc::new(Semaphore::new(MANUAL_TEST_CONCURRENCY)),
             shutdown: CancellationToken::new(),
             url_tests: Default::default(),
             finished_url_tests: Default::default(),
@@ -355,16 +361,13 @@ impl ProxyHealth {
         }
 
         let mut futs = vec![];
-        // Limit concurrency to avoid burst resource consumption on low-RAM
-        // routers. Configurable via CLASH_RS_HEALTHCHECK_CONCURRENCY
-        // env var (default 8).
         for (index, outbound) in to_test {
             let url = url.to_owned();
             let manager = self.clone();
             futs.push(async move {
                 let proxy_name = outbound.name().to_owned();
                 let result = manager
-                    .shared_url_test(outbound, &url, timeout, max_age, Some(!force))
+                    .shared_url_test(outbound, &url, timeout, max_age, force)
                     .await;
                 let result = into_io_result(result).inspect_err(|e| {
                     warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e)
@@ -590,24 +593,24 @@ impl ProxyHealth {
         timeout: Option<Duration>,
     ) -> std::io::Result<(Duration, Duration)> {
         into_io_result(
-            self.shared_url_test(outbound, url, timeout, Duration::ZERO, None)
+            self.shared_url_test(outbound, url, timeout, Duration::ZERO, true)
                 .await,
         )
     }
 
-    /// Joins a test of the same handler, URL and timeout that is running, or
-    /// reuses one that finished within `max_age`. `health_check` is set for
-    /// `check`: the test then takes a `check_semaphore` permit, and its
-    /// failure counts toward backoff when the value is `true`.
+    /// Joins a running test of the same handler, URL and timeout, or reuses one
+    /// that finished within `max_age`. Forced tests only join forced ones, so
+    /// they never wait behind a queued automatic test. `timeout` starts once
+    /// the test has its permit.
     async fn shared_url_test(
         &self,
         outbound: AnyOutboundHandler,
         url: &str,
         timeout: Option<Duration>,
         max_age: Duration,
-        health_check: Option<bool>,
+        force: bool,
     ) -> UrlTestResult {
-        let timeout = timeout.unwrap_or(Duration::from_secs(5));
+        let timeout = timeout.unwrap_or(DEFAULT_URL_TEST_TIMEOUT);
         let key = (handler_id(&outbound), url.to_owned(), timeout);
         if let Some((at, _, result)) = self
             .finished_url_tests
@@ -619,21 +622,18 @@ impl ProxyHealth {
             return result.clone();
         }
         self.url_tests
-            .work(key.clone(), || async move {
-                let _permit = match health_check {
-                    Some(_) => Some(
-                        self.check_semaphore
-                            .acquire()
-                            .await
-                            .expect("semaphore closed"),
-                    ),
-                    None => None,
+            .work((force, key.clone()), || async move {
+                let semaphore = if force {
+                    &self.manual_semaphore
+                } else {
+                    &self.check_semaphore
                 };
+                let _permit = semaphore.acquire().await.ok(); // Never closed.
                 let result = self
                     .run_url_test(&outbound, &key.1, key.2)
                     .await
                     .map_err(|e| (e.kind(), e.to_string()));
-                if result.is_err() && health_check == Some(true) {
+                if result.is_err() && !force {
                     let mut state = self.proxy_state.write().await;
                     let mut entry = state.entry(&outbound);
                     entry.consecutive_failures =
@@ -654,6 +654,7 @@ impl ProxyHealth {
             .await
     }
 
+    /// `timeout` covers the whole test, not each step.
     #[instrument(skip(self, outbound))]
     async fn run_url_test(
         &self,
@@ -663,6 +664,7 @@ impl ProxyHealth {
     ) -> std::io::Result<(Duration, Duration)> {
         trace!("started");
         let name = outbound.name();
+        let deadline = tokio::time::Instant::now() + timeout;
 
         let dns_resolver = self.dns_resolver.clone();
         let tester = async move {
@@ -694,8 +696,8 @@ impl ProxyHealth {
                 ..Default::default()
             };
 
-            let (stream, connect_delay) = tokio::time::timeout(
-                timeout,
+            let (stream, connect_delay) = tokio::time::timeout_at(
+                deadline,
                 TimedFuture::new(
                     outbound.connect_stream(&sess, dns_resolver.clone()),
                 ),
@@ -753,8 +755,8 @@ impl ProxyHealth {
                     let connector =
                         tokio_rustls::TlsConnector::from(Arc::new(tls_config));
 
-                    let (stream, delay) = tokio::time::timeout(
-                        timeout,
+                    let (stream, delay) = tokio::time::timeout_at(
+                        deadline,
                         TimedFuture::new(connector.connect(
                             host.try_into().map_err(new_io_error)?,
                             stream,
@@ -771,8 +773,8 @@ impl ProxyHealth {
                 }
             };
 
-            let (mut sender, conn) = tokio::time::timeout(
-                timeout,
+            let (mut sender, conn) = tokio::time::timeout_at(
+                deadline,
                 hyper::client::conn::http1::handshake(TokioIo::new(stream)),
             )
             .await
@@ -784,7 +786,6 @@ impl ProxyHealth {
                 }
             });
 
-            let deadline = tokio::time::Instant::now() + timeout;
             let (first, first_delay) = tokio::time::timeout_at(
                 deadline,
                 TimedFuture::new(Box::pin(sender.send_request(request()?))),
@@ -886,15 +887,17 @@ impl ProxyHealth {
 mod tests {
     use crate::{
         app::{
-            dns::MockClashResolver,
+            dns::{MockClashResolver, ThreadSafeDNSResolver},
             remote_content_manager::{self, DelayHistory, MAX_TEST_URLS},
         },
         config::internal::proxy::PROXY_DIRECT,
         proxy::{
-            AnyOutboundHandler, direct,
+            AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
+            ConnectorType, DialWithConnector, OutboundHandler, OutboundType, direct,
             mocks::MockDummyOutboundHandler,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
+        session::Session,
         tests::initialize,
     };
     use chrono::Utc;
@@ -1323,5 +1326,87 @@ mod tests {
         assert!(a[0].is_err() && b[0].is_err());
         let state = manager.proxy_state.read().await;
         assert_eq!(state.get(&dead[0]).map(|s| s.consecutive_failures), Some(1));
+    }
+
+    /// Connects after a delay to a server that never answers.
+    #[derive(Debug)]
+    struct SlowHandler(Duration);
+
+    impl DialWithConnector for SlowHandler {}
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for SlowHandler {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        fn proto(&self) -> OutboundType {
+            OutboundType::Direct
+        }
+
+        async fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn connect_stream(
+            &self,
+            _sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+        ) -> std::io::Result<ConnectedStream> {
+            tokio::time::sleep(self.0).await;
+            let io = tokio_test::io::Builder::new()
+                .wait(Duration::from_secs(60))
+                .build();
+            Ok(Connected::new(Box::new(io), "slow"))
+        }
+
+        async fn connect_datagram(
+            &self,
+            _sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+        ) -> std::io::Result<ConnectedDatagram> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        async fn support_connector(&self) -> ConnectorType {
+            ConnectorType::None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_covers_the_whole_test() {
+        initialize();
+        let manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        let timeout = Duration::from_secs(5);
+        for url in ["http://example.com/", "https://example.com/"] {
+            let slow = Arc::new(SlowHandler(Duration::from_secs(4)));
+            let start = tokio::time::Instant::now();
+            assert!(manager.url_test(slow, url, Some(timeout)).await.is_err());
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= timeout && elapsed < timeout + Duration::from_secs(1),
+                "{url}: {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_tests_do_not_wait_for_automatic_ones() -> anyhow::Result<()> {
+        let mut manager =
+            remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
+        // Automatic tests stay queued.
+        manager.check_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let url = "http://example.com/";
+        let proxies = vec![proxy("a"), proxy("b")];
+        let automatic = manager.check(&proxies, url, None, false);
+        tokio::pin!(automatic);
+        assert!(futures::poll!(&mut automatic).is_pending());
+
+        let limit = Duration::from_secs(1);
+        tokio::time::timeout(limit, manager.check(&proxies, url, None, true))
+            .await?;
+        assert!(futures::poll!(&mut automatic).is_pending());
+        Ok(())
     }
 }
