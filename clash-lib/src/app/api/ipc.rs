@@ -711,7 +711,7 @@ mod tests {
         }
 
         for handle in handles {
-            let _ = handle.await;
+            handle.await??;
         }
 
         server_handle.abort();
