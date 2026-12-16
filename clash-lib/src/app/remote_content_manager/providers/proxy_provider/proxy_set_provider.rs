@@ -9,7 +9,7 @@ use crate::{
         },
     },
     common::errors::map_io_error,
-    config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths},
+    config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths, yaml},
     proxy::{
         AnyOutboundHandler, Plugins, reject,
         utils::{DialerConnector, OutboundHandlerRegistry},
@@ -117,8 +117,9 @@ impl ProxySetProvider {
         let n = name.clone();
         let parser: ProxyParser = Box::new(
             move |input: &[u8]| -> anyhow::Result<Vec<AnyOutboundHandler>> {
-                let scheme: ProviderScheme =
-                    serde_yaml::from_slice(input).map_err(|x| {
+                let scheme: ProviderScheme = yaml::from_slice(input)
+                    .and_then(serde_yaml::from_value)
+                    .map_err(|x| {
                         Error::InvalidConfig(format!(
                             "proxy provider parse error {n}: {x}"
                         ))
@@ -371,6 +372,13 @@ mod tests {
             (format!("[{bad}]"), None),
             (format!("[{unreadable}]"), None),
             ("[]".to_owned(), Some(vec![])),
+            (
+                format!("[&base {good}, {{name: merged, port: 2, <<: *base}}]"),
+                Some(vec![
+                    ("good".to_owned(), false),
+                    ("merged".to_owned(), false),
+                ]),
+            ),
         ] {
             let file = dir.path().join("provider.yaml");
             std::fs::write(&file, format!("proxies: {proxies}"))?;

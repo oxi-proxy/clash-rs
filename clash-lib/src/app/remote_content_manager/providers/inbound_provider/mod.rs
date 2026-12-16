@@ -2,7 +2,7 @@ use crate::{
     app::remote_content_manager::providers::{
         ThreadSafeProviderVehicle, fetcher::Fetcher,
     },
-    config::internal::listener::InboundOpts,
+    config::{internal::listener::InboundOpts, yaml},
 };
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -49,8 +49,9 @@ impl InboundSetProvider {
     ) -> Self {
         let n = name.clone();
         let parser: InboundParser = Box::new(move |input: &[u8]| {
-            let scheme: ProviderScheme =
-                serde_yaml::from_slice(input).map_err(|e| {
+            let scheme: ProviderScheme = yaml::from_slice(input)
+                .and_then(serde_yaml::from_value)
+                .map_err(|e| {
                     anyhow::anyhow!("inbound provider {n} parse error: {e}")
                 })?;
             let mut opts = scheme.listeners.unwrap_or_default();
@@ -130,6 +131,34 @@ listeners:
         assert_eq!(called.len(), 1);
         assert_eq!(called[0].common_opts().name, "socks-test");
         assert_eq!(called[0].common_opts().port, 1080);
+    }
+
+    #[tokio::test]
+    async fn merge_keys_are_resolved() -> anyhow::Result<()> {
+        let vehicle = make_vehicle(
+            b"base: &base {type: socks, listen: 0.0.0.0, port: 1}
+listeners: [{name: merged, port: 2, <<: *base}]",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider = InboundSetProvider::new(
+            "test".to_owned(),
+            Duration::ZERO,
+            vehicle,
+            move |opts| {
+                let _ = tx.send(opts);
+                Box::pin(async {})
+            },
+            &CancellationToken::new(),
+        );
+
+        provider.initialize().await?;
+        let opts = rx.recv().await.unwrap_or_default();
+        let loaded: Vec<_> = opts
+            .iter()
+            .map(|o| (o.common_opts().name.as_str(), o.common_opts().port))
+            .collect();
+        assert_eq!(loaded, [("merged", 2)]);
+        Ok(())
     }
 
     #[tokio::test]

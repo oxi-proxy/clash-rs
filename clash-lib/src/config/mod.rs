@@ -4,6 +4,6 @@ pub mod internal;
 pub mod safe_paths;
 mod tunnel;
 pub(crate) mod utils;
-mod yaml;
+pub(crate) mod yaml;
 pub use def::DNSListen;
 pub use internal::{InternalConfig as RuntimeConfig, *};
