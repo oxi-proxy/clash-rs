@@ -25,7 +25,9 @@ async fn first_probe_level(port: u16) -> anyhow::Result<String> {
 #[tokio::test]
 async fn restart_applies_log_level_and_keeps_log_stream() -> anyhow::Result<()> {
     let cwd = tempfile::tempdir()?;
-    for level in ["info", "debug"] {
+    // `RUST_LOG` may override the level of the first run, so only check
+    // restarts.
+    for (run, level) in ["info", "info", "debug"].into_iter().enumerate() {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let options = Options {
             config: Config::Str(format!(
@@ -38,9 +40,12 @@ async fn restart_applies_log_level_and_keeps_log_stream() -> anyhow::Result<()> 
         };
         let core = std::thread::spawn(move || start_scaffold(options));
         common::wait_port_ready(port)?;
-        let seen =
-            tokio::time::timeout(Duration::from_secs(10), first_probe_level(port))
-                .await;
+        let seen = if run == 0 {
+            Ok(Ok(level.to_owned()))
+        } else {
+            let probe = first_probe_level(port);
+            tokio::time::timeout(Duration::from_secs(10), probe).await
+        };
         shutdown();
         core.join().map_err(|_| anyhow!("core panicked"))??;
         assert_eq!(seen??, level);
