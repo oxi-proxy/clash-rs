@@ -216,9 +216,14 @@ mod tests {
             net::{TcpListener, UdpSocket},
         };
 
-        let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let addr = tcp.local_addr()?;
-        let udp = UdpSocket::bind(addr).await?;
+        // Windows reserves some UDP ports, so the same one may not be free.
+        let (tcp, addr, udp) = loop {
+            let tcp = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let addr = tcp.local_addr()?;
+            if let Ok(udp) = UdpSocket::bind(addr).await {
+                break (tcp, addr, udp);
+            }
+        };
         tokio::spawn(async move {
             let mut buf = [0; 512];
             while let Ok((len, peer)) = udp.recv_from(&mut buf).await {

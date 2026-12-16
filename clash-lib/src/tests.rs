@@ -223,10 +223,11 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
             .unwrap()
             .port()
     };
-    let bound = |port: u16| match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => true,
-        Err(e) => panic!("could not probe port {port}: {e}"),
+    // Binding the port to probe it could keep the listener from starting.
+    let listening = async |port: u16| {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
     };
     let cwd = tempfile::tempdir().unwrap();
     let (api, candidate) = (free_port(), free_port());
@@ -312,7 +313,7 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
             .send(),
     );
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !bound(candidate) {
+        while !listening(candidate).await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -325,11 +326,17 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
         .expect("start did not return after its shutdown timeout")
         .unwrap();
     assert!(result.is_ok(), "{result:?}");
-    assert!(!bound(candidate), "the candidate listener was left running");
+    assert!(
+        !listening(candidate).await,
+        "the candidate listener was left running"
+    );
 
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!bound(candidate), "a listener started after the shutdown");
+    assert!(
+        !listening(candidate).await,
+        "a listener started after the shutdown"
+    );
 }
 
 #[test]

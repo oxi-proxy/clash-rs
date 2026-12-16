@@ -342,6 +342,20 @@ mod tests {
         }
     }
 
+    /// Waits until the server accepts connections.
+    #[cfg(unix)]
+    async fn wait_for_socket(path: &std::path::Path) -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tokio::net::UnixStream::connect(path).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
     fn test_router() -> Router {
         Router::new().route(
             "/test",
@@ -557,7 +571,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_socket(&socket_path).await?;
 
         let client_result = timeout(Duration::from_secs(5), async {
             use anyhow::Context as _;
@@ -617,7 +631,7 @@ mod tests {
     #[tokio::test]
     #[traced_test]
     #[cfg(unix)]
-    async fn test_serve_ipc_unix_multiple_clients() {
+    async fn test_serve_ipc_unix_multiple_clients() -> anyhow::Result<()> {
         use hyper::client::conn;
         use hyperlocal::Uri;
         use tokio::{
@@ -636,7 +650,7 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_for_socket(&socket_path).await?;
 
         let mut handles = vec![];
         for i in 0..3 {
@@ -702,6 +716,7 @@ mod tests {
 
         server_handle.abort();
         let _ = server_handle.await;
+        Ok(())
     }
 
     #[tokio::test]
