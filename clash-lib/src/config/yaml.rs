@@ -15,16 +15,17 @@ use crate::Error;
 const CONTEXT: usize = 2;
 
 /// Parse YAML and resolve its merge keys.
-pub fn from_slice(input: &[u8]) -> Result<Value, serde_yaml::Error> {
-    let mut value: Value = serde_yaml::from_slice(input)?;
-    value.apply_merge()?;
-    Ok(value)
-}
-
-/// Like [`from_slice`], with errors that show the offending lines.
-pub fn parse(text: &str) -> Result<Value, Error> {
-    from_slice(text.as_bytes())
-        .map_err(|e| describe(text, &e.to_string(), e.location()))
+pub fn parse(input: impl AsRef<[u8]>) -> Result<Value, Error> {
+    let input = input.as_ref();
+    serde_yaml::from_slice(input)
+        .and_then(|mut value: Value| {
+            value.apply_merge()?;
+            Ok(value)
+        })
+        .map_err(|e| {
+            let text = String::from_utf8_lossy(input);
+            describe(&text, &e.to_string(), e.location())
+        })
 }
 
 /// Describe why `value`, parsed from `text`, is not a valid config. A `Value`

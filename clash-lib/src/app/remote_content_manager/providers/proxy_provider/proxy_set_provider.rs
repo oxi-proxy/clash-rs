@@ -117,8 +117,9 @@ impl ProxySetProvider {
         let n = name.clone();
         let parser: ProxyParser = Box::new(
             move |input: &[u8]| -> anyhow::Result<Vec<AnyOutboundHandler>> {
-                let scheme: ProviderScheme = yaml::from_slice(input)
-                    .and_then(serde_yaml::from_value)
+                let scheme: ProviderScheme = yaml::parse(input)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|value| Ok(serde_yaml::from_value(value)?))
                     .map_err(|x| {
                         Error::InvalidConfig(format!(
                             "proxy provider parse error {n}: {x}"

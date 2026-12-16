@@ -49,8 +49,9 @@ impl InboundSetProvider {
     ) -> Self {
         let n = name.clone();
         let parser: InboundParser = Box::new(move |input: &[u8]| {
-            let scheme: ProviderScheme = yaml::from_slice(input)
-                .and_then(serde_yaml::from_value)
+            let scheme: ProviderScheme = yaml::parse(input)
+                .map_err(anyhow::Error::from)
+                .and_then(|value| Ok(serde_yaml::from_value(value)?))
                 .map_err(|e| {
                     anyhow::anyhow!("inbound provider {n} parse error: {e}")
                 })?;
