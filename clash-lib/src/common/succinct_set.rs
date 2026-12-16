@@ -34,7 +34,10 @@ impl DomainSet {
 
         // The reversed rule up to the current node.
         let mut path = Vec::with_capacity(key.len());
-        let rule = |path: &[u8]| path.iter().rev().map(|b| *b as char).collect();
+        let rule = |path: &[u8]| {
+            let rule: Vec<u8> = path.iter().rev().copied().collect();
+            String::from_utf8_lossy(&rule).into_owned()
+        };
 
         // Branches still to try: a node, how much of the key led to it, and its
         // label with the length of the path before it.

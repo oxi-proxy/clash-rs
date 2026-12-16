@@ -76,6 +76,18 @@ fn mcp_connection(mut conn: Value) -> Value {
     conn
 }
 
+/// Like `mcp_connection`, for a rule provider match.
+fn mcp_rule_match(mut body: Value) -> Value {
+    if body["rule"]
+        .as_str()
+        .and_then(|rule| rule.split_once(','))
+        .is_some_and(|(kind, payload)| is_process_rule(kind, payload))
+    {
+        body["rule"] = json!("");
+    }
+    body
+}
+
 fn redact_rule(row: &mut Value, kind: &str, payload: &str) {
     if let (Some(ty), Some(value)) = (row[kind].as_str(), row[payload].as_str())
         && is_process_rule(ty, value)
@@ -928,7 +940,8 @@ impl ClashMcp {
     }
 
     #[tool(
-        description = "Check whether a domain or IP is in a rule provider.",
+        description = "Check whether a domain or IP is in a rule provider, and \
+                       which rule matches.",
         annotations(read_only_hint = true)
     )]
     async fn match_rule_provider(
@@ -952,7 +965,11 @@ impl ClashMcp {
             seg(&a.name),
             seg(&target)
         );
-        self.call_api(http::Method::GET, &uri, None).await
+        let result = self.call_api(http::Method::GET, &uri, None).await?;
+        match result.structured_content {
+            Some(body) if result.is_error != Some(true) => ok(mcp_rule_match(body)),
+            _ => Ok(result),
+        }
     }
 
     #[tool(
@@ -1642,6 +1659,21 @@ mod tests {
             "AND",
             "((NETWORK,TCP),(NOT,(( PROCESS-PATH ,/bin/app))))"
         ));
+    }
+
+    #[test]
+    fn mcp_rule_matches_omit_process_rules() {
+        for (rule, expected) in [
+            ("+.example.com", "+.example.com"),
+            ("DomainSuffix,example.com", "DomainSuffix,example.com"),
+            ("ProcessName,client", ""),
+            ("OR,((DOMAIN,a.com),(PROCESS-PATH,/bin/client))", ""),
+        ] {
+            let body = mcp_rule_match(json!({ "match": true, "rule": rule }));
+            assert_eq!(body, json!({ "match": true, "rule": expected }));
+        }
+        let no_match = json!({ "match": false });
+        assert_eq!(mcp_rule_match(no_match.clone()), no_match);
     }
 
     #[test]
