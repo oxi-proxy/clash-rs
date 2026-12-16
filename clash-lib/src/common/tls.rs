@@ -174,14 +174,13 @@ pub fn client_config_builder(
     verifier: Arc<dyn ServerCertVerifier>,
     fingerprint: Option<ClientFingerprint>,
 ) -> std::io::Result<rustls::ConfigBuilder<ClientConfig, WantsClientCert>> {
-    let (builder, verifier) = match fingerprint {
-        Some(fingerprint) => (
+    let builder = match fingerprint {
+        Some(fingerprint) => {
             ClientConfig::builder_with_provider(fingerprint.crypto_provider()?)
                 .with_safe_default_protocol_versions()
-                .map_err(std::io::Error::other)?,
-            fingerprint.verifier(verifier),
-        ),
-        None => (ClientConfig::builder(), verifier),
+                .map_err(std::io::Error::other)?
+        }
+        None => ClientConfig::builder(),
     };
     Ok(builder
         .dangerous()

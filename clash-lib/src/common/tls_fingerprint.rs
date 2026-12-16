@@ -3,14 +3,8 @@
 use std::{io, sync::Arc};
 
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error, NamedGroup, RawExtension,
-    SignatureScheme,
-    client::{
-        ClientHelloProfile,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    },
-    crypto::CryptoProvider,
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    ClientConfig, NamedGroup, RawExtension, SignatureScheme,
+    client::ClientHelloProfile, crypto::CryptoProvider,
 };
 use tracing::warn;
 
@@ -92,25 +86,13 @@ impl ClientFingerprint {
         }))
     }
 
-    /// Limits `inner` to the browser's signature algorithms.
-    pub fn verifier(
-        self,
-        inner: Arc<dyn ServerCertVerifier>,
-    ) -> Arc<dyn ServerCertVerifier> {
-        let available = inner.supported_verify_schemes();
-        let schemes = CHROME_SIGNATURE_SCHEMES
-            .into_iter()
-            .filter(|scheme| available.contains(scheme))
-            .collect();
-        Arc::new(SchemeVerifier { inner, schemes })
-    }
-
     /// Sets the rest of the ClientHello, and the browser's ALPN.
     pub fn apply(self, config: &mut ClientConfig) {
         config.client_hello_profile = Arc::new(ClientHelloProfile {
             grease: true,
             grease_ech: true,
             cipher_suites: Some(CHROME_CIPHER_SUITES.to_vec()),
+            signature_schemes: Some(CHROME_SIGNATURE_SCHEMES.to_vec()),
             extensions: vec![
                 // signed_certificate_timestamp
                 RawExtension::empty(0x0012),
@@ -130,61 +112,15 @@ impl ClientFingerprint {
     }
 }
 
-#[derive(Debug)]
-struct SchemeVerifier {
-    inner: Arc<dyn ServerCertVerifier>,
-    schemes: Vec<SignatureScheme>,
-}
-
-impl ServerCertVerifier for SchemeVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.schemes.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
-    use rustls::ClientConnection;
+    use rustls::{ClientConnection, pki_types::ServerName};
 
     use super::*;
     use crate::{
         common::tls::{DefaultTlsVerifier, build_tls_client_config},
+        proxy::transport::RealityClient,
         setup_default_crypto_provider,
     };
 
@@ -294,10 +230,15 @@ mod tests {
         })
     }
 
-    fn capture(fingerprint: Option<ClientFingerprint>) -> anyhow::Result<Hello> {
+    fn tls_config(
+        fingerprint: Option<ClientFingerprint>,
+    ) -> io::Result<ClientConfig> {
         setup_default_crypto_provider();
         let verifier = Arc::new(DefaultTlsVerifier::new(None, true));
-        let config = build_tls_client_config(verifier, None, None, fingerprint)?;
+        build_tls_client_config(verifier, None, None, fingerprint)
+    }
+
+    fn capture(config: ClientConfig) -> anyhow::Result<Hello> {
         let mut conn = ClientConnection::new(
             Arc::new(config),
             ServerName::try_from("www.example.com")?,
@@ -313,21 +254,26 @@ mod tests {
         let mut chrome = parse(include_bytes!(
             "../../tests/data/chrome_160_client_hello.bin"
         ))?;
-        let mut ours = capture(Some(ClientFingerprint::Chrome))?;
+        let fingerprint = Some(ClientFingerprint::Chrome);
+        let mut tls = capture(tls_config(fingerprint)?)?;
+        let reality =
+            RealityClient::new(String::new(), [9; 32], vec![1], fingerprint);
+        let mut reality = capture(reality.tls_config()?)?;
 
-        for hello in [&mut chrome, &mut ours] {
+        for hello in [&mut chrome, &mut tls, &mut reality] {
             // Only the GREASE extensions have a fixed place.
             assert_eq!(hello.extensions.first(), Some(&(GREASE, vec![])));
             assert_eq!(hello.extensions.last(), Some(&(GREASE, vec![0])));
             hello.extensions.sort();
         }
-        assert_eq!(ours, chrome);
+        assert_eq!(tls, chrome);
+        assert_eq!(reality, chrome);
         Ok(())
     }
 
     #[test]
     fn no_fingerprint_adds_nothing() -> anyhow::Result<()> {
-        let hello = capture(None)?;
+        let hello = capture(tls_config(None)?)?;
         assert!(!hello.cipher_suites.contains(&GREASE));
         for typ in [GREASE, 0x0012, 0x44cd, 0xfe0d, 0xff01] {
             assert!(hello.extensions.iter().all(|(sent, _)| *sent != typ));

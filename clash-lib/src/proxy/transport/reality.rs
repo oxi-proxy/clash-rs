@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use rustls::{
+    ClientConfig,
     client::{RealityConfig, WebPkiServerVerifier},
     pki_types::ServerName,
 };
@@ -50,13 +51,7 @@ impl Deref for Client {
 }
 
 impl Client {
-    /// Connect with Reality TLS and return the concrete `TlsStream` (not
-    /// boxed).  Used by XTLS-Vision splice mode so VisionStream can later
-    /// bypass the TLS layer for raw-copy.
-    pub async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
-        stream: S,
-    ) -> io::Result<TlsStream<S>> {
+    pub(crate) fn tls_config(&self) -> io::Result<ClientConfig> {
         let reality = RealityConfig::new(self.public_key, self.short_id.clone())
             .map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
@@ -65,14 +60,23 @@ impl Client {
         let verifier = WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
             .build()
             .map_err(io::Error::other)?;
-        let mut tls_config =
-            client_config_builder(verifier, self.client_fingerprint)?
-                .with_reality(reality)
-                .with_no_client_auth();
+        let mut config = client_config_builder(verifier, self.client_fingerprint)?
+            .with_reality(reality)
+            .with_no_client_auth();
         if let Some(fingerprint) = self.client_fingerprint {
-            fingerprint.apply(&mut tls_config);
+            fingerprint.apply(&mut config);
         }
+        Ok(config)
+    }
 
+    /// Connect with Reality TLS and return the concrete `TlsStream` (not
+    /// boxed).  Used by XTLS-Vision splice mode so VisionStream can later
+    /// bypass the TLS layer for raw-copy.
+    pub async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+    ) -> io::Result<TlsStream<S>> {
+        let tls_config = self.tls_config()?;
         let sni: ServerName<'_> =
             ServerName::try_from(self.sni.clone()).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
