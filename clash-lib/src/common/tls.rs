@@ -1,11 +1,13 @@
 use rustls::{
-    RootCertStore,
-    client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+    ClientConfig, RootCertStore,
+    client::{WantsClientCert, WebPkiServerVerifier, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 use tracing::warn;
 
 use std::sync::{Arc, LazyLock};
+
+use super::tls_fingerprint::ClientFingerprint;
 
 pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
     LazyLock::new(global_root_store);
@@ -136,30 +138,54 @@ pub fn build_tls_client_config(
     verifier: Arc<dyn ServerCertVerifier>,
     tls_cert: Option<&str>,
     tls_key: Option<&str>,
-) -> std::io::Result<rustls::ClientConfig> {
-    match (tls_cert, tls_key) {
+    fingerprint: Option<ClientFingerprint>,
+) -> std::io::Result<ClientConfig> {
+    let builder = client_config_builder(verifier, fingerprint)?;
+
+    let mut config = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
             let (certs, private_key) = load_cert_and_key(cert, key)?;
-            rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
+            builder
                 .with_client_auth_cert(certs, private_key)
                 .map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("invalid mTLS client cert/key: {e}"),
                     )
-                })
+                })?
         }
-        (None, None) => Ok(rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "tls-cert and tls-key must both be set or both omitted",
-        )),
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tls-cert and tls-key must both be set or both omitted",
+            ));
+        }
+    };
+
+    if let Some(fingerprint) = fingerprint {
+        fingerprint.apply(&mut config);
     }
+    Ok(config)
+}
+
+/// Start a client config. Call [`ClientFingerprint::apply`] on the result.
+pub fn client_config_builder(
+    verifier: Arc<dyn ServerCertVerifier>,
+    fingerprint: Option<ClientFingerprint>,
+) -> std::io::Result<rustls::ConfigBuilder<ClientConfig, WantsClientCert>> {
+    let (builder, verifier) = match fingerprint {
+        Some(fingerprint) => (
+            ClientConfig::builder_with_provider(fingerprint.crypto_provider()?)
+                .with_safe_default_protocol_versions()
+                .map_err(std::io::Error::other)?,
+            fingerprint.verifier(verifier),
+        ),
+        None => (ClientConfig::builder(), verifier),
+    };
+    Ok(builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier))
 }
 
 #[derive(Debug)]

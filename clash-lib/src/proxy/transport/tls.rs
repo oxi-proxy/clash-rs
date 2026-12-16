@@ -10,6 +10,7 @@ use crate::{
     common::{
         errors::map_io_error,
         tls::{DefaultTlsVerifier, build_tls_client_config},
+        tls_fingerprint::ClientFingerprint,
     },
     proxy::AnyStream,
 };
@@ -25,6 +26,8 @@ pub struct TLSOptions {
     /// File path or inline PEM client private key for mTLS.
     /// Must be set together with `tls_cert`.
     pub tls_key: Option<String>,
+    /// The browser whose ClientHello to imitate.
+    pub client_fingerprint: Option<ClientFingerprint>,
 }
 
 pub struct Client {
@@ -45,10 +48,13 @@ impl Client {
             verifier,
             opts.tls_cert.as_deref(),
             opts.tls_key.as_deref(),
+            opts.client_fingerprint,
         )?;
 
-        tls_config.alpn_protocols =
-            opts.alpn.into_iter().map(String::into_bytes).collect();
+        if !opts.alpn.is_empty() {
+            tls_config.alpn_protocols =
+                opts.alpn.into_iter().map(String::into_bytes).collect();
+        }
 
         if std::env::var("SSLKEYLOGFILE").is_ok() {
             tls_config.key_log = Arc::new(rustls::KeyLogFile::new());

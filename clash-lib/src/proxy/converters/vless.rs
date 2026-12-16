@@ -1,4 +1,5 @@
 use crate::{
+    common::tls_fingerprint::ClientFingerprint,
     config::internal::proxy::OutboundVless,
     proxy::{
         HandlerCommonOptions,
@@ -29,12 +30,10 @@ impl TryFrom<&OutboundVless> for Handler {
             );
         }
 
-        if s.client_fingerprint.is_some() {
-            warn!(
-                "client-fingerprint (uTLS) is not yet implemented, ignored for {}",
-                s.common_opts.name
-            );
-        }
+        let client_fingerprint = ClientFingerprint::from_config(
+            s.client_fingerprint.as_deref(),
+            &s.common_opts.name,
+        );
 
         let network = Network {
             kind: s.network.as_deref(),
@@ -65,13 +64,17 @@ impl TryFrom<&OutboundVless> for Handler {
                 .unwrap_or_else(|| s.common_opts.server.clone());
 
             Some(TransportLayer::Reality(RealityClient::new(
-                sni, pk_bytes, short_id,
+                sni,
+                pk_bytes,
+                short_id,
+                client_fingerprint,
             )))
         } else if s.tls.unwrap_or_default() {
             Some(TransportLayer::Tls(TlsClient::new(TLSOptions {
                 skip_cert_verify,
                 tls_cert: s.tls_cert.clone(),
                 tls_key: s.tls_key.clone(),
+                client_fingerprint,
                 ..network.tls_options(&s.common_opts)
             })?))
         } else {

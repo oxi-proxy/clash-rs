@@ -1,12 +1,18 @@
 use async_trait::async_trait;
-use rustls::{ClientConfig, client::RealityConfig, pki_types::ServerName};
+use rustls::{
+    client::{RealityConfig, WebPkiServerVerifier},
+    pki_types::ServerName,
+};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use std::{io, ops::Deref, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    common::tls::GLOBAL_ROOT_STORE,
+    common::{
+        tls::{GLOBAL_ROOT_STORE, client_config_builder},
+        tls_fingerprint::ClientFingerprint,
+    },
     proxy::{
         AnyStream,
         transport::{
@@ -20,11 +26,17 @@ use crate::{
 pub struct Client(Arc<ClientInner>);
 
 impl Client {
-    pub fn new(sni: String, public_key: [u8; 32], short_id: Vec<u8>) -> Self {
+    pub fn new(
+        sni: String,
+        public_key: [u8; 32],
+        short_id: Vec<u8>,
+        client_fingerprint: Option<ClientFingerprint>,
+    ) -> Self {
         Self(Arc::new(ClientInner {
             sni,
             public_key,
             short_id,
+            client_fingerprint,
         }))
     }
 }
@@ -50,10 +62,16 @@ impl Client {
                 io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
             })?;
 
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-            .with_reality(reality)
-            .with_no_client_auth();
+        let verifier = WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
+            .build()
+            .map_err(io::Error::other)?;
+        let mut tls_config =
+            client_config_builder(verifier, self.client_fingerprint)?
+                .with_reality(reality)
+                .with_no_client_auth();
+        if let Some(fingerprint) = self.client_fingerprint {
+            fingerprint.apply(&mut tls_config);
+        }
 
         let sni: ServerName<'_> =
             ServerName::try_from(self.sni.clone()).map_err(|e| {
@@ -130,6 +148,7 @@ pub struct ClientInner {
     sni: String,
     public_key: [u8; 32],
     short_id: Vec<u8>,
+    client_fingerprint: Option<ClientFingerprint>,
 }
 
 #[cfg(test)]
@@ -147,7 +166,12 @@ mod tests {
 
     #[test]
     fn test_new() {
-        let c = Client::new("example.com".to_string(), [1u8; 32], vec![0xab, 0xcd]);
+        let c = Client::new(
+            "example.com".to_string(),
+            [1u8; 32],
+            vec![0xab, 0xcd],
+            None,
+        );
         assert_eq!(c.sni, "example.com");
         assert_eq!(c.public_key, [1u8; 32]);
         assert_eq!(c.short_id, vec![0xab, 0xcd]);
@@ -157,7 +181,8 @@ mod tests {
     #[tokio::test]
     async fn test_short_id_too_long() {
         setup();
-        let c = Client::new("example.com".to_string(), [0u8; 32], vec![0u8; 9]);
+        let c =
+            Client::new("example.com".to_string(), [0u8; 32], vec![0u8; 9], None);
         let err = c.proxy_stream(make_stream()).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
@@ -166,7 +191,7 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_sni() {
         setup();
-        let c = Client::new("".to_string(), [0u8; 32], vec![0u8; 4]);
+        let c = Client::new("".to_string(), [0u8; 32], vec![0u8; 4], None);
         let err = c.proxy_stream(make_stream()).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
@@ -176,7 +201,8 @@ mod tests {
     #[tokio::test]
     async fn test_handshake_error_on_closed_peer() {
         setup();
-        let c = Client::new("example.com".to_string(), [0u8; 32], vec![0u8; 4]);
+        let c =
+            Client::new("example.com".to_string(), [0u8; 32], vec![0u8; 4], None);
         let err = c.proxy_stream(make_stream()).await.err().unwrap();
         assert_ne!(err.kind(), io::ErrorKind::InvalidInput);
     }

@@ -419,7 +419,9 @@ pub struct OutboundAnytls {
     pub skip_cert_verify: Option<bool>,
     /// Parsed for config compatibility; currently not applied by the runtime.
     pub fingerprint: Option<String>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
+    /// Make the ClientHello look like a browser's. `chrome`, and the Chromium
+    /// based `edge`, `android`, `360` and `qq`, all look like Chrome, as does
+    /// `random`. Others are ignored with a warning.
     pub client_fingerprint: Option<String>,
     pub udp: Option<bool>,
     /// Parsed for config compatibility; currently not applied by the runtime.
@@ -504,6 +506,9 @@ pub struct OutboundVless {
     pub xhttp_opts: Option<XhttpOpt>,
     pub reality_opts: Option<RealityOpt>,
     pub flow: Option<String>,
+    /// Make the ClientHello look like a browser's. `chrome`, and the Chromium
+    /// based `edge`, `android`, `360` and `qq`, all look like Chrome, as does
+    /// `random`. Others are ignored with a warning.
     pub client_fingerprint: Option<String>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.

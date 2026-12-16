@@ -248,6 +248,7 @@ impl PlainProxyAPIResponse for Handler {
 
 #[cfg(all(test, docker_test))]
 mod tests {
+    use crate::common::tls_fingerprint::ClientFingerprint;
     use std::{collections::HashMap, io::Write};
 
     use super::*;
@@ -583,6 +584,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_vless_reality() -> anyhow::Result<()> {
+        run_reality_test(None).await
+    }
+
+    #[tokio::test]
+    async fn test_vless_reality_client_fingerprint() -> anyhow::Result<()> {
+        run_reality_test(Some(ClientFingerprint::Chrome)).await
+    }
+
+    async fn run_reality_test(
+        client_fingerprint: Option<ClientFingerprint>,
+    ) -> anyhow::Result<()> {
         initialize();
         let host_port = alloc_docker_port();
         let runner = get_xray_runner(VLESS_REALITY_SERVER_CONFIG, host_port).await?;
@@ -595,6 +607,7 @@ mod tests {
             "example.org".to_owned(),
             public_key,
             hex::decode("0123456789abcdef")?,
+            client_fingerprint,
         );
         let handler = Arc::new(Handler::new(HandlerOptions {
             name: "test-vless-reality".into(),

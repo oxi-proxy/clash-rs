@@ -1,6 +1,7 @@
 use tracing::warn;
 
 use crate::{
+    common::tls_fingerprint::ClientFingerprint,
     config::internal::proxy::OutboundAnytls,
     proxy::{
         HandlerCommonOptions,
@@ -30,9 +31,10 @@ impl TryFrom<&OutboundAnytls> for Handler {
                 s.common_opts.server
             );
         }
-        if s.fingerprint.is_some() || s.client_fingerprint.is_some() {
+        if s.fingerprint.is_some() {
             warn!(
-                "anytls fingerprint fields are parsed but not applied yet for {}",
+                "anytls certificate fingerprint pinning is parsed but not applied \
+                 yet for {}",
                 s.common_opts.name
             );
         }
@@ -64,6 +66,10 @@ impl TryFrom<&OutboundAnytls> for Handler {
                         .unwrap_or_else(|| DEFAULT_ALPN.map(str::to_owned).to_vec()),
                     tls_cert: s.tls_cert.clone(),
                     tls_key: s.tls_key.clone(),
+                    client_fingerprint: ClientFingerprint::from_config(
+                        s.client_fingerprint.as_deref(),
+                        &s.common_opts.name,
+                    ),
                 })?;
                 Some(TransportLayer::Tls(client))
             },
