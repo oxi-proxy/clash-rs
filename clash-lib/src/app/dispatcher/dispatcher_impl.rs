@@ -2134,6 +2134,20 @@ mod tests {
         use tokio::net::UdpSocket;
 
         use crate::app::dns::{Config, EnhancedResolver};
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+
+        // The loopback interface is named differently across platforms
+        // (lo, lo0, ...), so find it by its loopback address.
+        let loopback = NetworkInterface::show()?
+            .into_iter()
+            .find(|iface| iface.addr.iter().any(|addr| addr.ip().is_loopback()))
+            .map(|iface| iface.name)
+            .expect("a loopback interface");
+        assert!(
+            crate::app::net::get_interface_by_name(&loopback).is_some(),
+            "loopback interface {loopback} was not found by name"
+        );
+        let loopback_param = format!("interface={loopback}");
         let resolver: ThreadSafeDNSResolver = Arc::new(
             EnhancedResolver::new(
                 Config::default(),
@@ -2168,7 +2182,7 @@ mod tests {
                     "DST-PORT",
                     &port_a,
                     PROXY_DIRECT,
-                    Some(vec!["interface=lo"]),
+                    Some(vec![loopback_param.as_str()]),
                 )?,
                 RuleType::new(
                     "DST-PORT",
