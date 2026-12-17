@@ -2142,7 +2142,7 @@ mod tests {
             .into_iter()
             .find(|iface| iface.addr.iter().any(|addr| addr.ip().is_loopback()))
             .map(|iface| iface.name)
-            .expect("a loopback interface");
+            .ok_or_else(|| anyhow::anyhow!("no loopback interface found"))?;
         assert!(
             crate::app::net::get_interface_by_name(&loopback).is_some(),
             "loopback interface {loopback} was not found by name"
