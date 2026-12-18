@@ -83,11 +83,14 @@ jobs:
       - name: Generate version and checksums
         working-directory: packages
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            printf '%s\n' "$GITHUB_REF_NAME" > version.txt
-          else
-            printf 'alpha-%s\n' "${GITHUB_SHA:0:7}" > version.txt
+          core=./clash-rs-x86_64-unknown-linux-gnu
+          chmod +x "$core"
+          output=$("$core" -v)
+          if [[ ! "$output" =~ ^clash-rs[[:blank:]]+([0-9][0-9A-Za-z.+-]*)$ ]]; then
+            echo "Unexpected clash-rs -v output" >&2
+            exit 1
           fi
+          printf '%s\n' "${BASH_REMATCH[1]}" > version.txt
           cp ../LICENSE .
           sha256sum -- clash-rs-* LICENSE version.txt > SHA256SUMS
 
