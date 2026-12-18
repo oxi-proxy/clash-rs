@@ -60,10 +60,52 @@ jobs:
     steps:
       - run: test "${{ needs.build.result }}" = success
 
+  release-metadata:
+    name: Release metadata
+    if: *publishes-release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: LICENSE
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*-binaries"
+          path: packages
+          merge-multiple: true
+
+      - name: Generate version and checksums
+        working-directory: packages
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            printf '%s\n' "$GITHUB_REF_NAME" > version.txt
+          else
+            printf 'alpha-%s\n' "${GITHUB_SHA:0:7}" > version.txt
+          fi
+          cp ../LICENSE .
+          sha256sum -- clash-rs-* LICENSE version.txt > SHA256SUMS
+
+      # The shared publisher merges all *-binaries artifacts and adds LICENSE separately.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-metadata-binaries
+          path: |
+            packages/version.txt
+            packages/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   release:
     name: Release
     if: *publishes-release
-    needs: [build]
+    needs: [release-metadata]
     permissions:
       contents: write
       pull-requests: read
