@@ -6,7 +6,7 @@ use std::net::IpAddr;
 /// The system policies only redirect port 53. Other ports can still be
 /// intercepted when ordinary routes deliver them to the stack.
 #[cfg(any(windows, target_os = "linux"))]
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) enum DnsRoutes {
     #[default]
     Disabled,
