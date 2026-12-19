@@ -1,5 +1,5 @@
 //! Lifetime-bound Windows Filtering Platform rules for strict TUN routing.
-use crate::config::config::TunConfig;
+use crate::TunOptions;
 use ipnet::Ipv6Net;
 use std::{io, net::Ipv6Addr, os::windows::ffi::OsStrExt, ptr};
 use windows::{
@@ -12,13 +12,13 @@ use windows::{
     core::{GUID, PCWSTR, PWSTR, w},
 };
 
-pub(super) struct Policy(HANDLE);
+pub struct StrictRoute(HANDLE);
 
 // The dynamic engine is an OS handle without thread affinity. Only the owning
 // task closes it.
-unsafe impl Send for Policy {}
+unsafe impl Send for StrictRoute {}
 
-impl Drop for Policy {
+impl Drop for StrictRoute {
     fn drop(&mut self) {
         // Closing the session removes all its filters, including after a
         // partial install.
@@ -99,8 +99,8 @@ fn ipv6_destination(mask: &mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     )
 }
 
-impl Policy {
-    pub(super) fn install(index: u32, cfg: &TunConfig) -> io::Result<Self> {
+impl StrictRoute {
+    pub fn install(index: u32, cfg: &TunOptions) -> io::Result<Self> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
             ..Default::default()
@@ -183,7 +183,7 @@ impl Policy {
             )?;
         }
         let blob = app_id;
-        crate::defer! { unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()); } };
+        scopeguard::defer! { unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()); } };
         let app = condition(
             FWPM_CONDITION_ALE_APP_ID,
             FWP_BYTE_BLOB_TYPE,
@@ -199,7 +199,7 @@ impl Policy {
 
 fn add_policy_filters(
     index: u32,
-    cfg: &TunConfig,
+    cfg: &TunOptions,
     app: FWPM_FILTER_CONDITION0,
     mut add: impl FnMut(
         GUID,
@@ -243,7 +243,7 @@ fn add_policy_filters(
         add(layer, FWP_ACTION_PERMIT, APP_PERMIT, &mut [app])?;
         add(layer, FWP_ACTION_PERMIT, LOOPBACK_PERMIT, &mut [loopback])?;
         add(layer, FWP_ACTION_PERMIT, TUN_PERMIT, &mut [via_tun])?;
-        if cfg.dns_interception.is_enabled() {
+        if cfg.intercept_dns {
             for transport in [IPPROTO_TCP, IPPROTO_UDP] {
                 add(
                     layer,
@@ -321,15 +321,51 @@ fn add_policy_filters(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{config::TunDnsHijack, def::TunDnsMode};
 
     #[test]
-    fn ipv6_exceptions_yield_to_dns_protection() -> io::Result<()> {
-        let cfg = TunConfig {
-            dns_interception: TunDnsHijack::Udp53,
-            strict_route_ipv6_exclusions: vec![
-                "2001:db8:abcd::1/48".parse().unwrap(),
-            ],
+    fn each_filter_failure_stops_the_installation() -> io::Result<()> {
+        let cfg = TunOptions {
+            intercept_dns: true,
+            ..Default::default()
+        };
+        let mut total = 0;
+        add_policy_filters(
+            42,
+            &cfg,
+            FWPM_FILTER_CONDITION0::default(),
+            |_, _, _, _| {
+                total += 1;
+                Ok(())
+            },
+        )?;
+        assert!(total > 0);
+        for failure in 1..=total {
+            let mut attempts = 0;
+            let result = add_policy_filters(
+                42,
+                &cfg,
+                FWPM_FILTER_CONDITION0::default(),
+                |_, _, _, _| {
+                    attempts += 1;
+                    if attempts == failure {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(
+                result.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+            );
+            assert_eq!(attempts, failure);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_exceptions_yield_to_dns_protection() -> anyhow::Result<()> {
+        let cfg = TunOptions {
+            intercept_dns: true,
+            strict_route_ipv6_exclusions: vec!["2001:db8:abcd::1/48".parse()?],
             ..Default::default()
         };
         let mut destination_permits = Vec::new();
@@ -392,10 +428,16 @@ mod tests {
                 "::ffff:0:0/96",
                 "2001:db8:abcd::/48"
             ]
-            .map(|network| network.parse::<Ipv6Net>().unwrap())
+            .into_iter()
+            .map(str::parse::<Ipv6Net>)
+            .collect::<Result<Vec<_>, _>>()?
         );
         for (_, weight) in destination_permits {
-            assert!(weight > fallback_weight.unwrap());
+            assert!(
+                weight
+                    > fallback_weight
+                        .ok_or_else(|| anyhow::anyhow!("no fallback filter"))?
+            );
             assert!(dns_weights.iter().all(|&dns| weight < dns));
         }
         assert_eq!(
@@ -421,7 +463,7 @@ mod tests {
         let mut discovered = false;
         add_policy_filters(
             42,
-            &TunConfig::default(),
+            &TunOptions::default(),
             FWPM_FILTER_CONDITION0::default(),
             |layer, action, _, conditions| {
                 if let [transport, local_port, remote_port, address] = conditions
@@ -445,7 +487,7 @@ mod tests {
                         let mask = *address.conditionValue.Anonymous.v6AddrMask;
                         assert_eq!(
                             Ipv6Addr::from(mask.addr),
-                            "ff02::1:2".parse::<Ipv6Addr>().unwrap()
+                            Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2)
                         );
                         assert_eq!(mask.prefixLength, 128);
                     }
@@ -459,15 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn off_tun_dns_filters_follow_interception_in_both_families() -> io::Result<()> {
-        let mut cfg = TunConfig {
-            gateway_v6: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
-            dns_mode: Some(TunDnsMode::Native),
+    fn off_tun_dns_filters_follow_interception_in_both_families()
+    -> anyhow::Result<()> {
+        let mut cfg = TunOptions {
+            gateway_v6: Some("fdfe:dcba:9876::1/126".parse()?),
             ..Default::default()
         };
         for enabled in [false, true] {
             if enabled {
-                cfg.dns_interception = TunDnsHijack::Udp53;
+                cfg.intercept_dns = true;
             }
             let mut blocks = Vec::new();
             add_policy_filters(

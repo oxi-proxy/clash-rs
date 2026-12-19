@@ -24,14 +24,7 @@ tproxy = [
     "dep:etherparse",
     "dep:nix",
 ]
-tun = [
-    "dep:tun-rs",
-    "dep:netlink-packet-core",
-    "dep:netlink-packet-route",
-    "dep:route_manager",
-    "dep:watfaq-netstack",
-    "dep:smoltcp",
-]
+tun = ["dep:oxi-tun"]
 redir = []
 zero_copy = []
 bench = ["dep:criterion"]
@@ -136,11 +129,10 @@ tar = "0.4"
 rust-embed = { version = "8", optional = true }
 
 # TUN
-tun-rs = { version = "2.8.19", features = ["async", "async_framed"], optional = true }
-watfaq-netstack = { path = "../clash-netstack", optional = true }
-smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
+oxi-tun = { path = "../oxi-tun", optional = true }
 
 # WireGuard
+smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 boringtun = { version = "0.1.0", git = "https://github.com/oxi-proxy/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -226,6 +218,7 @@ radix_trie = "0.3"
 aho-corasick = "1.1"
 
 [dev-dependencies]
+etherparse = "0.21"
 mockall = "0.15.0"
 tokio-test = "0.4.5"
 axum-macros = "0.5.1"
@@ -258,15 +251,6 @@ anyhow = "1"
 # Cross-compile BSD helpers and preserve shared Linux socket owners.
 listeners = { git = "https://github.com/oxi-proxy/listeners.git", rev = "30ff235494856724674a794d67d49c6303908f66" }
 
-[target.'cfg(target_os="linux")'.dependencies]
-# The versions tun-rs already uses, through route_manager.
-netlink-packet-core = { version = "0.8", optional = true }
-netlink-packet-route = { version = "0.28", optional = true }
-
-[target.'cfg(target_os="macos")'.dependencies]
-# The version tun-rs already uses.
-route_manager = { version = "0.2", optional = true }
-
 [target.'cfg(unix)'.dependencies]
 hyperlocal = { version = "0.9", features = ["client"] }
 
@@ -279,15 +263,10 @@ security-framework = "3.7.0"
 [target.'cfg(target_os="ios")'.dependencies]
 tracing-oslog = "0.3"
 
-[target.'cfg(all(windows, target_env = "msvc", any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tun-rs = { version = "2.8.19", features = ["wintun-embed"], optional = true }
-
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Networking_WinSock",
     "Win32_Foundation",
-    "Win32_NetworkManagement_WindowsFilteringPlatform",
-    "Win32_System_Rpc",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Security_Authorization",

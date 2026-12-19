@@ -179,6 +179,9 @@ impl Dispatcher {
             return;
         };
 
+        #[cfg(all(test, feature = "tun"))]
+        let _ =
+            super::DISPATCHED.try_with(|seen| seen.borrow_mut().push(sess.clone()));
         match handler
             .connect_stream(&sess, self.resolver.clone())
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
@@ -355,6 +358,9 @@ impl Dispatcher {
             // Never waits on the outbound: a slow connect or a congested
             // association must not hold up other flows of this session.
             let send = async |route: &CachedRoute, packet: UdpPacket| {
+                #[cfg(all(test, feature = "tun"))]
+                let _ = super::DISPATCHED
+                    .try_with(|seen| seen.borrow_mut().push(route.sess.clone()));
                 let Some(handler) = outbound_handler(
                     &outbound_manager,
                     &route.outbound_name,

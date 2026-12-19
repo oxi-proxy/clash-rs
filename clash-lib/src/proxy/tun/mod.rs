@@ -1,21 +1,29 @@
+mod bindings;
 mod datagram;
-mod device;
 mod dns;
-mod network_watch;
-pub(crate) use device::validate_device_id;
-mod routes;
+mod handler;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
+mod options;
+pub(crate) use oxi_tun::validate_device_id;
 pub mod runner;
-pub(crate) use runner::TunReload;
-pub use runner::TunRunner;
+pub(crate) use runner::{TunReload, TunRunner};
 mod stream;
-#[cfg(windows)]
-mod strict_route;
 
 #[cfg(test)]
 mod tests {
     use std::thread;
 
     use crate::{Config, Options, shutdown, start_scaffold};
+
+    #[test]
+    fn device_validation_keeps_config_error_context() {
+        let config =
+            Config::Str("tun: {enable: true, device: 'fd://invalid'}".into());
+        assert!(
+            matches!(config.try_parse_strict(), Err(crate::Error::InvalidConfig(msg)) if msg.starts_with("tun fd "))
+        );
+    }
 
     fn wait_port_open(port: u16) {
         let mut count = 0;

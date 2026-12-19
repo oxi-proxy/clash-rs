@@ -254,6 +254,8 @@ pub(crate) async fn create_components(
         },
     );
 
+    #[cfg(all(test, feature = "tun"))]
+    tun::runner::reload_tests::before_dns()?;
     let system_resolver = Arc::new(
         SystemResolver::new(config.dns.ipv6)
             .map_err(|x| Error::DNSError(x.to_string()))?,

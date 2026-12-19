@@ -9,37 +9,63 @@
 use std::sync::Arc;
 use url::Url;
 
-use crate::{Error, app::net::ReceivingTun, config::config::TunConfig};
+use crate::{Error, TunOptions};
+
+/// Shared ownership of a Unix TUN supplied by file descriptor.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct ExternalDevice(Arc<tun_rs::AsyncDevice>);
+
+#[cfg(unix)]
+impl PartialEq for ExternalDevice {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// An open TUN device.
-pub(super) struct Opened {
-    pub device: Arc<tun_rs::AsyncDevice>,
-    #[cfg(windows)]
+pub struct Opened<D = Arc<tun_rs::AsyncDevice>> {
+    pub device: D,
     pub index: std::io::Result<u32>,
-    /// Created by this process, so closing it removes it.
+    /// External descriptors have no managed interface name.
+    pub name: Option<String>,
     pub created: bool,
-    /// Registered before any route leads into it.
-    pub receiving: Option<ReceivingTun>,
+    #[cfg(target_os = "freebsd")]
+    pub creation: Option<desktop::CreatedInterface>,
 }
 
 impl Opened {
-    fn new(device: Arc<tun_rs::AsyncDevice>, created: bool) -> Self {
-        // `tun-rs` has no `if_index` on OpenHarmony.
-        #[cfg(target_env = "ohos")]
+    fn new(
+        device: Arc<tun_rs::AsyncDevice>,
+        name: Option<String>,
+        created: bool,
+    ) -> Self {
+        // Mobile VPN descriptors have no interface index API in tun-rs.
+        #[cfg(any(
+            target_env = "ohos",
+            target_os = "android",
+            target_os = "ios",
+            target_os = "tvos"
+        ))]
         let index =
             std::io::Result::<u32>::Err(std::io::ErrorKind::Unsupported.into());
         // A device handed over as a file descriptor may not tell its index.
-        #[cfg(not(target_env = "ohos"))]
+        #[cfg(not(any(
+            target_env = "ohos",
+            target_os = "android",
+            target_os = "ios",
+            target_os = "tvos"
+        )))]
         let index = device.if_index().inspect_err(|e| {
             tracing::warn!("cannot tell the TUN's interface index: {e}");
         });
-        let receiving = index.as_ref().ok().copied().map(ReceivingTun::register);
         Self {
             device,
-            #[cfg(windows)]
             index,
+            name,
             created,
-            receiving,
+            #[cfg(target_os = "freebsd")]
+            creation: None,
         }
     }
 }
@@ -120,43 +146,58 @@ fn parse_guid(url: &Url) -> Result<Option<u128>, Error> {
         .transpose()
 }
 
-pub(crate) fn validate_device_id(device_id: &str) -> Result<(), Error> {
+pub fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
 
+// Each instance serializes opens. Keep its owner through stops, and share
+// the previous owner's handle only for the same configured descriptor.
+#[cfg(any(unix, test))]
+fn retain_external<'a, D: Clone>(
+    retained: &'a std::sync::OnceLock<D>,
+    previous: Option<(&D, u32)>,
+    fd: u32,
+    open: impl FnOnce(u32) -> Result<D, Error>,
+) -> Result<&'a D, Error> {
+    if let Some(device) = retained.get() {
+        return Ok(device);
+    }
+    let device = match previous {
+        Some((device, previous_fd)) if previous_fd == fd => device.clone(),
+        _ => open(fd)?,
+    };
+    Ok(retained.get_or_init(|| device))
+}
+
 /// Open (or create and set up) the TUN device configured in `cfg`.
-pub(super) async fn open_device(
-    cfg: &TunConfig,
-    #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
-    #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
+/// Run on the blocking pool, including any waits for interface changes.
+pub fn open_device(
+    cfg: &TunOptions,
+    #[cfg(unix)] retained_fd: &std::sync::OnceLock<ExternalDevice>,
+    #[cfg(unix)] previous_fd: Option<&ExternalDevice>,
 ) -> Result<Opened, Error> {
     match DeviceSource::parse(&cfg.device_id)? {
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
-            if let Some(device) = retained_fd.get() {
-                return Ok(Opened::new(device.clone(), false));
-            }
-            let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
-            {
-                Some(device) => device.clone(),
-                None => Arc::new(open_fd(fd)?),
-            };
-            Ok(Opened::new(
-                retained_fd.get_or_init(|| device).clone(),
-                false,
-            ))
+            let device = retain_external(
+                retained_fd,
+                previous_fd.map(|device| (device, device.0.as_raw_fd() as u32)),
+                fd,
+                |fd| Ok(ExternalDevice(Arc::new(open_fd(fd)?))),
+            )?;
+            Ok(Opened::new(device.0.clone(), None, false))
         }
         #[cfg(not(unix))]
-        DeviceSource::Fd(fd) => open_fd(fd).map(|d| Opened::new(Arc::new(d), false)),
-        DeviceSource::Named(dev) => open_named(cfg, &dev).await,
+        DeviceSource::Fd(fd) => {
+            open_fd(fd).map(|d| Opened::new(Arc::new(d), None, false))
+        }
+        DeviceSource::Named(dev) => open_named(cfg, &dev),
     }
 }
 
 #[cfg(windows)]
-pub(super) async fn close_device(
-    device: &tun_rs::AsyncDevice,
-) -> std::io::Result<()> {
+pub async fn close_device(device: &tun_rs::AsyncDevice) -> std::io::Result<()> {
     // The framed I/O workers hold device references beyond the forwarding
     // future's lifetime. Disable the Wintun session to wake them, then reap
     // both operations before dropping the adapter and its routes.
@@ -169,7 +210,7 @@ pub(super) async fn close_device(
 /// Wait (a bounded time) until the interface `cfg` names is gone. Returns
 /// whether it is.
 #[cfg(windows)]
-pub(super) fn wait_until_removed(cfg: &TunConfig) -> bool {
+pub fn wait_until_removed(cfg: &TunOptions) -> bool {
     let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
         return true;
     };
@@ -200,22 +241,24 @@ static PENDING_REMOVALS: std::sync::Mutex<Vec<Arc<str>>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(windows)]
-pub(super) fn mark_pending_removal(cfg: &TunConfig) -> Option<Arc<str>> {
+pub fn mark_pending_removal(cfg: &TunOptions) -> Option<Arc<str>> {
     let Ok(DeviceSource::Named(dev)) = DeviceSource::parse(&cfg.device_id) else {
         return None;
     };
     let name: Arc<str> = dev.name.into();
-    let mut pending = PENDING_REMOVALS.lock().unwrap();
+    let mut pending = PENDING_REMOVALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     pending.retain(|entry| !entry.eq_ignore_ascii_case(&name));
     pending.push(name.clone());
     Some(name)
 }
 
 #[cfg(windows)]
-pub(super) fn clear_pending_removal(name: &Arc<str>) {
+pub fn clear_pending_removal(name: &Arc<str>) {
     PENDING_REMOVALS
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|entry| !Arc::ptr_eq(entry, name));
 }
 
@@ -223,27 +266,25 @@ pub(super) fn clear_pending_removal(name: &Arc<str>) {
 fn pending_removal(name: &str) -> Option<Arc<str>> {
     PENDING_REMOVALS
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|entry| entry.eq_ignore_ascii_case(name))
         .cloned()
 }
 
 #[cfg(windows)]
-async fn wait_for_pending_removal(name: &str) -> std::io::Result<()> {
+pub(super) fn wait_for_pending_removal(
+    name: &str,
+    removed: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
     while let Some(pending) = pending_removal(name) {
-        tokio::task::spawn_blocking(move || {
-            if !wait_until_name_removed(&pending) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("cannot confirm removal of TUN device {pending}"),
-                ));
-            }
-            clear_pending_removal(&pending);
-            Ok(())
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        if !removed(&pending) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("cannot confirm removal of TUN device {pending}"),
+            ));
+        }
+        clear_pending_removal(&pending);
     }
     Ok(())
 }
@@ -269,7 +310,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     target_os = "android",
     target_env = "ohos"
 ))]
-async fn open_named(_cfg: &TunConfig, _dev: &NamedDevice) -> Result<Opened, Error> {
+fn open_named(_cfg: &TunOptions, _dev: &NamedDevice) -> Result<Opened, Error> {
     Err(Error::InvalidConfig(
         "only fd is supported on mobile platforms".to_string(),
     ))
@@ -297,30 +338,28 @@ mod desktop {
     use tun_rs::DeviceBuilder;
 
     use super::{NamedDevice, Opened};
-    use crate::{
-        Error, config::config::TunConfig, proxy::tun::routes::maybe_add_routes,
-    };
+    use crate::{Error, TunOptions};
 
     /// Reuse the interface if it exists; otherwise create it, wait for the OS
-    /// to list it, and add the configured routes.
-    pub(super) async fn open_named(
-        cfg: &TunConfig,
+    /// to list it.
+    pub(super) fn open_named(
+        cfg: &TunOptions,
         dev: &NamedDevice,
     ) -> Result<Opened, Error> {
         let name = dev.name.as_str();
         #[cfg(windows)]
-        super::wait_for_pending_removal(name).await?;
+        super::wait_for_pending_removal(name, super::wait_until_name_removed)?;
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
             match builder(cfg, dev, false).build_async() {
                 Ok(device) => {
-                    // Adapters left by a previous process keep their own DNS
-                    // settings, so a profile that manages them updates them.
-                    #[cfg(windows)]
-                    crate::proxy::tun::routes::configure_existing_dns(cfg, name)?;
                     info!("skipping route setup for existing tun {}", name);
-                    return Ok(Opened::new(Arc::new(device), false));
+                    return Ok(Opened::new(
+                        Arc::new(device),
+                        Some(name.to_owned()),
+                        false,
+                    ));
                 }
                 // It may be the adapter of a previous process, which Wintun
                 // is still removing: create a new one once it is gone.
@@ -329,14 +368,9 @@ mod desktop {
                     tracing::warn!(
                         "cannot open tun device {name} ({e}), recreating"
                     );
-                    let cfg = cfg.clone();
-                    let removed = tokio::task::spawn_blocking(move || {
-                        super::wait_until_removed(&cfg)
-                    })
-                    .await;
                     // Still there: it is not ours to set addresses and
                     // routes on.
-                    if !matches!(removed, Ok(true)) {
+                    if !super::wait_until_removed(cfg) {
                         return Err(e.into());
                     }
                 }
@@ -348,17 +382,27 @@ mod desktop {
         info!("tun device {} does not exist, creating.", name);
         // Declared before the device so that, on an error below, the device
         // is closed first and the interface destroyed after it.
+        #[cfg(target_os = "freebsd")]
         let created = CreatedInterface::create(name)?;
         let device = Arc::new(build_new(cfg, dev)?);
-        wait_until_visible(name).await?;
-        let opened = Opened::new(device, true);
-        info!("setting up routes for tun {}", name);
-        if let Err(e) = maybe_add_routes(cfg, name) {
-            // Linux and FreeBSD undo a partial setup themselves; elsewhere
-            // the routes go away with the interface.
-            return Err(e.into());
+        if let Err(e) = wait_until_visible(name) {
+            #[cfg(windows)]
+            let pending = super::mark_pending_removal(cfg);
+            drop(device);
+            #[cfg(windows)]
+            if super::wait_until_removed(cfg)
+                && let Some(pending) = pending
+            {
+                super::clear_pending_removal(&pending);
+            }
+            return Err(e);
         }
-        created.keep();
+        let opened = Opened::new(device, Some(name.to_owned()), true);
+        #[cfg(target_os = "freebsd")]
+        let opened = Opened {
+            creation: Some(created),
+            ..opened
+        };
         Ok(opened)
     }
 
@@ -375,7 +419,7 @@ mod desktop {
     /// plain attach resets the mask to 0, the kernel default.)
     #[cfg(target_os = "linux")]
     fn build_new(
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         dev: &NamedDevice,
     ) -> std::io::Result<tun_rs::AsyncDevice> {
         builder(cfg, dev, true)
@@ -392,7 +436,7 @@ mod desktop {
 
     #[cfg(not(target_os = "linux"))]
     fn build_new(
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         dev: &NamedDevice,
     ) -> std::io::Result<tun_rs::AsyncDevice> {
         builder(cfg, dev, true).build_async()
@@ -402,7 +446,7 @@ mod desktop {
     /// create; an existing one keeps its addresses. The MTU (`tun.mtu` or the
     /// platform default) is applied in both cases, as it always has been.
     fn builder(
-        cfg: &TunConfig,
+        cfg: &TunOptions,
         dev: &NamedDevice,
         assign_addresses: bool,
     ) -> DeviceBuilder {
@@ -449,7 +493,7 @@ mod desktop {
 
     /// A freshly created interface may not be listed by the OS right away;
     /// routes can only be added once it is.
-    async fn wait_until_visible(name: &str) -> Result<(), Error> {
+    fn wait_until_visible(name: &str) -> Result<(), Error> {
         const ATTEMPTS: u32 = 40;
         const INTERVAL: Duration = Duration::from_millis(50);
 
@@ -461,7 +505,7 @@ mod desktop {
                 Err(e) => last_err = Some(e),
             }
             if attempt < ATTEMPTS {
-                tokio::time::sleep(INTERVAL).await;
+                std::thread::sleep(INTERVAL);
             }
         }
 
@@ -481,42 +525,29 @@ mod desktop {
     /// created up front. If setup fails before [`CreatedInterface::keep`],
     /// the guard destroys it again so no dangling interface is left behind.
     #[cfg(target_os = "freebsd")]
-    struct CreatedInterface<'a>(Option<&'a str>);
+    pub(crate) struct CreatedInterface(Option<String>);
 
     #[cfg(target_os = "freebsd")]
-    impl<'a> CreatedInterface<'a> {
-        fn create(name: &'a str) -> Result<Self, Error> {
-            crate::proxy::tun::routes::ensure_tun_device(name)?;
-            Ok(Self(Some(name)))
+    impl CreatedInterface {
+        fn create(name: &str) -> Result<Self, Error> {
+            crate::routes::ensure_tun_device(name)?;
+            Ok(Self(Some(name.to_owned())))
         }
 
-        fn keep(mut self) {
+        pub(crate) fn keep(mut self) {
             self.0 = None;
         }
     }
 
     #[cfg(target_os = "freebsd")]
-    impl Drop for CreatedInterface<'_> {
+    impl Drop for CreatedInterface {
         fn drop(&mut self) {
-            if let Some(name) = self.0
-                && let Err(e) = crate::proxy::tun::routes::destroy_tun_device(name)
+            if let Some(name) = self.0.as_deref()
+                && let Err(e) = crate::routes::destroy_tun_device(name)
             {
                 tracing::warn!("{e}");
             }
         }
-    }
-
-    /// Other platforms create the interface as part of opening the device.
-    #[cfg(not(target_os = "freebsd"))]
-    struct CreatedInterface;
-
-    #[cfg(not(target_os = "freebsd"))]
-    impl CreatedInterface {
-        fn create(_name: &str) -> Result<Self, Error> {
-            Ok(Self)
-        }
-
-        fn keep(self) {}
     }
 }
 
@@ -533,9 +564,40 @@ mod tests {
     }
 
     #[test]
-    fn parses_fd() {
-        assert_eq!(DeviceSource::parse("fd://3").unwrap(), DeviceSource::Fd(3));
+    fn external_fd_is_owned_once_until_the_last_runner_drops() -> anyhow::Result<()>
+    {
+        use std::sync::{Arc, OnceLock};
+
+        let old = OnceLock::new();
+        let next = OnceLock::new();
+        let different = OnceLock::new();
+        let mut opened = Vec::new();
+        let mut open = |fd| {
+            opened.push(fd);
+            Ok(Arc::new(fd))
+        };
+        let first = super::retain_external(&old, None, 7, &mut open)?;
+        let owner = Arc::downgrade(first);
+        let previous = Some((first, **first));
+        let shared = super::retain_external(&next, previous, 7, &mut open)?;
+        assert!(Arc::ptr_eq(first, shared));
+        let restarted = super::retain_external(&next, None, 7, &mut open)?;
+        assert!(Arc::ptr_eq(first, restarted));
+        let other = super::retain_external(&different, previous, 8, &mut open)?;
+        assert!(!Arc::ptr_eq(first, other));
+        assert_eq!(opened, [7, 8]);
+        drop(old);
+        assert!(owner.upgrade().is_some());
+        drop(next);
+        assert!(owner.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_fd() -> anyhow::Result<()> {
+        assert_eq!(DeviceSource::parse("fd://3")?, DeviceSource::Fd(3));
         assert!(DeviceSource::parse("fd://abc").is_err());
+        Ok(())
     }
 
     #[test]
@@ -544,7 +606,7 @@ mod tests {
         // Used to try (and fail) to create a nameless interface.
         assert!(DeviceSource::parse("dev://").is_err());
         assert!(DeviceSource::parse("fd://").is_err());
-        // No authority at all: used to panic on `host().expect(..)`.
+        // Missing authority.
         assert!(DeviceSource::parse("fd:3").is_err());
         assert!(DeviceSource::parse("dev:tun0").is_err());
         assert!(DeviceSource::parse("dev:").is_err());
@@ -552,58 +614,64 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn parses_named() {
-        assert_eq!(DeviceSource::parse("dev://tun0").unwrap(), named("tun0"));
-        assert_eq!(DeviceSource::parse("tun0").unwrap(), named("tun0"));
+    fn parses_named() -> anyhow::Result<()> {
+        assert_eq!(DeviceSource::parse("dev://tun0")?, named("tun0"));
+        assert_eq!(DeviceSource::parse("tun0")?, named("tun0"));
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_requires_utun() {
-        assert_eq!(DeviceSource::parse("dev://utun9").unwrap(), named("utun9"));
-        assert_eq!(DeviceSource::parse("utun9").unwrap(), named("utun9"));
+    fn macos_requires_utun() -> anyhow::Result<()> {
+        assert_eq!(DeviceSource::parse("dev://utun9")?, named("utun9"));
+        assert_eq!(DeviceSource::parse("utun9")?, named("utun9"));
         assert!(DeviceSource::parse("dev://tun0").is_err());
         assert!(DeviceSource::parse("tun0").is_err());
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn parses_windows_guid() {
+    fn parses_windows_guid() -> anyhow::Result<()> {
         let DeviceSource::Named(dev) = DeviceSource::parse(
             "dev://clash?guid=6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-        )
-        .unwrap() else {
+        )?
+        else {
             panic!("expected a named device");
         };
         assert_eq!(dev.name, "clash");
         assert!(dev.guid.is_some());
         assert!(DeviceSource::parse("dev://clash?guid=nope").is_err());
+        Ok(())
     }
 
     #[cfg(windows)]
     #[test]
-    fn older_cleanup_cannot_clear_a_new_pending_removal() {
+    fn older_cleanup_cannot_clear_a_new_pending_removal() -> anyhow::Result<()> {
         use super::{
-            Arc, TunConfig, clear_pending_removal, mark_pending_removal,
+            Arc, TunOptions, clear_pending_removal, mark_pending_removal,
             pending_removal,
         };
 
-        let cfg = TunConfig {
+        let cfg = TunOptions {
             device_id: "Pending-removal-test".into(),
             ..Default::default()
         };
-        let first = mark_pending_removal(&cfg).unwrap();
-        let second = mark_pending_removal(&TunConfig {
+        let first = mark_pending_removal(&cfg)
+            .ok_or_else(|| anyhow::anyhow!("missing first marker"))?;
+        let second = mark_pending_removal(&TunOptions {
             device_id: "dev://pending-removal-test".into(),
             ..cfg
         })
-        .unwrap();
+        .ok_or_else(|| anyhow::anyhow!("missing second marker"))?;
         clear_pending_removal(&first);
         assert!(Arc::ptr_eq(
-            &pending_removal("PENDING-REMOVAL-TEST").unwrap(),
+            &pending_removal("PENDING-REMOVAL-TEST")
+                .ok_or_else(|| anyhow::anyhow!("marker cleared prematurely"))?,
             &second
         ));
         clear_pending_removal(&second);
         assert!(pending_removal("pending-removal-test").is_none());
+        Ok(())
     }
 }

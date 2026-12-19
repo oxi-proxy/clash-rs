@@ -27,48 +27,43 @@ pub(super) async fn serve_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::dns::MockClashResolver;
+    use crate::app::dns::SystemResolver;
     use hickory_proto::{
-        op::{Message, OpCode, Query},
+        op::{Message, Query, ResponseCode},
         rr::{Name, RecordType},
     };
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn tcp_dns_exchanges_multiple_frames_on_one_stream() {
+    async fn tcp_dns_exchanges_multiple_frames_on_one_stream() -> anyhow::Result<()>
+    {
         let (mut client, server) = tokio::io::duplex(128);
-        let mut resolver = MockClashResolver::new();
-        resolver.expect_local_response().return_const(None);
-        resolver.expect_exchange().times(2).returning(|query| {
-            let mut reply = Message::response(0, OpCode::Query);
-            reply.add_queries(query.queries.clone());
-            Ok(reply)
-        });
-        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let resolver: ThreadSafeDNSResolver = Arc::new(SystemResolver::new(false)?);
         let exchange_frames = async {
             for id in [42, 43] {
                 let mut query = Message::query();
                 query.metadata.id = id;
                 query.add_query(Query::query(
-                    Name::from_ascii("example.test.").unwrap(),
+                    Name::from_ascii("example.test.")?,
                     RecordType::TXT,
                 ));
-                let wire = query.to_vec().unwrap();
-                client
-                    .write_u16(wire.len().try_into().unwrap())
-                    .await
-                    .unwrap();
-                client.write_all(&wire).await.unwrap();
-                let mut response = vec![0; client.read_u16().await.unwrap().into()];
-                client.read_exact(&mut response).await.unwrap();
-                let response = Message::from_vec(&response).unwrap();
+                let wire = query.to_vec()?;
+                client.write_u16(wire.len().try_into()?).await?;
+                client.write_all(&wire).await?;
+                let mut response = vec![0; client.read_u16().await?.into()];
+                client.read_exact(&mut response).await?;
+                let response = Message::from_vec(&response)?;
                 assert_eq!(response.metadata.id, id);
+                assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
                 assert_eq!(response.queries, query.queries);
             }
-            client.shutdown().await.unwrap();
+            client.shutdown().await?;
+            anyhow::Ok(())
         };
-        let (result, ()) =
+        let (result, frames) =
             tokio::join!(serve_tcp(server, &resolver), exchange_frames);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        frames?;
+        assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::UnexpectedEof));
+        Ok(())
     }
 }

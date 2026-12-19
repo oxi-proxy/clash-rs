@@ -13,3 +13,8 @@ pub use dispatcher_impl::Dispatcher;
 pub use statistics_manager::ClosedFlowInfo;
 pub use statistics_manager::Manager as StatisticsManager;
 pub use tracker::Tracker;
+
+#[cfg(all(test, feature = "tun"))]
+tokio::task_local! {
+    pub(crate) static DISPATCHED: std::cell::RefCell<Vec<crate::session::Session>>;
+}
