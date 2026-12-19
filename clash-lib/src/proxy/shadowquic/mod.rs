@@ -70,6 +70,21 @@ impl SocketFactory for BoundSocketFactory {
     }
 }
 
+/// Passes ShadowQUIC's sockets to the host's protector, as Clash does for
+/// its own.
+struct ProtectedSocketFactory {
+    inner: Arc<dyn SocketFactory>,
+}
+
+#[async_trait]
+impl SocketFactory for ProtectedSocketFactory {
+    async fn create_socket(&self) -> io::Result<socket2::Socket> {
+        let socket = self.inner.create_socket().await?;
+        crate::common::socket_protector::protect(&socket)?;
+        Ok(socket)
+    }
+}
+
 struct CachedConnection {
     _endpoint: ShadowQuicClient,
     peer: SocketAddr,
@@ -149,6 +164,9 @@ impl Handler {
                 mark,
             });
         }
+        ep.socket_factory = Arc::new(ProtectedSocketFactory {
+            inner: ep.socket_factory,
+        });
         ep
     }
 

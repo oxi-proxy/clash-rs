@@ -27,6 +27,7 @@ mod runner;
 mod session;
 
 pub use app::logging::{EventCollector, LogEvent, setup_logging};
+pub use common::socket_protector::{SocketProtector, set_socket_protector};
 pub use components::RuntimeComponents;
 use components::create_components;
 pub use config::{
@@ -35,6 +36,8 @@ pub use config::{
     listener::InboundOpts,
     safe_paths::SafePaths,
 };
+/// What a [`SocketProtector`] is given.
+pub use socket2;
 
 #[derive(Error, Debug)]
 pub enum Error {

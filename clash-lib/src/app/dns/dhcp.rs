@@ -1,5 +1,5 @@
 use crate::{
-    common::socket_mark::SocketMark,
+    common::{socket_mark::SocketMark, socket_protector},
     dns::{
         Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
         helper::make_clients,
@@ -269,6 +269,7 @@ async fn listen_dhcp_client(iface: &OutboundInterface) -> io::Result<UdpSocket> 
     socket.set_broadcast(true)?;
     must_bind_socket_on_interface(&socket, iface, Domain::IPV4)?;
     socket.bind(&listen.into())?;
+    socket_protector::protect(&socket)?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
 }

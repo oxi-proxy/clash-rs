@@ -8,6 +8,7 @@ pub mod http;
 pub mod io;
 pub mod singleflight;
 pub mod socket_mark;
+pub mod socket_protector;
 pub mod succinct_set;
 pub mod timed_future;
 pub mod tls;

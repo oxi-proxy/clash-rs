@@ -1,5 +1,8 @@
 use super::platform::must_bind_socket_on_interface;
-use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
+use crate::{
+    app::net::OutboundInterface,
+    common::{socket_mark::SocketMark, socket_protector},
+};
 
 use futures::{StreamExt, io, stream::FuturesUnordered};
 use socket2::TcpKeepalive;
@@ -139,6 +142,7 @@ pub async fn new_tcp_stream(
         .apply_keepalive(&socket, TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed))?;
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
+    socket_protector::protect(&socket)?;
 
     timeout(
         Duration::from_secs(10),
@@ -383,6 +387,7 @@ pub fn new_udp_socket_blocking(
     if let Some(mark) = so_mark {
         mark.apply_to(&socket)?;
     }
+    socket_protector::protect(&socket)?;
 
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
@@ -479,6 +484,7 @@ pub fn new_dual_stack_udp_socket(
     if let Some(mark) = so_mark {
         mark.apply_to(&socket)?;
     }
+    socket_protector::protect(&socket)?;
 
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
