@@ -181,12 +181,51 @@ enum ConfigCommand {
     UpdateGeo(oneshot::Sender<anyhow::Result<bool>>),
 }
 
+/// A host's hold on a running instance, handed out by [`start_with_handle`]
+/// once the instance serves. It does for the config what the controller
+/// does, without the controller.
 pub struct GlobalState {
     reload_tx: mpsc::Sender<ConfigCommand>,
     cwd: String,
     /// Path to the config file used at startup. Used by the dashboard "Reload"
     /// button which sends an empty path to mean "reload current config".
     config_path: Option<String>,
+}
+
+impl GlobalState {
+    /// Replaces the running config. Answers once the new config serves, or
+    /// with the reason the old one keeps running. Reloads are taken one at
+    /// a time.
+    pub async fn reload(&self, config: Config) -> Result<()> {
+        let (done, wait) = oneshot::channel();
+        self.reload_tx
+            .send(ConfigCommand::Reload(Box::new(config), done))
+            .await
+            .map_err(|_| {
+                Error::Operation("could not signal config reload".into())
+            })?;
+        match wait.await {
+            Ok(result) => result,
+            Err(_) => Err(Error::Operation("config reload did not complete".into())),
+        }
+    }
+
+    /// Updates the GeoData sources the config names, and says whether it
+    /// named any.
+    pub async fn update_geo(&self) -> Result<bool> {
+        let (done, wait) = oneshot::channel();
+        self.reload_tx
+            .send(ConfigCommand::UpdateGeo(done))
+            .await
+            .map_err(|_| {
+                Error::Operation("could not signal GeoData update".into())
+            })?;
+        let updated = wait
+            .await
+            .map_err(|_| Error::Operation("GeoData update interrupted".into()))?
+            .map_err(Error::Other)?;
+        Ok(updated)
+    }
 }
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
@@ -345,12 +384,39 @@ pub fn setup_default_crypto_provider() {
 }
 
 pub async fn start(
+    config: InternalConfig,
+    cwd: String,
+    config_path: Option<String>,
+    log_tx: broadcast::Sender<LogEvent>,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    overrides: StartupOverrides,
+) -> Result<()> {
+    // Nobody to hand the instance to.
+    let (handle, _) = oneshot::channel();
+    start_with_handle(
+        config,
+        cwd,
+        config_path,
+        log_tx,
+        shutdown_token,
+        overrides,
+        handle,
+    )
+    .await
+}
+
+/// [`start`], and hands the host `handle` once the instance serves: its
+/// config is running and the controller, if any, is up. A start that fails
+/// drops the sender, and so does an instance that stops before it could be
+/// handed over.
+pub async fn start_with_handle(
     mut config: InternalConfig,
     cwd: String,
     config_path: Option<String>,
     log_tx: broadcast::Sender<LogEvent>,
     shutdown_token: tokio_util::sync::CancellationToken,
     overrides: StartupOverrides,
+    handle: oneshot::Sender<Arc<GlobalState>>,
 ) -> Result<()> {
     setup_default_crypto_provider();
 
@@ -404,6 +470,7 @@ pub async fn start(
         let components = shared_components.read().unwrap().clone();
         start_controller_and_activate(&api_runner, &components).await?;
     }
+    let _ = handle.send(Arc::clone(&global_state));
 
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();

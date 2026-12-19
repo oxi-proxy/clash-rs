@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    ConfigCommand, GlobalState, RuntimeComponents,
+    GlobalState, RuntimeComponents,
     app::{
         api::AppState,
         inbound::manager::{InboundEndpoint, Ports},
@@ -67,19 +67,7 @@ pub fn geo_routes(global_state: Arc<GlobalState>) -> Router<Arc<AppState>> {
 }
 
 async fn update_geo(State(global): State<Arc<GlobalState>>) -> impl IntoResponse {
-    let (done, wait) = tokio::sync::oneshot::channel();
-    let result = if global
-        .reload_tx
-        .send(ConfigCommand::UpdateGeo(done))
-        .await
-        .is_ok()
-    {
-        wait.await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("GeoData update interrupted")))
-    } else {
-        Err(anyhow::anyhow!("could not signal GeoData update"))
-    };
-    match result {
+    match global.update_geo().await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         // Still a success for clients that only check the status code.
         Ok(false) => Json(json!({"updated": false})).into_response(),
@@ -178,9 +166,9 @@ async fn update_configs(
     Json(req): Json<UpdateConfigRequest>,
 ) -> impl IntoResponse {
     let GlobalState {
-        reload_tx,
         cwd,
         config_path,
+        ..
     } = &*state.global_state;
 
     // Dashboards send both fields empty to reload the current config file.
@@ -231,27 +219,11 @@ async fn update_configs(
         },
     };
 
-    let (done, wait) = tokio::sync::oneshot::channel();
-    match reload_tx
-        .send(ConfigCommand::Reload(Box::new(cfg), done))
-        .await
-    {
-        Ok(_) => match wait.await {
-            Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-            Ok(Err(e)) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"message": e.to_string()})),
-            )
-                .into_response(),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "config reload did not complete",
-            )
-                .into_response(),
-        },
-        Err(_) => (
+    match state.global_state.reload(cfg).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "could not signal config reload",
+            Json(json!({"message": e.to_string()})),
         )
             .into_response(),
     }

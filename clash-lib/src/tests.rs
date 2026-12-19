@@ -339,6 +339,105 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
     );
 }
 
+/// A host drives the instance through the handle it is handed, with no
+/// controller configured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_handle_reloads_the_config_without_a_controller() -> crate::Result<()> {
+    use std::net::TcpListener;
+
+    crate::setup_default_crypto_provider();
+    let free_port = || -> crate::Result<u16> {
+        Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    };
+    async fn listening(port: u16) -> bool {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+    }
+    async fn came_up(port: u16) -> crate::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !listening(port).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| crate::Error::Operation("a listener never came up".into()))
+    }
+    let gave_up = || crate::Error::Operation("the instance was never handed over".into());
+    let config = |port: u16| {
+        serde_json::json!({
+            "listeners": [{
+                "name": "inbound",
+                "type": "socks",
+                "listen": "127.0.0.1",
+                "port": port,
+            }],
+        })
+        .to_string()
+    };
+
+    let (first, second) = (free_port()?, free_port()?);
+    let cwd = tempfile::tempdir()?;
+    let cwd = cwd.path().to_string_lossy().into_owned();
+    let (log_tx, _) = tokio::sync::broadcast::channel(16);
+    let token = tokio_util::sync::CancellationToken::new();
+    let (handle, handed) = tokio::sync::oneshot::channel();
+    let instance = tokio::spawn(super::start_with_handle(
+        Config::Str(config(first)).try_parse()?,
+        cwd.clone(),
+        None,
+        log_tx.clone(),
+        token.clone(),
+        StartupOverrides::default(),
+        handle,
+    ));
+    // The handle comes with the instance serving.
+    let handle = tokio::time::timeout(Duration::from_secs(10), handed)
+        .await
+        .map_err(|_| gave_up())?
+        .map_err(|_| gave_up())?;
+    came_up(first).await?;
+
+    // A config the core refuses leaves the old one running.
+    let refused = format!("{}\nrules: [MATCH,NO-SUCH-GROUP]", config(second));
+    let result = handle.reload(Config::Str(refused)).await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(listening(first).await);
+
+    handle.reload(Config::Str(config(second))).await?;
+    came_up(second).await?;
+    assert!(!listening(first).await, "the old listener is still up");
+
+    token.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), instance)
+        .await
+        .map_err(|_| {
+            crate::Error::Operation("start did not return after its shutdown timeout".into())
+        })?
+        .map_err(|_| crate::Error::Operation("the instance panicked".into()))?;
+    assert!(!listening(second).await, "the listener was left running");
+
+    // A start that fails hands out nothing.
+    let (handle, handed) = tokio::sync::oneshot::channel();
+    let config = Config::Str(
+        "tun: {enable: true}\ninterface: missing-clashrs-test-interface".into(),
+    )
+    .try_parse()?;
+    let result = super::start_with_handle(
+        config,
+        cwd,
+        None,
+        log_tx,
+        tokio_util::sync::CancellationToken::new(),
+        StartupOverrides::default(),
+        handle,
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(handed.await.is_err());
+    stopped
+}
+
 #[test]
 fn tun_resolves_outbound_interface_by_name_and_address() {
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
