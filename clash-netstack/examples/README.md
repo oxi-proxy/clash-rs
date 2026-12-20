@@ -37,8 +37,10 @@ iperf Done.
 
 ### netstack-lwip
 
+This standalone comparison builds the native lwIP library. Use the Rust example below for a build without lwIP.
+
 ```
-cargo flamegraph -p watfaq-netstack --example netstack_lwip --root
+cargo flamegraph --manifest-path clash-netstack/benchmarks/lwip/Cargo.toml --root
 
 
 ➜  ~ iperf3 -c dsm -t 10

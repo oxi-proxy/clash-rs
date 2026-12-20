@@ -19,10 +19,7 @@ pub(super) fn new_datagram(
     let (tx, send_rx) = mpsc::channel(32);
     let (recv_tx, rx) = mpsc::channel(32);
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        let udp = UdpStream {
-            tx: recv_tx.clone(),
-            rx: send_rx,
-        };
+        let udp = UdpStream::new(recv_tx.clone(), send_rx);
         tokio::select! {
             result = engine.outbound.handle_udp_with_deadline(udp, Some(deadline)) => {
                 if let Err(error) = result {

@@ -1,8 +1,9 @@
 //! Clash address/configuration adapters for Wind's TUIC protocol.
 use anyhow::{Result, anyhow};
 use std::net::{IpAddr, SocketAddr};
-use wind_tuic::quinn::{
-    CongestionControl as WindCongestionControl, UdpRelayMode as WindUdpRelayMode,
+use wind_tuic::{
+    proto::UdpRelayMode as WindUdpRelayMode,
+    quinn::CongestionControl as WindCongestionControl,
 };
 
 use crate::app::dns::{ThreadSafeDNSResolver, proxy_server_resolver};

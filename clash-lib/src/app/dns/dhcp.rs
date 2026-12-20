@@ -431,8 +431,7 @@ mod test {
 
     #[tokio::test]
     async fn reset_reaches_discovered_servers_and_forgets_them() {
-        use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
+        let name = crate::app::net::NetworkInterface::show()
             .unwrap()
             .remove(0)
             .name;
@@ -448,8 +447,7 @@ mod test {
 
     #[tokio::test]
     async fn a_valid_lease_comes_with_its_servers() {
-        use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
+        let name = crate::app::net::NetworkInterface::show()
             .unwrap()
             .remove(0)
             .name;
@@ -471,8 +469,7 @@ mod test {
 
     #[tokio::test]
     async fn waiting_caller_reuses_servers_discovered_meanwhile() {
-        use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
+        let name = crate::app::net::NetworkInterface::show()
             .unwrap()
             .remove(0)
             .name;
@@ -490,8 +487,7 @@ mod test {
 
     #[tokio::test]
     async fn discoveries_from_before_a_reset_are_not_kept() {
-        use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
+        let name = crate::app::net::NetworkInterface::show()
             .unwrap()
             .remove(0)
             .name;

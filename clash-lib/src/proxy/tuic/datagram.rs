@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tracing::debug;
 use wind_core::{
-    AppContext, FlowContext, Outbound,
+    AppContext, FlowContext, Outbound, RoutedFlow,
     hooks::Protocol,
     rule::NetworkType,
     udp::{UdpPacket as WindUdpPacket, UdpStream as WindUdpStream},
@@ -24,11 +24,8 @@ pub(super) fn new_datagram(
 ) -> ChannelDatagram<WindUdpPacket, WindUdpPacket> {
     let (send_tx, send_rx) = tokio::sync::mpsc::channel(32);
     let (recv_tx, recv_rx) = tokio::sync::mpsc::channel(32);
-    let stream = WindUdpStream {
-        tx: recv_tx,
-        rx: send_rx,
-    };
-    let flow = FlowContext {
+    let stream = WindUdpStream::new(recv_tx, send_rx);
+    let flow = RoutedFlow::direct(FlowContext {
         target: sess.destination.clone().into(),
         network: NetworkType::Udp,
         source: Some(sess.source),
@@ -37,9 +34,9 @@ pub(super) fn new_datagram(
         user: None,
         inbound_port: None,
         inbound_type: None,
-    };
+    });
 
-    ctx.tasks.spawn(async move {
+    ctx.spawn(async move {
         if let Err(err) = outbound.handle_udp(flow, stream).await {
             debug!("TUIC UDP session ended: {err}");
         }

@@ -64,7 +64,7 @@ fn bind_family(socket: &Socket, family: Domain, idx: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use crate::app::net::NetworkInterface;
     use std::net::Ipv6Addr;
 
     #[test]

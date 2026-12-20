@@ -5,9 +5,11 @@ pub mod sys;
 pub(crate) use sys::ReceivingTun;
 
 use crate::config::internal::config::Interface;
-use network_interface::{
-    NetworkInterface, NetworkInterfaceConfig, V4IfAddr, V6IfAddr,
-};
+mod interfaces;
+use getifaddrs::NetworkAddress;
+pub(crate) use interfaces::{Addr, NetworkInterface};
+type V4IfAddr = NetworkAddress<Ipv4Addr>;
+type V6IfAddr = NetworkAddress<Ipv6Addr>;
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -86,38 +88,40 @@ impl From<NetworkInterface> for InterfaceInfo {
     fn from(iface: NetworkInterface) -> Self {
         fn get_outbound_ip_from_interface(
             iface: &NetworkInterface,
-        ) -> (Option<V4IfAddr>, Option<V6IfAddr>) {
+        ) -> (Option<&V4IfAddr>, Option<&V6IfAddr>) {
             let mut v4 = None;
             let mut v6 = None;
 
             for addr in iface.addr.iter() {
                 trace!("inspect interface address: {:?} on {}", addr, iface.name);
 
-                if v4.is_some() && v6.is_some_and(|v6: V6IfAddr| v6.ip.is_global()) {
+                if v4.is_some()
+                    && v6.is_some_and(|v6: &V6IfAddr| v6.address.is_global())
+                {
                     break;
                 }
 
                 match addr {
-                    network_interface::Addr::V4(addr) => {
-                        if !addr.ip.is_loopback()
-                            && !addr.ip.is_link_local()
-                            && !addr.ip.is_unspecified()
+                    Addr::V4(addr) => {
+                        if !addr.address.is_loopback()
+                            && !addr.address.is_link_local()
+                            && !addr.address.is_unspecified()
                         {
-                            v4 = Some(*addr);
+                            v4 = Some(addr);
                         }
                     }
-                    network_interface::Addr::V6(addr) => {
+                    Addr::V6(addr) => {
                         // A global address beats a unique-local one: it is
                         // the one that reaches the internet.
                         let current_global =
-                            v6.is_some_and(|v6: V6IfAddr| v6.ip.is_global());
-                        let take = if addr.ip.is_global() {
+                            v6.is_some_and(|v6: &V6IfAddr| v6.address.is_global());
+                        let take = if addr.address.is_global() {
                             !current_global
                         } else {
-                            addr.ip.is_unique_local() && v6.is_none()
+                            addr.address.is_unique_local() && v6.is_none()
                         };
                         if take {
-                            v6 = Some(*addr);
+                            v6 = Some(addr);
                         }
                     }
                 }
@@ -128,13 +132,13 @@ impl From<NetworkInterface> for InterfaceInfo {
 
         let addr = get_outbound_ip_from_interface(&iface);
         InterfaceInfo {
-            name: iface.name,
-            addr_v4: addr.0.map(|x| x.ip),
+            addr_v4: addr.0.map(|x| x.address),
             netmask_v4: addr.0.and_then(|x| x.netmask),
-            broadcast_v4: addr.0.and_then(|x| x.broadcast),
-            addr_v6: addr.1.map(|x| x.ip),
+            broadcast_v4: addr.0.and_then(|x| x.associated_address),
+            addr_v6: addr.1.map(|x| x.address),
             netmask_v6: addr.1.and_then(|x| x.netmask),
-            broadcast_v6: addr.1.and_then(|x| x.broadcast),
+            broadcast_v6: addr.1.and_then(|x| x.associated_address),
+            name: iface.name,
             index: iface.index,
             mac_addr: iface.mac_addr,
         }
@@ -289,7 +293,7 @@ pub fn get_outbound_interface() -> Option<OutboundInterface> {
         return Some(outbound);
     }
 
-    let mut all_outbounds = network_interface::NetworkInterface::show()
+    let mut all_outbounds = NetworkInterface::show()
         .ok()?
         .into_iter()
         .map(Into::into)
@@ -362,12 +366,11 @@ impl Interface {
 
 #[cfg(test)]
 mod tests {
-    use network_interface::{Addr, NetworkInterface, V6IfAddr};
+    use super::{Addr, NetworkInterface, V6IfAddr};
 
     use super::OutboundInterface;
 
     fn local_interface() -> OutboundInterface {
-        use network_interface::NetworkInterfaceConfig;
         NetworkInterface::show()
             .unwrap()
             .into_iter()
@@ -437,8 +440,8 @@ mod tests {
     fn a_global_ipv6_address_beats_a_unique_local_one() {
         let v6 = |ip: &str| {
             Addr::V6(V6IfAddr {
-                ip: ip.parse().unwrap(),
-                broadcast: None,
+                address: ip.parse().unwrap(),
+                associated_address: None,
                 netmask: None,
             })
         };
@@ -448,7 +451,6 @@ mod tests {
                 addr: addrs.iter().map(|ip| v6(ip)).collect(),
                 mac_addr: None,
                 index: 4,
-                internal: false,
             })
             .addr_v6
             .map(|ip| ip.to_string())

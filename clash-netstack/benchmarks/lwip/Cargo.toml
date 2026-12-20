@@ -1,0 +1,24 @@
+[package]
+name = "netstack-lwip-benchmark"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "netstack_lwip"
+path = "netstack_lwip.rs"
+
+[dependencies]
+bytes = "1"
+env_logger = "0.11"
+futures = "0.3"
+ipnet = "2"
+libc = "0.2"
+log = "0.4"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["full"] }
+tun-rs = { version = "2", features = ["async", "async_framed"] }
+# Later revisions generate incomplete tcp_pcb bindings with libclang 23.
+netstack-lwip = { git = "https://github.com/eycorsican/netstack-lwip", rev = "6e500620ea1ec95749e53cdea634a731323a7528" }

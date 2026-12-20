@@ -2,7 +2,7 @@ mod datagram;
 pub(crate) mod types;
 
 use crate::{
-    common::tls::{DefaultTlsVerifier, build_tls_client_config},
+    common::tls::build_wind_tls_client_config,
     proxy::{self, ConnectedDatagram, ConnectedStream},
 };
 use anyhow::Result;
@@ -10,7 +10,7 @@ use async_trait::async_trait;
 
 use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use wind_core::AppContext;
+use wind_core::{AppContext, AppHandle};
 use wind_quinn::VarInt;
 use wind_tuic::quinn::outbound::{
     CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound,
@@ -78,9 +78,9 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    /// Shared with the Wind outbound; cancelling it on drop stops the
-    /// reconnect supervisor and closes the connection.
-    ctx: Arc<AppContext>,
+    /// Cancelling it on drop stops every connection's reconnect supervisor
+    /// and closes the connections.
+    handle: AppHandle,
     outbound: DialCache<Connected>,
 }
 
@@ -88,8 +88,8 @@ pub struct Handler {
 #[derive(Clone)]
 struct Connected {
     outbound: Arc<TuicOutbound>,
-    /// A child of the handler's: cancelled when the outbound is retired.
-    ctx: Arc<AppContext>,
+    /// Cancelled when the outbound is retired; see [`Handler::link_lifetime`].
+    handle: AppHandle,
 }
 
 impl std::fmt::Debug for Handler {
@@ -102,7 +102,7 @@ impl std::fmt::Debug for Handler {
 
 impl Drop for Handler {
     fn drop(&mut self) {
-        self.ctx.token.cancel();
+        self.handle.cancel();
     }
 }
 
@@ -188,9 +188,22 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            ctx: Arc::new(AppContext::default()),
+            handle: AppHandle::new(),
             outbound: DialCache::default(),
         }
+    }
+
+    /// Wind hands out only independent contexts, so a connection's context
+    /// follows the handler's through a watcher: dropping the handler cancels
+    /// every connection, retiring one connection leaves the handler alone.
+    fn link_lifetime(handler: &AppHandle, connection: &AppHandle) {
+        let (handler, connection) = (handler.clone(), connection.clone());
+        handler.context().spawn(async move {
+            tokio::select! {
+                _ = handler.cancelled() => connection.cancel(),
+                _ = connection.cancelled() => {}
+            }
+        });
     }
 
     /// Build the Wind TUIC outbound for this handler's configuration.
@@ -212,13 +225,10 @@ impl Handler {
             !opts.gc_interval.is_zero(),
             "TUIC GC interval must be positive"
         );
-        let verifier =
-            Arc::new(DefaultTlsVerifier::new(None, opts.skip_cert_verify));
-        let mut crypto = build_tls_client_config(
-            verifier,
+        let mut crypto = build_wind_tls_client_config(
+            opts.skip_cert_verify,
             opts.tls_cert.as_deref(),
             opts.tls_key.as_deref(),
-            None,
         )
         .map_err(|e| anyhow::anyhow!("tuic TLS: {e}"))?;
         // TODO(error-handling) if alpn not match the following error will be
@@ -342,21 +352,24 @@ impl Handler {
                 sess.iface.as_ref(),
                 // Wind reconnects by itself.
                 |_| true,
-                |retired| retired.ctx.token.cancel(),
+                |retired| retired.handle.cancel(),
                 || async {
-                    let ctx = Arc::new(AppContext {
-                        tasks: Default::default(),
-                        token: self.ctx.token.child_token(),
-                    });
+                    let handle = AppHandle::new();
+                    Self::link_lifetime(&self.handle, &handle);
                     let outbound = Self::init_outbound(
                         self.opts.clone(),
-                        ctx.clone(),
+                        handle.context(),
                         resolver.clone(),
                         sess,
                     )
-                    .await
-                    .map_err(|e| format!("{e:#}"))?;
-                    Ok(Connected { outbound, ctx })
+                    .await;
+                    match outbound {
+                        Ok(outbound) => Ok(Connected { outbound, handle }),
+                        Err(e) => {
+                            handle.cancel();
+                            Err(format!("{e:#}"))
+                        }
+                    }
                 },
             )
             .await
@@ -385,8 +398,9 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<ConnectedDatagram> {
-        let Connected { outbound, ctx } = self.get_outbound(sess, &resolver).await?;
-        let quic_udp = datagram::new_datagram(outbound, ctx, sess);
+        let Connected { outbound, handle } =
+            self.get_outbound(sess, &resolver).await?;
+        let quic_udp = datagram::new_datagram(outbound, handle.context(), sess);
         Ok(proxy::Connected::new(Box::new(quic_udp), self.name()))
     }
 }

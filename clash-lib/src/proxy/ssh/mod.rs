@@ -6,7 +6,7 @@ use erased_serde::Serialize as ErasedSerialize;
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
 const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-/// Bounds connect + auth; must stay below SSH_KEEPALIVE_INTERVAL.
+/// Bounds connect + auth.
 const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keepalive replies keep the session alive, so a server that never confirms
 /// the channel would otherwise hang setup.
@@ -50,7 +50,7 @@ pub struct HandlerOptions {
     /// try public key first, then password
     pub password: Option<String>,
     /// TOTP secret, support full config and Rfc6238
-    pub totp: Option<totp_rs::TOTP>,
+    pub totp: Option<totp_rs::Totp>,
     /// key content or path
     /// if contains "PRIVATE KEY", it's raw content, otherwise it's a file path
     /// if so, it can start with "~" to represent home directory,
@@ -116,13 +116,10 @@ fn cipher_preference() -> &'static [russh::cipher::Name] {
         AES_128_CTR, AES_128_GCM, AES_192_CTR, AES_256_CTR, AES_256_GCM,
         CHACHA20_POLY1305,
     };
-    // russh negotiates one cipher and uses it for both directions, so a
-    // server whose server-to-client list lacks the chosen cipher fails the
-    // handshake. AES-256-GCM comes before AES-128-GCM so that a server with
-    // only AES-256-GCM server-to-client still works, as with russh's
-    // defaults. A server with only ChaCha20-Poly1305 server-to-client would
-    // need it first; servers normally offer the same list both ways, and
-    // leading with AES is what makes hardware AES-GCM the usual choice.
+    // Each direction is negotiated from this list against the server's own
+    // list for that direction, so a server that offers different ciphers per
+    // direction still connects. AES-256-GCM leads, as with russh's defaults,
+    // and leading with AES is what makes hardware AES-GCM the usual choice.
     const AES_FIRST: &[russh::cipher::Name] = &[
         AES_256_GCM,
         AES_128_GCM,
@@ -235,8 +232,7 @@ impl OutboundHandler for Handler {
             None => Preferred::DEFAULT.key,
         };
         // Keepalives keep idle tunnels open and detect a dead server in ~60s.
-        // russh spins if the keepalive timer fires before authentication, so
-        // the handshake is bounded by SSH_HANDSHAKE_TIMEOUT, which is shorter.
+        // The handshake is bounded separately by SSH_HANDSHAKE_TIMEOUT.
         let config = client::Config {
             inactivity_timeout: None,
             keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),

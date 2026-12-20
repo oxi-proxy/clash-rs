@@ -671,11 +671,11 @@ mod tests {
     /// Locate the loopback network interface on the current host.
     /// Returns `None` if the interface cannot be found or enumeration fails.
     fn find_loopback_iface() -> Option<OutboundInterface> {
-        use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+        use crate::app::net::{Addr, NetworkInterface};
         let ifaces = NetworkInterface::show().ok()?;
         let lo = ifaces.into_iter().find(|iface| {
             iface.addr.iter().any(|a| match a {
-                Addr::V4(v4) => v4.ip.is_loopback(),
+                Addr::V4(v4) => v4.address.is_loopback(),
                 _ => false,
             })
         })?;

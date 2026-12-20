@@ -1,5 +1,5 @@
 use russh::keys::{EcdsaCurve, HashAlg};
-use totp_rs::{Rfc6238, Secret, TOTP};
+use totp_rs::{Builder, Secret, Totp as TotpGenerator};
 
 use crate::{
     config::internal::proxy::{OutboundSsh, Totp},
@@ -15,6 +15,16 @@ impl TryFrom<OutboundSsh> for Handler {
     fn try_from(value: OutboundSsh) -> Result<Self, Self::Error> {
         (&value).try_into()
     }
+}
+
+fn parse_secret(secret: &str) -> Result<Secret, crate::Error> {
+    Secret::try_from_base32(secret).map_err(|e| {
+        crate::Error::InvalidConfig(format!("ssh totp, invalid secret {e:?}"))
+    })
+}
+
+fn invalid_totp(e: totp_rs::TotpError) -> crate::Error {
+    crate::Error::InvalidConfig(format!("ssh totp, invalid totp: {e}"))
 }
 
 /// supported host key algorithms:
@@ -58,26 +68,13 @@ impl TryFrom<&OutboundSsh> for Handler {
                 .filter_map(|s| str_to_algo(s))
                 .collect::<Vec<_>>()
         });
-        let totp: Option<Result<TOTP, Self::Error>> =
+        let totp: Option<Result<TotpGenerator, Self::Error>> =
             s.totp_opt.clone().map(|t| match t {
                 crate::config::internal::proxy::TotpOption::OtpAuth(secret) => {
-                    let rfc6238 = Rfc6238::with_defaults(
-                        Secret::Encoded(secret).to_bytes().map_err(|e| {
-                            crate::Error::InvalidConfig(format!(
-                                "ssh totp, invalid secret {e:?}"
-                            ))
-                        })?,
-                    )
-                    .map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "ssh totp, invalid totp: {e}"
-                        ))
-                    })?;
-                    TOTP::from_rfc6238(rfc6238).map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "ssh totp, invalid totp: {e}"
-                        ))
-                    })
+                    Builder::new()
+                        .with_secret(parse_secret(&secret)?)
+                        .build()
+                        .map_err(invalid_totp)
                 }
                 crate::config::internal::proxy::TotpOption::Common(common_opt) => {
                     let Totp {
@@ -87,22 +84,14 @@ impl TryFrom<&OutboundSsh> for Handler {
                         digits,
                         algorithm,
                     } = common_opt;
-                    TOTP::new(
-                        algorithm,
-                        digits,
-                        screw,
-                        step,
-                        Secret::Encoded(secret).to_bytes().map_err(|e| {
-                            crate::Error::InvalidConfig(format!(
-                                "ssh totp, invalid secret {e:?}"
-                            ))
-                        })?,
-                    )
-                    .map_err(|e| {
-                        crate::Error::InvalidConfig(format!(
-                            "ssh totp, invalid totp: {e}"
-                        ))
-                    })
+                    Builder::new()
+                        .with_algorithm(algorithm)
+                        .with_digits(digits)
+                        .with_skew(u16::from(screw))
+                        .with_step_duration(step)
+                        .with_secret(parse_secret(&secret)?)
+                        .build()
+                        .map_err(invalid_totp)
                 }
             });
 

@@ -92,12 +92,11 @@ mod tests {
     }
 
     fn interface(name: &str, index: u32) -> OutboundInterface {
-        OutboundInterface::from(network_interface::NetworkInterface {
+        OutboundInterface::from(crate::app::net::NetworkInterface {
             name: name.to_owned(),
             addr: vec![],
             mac_addr: None,
             index,
-            internal: false,
         })
     }
 

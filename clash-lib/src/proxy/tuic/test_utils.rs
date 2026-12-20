@@ -1,25 +1,27 @@
 //! In-process Wind server, assembled like tuic-server's plugin.
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 use wind_base::direct::{DirectOutbound, DirectOutboundOpts};
 use wind_core::{
-    App, FlowContext, RouteAction, Router, StaticTuicAuth, SystemResolver,
+    App, AppHandle, RouteDecision, RouteRequest, Router, SystemResolver,
     utils::StackPrefer,
 };
-use wind_tuic::quinn::inbound::{TlsProvider, TuicInbound, TuicInboundOpts};
+use wind_tuic::{
+    StaticTuicAuth,
+    quinn::inbound::{TlsProvider, TuicInbound, TuicInboundOpts},
+};
 
 struct DirectRouter;
 impl Router for DirectRouter {
-    async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction> {
-        Ok(RouteAction::Forward("direct".into()))
+    async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+        Ok(RouteDecision::forward("direct"))
     }
 }
 
 /// Cancels every server connection as well as the listener on drop.
 pub struct TuicServerProcess {
     handle: tokio::task::JoinHandle<eyre::Result<()>>,
-    cancel: CancellationToken,
+    cancel: AppHandle,
     port: u16,
 }
 
@@ -53,7 +55,6 @@ impl TuicServerProcess {
         let listen_addr = bind.parse()?;
         let app = App::new()
             .set_router(DirectRouter)
-            .set_tuic_authenticator(Arc::new(StaticTuicAuth::from_passwords(&users)))
             .add_outbound(
                 "direct",
                 Arc::new(DirectOutbound::new(
@@ -78,6 +79,9 @@ impl TuicServerProcess {
                         hooks,
                         listen_addr,
                         tls,
+                        authenticator: Arc::new(StaticTuicAuth::from_passwords(
+                            &users,
+                        )),
                         bound_addr: Some(bound_tx),
                         max_idle_time: Duration::from_secs(30),
                         zero_rtt: true,
@@ -85,7 +89,7 @@ impl TuicServerProcess {
                     },
                 )
             });
-        let cancel = app.context().token.clone();
+        let cancel = app.handle();
         let handle = tokio::spawn(app.run());
         // Construct the drop guard before waiting, so failed startup cleans up.
         let mut server = Self {

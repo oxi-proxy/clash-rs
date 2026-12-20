@@ -310,8 +310,7 @@ mod tests {
     }
 
     fn local_interface() -> OutboundInterface {
-        use network_interface::NetworkInterfaceConfig;
-        network_interface::NetworkInterface::show()
+        crate::app::net::NetworkInterface::show()
             .unwrap()
             .into_iter()
             .next()

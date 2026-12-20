@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail};
 use byteorder::{BigEndian, ReadBytesExt};
 use ipnet::IpNet;
+use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use std::{
-    io::{BufReader, Cursor, Read},
+    io::{self, BufReader, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 use tracing::{debug, error, warn};
@@ -38,16 +39,66 @@ impl RuleSetBehavior {
     }
 }
 
+// StreamingDecoder handles one frame. A rule file may span several.
+struct MrsFrames<'a> {
+    remaining: &'a [u8],
+    frame: Option<StreamingDecoder<&'a [u8], FrameDecoder>>,
+}
+
+impl Read for MrsFrames<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some(frame) = self.frame.as_mut() {
+                let n = frame.read(buf)?;
+                if n != 0 {
+                    return Ok(n);
+                }
+                let decoder = &frame.decoder;
+                if let Some(expected) = decoder.get_checksum_from_data()
+                    && decoder.get_calculated_checksum() != Some(expected)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MRS checksum mismatch",
+                    ));
+                }
+                self.remaining = *frame.get_ref();
+                self.frame = None;
+            }
+            if self.remaining.is_empty() {
+                return Ok(0);
+            }
+            // Skippable frames have an eight-byte header followed by opaque
+            // data.
+            if let [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] = self.remaining {
+                self.remaining = &self.remaining[4..];
+                let len =
+                    self.remaining.read_u32::<byteorder::LittleEndian>()? as usize;
+                self.remaining = self
+                    .remaining
+                    .get(len..)
+                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                continue;
+            }
+            self.frame = Some(
+                StreamingDecoder::new(self.remaining).map_err(io::Error::other)?,
+            );
+        }
+    }
+}
+
 /// Parses MRS format rule set according to the v1 specification.
 pub fn rules_mrs_parse(
     buf: &[u8],
     expected_behavior: RuleSetBehavior,
 ) -> Result<RuleSet> {
-    // 1. Decompress using Zstandard
-    let cursor = Cursor::new(buf);
-    let mut reader = BufReader::new(
-        zstd::Decoder::new(cursor).context("Failed to create zstd decoder")?,
-    );
+    let mut reader = BufReader::new(MrsFrames {
+        remaining: buf,
+        frame: None,
+    });
 
     // --- Header Parsing ---
     let mut magic = [0u8; 4];
@@ -101,6 +152,10 @@ pub fn rules_mrs_parse(
             bail!("Classical behavior is not supported by MRS format")
         }
     }?;
+    // Finish the frame so a truncated trailer or bad checksum is reported.
+    if reader.read(&mut [0])? != 0 {
+        bail!("Unexpected data after MRS payload");
+    }
     Ok(RuleSet {
         content,
         rule_count: count as u64,
@@ -390,10 +445,50 @@ mod tests {
         file.extend([0; 16]); // rule count, extra length
         file.push(DOMAIN_SET_VERSION);
         file.extend(i64::MAX.to_be_bytes());
-        let parsed = zstd::encode_all(&file[..], 0)
-            .map(|buf| rules_mrs_parse(&buf, RuleSetBehavior::Domain));
-        assert!(matches!(parsed, Ok(Err(_))));
+        let buf = ruzstd::encoding::compress_to_vec(
+            &file[..],
+            ruzstd::encoding::CompressionLevel::Uncompressed,
+        );
+        assert!(rules_mrs_parse(&buf, RuleSetBehavior::Domain).is_err());
     }
+
+    #[test]
+    fn zstd_reference_frame_and_checksum() -> Result<()> {
+        // Empty IPCIDR set compressed with the zstd CLI and a content checksum.
+        let mut frame = [
+            40, 181, 47, 253, 4, 88, 117, 0, 0, 48, 77, 82, 83, 1, 1, 0, 2, 0, 52,
+            11, 208, 129, 34, 129, 31, 106, 245,
+        ];
+        assert_eq!(
+            rules_mrs_parse(&frame, RuleSetBehavior::Ipcidr)?.rule_count,
+            0
+        );
+        assert!(rules_mrs_parse(&frame[..25], RuleSetBehavior::Ipcidr).is_err());
+        frame[26] ^= 1;
+        assert!(rules_mrs_parse(&frame, RuleSetBehavior::Ipcidr).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_concatenated_frames() -> Result<()> {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let mut data =
+            compress_to_vec(&MRS_MAGIC_BYTES[..], CompressionLevel::Uncompressed);
+        data.extend([0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 42]);
+        let mut payload = [0u8; 26];
+        payload[0] = BEHAVIOR_IPCIDR;
+        payload[17] = IP_CIDR_SET_VERSION;
+        data.extend(compress_to_vec(
+            &payload[..],
+            CompressionLevel::Uncompressed,
+        ));
+        assert_eq!(
+            rules_mrs_parse(&data, RuleSetBehavior::Ipcidr)?.rule_count,
+            0
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_range_to_cidrs_single_ip_v4() {
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));

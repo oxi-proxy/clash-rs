@@ -8,7 +8,7 @@ use erased_serde::Serialize as ErasedSerialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType};
+use wind_core::{FlowContext, RoutedFlow, hooks::Protocol, rule::NetworkType};
 use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
 use crate::{
@@ -434,8 +434,8 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-fn tcp_flow(sess: &Session) -> FlowContext {
-    FlowContext {
+fn tcp_flow(sess: &Session) -> RoutedFlow {
+    RoutedFlow::direct(FlowContext {
         target: sess.destination.clone().into(),
         network: NetworkType::Tcp,
         source: Some(sess.source),
@@ -444,7 +444,7 @@ fn tcp_flow(sess: &Session) -> FlowContext {
         user: None,
         inbound_port: None,
         inbound_type: None,
-    }
+    })
 }
 
 #[cfg(test)]

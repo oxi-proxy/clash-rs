@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+use crate::app::net::{Addr, NetworkInterface};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::warn;
 
@@ -231,8 +231,10 @@ fn interface_addrs() -> Vec<(Addr, u32)> {
 
 fn assigned_ip((addr, index): &(Addr, u32)) -> HostAddr {
     match addr {
-        Addr::V4(v4) => (v4.ip.into(), 0),
-        Addr::V6(v6) => host_addr(SocketAddrV6::new(v6.ip, 0, 0, *index).into()),
+        Addr::V4(v4) => (v4.address.into(), 0),
+        Addr::V6(v6) => {
+            host_addr(SocketAddrV6::new(v6.address, 0, 0, *index).into())
+        }
     }
 }
 
@@ -249,7 +251,7 @@ fn list_local_ips() -> Vec<HostAddr> {
 fn list_receiving_ips() -> Vec<HostAddr> {
     let addrs = interface_addrs();
     let broadcasts = addrs.iter().filter_map(|(addr, _)| match addr {
-        Addr::V4(v4) => Some((subnet_broadcast(v4.ip, v4.netmask?)?.into(), 0)),
+        Addr::V4(v4) => Some((subnet_broadcast(v4.address, v4.netmask?)?.into(), 0)),
         Addr::V6(_) => None,
     });
     addrs.iter().map(assigned_ip).chain(broadcasts).collect()

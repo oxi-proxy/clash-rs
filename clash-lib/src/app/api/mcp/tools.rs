@@ -1458,13 +1458,13 @@ fn summarize(findings: &[audit::Finding]) -> Value {
 }
 
 fn host_has_global_v6() -> bool {
-    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+    use crate::app::net::{Addr, NetworkInterface};
     NetworkInterface::show()
         .unwrap_or_default()
         .iter()
         .any(|i| {
             i.addr.iter().any(|a| {
-            matches!(a, Addr::V6(v6) if super::fetch::is_public(IpAddr::V6(v6.ip)))
+            matches!(a, Addr::V6(v6) if super::fetch::is_public(IpAddr::V6(v6.address)))
         })
         })
 }

@@ -292,7 +292,7 @@ use desktop::open_named;
 mod desktop {
     use std::{sync::Arc, time::Duration};
 
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use crate::app::net::NetworkInterface;
     use tracing::{debug, info};
     use tun_rs::DeviceBuilder;
 

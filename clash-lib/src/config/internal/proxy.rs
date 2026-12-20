@@ -697,7 +697,7 @@ pub struct Totp {
     pub secret: String,
     pub screw: u8,
     pub step: u64,
-    pub digits: usize,
+    pub digits: u8,
     pub algorithm: totp_rs::Algorithm,
 }
 

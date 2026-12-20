@@ -13,7 +13,7 @@ use tokio::{
     sync::oneshot,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
-use wind_core::{FlowContext, Outbound};
+use wind_core::{Outbound, RoutedFlow};
 
 use crate::proxy::ProxyStream;
 
@@ -96,9 +96,9 @@ impl Stream {
     }
 }
 
-pub(super) async fn connect(
-    outbound: Arc<dyn Outbound>,
-    flow: FlowContext,
+pub(super) async fn connect<O: Outbound>(
+    outbound: Arc<O>,
+    flow: RoutedFlow,
     cancel: CancellationToken,
 ) -> io::Result<Stream> {
     let (io, remote) = tokio::io::duplex(64 * 1024);
@@ -111,7 +111,7 @@ pub(super) async fn connect(
     };
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
         tokio::select! {
-            result = outbound.handle_tcp(flow, Box::new(remote)) => {
+            result = outbound.handle_tcp(flow, remote) => {
                 result.map_err(|error| io::Error::other(format!("Naive CONNECT: {error}")))
             }
             _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "Naive connection cancelled")),
@@ -214,7 +214,10 @@ impl ProxyStream for Stream {}
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use wind_core::{tcp::AbstractTcpStream, udp::UdpStream};
+    use wind_core::{
+        tcp::AbstractTcpStream,
+        udp::{DatagramReceiver, UdpStream},
+    };
 
     enum TestOutbound {
         Reject,
@@ -233,12 +236,11 @@ mod tests {
             received: tokio::sync::mpsc::Sender<Vec<u8>>,
         },
     }
-    #[async_trait::async_trait]
     impl Outbound for TestOutbound {
-        async fn handle_tcp(
+        async fn handle_tcp<S: AbstractTcpStream>(
             &self,
-            _: FlowContext,
-            mut stream: Box<dyn AbstractTcpStream>,
+            _: RoutedFlow,
+            mut stream: S,
         ) -> eyre::Result<()> {
             match self {
                 Self::Reject => Err(eyre::eyre!("authentication rejected")),
@@ -288,10 +290,10 @@ mod tests {
             }
         }
 
-        async fn handle_udp(
+        async fn handle_udp<R: DatagramReceiver>(
             &self,
-            _: FlowContext,
-            _: UdpStream,
+            _: RoutedFlow,
+            _: UdpStream<R>,
         ) -> eyre::Result<()> {
             unreachable!()
         }

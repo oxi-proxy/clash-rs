@@ -100,8 +100,7 @@ pub async fn authenticate(
             .any(|p| p.prompt.contains(VERIFICATION_CODE_PROMPT))
         {
             totp.clone()
-                .map(|t| t.generate_current().unwrap())
-                .map(|t| vec![t])
+                .map(|t| vec![t.generate_current().to_string()])
                 .unwrap_or_default()
         } else {
             vec![]

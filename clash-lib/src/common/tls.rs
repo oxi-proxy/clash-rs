@@ -1,5 +1,5 @@
 use rustls::{
-    ClientConfig, RootCertStore,
+    ClientConfig,
     client::{WantsClientCert, WebPkiServerVerifier, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
@@ -8,14 +8,6 @@ use tracing::warn;
 use std::sync::{Arc, LazyLock};
 
 use super::tls_fingerprint::ClientFingerprint;
-
-pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
-    LazyLock::new(global_root_store);
-
-fn global_root_store() -> Arc<RootCertStore> {
-    let root_store = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-    Arc::new(root_store)
-}
 
 pub(crate) fn is_inline_pem(value: &str) -> bool {
     value.contains("-----BEGIN")
@@ -141,26 +133,16 @@ pub fn build_tls_client_config(
     fingerprint: Option<ClientFingerprint>,
 ) -> std::io::Result<ClientConfig> {
     let builder = client_config_builder(verifier, fingerprint)?;
-
-    let mut config = match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => {
-            let (certs, private_key) = load_cert_and_key(cert, key)?;
-            builder
-                .with_client_auth_cert(certs, private_key)
-                .map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid mTLS client cert/key: {e}"),
-                    )
-                })?
-        }
-        (None, None) => builder.with_no_client_auth(),
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "tls-cert and tls-key must both be set or both omitted",
-            ));
-        }
+    let mut config = match load_client_auth(tls_cert, tls_key)? {
+        Some((certs, private_key)) => builder
+            .with_client_auth_cert(certs, private_key)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid mTLS client cert/key: {e}"),
+                )
+            })?,
+        None => builder.with_no_client_auth(),
     };
 
     if let Some(fingerprint) = fingerprint {
@@ -187,89 +169,155 @@ pub fn client_config_builder(
         .with_custom_certificate_verifier(verifier))
 }
 
-#[derive(Debug)]
-pub struct DefaultTlsVerifier {
-    fingerprint: Option<String>,
-    skip: bool,
-    pki: Arc<WebPkiServerVerifier>,
-}
-
-impl DefaultTlsVerifier {
-    pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
-        let fingerprint = fingerprint
-            .filter(|x| !x.is_empty())
-            .map(|x| x.trim().replace(':', "").to_ascii_lowercase());
-        Self {
-            // A pin is worthless unless the server proves it has the key.
-            skip: skip && fingerprint.is_none(),
-            fingerprint,
-            pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
-        }
+/// The mTLS client certificate, when `tls_cert` and `tls_key` name a pair.
+/// Both must be either `None` (no client auth) or `Some` (mTLS); mixing them
+/// returns an [`io::Error`].
+fn load_client_auth(
+    tls_cert: Option<&str>,
+    tls_key: Option<&str>,
+) -> std::io::Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>>
+{
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => load_cert_and_key(cert, key).map(Some),
+        (None, None) => Ok(None),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tls-cert and tls-key must both be set or both omitted",
+        )),
     }
 }
 
-impl ServerCertVerifier for DefaultTlsVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Some(ref fingerprint) = self.fingerprint {
-            let cert_hex =
-                super::utils::encode_hex(&super::utils::sha256(end_entity.as_ref()));
-            if &cert_hex != fingerprint {
-                return Err(rustls::Error::General(format!(
-                    "cert hash mismatch: found: {cert_hex}\nexcept: {fingerprint}"
-                )));
+/// Stamps the pin/skip/WebPKI server verifier and its Mozilla root store out
+/// for one rustls crate. The workspace links two of them: the patched
+/// `rustls`, and Wind's vendored `wind_rustls` for TUIC, whose verifier trait
+/// is a distinct type.
+macro_rules! server_cert_verifier {
+    ($vis:vis struct $name:ident = $rustls:ident, $roots:ident) => {
+        pub static $roots: LazyLock<Arc<$rustls::RootCertStore>> = LazyLock::new(|| {
+            Arc::new(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())
+        });
+
+        #[derive(Debug)]
+        $vis struct $name {
+            fingerprint: Option<String>,
+            skip: bool,
+            pki: Arc<$rustls::client::WebPkiServerVerifier>,
+        }
+
+        impl $name {
+            pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
+                let fingerprint = fingerprint
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.trim().replace(':', "").to_ascii_lowercase());
+                Self {
+                    // A pin is worthless unless the server proves it has the key.
+                    skip: skip && fingerprint.is_none(),
+                    fingerprint,
+                    pki: $rustls::client::WebPkiServerVerifier::builder($roots.clone())
+                        .build()
+                        .unwrap(),
+                }
             }
-            // The pin identifies the server, which may be self-signed.
-            return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
 
-        if self.skip {
-            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        impl $rustls::client::danger::ServerCertVerifier for $name {
+            fn verify_server_cert(
+                &self,
+                end_entity: &$rustls::pki_types::CertificateDer<'_>,
+                intermediates: &[$rustls::pki_types::CertificateDer<'_>],
+                server_name: &$rustls::pki_types::ServerName<'_>,
+                ocsp_response: &[u8],
+                now: $rustls::pki_types::UnixTime,
+            ) -> Result<$rustls::client::danger::ServerCertVerified, $rustls::Error> {
+                if let Some(fingerprint) = &self.fingerprint {
+                    let cert_hex = super::utils::encode_hex(&super::utils::sha256(
+                        end_entity.as_ref(),
+                    ));
+                    if &cert_hex != fingerprint {
+                        return Err($rustls::Error::General(format!(
+                            "cert hash mismatch: found: {cert_hex}\nexcept: {fingerprint}"
+                        )));
+                    }
+                    // The pin identifies the server, which may be self-signed.
+                    return Ok($rustls::client::danger::ServerCertVerified::assertion());
+                }
+
+                if self.skip {
+                    return Ok($rustls::client::danger::ServerCertVerified::assertion());
+                }
+
+                self.pki.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                )
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &$rustls::pki_types::CertificateDer<'_>,
+                dss: &$rustls::DigitallySignedStruct,
+            ) -> Result<$rustls::client::danger::HandshakeSignatureValid, $rustls::Error> {
+                if self.skip {
+                    return Ok($rustls::client::danger::HandshakeSignatureValid::assertion());
+                }
+                self.pki.verify_tls12_signature(message, cert, dss)
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &$rustls::pki_types::CertificateDer<'_>,
+                dss: &$rustls::DigitallySignedStruct,
+            ) -> Result<$rustls::client::danger::HandshakeSignatureValid, $rustls::Error> {
+                if self.skip {
+                    return Ok($rustls::client::danger::HandshakeSignatureValid::assertion());
+                }
+                self.pki.verify_tls13_signature(message, cert, dss)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<$rustls::SignatureScheme> {
+                self.pki.supported_verify_schemes()
+            }
         }
+    };
+}
 
-        self.pki.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )
-    }
+server_cert_verifier!(pub struct DefaultTlsVerifier = rustls, GLOBAL_ROOT_STORE);
+#[cfg(feature = "tuic")]
+server_cert_verifier!(pub struct WindTlsVerifier = wind_rustls, WIND_ROOT_STORE);
 
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if self.skip {
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
-        }
-        self.pki.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        if self.skip {
-            return Ok(rustls::client::danger::HandshakeSignatureValid::assertion());
-        }
-        self.pki.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.pki.supported_verify_schemes()
+/// [`build_tls_client_config`] for Wind's vendored rustls, without
+/// fingerprint support.
+#[cfg(feature = "tuic")]
+pub fn build_wind_tls_client_config(
+    skip_cert_verify: bool,
+    tls_cert: Option<&str>,
+    tls_key: Option<&str>,
+) -> std::io::Result<wind_rustls::ClientConfig> {
+    let builder = wind_rustls::ClientConfig::builder_with_provider(Arc::new(
+        wind_rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(std::io::Error::other)?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(WindTlsVerifier::new(
+        None,
+        skip_cert_verify,
+    )));
+    match load_client_auth(tls_cert, tls_key)? {
+        Some((certs, private_key)) => builder
+            .with_client_auth_cert(certs, private_key)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid mTLS client cert/key: {e}"),
+                )
+            }),
+        None => Ok(builder.with_no_client_auth()),
     }
 }
 

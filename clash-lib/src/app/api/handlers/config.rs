@@ -90,17 +90,18 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let bind_address = inbound_manager.get_bind_address().await.0.to_string();
 
     let lan_ips = if allow_lan {
-        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+        use crate::app::net::NetworkInterface;
         Some({
             let mut ips = NetworkInterface::show()
                 .unwrap_or_default()
                 .into_iter()
                 .flat_map(|iface| {
                     iface.addr.into_iter().filter_map(|addr| match addr {
-                        network_interface::Addr::V4(v4)
-                            if !v4.ip.is_loopback() && !v4.ip.is_link_local() =>
+                        crate::app::net::Addr::V4(v4)
+                            if !v4.address.is_loopback()
+                                && !v4.address.is_link_local() =>
                         {
-                            Some(v4.ip.to_string())
+                            Some(v4.address.to_string())
                         }
                         _ => None,
                     })

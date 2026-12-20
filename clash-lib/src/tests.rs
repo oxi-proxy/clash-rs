@@ -363,7 +363,8 @@ async fn the_handle_reloads_the_config_without_a_controller() -> crate::Result<(
         .await
         .map_err(|_| crate::Error::Operation("a listener never came up".into()))
     }
-    let gave_up = || crate::Error::Operation("the instance was never handed over".into());
+    let gave_up =
+        || crate::Error::Operation("the instance was never handed over".into());
     let config = |port: u16| {
         serde_json::json!({
             "listeners": [{
@@ -412,7 +413,9 @@ async fn the_handle_reloads_the_config_without_a_controller() -> crate::Result<(
     let stopped = tokio::time::timeout(Duration::from_secs(10), instance)
         .await
         .map_err(|_| {
-            crate::Error::Operation("start did not return after its shutdown timeout".into())
+            crate::Error::Operation(
+                "start did not return after its shutdown timeout".into(),
+            )
         })?
         .map_err(|_| crate::Error::Operation("the instance panicked".into()))?;
     assert!(!listening(second).await, "the listener was left running");
@@ -440,7 +443,7 @@ async fn the_handle_reloads_the_config_without_a_controller() -> crate::Result<(
 
 #[test]
 fn tun_resolves_outbound_interface_by_name_and_address() {
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use crate::app::net::NetworkInterface;
     let (name, address, index) = NetworkInterface::show()
         .unwrap()
         .into_iter()
@@ -514,7 +517,7 @@ async fn tun_rejects_invalid_outbound_interface_selection() {
 
 #[tokio::test]
 async fn interface_name_binds_outbound_sockets_without_tun() {
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use crate::app::net::NetworkInterface;
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
     let name = NetworkInterface::show()
@@ -629,7 +632,7 @@ fn start_and_stop() {
 
 #[tokio::test]
 async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<()> {
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    use crate::app::net::NetworkInterface;
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir()?;
     let name = NetworkInterface::show()?
