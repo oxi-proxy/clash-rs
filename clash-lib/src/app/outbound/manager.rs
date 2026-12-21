@@ -733,16 +733,38 @@ impl OutboundManager {
 }
 
 async fn initialize_providers(providers: Vec<ArcProxyProvider>) {
+    let mut failed = vec![];
+    let mut loaded = false;
     for p in providers {
         let name = p.name();
         info!("initializing provider {}", name);
         match p.initialize().await {
-            Ok(()) => info!("initialized provider {}", name),
+            Ok(()) => {
+                info!("initialized provider {}", name);
+                loaded = !failed.is_empty();
+            }
             // Kept without proxies: it retries in the background.
             Err(err) => {
-                error!("failed to initialize proxy provider {}: {}", name, err)
+                error!("failed to initialize proxy provider {}: {}", name, err);
+                failed.push(p);
             }
         }
+    }
+    // A provider may download through one that loaded after it, so retry
+    // while a pass loads something.
+    while loaded && !failed.is_empty() {
+        loaded = false;
+        let mut still_failed = vec![];
+        for p in failed {
+            match p.update().await {
+                Ok(()) => {
+                    info!("initialized provider {} on retry", p.name());
+                    loaded = true;
+                }
+                Err(_) => still_failed.push(p),
+            }
+        }
+        failed = still_failed;
     }
 }
 
@@ -1291,6 +1313,29 @@ mod tests {
 
         let not_found = mgr.get_outbound("non-existent-node").await;
         assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_providers_retry_after_a_later_one_loads() {
+        let provider = |name: &str, initialized: bool, updates: usize| {
+            let mut p = MockDummyProxyProvider::new();
+            p.expect_name().return_const(name.to_owned());
+            p.expect_initialize().times(1).returning(move || {
+                if initialized {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("no proxy found"))
+                }
+            });
+            p.expect_update().times(updates).returning(|| Ok(()));
+            Arc::new(p) as ArcProxyProvider
+        };
+        // `a` downloads through `b`, which loads after it.
+        initialize_providers(vec![provider("a", false, 1), provider("b", true, 0)])
+            .await;
+        // Nothing loaded after `c` failed, so it is not retried.
+        initialize_providers(vec![provider("d", true, 0), provider("c", false, 0)])
+            .await;
     }
 
     #[tokio::test]

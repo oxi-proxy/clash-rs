@@ -174,6 +174,8 @@ impl Config {
                         if p == provider {
                             return true;
                         }
+                        // A group can be used as a provider of its proxies.
+                        pending.push(p.clone());
                         if let Some(OutboundProxyProviderDef::Http(http)) =
                             self.proxy_providers.get(p)
                         {
@@ -559,6 +561,7 @@ mod tests {
           - {{ name: outer, type: select, proxies: [via-sub] }}
           - {{ name: unrelated, type: select, use: [other] }}
           - {{ name: via-third, type: select, use: [third] }}
+          - {{ name: via-group, type: select, use: [outer] }}
         "#
             );
             Ok(convert(cfg.parse::<def::Config>()?))
@@ -572,6 +575,7 @@ mod tests {
             ("chained", "which uses it"),
             ("via-global", "which uses it"),
             ("via-third", "which uses it"),
+            ("via-group", "which uses it"),
             ("GLOBAL", "which uses it"),
             ("missing", "was not found"),
         ] {
