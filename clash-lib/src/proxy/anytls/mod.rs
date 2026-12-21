@@ -290,7 +290,20 @@ impl OutboundHandler for Handler {
                 self.connect_stream_with_connector(sess, resolver, dialer)
                     .await
             }
-            None => self.open_pooled(sess, &sess.destination, resolver).await,
+            None => {
+                let handshake_started = std::time::Instant::now();
+                let result =
+                    self.open_pooled(sess, &sess.destination, resolver).await;
+                sess.connect_diagnostics.record(
+                    ConnectStageName::ProxyHandshake,
+                    handshake_started,
+                    &result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|err| io::Error::other(err.to_string())),
+                );
+                result
+            }
         }
     }
 

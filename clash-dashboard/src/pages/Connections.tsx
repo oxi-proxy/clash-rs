@@ -40,7 +40,9 @@ function sortValue(conn: ConnectionRow, key: SortKey): string | number {
     case 'chain': return (conn.chains?.join(' → ') || '').toLowerCase();
     case 'upload': return conn.upload;
     case 'download': return conn.download;
-    case 'duration': return -new Date(conn.start).getTime();
+    case 'duration': return conn.status === 'active'
+      ? Date.now() - new Date(conn.start).getTime()
+      : conn.diagnosticDurationMs;
   }
 }
 
@@ -81,11 +83,11 @@ function TraceStages({ stages }: { stages: ConnectStage[] }) {
   );
 }
 
-function ConnectionTimeline({ id }: { id: string }) {
+function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow['status'] }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const diagnostic = useQuery({
-    queryKey: ['connection-diagnostic', id],
+    queryKey: ['connection-diagnostic', id, status],
     queryFn: () => getConnectionDiagnostic(id),
     enabled: expanded,
     retry: false,
@@ -106,7 +108,7 @@ function ConnectionTimeline({ id }: { id: string }) {
           {diagnostic.isPending
             ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.loadingTimeline')}</span>
             : diagnostic.isError
-              ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.timelineExpired')}</span>
+              ? <span className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{t('connections.timelineLoadError')}</span>
               : <TraceStages stages={diagnostic.data.stages} />}
         </div>
       )}
@@ -166,7 +168,7 @@ export function Connections() {
     ...(lastMessage?.recentFailures ?? []).map((entry: ConnectionDiagnostic): ConnectionRow => ({
       id: entry.id,
       metadata: {
-        network: 'TCP',
+        network: entry.network?.toUpperCase() ?? 'TCP',
         type: entry.inbound,
         host: entry.host,
         sourceIP: entry.source?.split(':')[0] ?? '',
@@ -381,7 +383,7 @@ export function Connections() {
                       }}
                     >{statusLabel(conn.status, t)}</span>
                     {conn.error && <div className="text-[11px] mt-1 break-all" style={{ color: '#ff3b30' }}>{conn.error}</div>}
-                    <ConnectionTimeline id={conn.id} />
+                    <ConnectionTimeline id={conn.id} status={conn.status} />
                     {conn.metadata.process && (
                       <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>{conn.metadata.process}</div>
                     )}

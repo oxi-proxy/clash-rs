@@ -556,6 +556,30 @@ struct DiagnosticState {
     stages: Vec<ConnectStage>,
 }
 
+impl DiagnosticState {
+    const MAX_STAGES: usize = 64;
+
+    fn push_stage(&mut self, stage: ConnectStage) {
+        if self.stages.len() == Self::MAX_STAGES {
+            let index = self
+                .stages
+                .iter()
+                .position(|stage| {
+                    !matches!(
+                        stage.name,
+                        ConnectStageName::InboundReceived
+                            | ConnectStageName::InboundDatagramReceived
+                            | ConnectStageName::InboundAccepted
+                            | ConnectStageName::RouteSelection
+                    )
+                })
+                .unwrap_or(0);
+            self.stages.remove(index);
+        }
+        self.stages.push(stage);
+    }
+}
+
 impl Default for ConnectDiagnostics {
     fn default() -> Self {
         Self::with_start(Instant::now())
@@ -586,7 +610,7 @@ impl ConnectDiagnostics {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let duration = started.elapsed();
         let offset = state.started.elapsed().saturating_sub(duration);
-        state.stages.push(ConnectStage {
+        state.push_stage(ConnectStage {
             name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: duration.as_secs_f64() * 1_000.0,
@@ -603,6 +627,17 @@ impl ConnectDiagnostics {
             .clone()
     }
 
+    pub fn fork(&self) -> Self {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self(Arc::new(Mutex::new(DiagnosticState {
+            started: state.started,
+            stages: state.stages.clone(),
+        })))
+    }
+
     pub fn record_event(
         &self,
         name: ConnectStageName,
@@ -614,7 +649,7 @@ impl ConnectDiagnostics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let offset = state.started.elapsed();
-        state.stages.push(ConnectStage {
+        state.push_stage(ConnectStage {
             name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: 0.0,
@@ -635,7 +670,7 @@ impl ConnectDiagnostics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let offset = at.saturating_duration_since(state.started);
-        state.stages.push(ConnectStage {
+        state.push_stage(ConnectStage {
             name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: 0.0,
@@ -658,7 +693,7 @@ impl ConnectDiagnostics {
             return;
         }
         let offset = state.started.elapsed();
-        state.stages.push(ConnectStage {
+        state.push_stage(ConnectStage {
             name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: 0.0,

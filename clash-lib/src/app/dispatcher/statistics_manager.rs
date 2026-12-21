@@ -158,6 +158,7 @@ pub struct FailedConnection {
     pub host: String,
     pub inbound: String,
     pub source: String,
+    pub network: String,
     #[serde(rename = "connectDurationMs")]
     pub connect_duration_ms: f64,
     #[serde(skip)]
@@ -303,25 +304,27 @@ struct ClosedFlows {
     ring: VecDeque<ClosedFlowInfo>,
     /// `experimental.closed-flows-cap` in the config.
     cap: usize,
-    retention_secs: u64,
 }
 
 impl ClosedFlows {
     const DEFAULT_CAP: usize = 50;
 
     fn trim(&mut self) {
-        let retention_secs = self.retention_secs.min(i64::MAX as u64) as i64;
-        let cutoff = Utc::now() - chrono::Duration::seconds(retention_secs);
-        while self
-            .ring
-            .front()
-            .is_some_and(|entry| entry.closed_at < cutoff)
-        {
-            self.ring.pop_front();
-        }
         let excess = self.ring.len().saturating_sub(self.cap);
         self.ring.drain(..excess);
     }
+}
+
+fn diagnostic_cutoff(retention_secs: u64) -> chrono::DateTime<Utc> {
+    let Some(seconds) = i64::try_from(retention_secs).ok() else {
+        return chrono::DateTime::<Utc>::MIN_UTC;
+    };
+    let Some(duration) = chrono::Duration::try_seconds(seconds) else {
+        return chrono::DateTime::<Utc>::MIN_UTC;
+    };
+    Utc::now()
+        .checked_sub_signed(duration)
+        .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
 }
 
 /// Default hard-mode trigger: 2x the soft limit.
@@ -411,7 +414,6 @@ impl Manager {
             closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
                 cap: ClosedFlows::DEFAULT_CAP,
-                retention_secs: 300,
             }),
             recent_failures: Default::default(),
             diagnostic_retention_secs: AtomicU64::new(300),
@@ -471,9 +473,9 @@ impl Manager {
         *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
         let mut closed_flows = self.closed_flows.lock().unwrap();
         closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
-        closed_flows.retention_secs = diagnostic_retention_secs.unwrap_or(300);
+        let retention_secs = diagnostic_retention_secs.unwrap_or(300);
         self.diagnostic_retention_secs
-            .store(closed_flows.retention_secs, Ordering::Relaxed);
+            .store(retention_secs, Ordering::Relaxed);
         closed_flows.trim();
     }
 
@@ -509,8 +511,13 @@ impl Manager {
     /// When the connection has an inbound_user, its final byte counts are
     /// accumulated into `user_period_stats` so they survive connection close.
     pub fn untrack(&self, id: uuid::Uuid) {
-        // Called in Drop, maybe while unwinding: must not panic on a poisoned
-        // lock. Only one lock is held at a time.
+        // Called in Drop, maybe while unwinding: recover poisoned locks. Hold
+        // both locks across the handoff so ID lookup sees the connection in
+        // either the active or closed collection.
+        let mut closed_flows = self
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let removed = self
             .connections
             .lock()
@@ -537,10 +544,6 @@ impl Manager {
         // The ring keeps a light record: holding on to the sessions made
         // memory grow.
         let flow = ClosedFlowInfo::from_tracker_info(&info);
-        let mut closed_flows = self
-            .closed_flows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         closed_flows.ring.push_back(flow);
         closed_flows.trim();
     }
@@ -579,9 +582,9 @@ impl Manager {
             .recent_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let retention_secs = self.diagnostic_retention_secs.load(Ordering::Relaxed);
-        let cutoff = Utc::now()
-            - chrono::Duration::seconds(retention_secs.min(i64::MAX as u64) as i64);
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
         failures.retain(|entry| entry.recorded_at >= cutoff);
         let stages = session.connect_diagnostics.snapshot();
         failures.push_back(FailedConnection {
@@ -590,6 +593,10 @@ impl Manager {
             host: session.destination.host(),
             inbound: session.typ.to_string(),
             source: session.source.to_string(),
+            network: match session.network {
+                crate::session::Network::Tcp => "tcp".to_owned(),
+                crate::session::Network::Udp => "udp".to_owned(),
+            },
             connect_duration_ms: stages
                 .last()
                 .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
@@ -602,9 +609,9 @@ impl Manager {
     }
 
     pub fn recent_failures_snapshot(&self) -> Vec<FailedConnection> {
-        let retention_secs = self.diagnostic_retention_secs.load(Ordering::Relaxed);
-        let cutoff = Utc::now()
-            - chrono::Duration::seconds(retention_secs.min(i64::MAX as u64) as i64);
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
         let mut failures = self
             .recent_failures
             .lock()
@@ -632,11 +639,13 @@ impl Manager {
             });
         }
 
-        if let Some(flow) = self
-            .closed_flows_snapshot()
-            .into_iter()
-            .find(|flow| flow.uuid == id)
-        {
+        if let Some(flow) = self.closed_flows_snapshot().into_iter().find(|flow| {
+            flow.uuid == id
+                && flow.closed_at
+                    >= diagnostic_cutoff(
+                        self.diagnostic_retention_secs.load(Ordering::Relaxed),
+                    )
+        }) {
             let error = flow
                 .connect_trace
                 .iter()

@@ -13,7 +13,7 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream,
         datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
     },
-    session::{ConnectStageName, Session},
+    session::Session,
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -84,7 +84,7 @@ impl Handler {
             s
         };
 
-        let vless_stream = SendHeader::new(VlessStream::new(
+        let vless_stream = SendHeader::new(VlessStream::new_with_diagnostics(
             s,
             &self.opts.uuid,
             &sess.destination,
@@ -94,6 +94,7 @@ impl Handler {
             } else {
                 None
             },
+            sess.connect_diagnostics.clone(),
         )?);
 
         if use_vision {
@@ -196,16 +197,7 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let handshake_started = std::time::Instant::now();
         let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyHandshake,
-            handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
-        );
         let s = handshake_result?;
         Ok(Connected::via(s, self.name(), chain))
     }

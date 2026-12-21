@@ -413,6 +413,9 @@ impl Dispatcher {
             // Never waits on the outbound: a slow connect or a congested
             // association must not hold up other flows of this session.
             let send = async |route: &CachedRoute, packet: UdpPacket| {
+                let mut attempt_session = route.sess.clone();
+                attempt_session.connect_diagnostics =
+                    route.sess.connect_diagnostics.fork();
                 let Some(handler) = outbound_handler(
                     &outbound_manager,
                     &route.outbound_name,
@@ -438,7 +441,7 @@ impl Dispatcher {
                         |forwarder, activity| {
                             tokio::spawn(connect_udp_association(
                                 handler.clone(),
-                                route.sess.clone(),
+                                attempt_session,
                                 resolver.clone(),
                                 manager.clone(),
                                 dial_failures.clone(),
@@ -515,6 +518,7 @@ impl Dispatcher {
                     {
                         let mut failed_session = sess.clone();
                         failed_session.network = Network::Udp;
+                        failed_session.source = key.src_addr.to_canonical();
                         failed_session.destination = packet.dst_addr.clone();
                         failed_session.connect_diagnostics = diagnostics;
                         manager.record_failed_connection(
@@ -569,19 +573,9 @@ impl Dispatcher {
         };
 
         let replies = async move {
-            let mut first_response = true;
             while let Some(packet) = remote_receiver_r.recv().await {
                 match local_w.send(packet).await {
-                    Ok(_) => {
-                        if first_response {
-                            reply_session.connect_diagnostics.record_event_once(
-                                ConnectStageName::FirstResponseReceived,
-                                ConnectStageOutcome::Success,
-                                None,
-                            );
-                            first_response = false;
-                        }
-                    }
+                    Ok(_) => {}
                     Err(err) if is_sink_closed(&err) => {
                         warn!(
                             "local udp sink closed for {}: {}",
@@ -981,6 +975,11 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
+                sess.connect_diagnostics.record_event_once(
+                    ConnectStageName::FirstResponseReceived,
+                    ConnectStageOutcome::Success,
+                    None,
+                );
                 tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.

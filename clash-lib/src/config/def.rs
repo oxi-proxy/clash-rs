@@ -925,7 +925,8 @@ pub struct Experimental {
     /// max entries in the closed-flows ring buffer (default 50, lower saves
     /// RAM)
     pub closed_flows_cap: Option<usize>,
-    /// How long completed connection diagnostics remain visible (default 300s).
+    /// How long detailed connection diagnostics remain available (default
+    /// 300s).
     pub connection_diagnostics_retention_secs: Option<u64>,
     #[serde(default)]
     pub ignore_resolve_fail: bool,
