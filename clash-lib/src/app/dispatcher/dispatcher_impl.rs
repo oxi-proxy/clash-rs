@@ -44,19 +44,13 @@ use super::{
     statistics_manager::Manager,
 };
 
-// SS2022 (AEAD-2022) MAX_PACKET_SIZE is 0xFFFF (65535 bytes). Using a relay
-// buffer smaller than that forces the cipher to split every full packet into
-// multiple smaller encrypted chunks, multiplying encrypt/decrypt overhead.
-// Classic AEAD ciphers cap at 0x3FFF (16383 bytes) so they are unaffected.
-const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
-
 /// An explicit size wins; iOS defaults small to fit the Network Extension
 /// memory limit.
 fn relay_buffer_size(explicit: Option<usize>, ios: bool) -> usize {
     explicit.unwrap_or(if ios {
         super::relay::SMALL_BUFFER_SIZE
     } else {
-        DEFAULT_BUFFER_SIZE
+        super::relay::DEFAULT_BUFFER_SIZE
     })
 }
 

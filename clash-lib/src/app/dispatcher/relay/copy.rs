@@ -74,14 +74,26 @@ pub(super) trait Transfer<R: ?Sized, W: ?Sized> {
     fn buffered(&self) -> usize;
 }
 
-use super::SMALL_BUFFER_SIZE as POOLED_SIZE;
-/// A stalled tail at most this large moves to its own allocation.
-const COMPACT_MAX: usize = POOLED_SIZE - POOLED_SIZE / 4;
+use super::{DEFAULT_BUFFER_SIZE, SMALL_BUFFER_SIZE};
+
+/// Standard sizes are released while idle and share the spare; any other size
+/// keeps its own eagerly allocated buffer.
+fn is_pooled(size: usize) -> bool {
+    size.is_power_of_two()
+        && (SMALL_BUFFER_SIZE..=DEFAULT_BUFFER_SIZE).contains(&size)
+}
+
+/// A stalled tail at most this large moves to its own allocation, freeing at
+/// least a quarter of the buffer and 4 KiB.
+fn compact_max(size: usize) -> usize {
+    size.saturating_sub((size / 4).max(4 * 1024))
+}
+
 /// Compared against before zeroing, so clean pages are never written.
 const ZERO_BLOCK: [u8; 1024] = [0; 1024];
 thread_local! {
-    // A worker keeps at most one spare, always zeroed. A pending writer always
-    // owns its bytes.
+    // A worker keeps at most one spare of any pooled size, always zeroed. A
+    // pending writer always owns its bytes.
     static SPARE: std::cell::Cell<Option<Box<[u8]>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -90,6 +102,7 @@ pub(super) struct CopyBuffer {
     pos: usize,
     cap: usize,
     buf: Box<[u8]>,
+    size: usize,
     pooled: bool,
 }
 
@@ -101,17 +114,18 @@ impl CopyBuffer {
                 "empty relay buffer",
             ));
         }
-        let pooled = cfg!(any(target_os = "ios", test)) && size == POOLED_SIZE;
+        let pooled = is_pooled(size);
         let buf = if pooled {
             Box::default()
         } else {
             Self::allocate(size)?
         };
         Ok(Self {
-            pooled,
             pos: 0,
             cap: 0,
             buf,
+            size,
+            pooled,
         })
     }
 
@@ -128,17 +142,21 @@ impl CopyBuffer {
         Ok(buf.into_boxed_slice())
     }
 
-    fn acquire() -> io::Result<Box<[u8]>> {
-        match SPARE.try_with(std::cell::Cell::take) {
-            Ok(Some(buf)) => Ok(buf),
-            _ => Self::allocate(POOLED_SIZE),
+    /// A spare of another size is freed first, so the slot follows the sizes
+    /// this worker currently relays.
+    fn acquire(size: usize) -> io::Result<Box<[u8]>> {
+        if let Ok(Some(buf)) = SPARE.try_with(std::cell::Cell::take)
+            && buf.len() == size
+        {
+            return Ok(buf);
         }
+        Self::allocate(size)
     }
 
     /// A held pooled buffer has been exposed to a reader, so it is zeroed
     /// before it becomes the spare. An existing spare is kept.
     fn recycle(&mut self) {
-        if !self.pooled || self.buf.len() != POOLED_SIZE {
+        if !self.pooled || self.buf.len() != self.size {
             return;
         }
         let mut buf = std::mem::take(&mut self.buf);
@@ -175,11 +193,11 @@ where
         debug_assert_eq!(self.pos, self.cap);
         self.pos = 0;
         self.cap = 0;
-        if self.pooled && self.buf.len() != POOLED_SIZE {
+        if self.pooled && self.buf.len() != self.size {
             // Drops a compacted tail first; allocation fails before any byte
             // is consumed.
             self.buf = Box::default();
-            self.buf = Self::acquire()?;
+            self.buf = Self::acquire(self.size)?;
         }
         let mut buf = ReadBuf::new(&mut self.buf);
         let poll = r.poll_read(cx, &mut buf);
@@ -215,8 +233,8 @@ where
                 // and only when that frees a meaningful part of the buffer.
                 let left = self.cap - self.pos;
                 if self.pooled
-                    && self.buf.len() == POOLED_SIZE
-                    && left <= COMPACT_MAX
+                    && self.buf.len() == self.size
+                    && left <= compact_max(self.size)
                     && let Ok(mut tail) = Self::reserve(left)
                 {
                     tail.extend_from_slice(&self.buf[self.pos..self.cap]);
@@ -591,15 +609,25 @@ mod tests {
 
     use super::*;
 
+    /// The iOS default, an explicit middle size and the desktop default.
+    const SIZES: [usize; 3] = [SMALL_BUFFER_SIZE, 32 * 1024, DEFAULT_BUFFER_SIZE];
+
     #[tokio::test]
     async fn idle_burst_returns_buffers_without_losing_pending_bytes()
     -> io::Result<()> {
+        for size in SIZES {
+            idle_burst(size).await?;
+        }
+        Ok(())
+    }
+
+    async fn idle_burst(size: usize) -> io::Result<()> {
         type Relay = CopyBuffer;
         let mut streams = Vec::new();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         for _ in 0..272 {
             let (mut reader, peer) = duplex(64);
-            let mut xfer = Relay::new(POOLED_SIZE)?;
+            let mut xfer = Relay::new(size)?;
             assert!(
                 <Relay as Transfer<DuplexStream, DuplexStream>>::poll_fill(
                     &mut xfer,
@@ -653,10 +681,17 @@ mod tests {
     #[tokio::test]
     async fn blocked_partial_write_keeps_bytes_beyond_poll_budget() -> io::Result<()>
     {
+        for size in SIZES {
+            blocked_partial_write(size).await?;
+        }
+        Ok(())
+    }
+
+    async fn blocked_partial_write(size: usize) -> io::Result<()> {
         type T = DuplexStream;
         let (mut input, mut peer) = duplex(64);
         let (mut output, mut sink) = duplex(3);
-        let mut buf = CopyBuffer::new(POOLED_SIZE)?;
+        let mut buf = CopyBuffer::new(size)?;
         peer.write_all(b"abcdefghi").await?;
         std::future::poll_fn(|cx| {
             <CopyBuffer as Transfer<T, T>>::poll_fill(
@@ -702,16 +737,17 @@ mod tests {
             )
         })
         .await?;
-        assert_eq!(buf.buf.len(), POOLED_SIZE);
+        assert_eq!(buf.buf.len(), size);
         assert_eq!(&buf.buf[..buf.cap], b"next");
         Ok(())
     }
 
-    /// Records whether it was shown non-zero bytes, scribbles over everything
-    /// it can reach, then stays pending.
+    /// Records the buffer it was offered and whether it held non-zero bytes,
+    /// scribbles over everything it can reach, then stays pending.
     #[derive(Default)]
     struct Scribbler {
         saw_data: bool,
+        len: usize,
     }
 
     impl AsyncRead for Scribbler {
@@ -722,6 +758,7 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             let unfilled = buf.initialize_unfilled();
             self.saw_data |= unfilled.iter().any(|&b| b != 0);
+            self.len = unfilled.len();
             unfilled.fill(0xAA);
             Poll::Pending
         }
@@ -753,8 +790,8 @@ mod tests {
         }
     }
 
-    /// Polls once with a `Scribbler`; returns whether it saw non-zero bytes.
-    fn fill_pending(xfer: &mut CopyBuffer) -> bool {
+    /// Polls once with a `Scribbler` and returns it.
+    fn fill_pending(xfer: &mut CopyBuffer) -> Scribbler {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut r = Scribbler::default();
         assert!(
@@ -765,16 +802,16 @@ mod tests {
             )
             .is_pending()
         );
-        r.saw_data
+        r
     }
 
-    /// Address of the spare and whether it is all zero.
-    fn spare() -> Option<(usize, bool)> {
+    /// Address and length of the spare, and whether it is all zero.
+    fn spare() -> Option<(usize, usize, bool)> {
         SPARE.with(|s| {
             let buf = s.take();
             let state = buf
                 .as_ref()
-                .map(|b| (b.as_ptr() as usize, b.iter().all(|&x| x == 0)));
+                .map(|b| (b.as_ptr() as usize, b.len(), b.iter().all(|&x| x == 0)));
             s.set(buf);
             state
         })
@@ -782,66 +819,135 @@ mod tests {
 
     #[test]
     fn idle_reads_reuse_one_spare_and_rezero_it() -> io::Result<()> {
-        SPARE.set(Some(CopyBuffer::allocate(POOLED_SIZE)?));
-        let before = spare();
-        let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
-        for _ in 0..3 {
-            // each read sees zeros, although the last one scribbled
-            assert!(!fill_pending(&mut xfer));
-            assert!(xfer.buf.is_empty());
+        for size in SIZES {
+            SPARE.set(Some(CopyBuffer::allocate(size)?));
+            let before = spare();
+            let mut xfer = CopyBuffer::new(size)?;
+            for _ in 0..3 {
+                // each read sees zeros, although the last one scribbled
+                let r = fill_pending(&mut xfer);
+                assert!(!r.saw_data);
+                assert_eq!(r.len, size);
+                assert!(xfer.buf.is_empty());
+            }
+            assert_eq!(spare(), before);
+            assert!(matches!(before, Some((_, len, true)) if len == size));
         }
-        assert_eq!(spare(), before);
-        assert!(matches!(before, Some((_, true))));
         Ok(())
     }
 
     #[test]
     fn exposed_buffer_is_zeroed_and_never_replaces_the_spare() -> io::Result<()> {
+        for size in SIZES {
+            SPARE.set(None);
+            let mut xfer = CopyBuffer::new(size)?;
+            xfer.buf = CopyBuffer::acquire(size)?;
+            xfer.buf.fill(7);
+            assert!(fill_pending(&mut xfer).saw_data);
+            assert!(xfer.buf.is_empty());
+            let kept = spare();
+            assert!(matches!(kept, Some((_, len, true)) if len == size));
+
+            let mut other = CopyBuffer::new(size)?;
+            other.buf = CopyBuffer::allocate(size)?;
+            assert!(!fill_pending(&mut other).saw_data);
+            assert!(other.buf.is_empty());
+            assert_eq!(spare(), kept);
+
+            // another stream gets the spare without the first stream's bytes
+            assert!(!fill_pending(&mut CopyBuffer::new(size)?).saw_data);
+            assert_eq!(spare(), kept);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_sizes_share_one_spare_and_never_get_a_wrong_size() -> io::Result<()> {
         SPARE.set(None);
-        let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
-        xfer.buf = CopyBuffer::acquire()?;
-        xfer.buf.fill(7);
-        assert!(fill_pending(&mut xfer));
-        assert!(xfer.buf.is_empty());
+        let custom = 48 * 1024;
+        for size in [
+            SMALL_BUFFER_SIZE,
+            DEFAULT_BUFFER_SIZE,
+            custom,
+            32 * 1024,
+            DEFAULT_BUFFER_SIZE,
+            SMALL_BUFFER_SIZE,
+        ] {
+            let before = spare();
+            let mut xfer = CopyBuffer::new(size)?;
+            let r = fill_pending(&mut xfer);
+            assert!(!r.saw_data);
+            assert_eq!(r.len, size);
+            if size == custom {
+                assert_eq!(xfer.buf.len(), custom);
+                assert_eq!(spare(), before);
+            } else {
+                assert!(xfer.buf.is_empty());
+                assert!(matches!(spare(), Some((_, len, true)) if len == size));
+            }
+        }
+
+        // a held buffer of another size is freed, not swapped into the slot
         let kept = spare();
-        assert!(matches!(kept, Some((_, true))));
-
-        let mut other = CopyBuffer::new(POOLED_SIZE)?;
-        other.buf = CopyBuffer::allocate(POOLED_SIZE)?;
-        assert!(!fill_pending(&mut other));
-        assert!(other.buf.is_empty());
-        assert_eq!(spare(), kept);
-
-        // another stream gets the spare without the first stream's bytes
-        assert!(!fill_pending(&mut CopyBuffer::new(POOLED_SIZE)?));
+        let mut big = CopyBuffer::new(DEFAULT_BUFFER_SIZE)?;
+        big.buf = CopyBuffer::allocate(DEFAULT_BUFFER_SIZE)?;
+        big.buf.fill(7);
+        assert_eq!(fill_pending(&mut big).len, DEFAULT_BUFFER_SIZE);
+        assert!(big.buf.is_empty());
         assert_eq!(spare(), kept);
         Ok(())
     }
 
     #[test]
-    fn explicit_sizes_are_never_pooled() -> io::Result<()> {
-        for size in [4 * 1024, 32 * 1024, 64 * 1024] {
+    fn custom_sizes_keep_their_own_eager_buffer() -> io::Result<()> {
+        SPARE.set(None);
+        for size in [4 * 1024, 8 * 1024, 48 * 1024, 64 * 1024 + 1, 128 * 1024] {
             let mut xfer = CopyBuffer::new(size)?;
             assert!(!xfer.pooled);
-            assert!(!fill_pending(&mut xfer));
             assert_eq!(xfer.buf.len(), size);
+            for _ in 0..2 {
+                assert_eq!(fill_pending(&mut xfer).len, size);
+                assert_eq!(xfer.buf.len(), size);
+            }
         }
+        assert_eq!(spare(), None);
+        assert!(CopyBuffer::new(0).is_err());
+        assert!(CopyBuffer::new(usize::MAX).is_err());
         Ok(())
     }
 
     #[tokio::test]
     async fn repeated_bursts_fill_in_one_read_and_survive_pending() -> io::Result<()>
     {
+        for size in SIZES {
+            // Manual duplex polls spend the cooperative budget, so a 64 KiB
+            // run would see a spurious `Pending` with the pipe still empty.
+            // The timeout turns any remaining stall into a failure.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::task::unconstrained(repeated_bursts(size)),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("repeated_bursts({size}) timed out"),
+                )
+            })??;
+        }
+        Ok(())
+    }
+
+    async fn repeated_bursts(size: usize) -> io::Result<()> {
         type T = DuplexStream;
-        let (mut input, mut peer) = duplex(2 * POOLED_SIZE);
-        // a 4 KiB pipe stalls a full burst with exactly COMPACT_MAX left
+        let (mut input, mut peer) = duplex(2 * size);
+        // a 4 KiB pipe stalls a full burst in 4 KiB steps, down to exactly
+        // compact_max(size)
         let (mut output, mut sink) = duplex(4 * 1024);
-        let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
+        let mut xfer = CopyBuffer::new(size)?;
+        let max = compact_max(size);
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        for (round, len) in [1200, POOLED_SIZE, 1200, POOLED_SIZE]
-            .into_iter()
-            .enumerate()
-        {
+        for (round, len) in [1200, size, 1200, size].into_iter().enumerate() {
             assert!(
                 <CopyBuffer as Transfer<T, T>>::poll_fill(
                     &mut xfer,
@@ -877,7 +983,9 @@ mod tests {
                         r?;
                     }
                     Poll::Pending => {
-                        assert_eq!(xfer.buf.len(), COMPACT_MAX);
+                        let left = xfer.cap - xfer.pos;
+                        let held = if left > max { size } else { max };
+                        assert_eq!(xfer.buf.len(), held);
                         let n = sink.read(&mut chunk).await?;
                         got.extend_from_slice(&chunk[..n]);
                     }
@@ -894,32 +1002,48 @@ mod tests {
     #[test]
     fn stalled_tail_compacts_only_when_much_smaller() -> io::Result<()> {
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        for (left, compacted) in
-            [(10 * 1024, true), (COMPACT_MAX, true), (15 * 1024, false)]
-        {
-            let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
-            xfer.buf = CopyBuffer::allocate(POOLED_SIZE)?;
-            for (i, b) in xfer.buf.iter_mut().enumerate() {
-                *b = i as u8;
+        for size in SIZES {
+            let max = compact_max(size);
+            assert!(size - max >= 4 * 1024);
+            for (left, compacted) in [
+                (size / 2, true),
+                (max, true),
+                (max + 1, false),
+                (size - 1024, false),
+            ] {
+                stalled_tail(&mut cx, size, left, compacted)?;
             }
-            xfer.pos = POOLED_SIZE - left;
-            xfer.cap = POOLED_SIZE;
-            // a budget of one byte must not drop the rest of the tail
-            assert!(
-                <CopyBuffer as Transfer<Scribbler, Stalled>>::poll_drain(
-                    &mut xfer,
-                    &mut cx,
-                    Pin::new(&mut Stalled),
-                    1,
-                )
-                .is_pending()
-            );
-            let len = if compacted { left } else { POOLED_SIZE };
-            assert_eq!(xfer.buf.len(), len);
-            let expected: Vec<u8> =
-                (POOLED_SIZE - left..POOLED_SIZE).map(|i| i as u8).collect();
-            assert_eq!(&xfer.buf[xfer.pos..xfer.cap], &expected[..]);
         }
+        Ok(())
+    }
+
+    fn stalled_tail(
+        cx: &mut Context<'_>,
+        size: usize,
+        left: usize,
+        compacted: bool,
+    ) -> io::Result<()> {
+        let mut xfer = CopyBuffer::new(size)?;
+        xfer.buf = CopyBuffer::allocate(size)?;
+        for (i, b) in xfer.buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        xfer.pos = size - left;
+        xfer.cap = size;
+        // a budget of one byte must not drop the rest of the tail
+        assert!(
+            <CopyBuffer as Transfer<Scribbler, Stalled>>::poll_drain(
+                &mut xfer,
+                cx,
+                Pin::new(&mut Stalled),
+                1,
+            )
+            .is_pending()
+        );
+        let len = if compacted { left } else { size };
+        assert_eq!(xfer.buf.len(), len);
+        let expected: Vec<u8> = (size - left..size).map(|i| i as u8).collect();
+        assert_eq!(&xfer.buf[xfer.pos..xfer.cap], &expected[..]);
         Ok(())
     }
 
