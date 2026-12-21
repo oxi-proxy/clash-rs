@@ -11,6 +11,18 @@ use url::Url;
 
 use crate::{Error, TunOptions};
 
+/// Shared ownership of a Unix TUN supplied by file descriptor.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct ExternalDevice(Arc<tun_rs::AsyncDevice>);
+
+#[cfg(unix)]
+impl PartialEq for ExternalDevice {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// An open TUN device.
 pub struct Opened<G> {
     pub device: Arc<tun_rs::AsyncDevice>,
@@ -152,23 +164,23 @@ pub fn validate_device_id(device_id: &str) -> Result<(), Error> {
 pub async fn open_device<G>(
     register: impl FnOnce(u32) -> G,
     cfg: &TunOptions,
-    #[cfg(unix)] retained_fd: &std::sync::OnceLock<Arc<tun_rs::AsyncDevice>>,
-    #[cfg(unix)] previous_fd: Option<&Arc<tun_rs::AsyncDevice>>,
+    #[cfg(unix)] retained_fd: &std::sync::OnceLock<ExternalDevice>,
+    #[cfg(unix)] previous_fd: Option<&ExternalDevice>,
 ) -> Result<Opened<G>, Error> {
     match DeviceSource::parse(&cfg.device_id)? {
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
             if let Some(device) = retained_fd.get() {
-                return Ok(Opened::new(device.clone(), false, register));
+                return Ok(Opened::new(device.0.clone(), false, register));
             }
-            let device = match previous_fd.filter(|dev| dev.as_raw_fd() as u32 == fd)
-            {
-                Some(device) => device.clone(),
-                None => Arc::new(open_fd(fd)?),
-            };
+            let device =
+                match previous_fd.filter(|dev| dev.0.as_raw_fd() as u32 == fd) {
+                    Some(device) => device.clone(),
+                    None => ExternalDevice(Arc::new(open_fd(fd)?)),
+                };
             Ok(Opened::new(
-                retained_fd.get_or_init(|| device).clone(),
+                retained_fd.get_or_init(|| device).0.clone(),
                 false,
                 register,
             ))

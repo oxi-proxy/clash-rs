@@ -11,10 +11,13 @@ use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use tun_rs::async_framed::{BytesCodec, DeviceFramed};
+use tun_rs::{
+    AsyncDevice,
+    async_framed::{BytesCodec, DeviceFramed},
+};
 use watfaq_netstack::{NetStack, Packet, TcpListener, TcpStream, UdpSocket};
 
-use crate::{AsyncDevice, Error};
+use crate::Error;
 
 /// The host decides synchronously whether the stream needs a separate
 /// forwarding task, a local session polled by the listener, or neither.
@@ -53,7 +56,7 @@ pub trait NetworkChanges: Send + 'static {
 }
 
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
-pub async fn run(
+pub(crate) async fn run(
     device: Arc<AsyncDevice>,
     host: impl HandlerFactory,
     network: impl NetworkChanges,
