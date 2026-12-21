@@ -139,23 +139,18 @@ fn is_ipv4_wildcard(addr: IpAddr) -> bool {
     matches!(addr, IpAddr::V4(v4) if v4.is_unspecified())
 }
 
-/// Takes the first usable IPv4 of each interface, skipping addresses already
-/// seen, since cellular interfaces can report the same one.
-fn ipv4_bind_addrs<I>(
-    ifaces: impl IntoIterator<Item = I>,
-) -> impl Iterator<Item = Ipv4Addr>
-where
-    I: IntoIterator<Item = Ipv4Addr>,
-{
+/// Takes every usable IPv4 once, since cellular interfaces can report the
+/// same one.
+fn ipv4_bind_addrs(
+    addrs: impl IntoIterator<Item = Ipv4Addr>,
+) -> impl Iterator<Item = Ipv4Addr> {
     let mut seen = HashSet::new();
-    ifaces
-        .into_iter()
-        .filter_map(|addrs| {
-            addrs.into_iter().find(|ip| {
-                !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast()
-            })
-        })
-        .filter(move |ip| seen.insert(*ip))
+    addrs.into_iter().filter(move |ip| {
+        !ip.is_unspecified()
+            && !ip.is_link_local()
+            && !ip.is_multicast()
+            && seen.insert(*ip)
+    })
 }
 
 fn build_ios_unspecified_listeners(
@@ -178,12 +173,13 @@ fn build_ios_unspecified_listeners(
         }
     };
 
-    let iface_v4s = all_ifaces.into_iter().map(|iface| {
-        iface.addr.into_iter().filter_map(|addr| match addr {
+    let iface_v4s = all_ifaces
+        .into_iter()
+        .flat_map(|iface| iface.addr)
+        .filter_map(|addr| match addr {
             Addr::V4(v4) => Some(v4.ip),
             _ => None,
-        })
-    });
+        });
 
     let runners: Vec<_> = ipv4_bind_addrs(iface_v4s)
         .flat_map(|iface_addr| {
@@ -409,7 +405,7 @@ mod tests {
     use super::{failed_listener, ipv4_bind_addrs, is_ipv4_wildcard};
 
     fn collect(ifaces: Vec<Vec<Ipv4Addr>>) -> Vec<Ipv4Addr> {
-        ipv4_bind_addrs(ifaces).collect()
+        ipv4_bind_addrs(ifaces.into_iter().flatten()).collect()
     }
 
     #[tokio::test]
@@ -462,9 +458,9 @@ mod tests {
     }
 
     #[test]
-    fn only_first_valid_address_per_interface() {
+    fn secondary_addresses_are_kept() {
         let first = Ipv4Addr::new(10, 0, 0, 2);
         let second = Ipv4Addr::new(10, 0, 0, 3);
-        assert_eq!(collect(vec![vec![first, second]]), vec![first]);
+        assert_eq!(collect(vec![vec![first, second]]), vec![first, second]);
     }
 }
