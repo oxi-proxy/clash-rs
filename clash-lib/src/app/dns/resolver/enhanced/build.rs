@@ -6,6 +6,7 @@ use crate::{
     dns::{
         Config, RuleDispatch, ThreadSafeDNSClient,
         config::{NameServer, PolicyMatcher},
+        dns_client::DNSNetMode,
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::PendingMmdb,
         helper::make_clients,
@@ -24,6 +25,8 @@ fn uses_proxy(cfg: &Config) -> bool {
         .iter()
         .chain(&cfg.fallback)
         .chain(cfg.nameserver_policy.iter().flat_map(|p| &p.nameservers))
+        // DHCP clients ignore `#proxy`.
+        .filter(|ns| ns.net != DNSNetMode::Dhcp)
         .any(|ns| ns.proxy.as_deref().is_some_and(|p| p != PROXY_DIRECT))
 }
 
@@ -52,7 +55,7 @@ impl EnhancedResolver {
             rule_sets: Default::default(),
 
             proxy_resolver: None,
-            main_uses_proxy: false,
+            provider_resolver: None,
             proxy_server_domains: None,
 
             fake_dns: None,
@@ -66,8 +69,6 @@ impl EnhancedResolver {
     #[cfg(test)]
     pub async fn new_default() -> Self {
         use std::net::Ipv4Addr;
-
-        use crate::app::dns::dns_client::DNSNetMode;
 
         Self::with_main(
             make_clients(
@@ -139,30 +140,37 @@ impl EnhancedResolver {
                 .await;
                 if clients.is_empty() {
                     warn!(
-                        "no usable proxy-server-nameserver clients were initialized"
+                        "no usable proxy-server-nameserver clients were \
+                         initialized; proxy server domain resolution will fall \
+                         back to the main nameservers"
                     );
                 }
                 clients
             }
             None => vec![],
         };
-        // Main nameservers that dial through a proxy can't resolve what the
-        // outbounds need to start.
-        let proxy_clients = if proxy_clients.is_empty() && main_uses_proxy {
-            default_resolver.main.clone()
-        } else {
-            proxy_clients
-        };
-        let proxy_resolver = (!proxy_clients.is_empty()).then(|| {
-            Arc::new(Self {
-                ipv6: ipv6.clone(),
-                hosts: hosts.clone(),
-                lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(
-                    1024,
-                ))),
-                ..Self::with_main(proxy_clients)
+        let with_clients = |clients: Vec<ThreadSafeDNSClient>| {
+            (!clients.is_empty()).then(|| {
+                Arc::new(Self {
+                    ipv6: ipv6.clone(),
+                    hosts: hosts.clone(),
+                    lru_cache: Some(std::sync::RwLock::new(
+                        ResponseCacheState::new(1024),
+                    )),
+                    ..Self::with_main(clients)
+                })
             })
-        });
+        };
+        let proxy_resolver = with_clients(proxy_clients);
+        // Main nameservers that dial through a proxy wait for the groups,
+        // which wait for the providers.
+        let provider_resolver = if main_uses_proxy {
+            proxy_resolver
+                .clone()
+                .or_else(|| with_clients(default_resolver.main.clone()))
+        } else {
+            None
+        };
 
         // Only plain outbounds are available before the manager finishes
         // initialization.
@@ -300,7 +308,7 @@ impl EnhancedResolver {
             },
 
             proxy_resolver,
-            main_uses_proxy,
+            provider_resolver,
             proxy_server_domains: proxy_server_domains_trie,
 
             reverse_lookup_cache: Some(Arc::new(RwLock::new(

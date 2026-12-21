@@ -100,11 +100,11 @@ pub struct EnhancedResolver {
     policy: Vec<Policy>,
     rule_sets: RuleSets,
 
-    /// Resolves what the outbounds need to start: `proxy-server-nameserver`,
-    /// or `default-nameserver` if the main nameservers dial through a proxy.
+    /// Asks `proxy-server-nameserver`.
     proxy_resolver: Option<Arc<EnhancedResolver>>,
-    /// Whether a main, fallback or policy nameserver dials through a proxy.
-    main_uses_proxy: bool,
+    /// Set if a main, fallback or policy nameserver dials through a proxy:
+    /// `proxy_resolver`, else `default-nameserver`.
+    provider_resolver: Option<Arc<EnhancedResolver>>,
     /// Upstream proxy names must bypass fake-IP resolution.
     proxy_server_domains: Option<trie::StringTrie<bool>>,
 
@@ -750,10 +750,7 @@ impl ClashResolver for EnhancedResolver {
     }
 
     fn provider_resolver(&self) -> Option<ThreadSafeDNSResolver> {
-        if !self.main_uses_proxy {
-            return None;
-        }
-        Some(self.proxy_resolver.clone()?)
+        Some(self.provider_resolver.clone()?)
     }
 
     /// Clear DNS caches under memory pressure.

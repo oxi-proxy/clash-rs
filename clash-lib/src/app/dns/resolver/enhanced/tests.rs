@@ -1918,11 +1918,12 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
 -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let cache_path = temp_dir.path().join("cache.db");
-    let build = |main_proxy: Option<&str>| {
+    let build = |main_proxy: Option<&str>, net: DNSNetMode| {
         let (mut config, _) = make_proxy_nameserver_config();
         config.proxy_server_nameserver = None;
         config.default_nameserver[0].proxy = Some("auto".to_owned());
         config.nameserver[0].proxy = main_proxy.map(str::to_owned);
+        config.nameserver[0].net = net;
         EnhancedResolver::new(
             config,
             crate::app::profile::ThreadSafeCacheFile::new(
@@ -1937,14 +1938,17 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
     };
 
     use crate::dns::ClashResolver;
-    let direct = build(None).await;
-    assert!(direct.proxy_resolver.is_none());
+    let direct = build(None, DNSNetMode::Udp).await;
     assert!(direct.provider_resolver().is_none());
+    // DHCP clients ignore `#proxy`.
+    let dhcp = build(Some("auto"), DNSNetMode::Dhcp).await;
+    assert!(dhcp.provider_resolver().is_none());
 
-    let proxied = build(Some("auto")).await;
+    let proxied = build(Some("auto"), DNSNetMode::Udp).await;
     assert!(proxied.provider_resolver().is_some());
+    assert!(proxied.proxy_resolver.is_none());
     let bootstrap = proxied
-        .proxy_resolver
+        .provider_resolver
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("no resolver for outbounds"))?;
     let clients = format!("{:?}", bootstrap.main);
