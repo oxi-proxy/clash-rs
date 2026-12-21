@@ -157,7 +157,8 @@ pub trait ClashResolver: Sync + Send {
 
     fn kind(&self) -> ResolverKind;
 
-    /// Asks `proxy-server-nameserver`, if it is set. See
+    /// Asks `proxy-server-nameserver`, or `default-nameserver` when it is not
+    /// set and a main nameserver dials through a proxy. See
     /// [`proxy_server_resolver`].
     fn proxy_server_resolver(&self) -> Option<ThreadSafeDNSResolver> {
         None

@@ -1912,3 +1912,39 @@ async fn fallback_filter_rules_pick_the_servers() -> anyhow::Result<()> {
     assert!(!r.fallback_filter.uses_rule_set("other"));
     Ok(())
 }
+
+#[tokio::test]
+async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
+-> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let cache_path = temp_dir.path().join("cache.db");
+    let build = |main_proxy: Option<&str>| {
+        let (mut config, _) = make_proxy_nameserver_config();
+        config.proxy_server_nameserver = None;
+        config.default_nameserver[0].proxy = Some("auto".to_owned());
+        config.nameserver[0].proxy = main_proxy.map(str::to_owned);
+        EnhancedResolver::new(
+            config,
+            crate::app::profile::ThreadSafeCacheFile::new(
+                &cache_path.to_string_lossy(),
+                false,
+            ),
+            None,
+            Default::default(),
+            None,
+            None,
+        )
+    };
+
+    assert!(build(None).await.proxy_resolver.is_none());
+
+    let proxied = build(Some("auto")).await;
+    let bootstrap = proxied
+        .proxy_resolver
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no resolver for outbounds"))?;
+    let clients = format!("{:?}", bootstrap.main);
+    assert!(clients.contains("114.114.114.114"), "{clients}");
+    assert!(clients.contains(r#"proxy: "DIRECT""#), "{clients}");
+    Ok(())
+}

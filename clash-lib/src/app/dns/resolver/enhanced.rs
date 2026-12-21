@@ -100,7 +100,8 @@ pub struct EnhancedResolver {
     policy: Vec<Policy>,
     rule_sets: RuleSets,
 
-    /// Asks `proxy-server-nameserver`.
+    /// Resolves what the outbounds need to start: `proxy-server-nameserver`,
+    /// or `default-nameserver` if the main nameservers dial through a proxy.
     proxy_resolver: Option<Arc<EnhancedResolver>>,
     /// Upstream proxy names must bypass fake-IP resolution.
     proxy_server_domains: Option<trie::StringTrie<bool>>,

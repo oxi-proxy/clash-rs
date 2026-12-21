@@ -2,7 +2,7 @@ use super::utils::proxy_groups_dag_sort;
 use crate::{
     Error,
     app::{
-        dns::ThreadSafeDNSResolver,
+        dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyHealth,
@@ -664,7 +664,9 @@ impl OutboundManager {
                         http.cache_path().as_str(),
                         Some(cwd.as_str()),
                         header,
-                        resolver.clone(),
+                        // The groups that may serve the main nameservers
+                        // wait for this download.
+                        proxy_server_resolver(&resolver),
                     );
                     (
                         Arc::new(vehicle) as ThreadSafeProviderVehicle,

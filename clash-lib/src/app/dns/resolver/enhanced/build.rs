@@ -2,10 +2,10 @@ use super::{EnhancedResolver, Policy, ResponseCacheState};
 use crate::{
     app::{net::SharedOutboundInterface, profile::ThreadSafeCacheFile},
     common::{domain_name::normalize_domain, trie},
-    config::def::DNSMode,
+    config::{def::DNSMode, internal::proxy::PROXY_DIRECT},
     dns::{
         Config, RuleDispatch, ThreadSafeDNSClient,
-        config::PolicyMatcher,
+        config::{NameServer, PolicyMatcher},
         fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::PendingMmdb,
         helper::make_clients,
@@ -17,6 +17,24 @@ use std::{
 };
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
+
+/// Whether a nameserver of the main resolver dials through a proxy.
+fn uses_proxy(cfg: &Config) -> bool {
+    cfg.nameserver
+        .iter()
+        .chain(&cfg.fallback)
+        .chain(cfg.nameserver_policy.iter().flat_map(|p| &p.nameservers))
+        .any(|ns| ns.proxy.as_deref().is_some_and(|p| p != PROXY_DIRECT))
+}
+
+/// Bootstrap nameservers ignore `#proxy`, which config validation warns
+/// about.
+fn direct(servers: Vec<NameServer>) -> Vec<NameServer> {
+    servers
+        .into_iter()
+        .map(|ns| NameServer { proxy: None, ..ns })
+        .collect()
+}
 
 impl EnhancedResolver {
     /// Only asks `main`: no policies, cache or fake IPs.
@@ -50,8 +68,6 @@ impl EnhancedResolver {
 
         use crate::app::dns::dns_client::DNSNetMode;
 
-        use crate::app::dns::config::NameServer;
-
         Self::with_main(
             make_clients(
                 vec![NameServer {
@@ -84,13 +100,14 @@ impl EnhancedResolver {
         interface: Option<SharedOutboundInterface>,
     ) -> Self {
         let edns_client_subnet = cfg.edns_client_subnet.clone();
+        let main_uses_proxy = uses_proxy(&cfg);
         let hosts = cfg.hosts.map(Arc::new);
 
         let default_resolver = Arc::new(Self {
             hosts: hosts.clone(),
             ..Self::with_main(
                 make_clients(
-                    cfg.default_nameserver.clone(),
+                    direct(cfg.default_nameserver.clone()),
                     None,
                     Arc::new(RwLock::new(std::collections::HashMap::new())),
                     edns_client_subnet.clone(),
@@ -105,10 +122,10 @@ impl EnhancedResolver {
         });
 
         let ipv6 = Arc::new(AtomicBool::new(cfg.ipv6));
-        let proxy_resolver =
-            if let Some(proxy_resolver) = cfg.proxy_server_nameserver {
+        let proxy_clients = match cfg.proxy_server_nameserver {
+            Some(servers) => {
                 let clients = make_clients(
-                    proxy_resolver,
+                    direct(servers),
                     Some(default_resolver.clone()),
                     Arc::new(RwLock::new(std::collections::HashMap::new())),
                     edns_client_subnet.clone(),
@@ -125,20 +142,24 @@ impl EnhancedResolver {
                          initialized; proxy server domain resolution will fall \
                          back to the main nameservers"
                     );
-                    None
-                } else {
-                    Some(Arc::new(Self {
-                        ipv6: ipv6.clone(),
-                        hosts: hosts.clone(),
-                        lru_cache: Some(std::sync::RwLock::new(
-                            ResponseCacheState::new(1024),
-                        )),
-                        ..Self::with_main(clients)
-                    }))
                 }
-            } else {
-                None
-            };
+                clients
+            }
+            // Main nameservers that dial through a proxy can't resolve what
+            // the outbounds need to start.
+            None if main_uses_proxy => default_resolver.main.clone(),
+            None => vec![],
+        };
+        let proxy_resolver = (!proxy_clients.is_empty()).then(|| {
+            Arc::new(Self {
+                ipv6: ipv6.clone(),
+                hosts: hosts.clone(),
+                lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(
+                    1024,
+                ))),
+                ..Self::with_main(proxy_clients)
+            })
+        });
 
         // Only plain outbounds are available before the manager finishes
         // initialization.
