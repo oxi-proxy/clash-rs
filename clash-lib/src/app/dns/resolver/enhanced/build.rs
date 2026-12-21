@@ -52,6 +52,7 @@ impl EnhancedResolver {
             rule_sets: Default::default(),
 
             proxy_resolver: None,
+            main_uses_proxy: false,
             proxy_server_domains: None,
 
             fake_dns: None,
@@ -138,17 +139,19 @@ impl EnhancedResolver {
                 .await;
                 if clients.is_empty() {
                     warn!(
-                        "no usable proxy-server-nameserver clients were \
-                         initialized; proxy server domain resolution will fall \
-                         back to the main nameservers"
+                        "no usable proxy-server-nameserver clients were initialized"
                     );
                 }
                 clients
             }
-            // Main nameservers that dial through a proxy can't resolve what
-            // the outbounds need to start.
-            None if main_uses_proxy => default_resolver.main.clone(),
             None => vec![],
+        };
+        // Main nameservers that dial through a proxy can't resolve what the
+        // outbounds need to start.
+        let proxy_clients = if proxy_clients.is_empty() && main_uses_proxy {
+            default_resolver.main.clone()
+        } else {
+            proxy_clients
         };
         let proxy_resolver = (!proxy_clients.is_empty()).then(|| {
             Arc::new(Self {
@@ -297,6 +300,7 @@ impl EnhancedResolver {
             },
 
             proxy_resolver,
+            main_uses_proxy,
             proxy_server_domains: proxy_server_domains_trie,
 
             reverse_lookup_cache: Some(Arc::new(RwLock::new(

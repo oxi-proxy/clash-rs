@@ -1936,9 +1936,13 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
         )
     };
 
-    assert!(build(None).await.proxy_resolver.is_none());
+    use crate::dns::ClashResolver;
+    let direct = build(None).await;
+    assert!(direct.proxy_resolver.is_none());
+    assert!(direct.provider_resolver().is_none());
 
     let proxied = build(Some("auto")).await;
+    assert!(proxied.provider_resolver().is_some());
     let bootstrap = proxied
         .proxy_resolver
         .as_ref()
@@ -1946,5 +1950,28 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
     let clients = format!("{:?}", bootstrap.main);
     assert!(clients.contains("114.114.114.114"), "{clients}");
     assert!(clients.contains(r#"proxy: "DIRECT""#), "{clients}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn providers_keep_the_main_resolver_without_proxied_nameservers()
+-> anyhow::Result<()> {
+    use crate::dns::ClashResolver;
+    let temp_dir = tempfile::tempdir()?;
+    let (config, _) = make_proxy_nameserver_config();
+    let resolver = EnhancedResolver::new(
+        config,
+        crate::app::profile::ThreadSafeCacheFile::new(
+            &temp_dir.path().join("cache.db").to_string_lossy(),
+            false,
+        ),
+        None,
+        Default::default(),
+        None,
+        None,
+    )
+    .await;
+    assert!(resolver.proxy_server_resolver().is_some());
+    assert!(resolver.provider_resolver().is_none());
     Ok(())
 }
