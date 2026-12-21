@@ -162,7 +162,7 @@ pub struct FailedConnection {
     #[serde(rename = "connectDurationMs")]
     pub connect_duration_ms: f64,
     #[serde(skip)]
-    pub stages: Vec<crate::session::ConnectStage>,
+    pub stages: Arc<[crate::session::ConnectStage]>,
     pub error: String,
 }
 
@@ -214,8 +214,9 @@ pub struct ClosedFlowInfo {
     pub inbound: String,
     pub country: Option<String>,
     pub asn: Option<String>,
+    /// Shared, so copying a summary doesn't copy the timeline.
     #[serde(skip)]
-    pub connect_trace: Vec<crate::session::ConnectStage>,
+    pub connect_trace: Arc<[crate::session::ConnectStage]>,
 }
 
 impl ClosedFlowInfo {
@@ -246,7 +247,7 @@ impl ClosedFlowInfo {
             inbound: info.session_holder.typ.to_string(),
             country: info.session_holder.country.clone(),
             asn: info.session_holder.asn.clone(),
-            connect_trace,
+            connect_trace: connect_trace.into(),
         }
     }
 }
@@ -600,7 +601,7 @@ impl Manager {
             connect_duration_ms: stages
                 .last()
                 .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
-            stages,
+            stages: stages.into(),
             error,
         });
         while failures.len() > CAP {
@@ -639,13 +640,18 @@ impl Manager {
             });
         }
 
-        if let Some(flow) = self.closed_flows_snapshot().into_iter().find(|flow| {
-            flow.uuid == id
-                && flow.closed_at
-                    >= diagnostic_cutoff(
-                        self.diagnostic_retention_secs.load(Ordering::Relaxed),
-                    )
-        }) {
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
+        let closed = self
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ring
+            .iter()
+            .find(|flow| flow.uuid == id && flow.closed_at >= cutoff)
+            .cloned();
+        if let Some(flow) = closed {
             let error = flow
                 .connect_trace
                 .iter()
@@ -654,19 +660,21 @@ impl Manager {
             return Some(ConnectionDiagnosticDetail {
                 id,
                 status: "closed".to_owned(),
-                stages: flow.connect_trace,
+                stages: flow.connect_trace.to_vec(),
                 error,
             });
         }
 
-        self.recent_failures_snapshot()
-            .into_iter()
-            .find(|failure| failure.id == id)
+        self.recent_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|failure| failure.id == id && failure.recorded_at >= cutoff)
             .map(|failure| ConnectionDiagnosticDetail {
                 id,
                 status: "failed".to_owned(),
-                stages: failure.stages,
-                error: Some(failure.error),
+                stages: failure.stages.to_vec(),
+                error: Some(failure.error.clone()),
             })
     }
 

@@ -225,7 +225,7 @@ mod tests {
             inbound: String::new(),
             country: None,
             asn: None,
-            connect_trace: Vec::new(),
+            connect_trace: Default::default(),
         };
         let outbound = |chain: &[&str]| {
             let c = cluster(
