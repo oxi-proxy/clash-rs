@@ -12,7 +12,7 @@ use crate::{
     common::utils,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ConnectStageName, Session},
 };
 
 use self::datagram::TrojanUdpCodec;
@@ -184,7 +184,7 @@ impl OutboundHandler for Handler {
         let handshake_started = std::time::Instant::now();
         let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
         sess.connect_diagnostics.record(
-            "proxy_handshake",
+            ConnectStageName::ProxyHandshake,
             handshake_started,
             &handshake_result
                 .as_ref()

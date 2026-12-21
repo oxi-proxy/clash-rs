@@ -8,7 +8,7 @@ use tracing::debug;
 
 use crate::{
     app::router::RuleMatcher,
-    session::{ConnectStageOutcome, Session},
+    session::{ConnectStageName, ConnectStageOutcome, Session},
 };
 
 use super::statistics_manager::{Manager, TrackerInfo};
@@ -66,7 +66,7 @@ impl Tracker {
 
     pub(crate) fn record_terminal(
         &self,
-        name: &str,
+        name: ConnectStageName,
         outcome: ConnectStageOutcome,
         error: Option<String>,
     ) {
@@ -81,7 +81,11 @@ impl Tracker {
 
 impl Drop for Tracker {
     fn drop(&mut self) {
-        self.record_terminal("connection_closed", ConnectStageOutcome::Closed, None);
+        self.record_terminal(
+            ConnectStageName::ConnectionClosed,
+            ConnectStageOutcome::Closed,
+            None,
+        );
         debug!("untrack connection: {}", self.info.uuid);
         self.manager.untrack(self.info.uuid);
     }

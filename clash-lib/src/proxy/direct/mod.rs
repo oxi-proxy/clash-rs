@@ -11,7 +11,7 @@ use crate::{
         direct::datagram::DirectUdpIo,
         utils::{new_dual_stack_udp_socket, new_tcp_stream_happy_eyeballs},
     },
-    session::Session,
+    session::{ConnectStageName, Session},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
@@ -91,7 +91,7 @@ impl OutboundHandler for Handler {
                 }
                 .await;
                 sess.connect_diagnostics.record(
-                    "destination_dns",
+                    ConnectStageName::DestinationDns,
                     dns_started,
                     &dns_result
                         .as_ref()
@@ -106,7 +106,7 @@ impl OutboundHandler for Handler {
             new_tcp_stream_happy_eyeballs(&addrs, sess.iface.as_ref(), sess.so_mark)
                 .await;
         sess.connect_diagnostics.record(
-            "tcp_connect",
+            ConnectStageName::TcpConnect,
             tcp_started,
             &tcp_result
                 .as_ref()

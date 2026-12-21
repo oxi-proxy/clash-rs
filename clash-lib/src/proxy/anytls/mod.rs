@@ -12,7 +12,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, transport::TransportLayer,
     },
-    session::{Session, SocksAddr},
+    session::{ConnectStageName, Session, SocksAddr},
 };
 
 use super::{
@@ -325,7 +325,7 @@ impl OutboundHandler for Handler {
             .open_with_connector(sess, &sess.destination, resolver, connector)
             .await;
         sess.connect_diagnostics.record(
-            "proxy_handshake",
+            ConnectStageName::ProxyHandshake,
             handshake_started,
             &handshake_result
                 .as_ref()

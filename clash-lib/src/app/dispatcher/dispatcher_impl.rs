@@ -17,7 +17,8 @@ use crate::{
         utils::ToCanonical,
     },
     session::{
-        ConnectDiagnostics, ConnectStageOutcome, Network, Session, SocksAddr,
+        ConnectDiagnostics, ConnectStageName, ConnectStageOutcome, Network, Session,
+        SocksAddr,
     },
 };
 use futures::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
@@ -168,7 +169,7 @@ impl Dispatcher {
         proxy: Option<&str>,
     ) {
         sess.connect_diagnostics.record_event_once(
-            "inbound_received",
+            ConnectStageName::InboundReceived,
             crate::session::ConnectStageOutcome::Success,
             None,
         );
@@ -178,7 +179,7 @@ impl Dispatcher {
                 Some(dest) => dest,
                 None => {
                     sess.connect_diagnostics.record(
-                        "target_resolution",
+                        ConnectStageName::TargetResolution,
                         diagnostic_started,
                         &Err(std::io::Error::other("target resolution failed")),
                     );
@@ -189,7 +190,7 @@ impl Dispatcher {
                 }
             };
         sess.connect_diagnostics.record(
-            "target_resolution",
+            ConnectStageName::TargetResolution,
             diagnostic_started,
             &Ok(()),
         );
@@ -209,7 +210,7 @@ impl Dispatcher {
         .await
         else {
             sess.connect_diagnostics.record(
-                "route_selection",
+                ConnectStageName::RouteSelection,
                 routing_started,
                 &Err(std::io::Error::other("no outbound selected")),
             );
@@ -217,8 +218,11 @@ impl Dispatcher {
                 .record_failed_connection(&sess, "no outbound selected");
             return;
         };
-        sess.connect_diagnostics
-            .record("route_selection", routing_started, &Ok(()));
+        sess.connect_diagnostics.record(
+            ConnectStageName::RouteSelection,
+            routing_started,
+            &Ok(()),
+        );
 
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
@@ -226,7 +230,7 @@ impl Dispatcher {
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
             .await;
         sess.connect_diagnostics.record(
-            "outbound_connect",
+            ConnectStageName::OutboundConnect,
             outbound_started,
             &connect_result
                 .as_ref()
@@ -488,7 +492,7 @@ impl Dispatcher {
                 let flow_started = std::time::Instant::now();
                 let diagnostics = ConnectDiagnostics::with_start(flow_started);
                 diagnostics.record_event_at(
-                    "inbound_datagram_received",
+                    ConnectStageName::InboundDatagramReceived,
                     flow_started,
                     ConnectStageOutcome::Success,
                     None,
@@ -502,7 +506,7 @@ impl Dispatcher {
                         "datagram destination resolution failed",
                     );
                     diagnostics.record(
-                        "destination_resolution",
+                        ConnectStageName::DestinationResolution,
                         resolution_started,
                         &Err(std::io::Error::other(resolution_error.to_string())),
                     );
@@ -522,7 +526,7 @@ impl Dispatcher {
                     continue;
                 };
                 diagnostics.record(
-                    "destination_resolution",
+                    ConnectStageName::DestinationResolution,
                     resolution_started,
                     &Ok(()),
                 );
@@ -571,7 +575,7 @@ impl Dispatcher {
                     Ok(_) => {
                         if first_response {
                             reply_session.connect_diagnostics.record_event_once(
-                                "first_response_received",
+                                ConnectStageName::FirstResponseReceived,
                                 ConnectStageOutcome::Success,
                                 None,
                             );
@@ -781,8 +785,11 @@ async fn route_udp_flow(
     let route_started = std::time::Instant::now();
     let (outbound_name, rule) =
         route_session(&mut sess, mode, router, default_interface, proxy).await;
-    sess.connect_diagnostics
-        .record("route_selection", route_started, &Ok(()));
+    sess.connect_diagnostics.record(
+        ConnectStageName::RouteSelection,
+        route_started,
+        &Ok(()),
+    );
     let rule = rule.and_then(|rule| router.rule_index(rule));
     let route = CachedRoute {
         mode,
@@ -813,7 +820,7 @@ async fn connect_udp_association(
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
-        "udp_association",
+        ConnectStageName::UdpAssociation,
         association_started,
         &association_result
             .as_ref()
@@ -933,7 +940,7 @@ async fn relay_udp_session<W, R>(
                         tracker.upload(len);
                         if first_packet_sent {
                             sess.connect_diagnostics.record_event_once(
-                                "first_packet_sent",
+                                ConnectStageName::FirstPacketSent,
                                 ConnectStageOutcome::Success,
                                 None,
                             );

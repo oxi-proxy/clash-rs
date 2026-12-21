@@ -1,7 +1,10 @@
 //! Relays a connection between the client and its outbound.
 // copy of https://github.com/eycorsican/leaf/blob/a77a1e497ae034f3a2a89c8628d5e7ebb2af47f0/leaf/src/common/io.rs
 use super::Tracker;
-use crate::{proxy::AnyStream, session::ConnectStageOutcome};
+use crate::{
+    proxy::AnyStream,
+    session::{ConnectStageName, ConnectStageOutcome},
+};
 use std::time::Duration;
 use tokio::sync::oneshot::Receiver;
 
@@ -100,7 +103,11 @@ pub async fn copy_bidirectional(
     let result = tokio::select! {
         biased;
         _ = closed => {
-            tracker.record_terminal("connection_closed", ConnectStageOutcome::Closed, None);
+            tracker.record_terminal(
+                ConnectStageName::ConnectionClosed,
+                ConnectStageOutcome::Closed,
+                None,
+            );
             Err(CopyBidirectionalError::Other(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "connection closed",
@@ -108,9 +115,13 @@ pub async fn copy_bidirectional(
         },
         res = copy => {
             match &res {
-                Ok(_) => tracker.record_terminal("connection_closed", ConnectStageOutcome::Closed, None),
+                Ok(_) => tracker.record_terminal(
+                    ConnectStageName::ConnectionClosed,
+                    ConnectStageOutcome::Closed,
+                    None,
+                ),
                 Err(err) => tracker.record_terminal(
-                    "connection_ended",
+                    ConnectStageName::ConnectionEnded,
                     ConnectStageOutcome::Failure,
                     Some(err.to_string()),
                 ),

@@ -91,12 +91,32 @@ export interface Connection {
 }
 
 export interface ConnectStage {
-  name: string;
+  name: ConnectStageName;
   offsetMs: number;
   durationMs: number;
   outcome: 'success' | 'failure' | 'closed';
   error?: string;
 }
+
+export type ConnectStageName =
+  | 'inbound_accepted'
+  | 'inbound_handshake'
+  | 'inbound_received'
+  | 'target_resolution'
+  | 'route_selection'
+  | 'outbound_connect'
+  | 'destination_dns'
+  | 'tcp_connect'
+  | 'proxy_handshake'
+  | 'proxy_transport'
+  | 'inbound_datagram_received'
+  | 'destination_resolution'
+  | 'udp_association'
+  | 'first_packet_sent'
+  | 'first_response_received'
+  | 'connection_failed'
+  | 'connection_closed'
+  | 'connection_ended';
 
 export interface ConnectionDiagnostic {
   id: string;

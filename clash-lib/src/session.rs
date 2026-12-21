@@ -508,12 +508,35 @@ pub struct Session {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectStage {
-    pub name: String,
+    pub name: ConnectStageName,
     pub offset_ms: f64,
     pub duration_ms: f64,
     pub outcome: ConnectStageOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectStageName {
+    InboundAccepted,
+    InboundHandshake,
+    InboundReceived,
+    TargetResolution,
+    RouteSelection,
+    OutboundConnect,
+    DestinationDns,
+    TcpConnect,
+    ProxyHandshake,
+    ProxyTransport,
+    InboundDatagramReceived,
+    DestinationResolution,
+    UdpAssociation,
+    FirstPacketSent,
+    FirstResponseReceived,
+    ConnectionFailed,
+    ConnectionClosed,
+    ConnectionEnded,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -549,7 +572,7 @@ impl ConnectDiagnostics {
 
     pub fn record(
         &self,
-        name: impl Into<String>,
+        name: ConnectStageName,
         started: Instant,
         result: &std::io::Result<()>,
     ) {
@@ -564,7 +587,7 @@ impl ConnectDiagnostics {
         let duration = started.elapsed();
         let offset = state.started.elapsed().saturating_sub(duration);
         state.stages.push(ConnectStage {
-            name: name.into(),
+            name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: duration.as_secs_f64() * 1_000.0,
             outcome,
@@ -582,7 +605,7 @@ impl ConnectDiagnostics {
 
     pub fn record_event(
         &self,
-        name: impl Into<String>,
+        name: ConnectStageName,
         outcome: ConnectStageOutcome,
         error: Option<String>,
     ) {
@@ -592,7 +615,7 @@ impl ConnectDiagnostics {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let offset = state.started.elapsed();
         state.stages.push(ConnectStage {
-            name: name.into(),
+            name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: 0.0,
             outcome,
@@ -602,7 +625,7 @@ impl ConnectDiagnostics {
 
     pub fn record_event_at(
         &self,
-        name: impl Into<String>,
+        name: ConnectStageName,
         at: Instant,
         outcome: ConnectStageOutcome,
         error: Option<String>,
@@ -613,7 +636,7 @@ impl ConnectDiagnostics {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let offset = at.saturating_duration_since(state.started);
         state.stages.push(ConnectStage {
-            name: name.into(),
+            name,
             offset_ms: offset.as_secs_f64() * 1_000.0,
             duration_ms: 0.0,
             outcome,
@@ -623,11 +646,10 @@ impl ConnectDiagnostics {
 
     pub fn record_event_once(
         &self,
-        name: impl Into<String>,
+        name: ConnectStageName,
         outcome: ConnectStageOutcome,
         error: Option<String>,
     ) {
-        let name = name.into();
         let mut state = self
             .0
             .lock()

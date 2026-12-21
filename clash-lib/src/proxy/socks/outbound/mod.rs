@@ -12,7 +12,7 @@ use crate::{
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::{Session, SocksAddr},
+    session::{ConnectStageName, Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
@@ -230,7 +230,7 @@ impl OutboundHandler for Handler {
         let handshake_started = std::time::Instant::now();
         let handshake_result = self.inner_connect_stream(s, sess).await;
         sess.connect_diagnostics.record(
-            "proxy_handshake",
+            ConnectStageName::ProxyHandshake,
             handshake_started,
             &handshake_result
                 .as_ref()

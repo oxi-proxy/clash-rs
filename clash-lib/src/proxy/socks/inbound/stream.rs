@@ -10,7 +10,7 @@ use crate::{
         },
         utils::new_udp_socket,
     },
-    session::{Network, Session, SocksAddr, Type},
+    session::{ConnectStageName, Network, Session, SocksAddr, Type},
 };
 
 use bytes::{BufMut, BytesMut};
@@ -142,8 +142,11 @@ pub async fn handle_tcp(
 ) -> io::Result<()> {
     let mut buf = BytesMut::new();
     let accepted = std::time::Instant::now();
-    sess.connect_diagnostics
-        .record("inbound_accepted", accepted, &Ok(()));
+    sess.connect_diagnostics.record(
+        ConnectStageName::InboundAccepted,
+        accepted,
+        &Ok(()),
+    );
     let handshake_started = std::time::Instant::now();
     let handshake_result = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -155,7 +158,7 @@ pub async fn handle_tcp(
     })
     .and_then(|result| result);
     sess.connect_diagnostics.record(
-        "inbound_handshake",
+        ConnectStageName::InboundHandshake,
         handshake_started,
         &handshake_result
             .as_ref()

@@ -4,7 +4,7 @@ use crate::{
         datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
     },
-    session::{ConnectDiagnostics, SocksAddr},
+    session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
 use std::{
     collections::HashMap,
@@ -118,7 +118,7 @@ impl DirectUdpIo {
             }
             .await;
             diagnostics.record(
-                "destination_dns",
+                ConnectStageName::DestinationDns,
                 started,
                 &result
                     .as_ref()

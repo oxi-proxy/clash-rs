@@ -19,7 +19,7 @@ use tracing::warn;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    session::{ConnectStageOutcome, Session},
+    session::{ConnectStageName, ConnectStageOutcome, Session},
 };
 
 /// Memory limit mode for the manager.
@@ -571,7 +571,7 @@ impl Manager {
         const CAP: usize = 128;
         let error = error.into();
         session.connect_diagnostics.record_event(
-            "connection_failed",
+            ConnectStageName::ConnectionFailed,
             ConnectStageOutcome::Failure,
             Some(error.clone()),
         );
