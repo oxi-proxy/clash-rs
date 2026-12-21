@@ -361,14 +361,18 @@ fn add_new(fib: u32, dst: (IpNet, u32), gateway: Gateway) -> io::Result<()> {
     }
 }
 
-/// Removes a route, best effort: it may be gone already.
-fn delete(fib: u32, dst: (IpNet, u32)) {
+/// A route already gone counts as removed.
+fn delete(fib: u32, dst: (IpNet, u32)) -> io::Result<()> {
     let route = describe(fib, dst.0, None);
     match route_request(fib, RTM_DELETE, dst, None) {
         Ok(_) => info!("removed route {route}"),
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-        Err(e) => warn!("removing route {route} failed: {e}"),
+        Err(e) => {
+            warn!("removing route {route} failed: {e}");
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 /// The default route of FIB 0, or `None` if there is none.
@@ -411,8 +415,16 @@ fn restore_stale_state(prev: &FibState) -> io::Result<()> {
 }
 
 fn restore_fib(prev: &FibState) -> io::Result<()> {
-    let restored = restore_defaults(prev);
-    uninstall_bypass_default(prev.fib, prev.gw4, prev.gw6);
+    let mut restored = restore_defaults(prev);
+    // Try every bypass route, keeping the first error for the caller.
+    for (ipv6, (gw, scope)) in [(false, prev.gw4)]
+        .into_iter()
+        .chain(prev.gw6.map(|g| (true, g)))
+    {
+        restored = restored
+            .and(delete(prev.fib, (default_net(ipv6), 0)))
+            .and(delete(prev.fib, (IpNet::from(gw), scope)));
+    }
     restored?;
     FibState::remove();
     Ok(())
@@ -458,7 +470,7 @@ fn restore_default(
         info!("freebsd tun: FIB 0 has a new {family} default route, keeping it");
         return Ok(());
     }
-    delete(0, (default_net(ipv6), 0));
+    let _ = delete(0, (default_net(ipv6), 0));
     let Some((ip, scope)) = gateway else {
         return Ok(());
     };
@@ -700,17 +712,6 @@ fn install_bypass_default(
     }
 }
 
-/// Tear down [`install_bypass_default`] in best-effort fashion (used by both
-/// full-tun crashes and clean shutdown).
-fn uninstall_bypass_default(fib: u32, gw4: NextHop, gw6: Option<NextHop>) {
-    for (ipv6, (gw, scope)) in
-        [(false, gw4)].into_iter().chain(gw6.map(|g| (true, g)))
-    {
-        delete(fib, (default_net(ipv6), 0));
-        delete(fib, (IpNet::from(gw), scope));
-    }
-}
-
 /// The host's default gateways, captured before FIB 0 changes, with the
 /// interfaces the bypass FIB needs to mark them on-link.
 struct Bypass {
@@ -795,7 +796,7 @@ pub fn setup_policy_routing(
     // state). Without the IPv6 one, IPv6 traffic would bypass the tun.
     let families: &[bool] = if enable_v6 { &[false, true] } else { &[false] };
     let moved = families.iter().try_for_each(|&ipv6| {
-        delete(0, (default_net(ipv6), 0));
+        let _ = delete(0, (default_net(ipv6), 0));
         add(0, (default_net(ipv6), 0), Gateway::Link(via.index))
     });
 
