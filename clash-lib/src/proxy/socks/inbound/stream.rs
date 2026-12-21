@@ -141,14 +141,34 @@ pub async fn handle_tcp(
     authenticator: ThreadSafeAuthenticator,
 ) -> io::Result<()> {
     let mut buf = BytesMut::new();
-    let (cmd, dst) = tokio::time::timeout(
+    let accepted = std::time::Instant::now();
+    sess.connect_diagnostics
+        .record("inbound_accepted", accepted, &Ok(()));
+    let handshake_started = std::time::Instant::now();
+    let handshake_result = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         handshake(&mut s, &mut buf, &authenticator),
     )
     .await
     .map_err(|_| {
         io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out")
-    })??;
+    })
+    .and_then(|result| result);
+    sess.connect_diagnostics.record(
+        "inbound_handshake",
+        handshake_started,
+        &handshake_result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|err| io::Error::other(err.to_string())),
+    );
+    let (cmd, dst) = match handshake_result {
+        Ok(request) => request,
+        Err(err) => {
+            dispatcher.record_failed_connection(sess, &err.to_string());
+            return Err(err);
+        }
+    };
 
     match cmd {
         socks_command::CONNECT => {

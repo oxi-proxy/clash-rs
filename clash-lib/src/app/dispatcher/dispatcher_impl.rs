@@ -16,7 +16,9 @@ use crate::{
         datagram::{UdpPacket, is_sink_closed},
         utils::ToCanonical,
     },
-    session::{Session, SocksAddr},
+    session::{
+        ConnectDiagnostics, ConnectStageOutcome, Network, Session, SocksAddr,
+    },
 };
 use futures::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
@@ -75,6 +77,10 @@ impl Debug for Dispatcher {
 }
 
 impl Dispatcher {
+    pub(crate) fn record_failed_connection(&self, sess: &Session, error: &str) {
+        self.manager.record_failed_connection(sess, error);
+    }
+
     pub fn new(
         outbound_manager: ThreadSafeOutboundManager,
         router: ArcRouter,
@@ -161,18 +167,37 @@ impl Dispatcher {
         mut lhs: AnyStream,
         proxy: Option<&str>,
     ) {
+        sess.connect_diagnostics.record_event_once(
+            "inbound_received",
+            crate::session::ConnectStageOutcome::Success,
+            None,
+        );
+        let diagnostic_started = std::time::Instant::now();
         let dest: SocksAddr =
             match reverse_lookup(&self.resolver, &sess.destination).await {
                 Some(dest) => dest,
                 None => {
+                    sess.connect_diagnostics.record(
+                        "target_resolution",
+                        diagnostic_started,
+                        &Err(std::io::Error::other("target resolution failed")),
+                    );
+                    self.manager
+                        .record_failed_connection(&sess, "target resolution failed");
                     debug!("failed to resolve destination {}", sess);
                     return;
                 }
             };
+        sess.connect_diagnostics.record(
+            "target_resolution",
+            diagnostic_started,
+            &Ok(()),
+        );
 
         sess.destination = dest.clone();
 
         let mode = self.get_mode();
+        let routing_started = std::time::Instant::now();
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -183,14 +208,36 @@ impl Dispatcher {
         )
         .await
         else {
+            sess.connect_diagnostics.record(
+                "route_selection",
+                routing_started,
+                &Err(std::io::Error::other("no outbound selected")),
+            );
+            self.manager
+                .record_failed_connection(&sess, "no outbound selected");
             return;
         };
+        sess.connect_diagnostics
+            .record("route_selection", routing_started, &Ok(()));
 
-        match handler
+        let outbound_started = std::time::Instant::now();
+        let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
-            .await
-        {
+            .await;
+        sess.connect_diagnostics.record(
+            "outbound_connect",
+            outbound_started,
+            &connect_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| std::io::Error::other(err.to_string())),
+        );
+        if let Err(err) = &connect_result {
+            self.manager
+                .record_failed_connection(&sess, err.to_string());
+        }
+        match connect_result {
             Ok(rhs) => {
                 debug!("remote connection established {}", sess);
                 let (tracker, closed) = Tracker::new(
@@ -409,6 +456,7 @@ impl Dispatcher {
             let mut routing = FuturesUnordered::new();
             let mut waiting: HashMap<(RouteKey, SocksAddr, RunMode), Vec<_>> =
                 HashMap::new();
+            let mut failed_destinations = HashSet::new();
             loop {
                 let packet = tokio::select! {
                     Some(routed) = routing.next() => {
@@ -437,13 +485,47 @@ impl Dispatcher {
                     dst_addr: packet.dst_addr.clone(),
                     inbound_user: packet.inbound_user.clone(),
                 };
+                let flow_started = std::time::Instant::now();
+                let diagnostics = ConnectDiagnostics::with_start(flow_started);
+                diagnostics.record_event_at(
+                    "inbound_datagram_received",
+                    flow_started,
+                    ConnectStageOutcome::Success,
+                    None,
+                );
+                let resolution_started = std::time::Instant::now();
                 // Resolved on every packet: a fake IP can be reassigned to
                 // another domain while a flow is cached.
                 let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
                 else {
+                    let resolution_error = std::io::Error::other(
+                        "datagram destination resolution failed",
+                    );
+                    diagnostics.record(
+                        "destination_resolution",
+                        resolution_started,
+                        &Err(std::io::Error::other(resolution_error.to_string())),
+                    );
+                    if failed_destinations.len() < 128
+                        && failed_destinations.insert(packet.dst_addr.clone())
+                    {
+                        let mut failed_session = sess.clone();
+                        failed_session.network = Network::Udp;
+                        failed_session.destination = packet.dst_addr.clone();
+                        failed_session.connect_diagnostics = diagnostics;
+                        manager.record_failed_connection(
+                            &failed_session,
+                            resolution_error.to_string(),
+                        );
+                    }
                     debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
                 };
+                diagnostics.record(
+                    "destination_resolution",
+                    resolution_started,
+                    &Ok(()),
+                );
                 if let Some(route) = routes.get(&key, mode, &dest) {
                     send(route, packet).await;
                     continue;
@@ -458,6 +540,7 @@ impl Dispatcher {
                 let (key, dest, _) = flow.clone();
                 let mut route = Box::pin(route_udp_flow(
                     &sess,
+                    diagnostics,
                     key,
                     dest,
                     mode,
@@ -482,9 +565,19 @@ impl Dispatcher {
         };
 
         let replies = async move {
+            let mut first_response = true;
             while let Some(packet) = remote_receiver_r.recv().await {
                 match local_w.send(packet).await {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if first_response {
+                            reply_session.connect_diagnostics.record_event_once(
+                                "first_response_received",
+                                ConnectStageOutcome::Success,
+                                None,
+                            );
+                            first_response = false;
+                        }
+                    }
                     Err(err) if is_sink_closed(&err) => {
                         warn!(
                             "local udp sink closed for {}: {}",
@@ -651,6 +744,7 @@ async fn single_udp_destination(handler: &AnyOutboundHandler) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn route_udp_flow(
     base: &Session,
+    diagnostics: ConnectDiagnostics,
     flow: RouteKey,
     dest: SocksAddr,
     mode: RunMode,
@@ -660,6 +754,8 @@ async fn route_udp_flow(
     proxy: Option<&str>,
 ) -> (RouteKey, CachedRoute) {
     let mut sess = base.clone();
+    sess.network = Network::Udp;
+    sess.connect_diagnostics = diagnostics;
     if let crate::session::SocksAddr::Ip(addr) = &flow.dst_addr {
         sess.resolved_ip = Some(addr.ip());
     }
@@ -682,8 +778,11 @@ async fn route_udp_flow(
     sess.destination = dest.clone();
     sess.inbound_user = flow.inbound_user.clone();
 
+    let route_started = std::time::Instant::now();
     let (outbound_name, rule) =
         route_session(&mut sess, mode, router, default_interface, proxy).await;
+    sess.connect_diagnostics
+        .record("route_selection", route_started, &Ok(()));
     let rule = rule.and_then(|rule| router.rule_index(rule));
     let route = CachedRoute {
         mode,
@@ -711,10 +810,21 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    let outbound = match handler.connect_datagram(&sess, resolver).await {
+    let association_started = std::time::Instant::now();
+    let association_result = handler.connect_datagram(&sess, resolver).await;
+    sess.connect_diagnostics.record(
+        "udp_association",
+        association_started,
+        &association_result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|err| std::io::Error::other(err.to_string())),
+    );
+    let outbound = match association_result {
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
+            manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
                 .and_then(|(router, index)| router.rule_at(*index));
@@ -775,6 +885,7 @@ async fn relay_udp_session<W, R>(
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
 {
+    let mut first_packet_sent = true;
     let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
@@ -820,6 +931,14 @@ async fn relay_udp_session<W, R>(
                     // Only a destination we reached counts.
                     Ok(_) => {
                         tracker.upload(len);
+                        if first_packet_sent {
+                            sess.connect_diagnostics.record_event_once(
+                                "first_packet_sent",
+                                ConnectStageOutcome::Success,
+                                None,
+                            );
+                            first_packet_sent = false;
+                        }
                         last_orig = Some(orig.clone());
                         if !many_origs {
                             match &sole_orig {

@@ -17,7 +17,7 @@ use crate::{
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
 use tracing::{debug, trace};
 
 #[derive(Default)]
@@ -227,7 +227,17 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let s = self.inner_connect_stream(s, sess).await?;
+        let handshake_started = std::time::Instant::now();
+        let handshake_result = self.inner_connect_stream(s, sess).await;
+        sess.connect_diagnostics.record(
+            "proxy_handshake",
+            handshake_started,
+            &handshake_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::other(err.to_string())),
+        );
+        let s = handshake_result?;
 
         Ok(Connected::via(s, self.name(), chain))
     }

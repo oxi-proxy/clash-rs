@@ -196,7 +196,17 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let s = self.inner_proxy_stream(stream, sess, false).await?;
+        let handshake_started = std::time::Instant::now();
+        let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
+        sess.connect_diagnostics.record(
+            "proxy_handshake",
+            handshake_started,
+            &handshake_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::other(err.to_string())),
+        );
+        let s = handshake_result?;
         Ok(Connected::via(s, self.name(), chain))
     }
 

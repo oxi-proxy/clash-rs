@@ -17,7 +17,10 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
-use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
+use crate::{
+    app::dns::ThreadSafeDNSResolver,
+    session::{ConnectStageOutcome, Session},
+};
 
 /// Memory limit mode for the manager.
 /// When memory exceeds the limit, connections are closed to reduce memory
@@ -143,6 +146,32 @@ pub struct Snapshot {
     upload_total: u64,
     connections: Vec<TrackerInfo>,
     memory: usize,
+    recent_failures: Vec<FailedConnection>,
+    recent_closed: Vec<ClosedFlowInfo>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedConnection {
+    pub id: uuid::Uuid,
+    pub recorded_at: chrono::DateTime<Utc>,
+    pub host: String,
+    pub inbound: String,
+    pub source: String,
+    #[serde(rename = "connectDurationMs")]
+    pub connect_duration_ms: f64,
+    #[serde(skip)]
+    pub stages: Vec<crate::session::ConnectStage>,
+    pub error: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDiagnosticDetail {
+    pub id: uuid::Uuid,
+    pub status: String,
+    pub stages: Vec<crate::session::ConnectStage>,
+    pub error: Option<String>,
 }
 
 type ConnectionMap = HashMap<uuid::Uuid, (Arc<TrackerInfo>, Option<Sender<()>>)>;
@@ -165,6 +194,10 @@ pub struct ClosedFlowInfo {
     pub download_total: u64,
     #[serde(rename = "start")]
     pub start_time: chrono::DateTime<Utc>,
+    #[serde(rename = "closedAt")]
+    pub closed_at: chrono::DateTime<Utc>,
+    #[serde(rename = "connectDurationMs")]
+    pub connect_duration_ms: f64,
     #[serde(rename = "chains")]
     pub proxy_chain: Vec<String>,
     #[serde(rename = "rule")]
@@ -180,6 +213,8 @@ pub struct ClosedFlowInfo {
     pub inbound: String,
     pub country: Option<String>,
     pub asn: Option<String>,
+    #[serde(skip)]
+    pub connect_trace: Vec<crate::session::ConnectStage>,
 }
 
 impl ClosedFlowInfo {
@@ -187,11 +222,16 @@ impl ClosedFlowInfo {
     /// extracting concrete fields from session_holder. The heavy
     /// `session_holder` is NOT carried over.
     pub fn from_tracker_info(info: &TrackerInfo) -> Self {
+        let connect_trace = info.session_holder.connect_diagnostics.snapshot();
         Self {
             uuid: info.uuid,
             upload_total: info.upload_total.load(Ordering::Acquire),
             download_total: info.download_total.load(Ordering::Acquire),
             start_time: info.start_time,
+            closed_at: Utc::now(),
+            connect_duration_ms: connect_trace
+                .last()
+                .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
             proxy_chain: info.proxy_chain.clone(),
             rule: info.rule.clone(),
             rule_payload: info.rule_payload.clone(),
@@ -205,6 +245,7 @@ impl ClosedFlowInfo {
             inbound: info.session_holder.typ.to_string(),
             country: info.session_holder.country.clone(),
             asn: info.session_holder.asn.clone(),
+            connect_trace,
         }
     }
 }
@@ -225,6 +266,8 @@ pub struct Manager {
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` after close.
     closed_flows: std::sync::Mutex<ClosedFlows>,
+    recent_failures: std::sync::Mutex<VecDeque<FailedConnection>>,
+    diagnostic_retention_secs: AtomicU64,
     upload_temp: AtomicU64,
     download_temp: AtomicU64,
     upload_blip: AtomicU64,
@@ -260,12 +303,22 @@ struct ClosedFlows {
     ring: VecDeque<ClosedFlowInfo>,
     /// `experimental.closed-flows-cap` in the config.
     cap: usize,
+    retention_secs: u64,
 }
 
 impl ClosedFlows {
     const DEFAULT_CAP: usize = 50;
 
     fn trim(&mut self) {
+        let retention_secs = self.retention_secs.min(i64::MAX as u64) as i64;
+        let cutoff = Utc::now() - chrono::Duration::seconds(retention_secs);
+        while self
+            .ring
+            .front()
+            .is_some_and(|entry| entry.closed_at < cutoff)
+        {
+            self.ring.pop_front();
+        }
         let excess = self.ring.len().saturating_sub(self.cap);
         self.ring.drain(..excess);
     }
@@ -358,7 +411,10 @@ impl Manager {
             closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
                 cap: ClosedFlows::DEFAULT_CAP,
+                retention_secs: 300,
             }),
+            recent_failures: Default::default(),
+            diagnostic_retention_secs: AtomicU64::new(300),
             upload_temp: AtomicU64::new(0),
             download_temp: AtomicU64::new(0),
             upload_blip: AtomicU64::new(0),
@@ -410,10 +466,14 @@ impl Manager {
         &self,
         resolver: &ThreadSafeDNSResolver,
         closed_flows_cap: Option<usize>,
+        diagnostic_retention_secs: Option<u64>,
     ) {
         *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
         let mut closed_flows = self.closed_flows.lock().unwrap();
         closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
+        closed_flows.retention_secs = diagnostic_retention_secs.unwrap_or(300);
+        self.diagnostic_retention_secs
+            .store(closed_flows.retention_secs, Ordering::Relaxed);
         closed_flows.trim();
     }
 
@@ -495,13 +555,110 @@ impl Manager {
 
     /// Return a snapshot of recently closed connections.
     pub fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
-        self.closed_flows
+        let mut closed_flows = self
+            .closed_flows
             .lock()
-            .unwrap()
-            .ring
-            .iter()
-            .cloned()
-            .collect()
+            .unwrap_or_else(PoisonError::into_inner);
+        closed_flows.trim();
+        closed_flows.ring.iter().cloned().collect()
+    }
+
+    pub fn record_failed_connection(
+        &self,
+        session: &Session,
+        error: impl Into<String>,
+    ) {
+        const CAP: usize = 128;
+        let error = error.into();
+        session.connect_diagnostics.record_event(
+            "connection_failed",
+            ConnectStageOutcome::Failure,
+            Some(error.clone()),
+        );
+        let mut failures = self
+            .recent_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let retention_secs = self.diagnostic_retention_secs.load(Ordering::Relaxed);
+        let cutoff = Utc::now()
+            - chrono::Duration::seconds(retention_secs.min(i64::MAX as u64) as i64);
+        failures.retain(|entry| entry.recorded_at >= cutoff);
+        let stages = session.connect_diagnostics.snapshot();
+        failures.push_back(FailedConnection {
+            id: uuid::Uuid::new_v4(),
+            recorded_at: Utc::now(),
+            host: session.destination.host(),
+            inbound: session.typ.to_string(),
+            source: session.source.to_string(),
+            connect_duration_ms: stages
+                .last()
+                .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
+            stages,
+            error,
+        });
+        while failures.len() > CAP {
+            failures.pop_front();
+        }
+    }
+
+    pub fn recent_failures_snapshot(&self) -> Vec<FailedConnection> {
+        let retention_secs = self.diagnostic_retention_secs.load(Ordering::Relaxed);
+        let cutoff = Utc::now()
+            - chrono::Duration::seconds(retention_secs.min(i64::MAX as u64) as i64);
+        let mut failures = self
+            .recent_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        failures.retain(|entry| entry.recorded_at >= cutoff);
+        failures.iter().cloned().collect()
+    }
+
+    pub fn connection_diagnostic(
+        &self,
+        id: uuid::Uuid,
+    ) -> Option<ConnectionDiagnosticDetail> {
+        if let Some(info) = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .map(|(info, _)| info.clone())
+        {
+            return Some(ConnectionDiagnosticDetail {
+                id,
+                status: "active".to_owned(),
+                stages: info.session_holder.connect_diagnostics.snapshot(),
+                error: None,
+            });
+        }
+
+        if let Some(flow) = self
+            .closed_flows_snapshot()
+            .into_iter()
+            .find(|flow| flow.uuid == id)
+        {
+            let error = flow
+                .connect_trace
+                .iter()
+                .find(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
+                .and_then(|stage| stage.error.clone());
+            return Some(ConnectionDiagnosticDetail {
+                id,
+                status: "closed".to_owned(),
+                stages: flow.connect_trace,
+                error,
+            });
+        }
+
+        self.recent_failures_snapshot()
+            .into_iter()
+            .find(|failure| failure.id == id)
+            .map(|failure| ConnectionDiagnosticDetail {
+                id,
+                status: "failed".to_owned(),
+                stages: failure.stages,
+                error: Some(failure.error),
+            })
     }
 
     /// Return per-user traffic accumulated since the last call (for both closed
@@ -583,6 +740,9 @@ impl Manager {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let mut recent_closed = self.closed_flows_snapshot();
+        let keep_from = recent_closed.len().saturating_sub(100);
+        recent_closed.drain(..keep_from);
         let mut connections = vec![];
         let infos: Vec<_> = {
             let conns = self.connections.lock().unwrap();
@@ -613,6 +773,8 @@ impl Manager {
                 .load(std::sync::atomic::Ordering::Relaxed),
             connections,
             memory: self.memory_usage(),
+            recent_failures: self.recent_failures_snapshot(),
+            recent_closed,
         }
     }
 
@@ -933,7 +1095,7 @@ mod tests {
         let mgr = Manager::new();
         let resolver: ThreadSafeDNSResolver =
             Arc::new(crate::app::dns::MockClashResolver::new());
-        mgr.activate(&resolver, None).await;
+        mgr.activate(&resolver, None, None).await;
         mgr.push_uploaded(4);
         mgr.push_downloaded(9);
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -993,7 +1155,7 @@ mod tests {
         }
         assert_eq!(mgr.closed_flows_snapshot().len(), 3);
 
-        mgr.activate(&resolver, Some(2)).await;
+        mgr.activate(&resolver, Some(2), None).await;
         assert_eq!(mgr.closed_flows_snapshot().len(), 2);
     }
 

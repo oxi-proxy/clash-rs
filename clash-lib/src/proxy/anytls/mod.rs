@@ -320,8 +320,19 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        self.open_with_connector(sess, &sess.destination, resolver, connector)
-            .await
+        let handshake_started = std::time::Instant::now();
+        let handshake_result = self
+            .open_with_connector(sess, &sess.destination, resolver, connector)
+            .await;
+        sess.connect_diagnostics.record(
+            "proxy_handshake",
+            handshake_started,
+            &handshake_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| io::Error::other(err.to_string())),
+        );
+        handshake_result
     }
 
     async fn connect_datagram_with_connector(
