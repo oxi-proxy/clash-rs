@@ -155,8 +155,6 @@ impl OutboundManager {
         )
         .await?;
 
-        m.check_dialers(&handlers).await?;
-
         // Replace the shared registry with the freshly assembled handler map.
         // Using `clone()` + `*reg = ...` ensures stale entries from previous
         // initialisation rounds (e.g. across hot reloads) are removed.
@@ -171,6 +169,8 @@ impl OutboundManager {
                 .collect();
         }
         initialize_providers(after_groups).await;
+        // After every provider has loaded, as dialers may be provider proxies.
+        m.check_dialers(&handlers).await?;
 
         Ok(m)
     }

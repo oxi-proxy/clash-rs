@@ -140,8 +140,7 @@ impl Config {
                     "proxy `{proxy}` of proxy provider `{name}` was not found"
                 )));
             }
-            // GLOBAL lists every provider.
-            if proxy == super::proxy::PROXY_GLOBAL || self.needs(proxy, name) {
+            if self.needs(proxy, name) {
                 return Err(Error::InvalidConfig(format!(
                     "proxy provider `{name}` can't be downloaded through \
                      `{proxy}`, which uses it"
@@ -151,7 +150,8 @@ impl Config {
         Ok(())
     }
 
-    /// Whether `outbound` uses `provider`, through groups or `dialer-proxy`.
+    /// Whether `outbound` uses `provider`, through groups, `dialer-proxy` or
+    /// the proxies other providers download through.
     fn needs(&self, outbound: &str, provider: &str) -> bool {
         let mut seen = HashSet::new();
         let mut pending = vec![outbound.to_owned()];
@@ -159,16 +159,26 @@ impl Config {
             if !seen.insert(name.clone()) {
                 continue;
             }
+            // GLOBAL lists every provider.
+            if name == super::proxy::PROXY_GLOBAL {
+                return true;
+            }
             match self
                 .proxy_groups
                 .get(&name)
                 .or_else(|| self.proxies.get(&name))
             {
                 Some(OutboundProxy::ProxyGroup(g)) => {
-                    if g.use_provider()
-                        .is_some_and(|u| u.iter().any(|p| p == provider))
-                    {
-                        return true;
+                    let used = g.use_provider().into_iter().flatten();
+                    for p in used {
+                        if p == provider {
+                            return true;
+                        }
+                        if let Some(OutboundProxyProviderDef::Http(http)) =
+                            self.proxy_providers.get(p)
+                        {
+                            pending.extend(http.proxy.clone());
+                        }
                     }
                     pending.extend(g.proxies().into_iter().flatten().cloned());
                 }
@@ -531,6 +541,7 @@ mod tests {
         proxies:
           - {{ name: plain, type: socks5, server: 127.0.0.1, port: 1080 }}
           - {{ name: chained, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: via-sub }}
+          - {{ name: via-global, type: socks5, server: 127.0.0.1, port: 1082, dialer-proxy: GLOBAL }}
         proxy-providers:
           sub:
             type: http
@@ -539,10 +550,15 @@ mod tests {
           other:
             type: http
             url: https://example.com/other
+          third:
+            type: http
+            url: https://example.com/third
+            proxy: via-sub
         proxy-groups:
           - {{ name: via-sub, type: select, use: [sub] }}
           - {{ name: outer, type: select, proxies: [via-sub] }}
           - {{ name: unrelated, type: select, use: [other] }}
+          - {{ name: via-third, type: select, use: [third] }}
         "#
             );
             Ok(convert(cfg.parse::<def::Config>()?))
@@ -554,6 +570,8 @@ mod tests {
             ("via-sub", "which uses it"),
             ("outer", "which uses it"),
             ("chained", "which uses it"),
+            ("via-global", "which uses it"),
+            ("via-third", "which uses it"),
             ("GLOBAL", "which uses it"),
             ("missing", "was not found"),
         ] {
