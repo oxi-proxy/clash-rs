@@ -675,7 +675,9 @@ impl OutboundManager {
                         http.cache_path().as_str(),
                         Some(cwd.as_str()),
                         header,
-                        resolver.clone(),
+                        resolver
+                            .provider_resolver()
+                            .unwrap_or_else(|| resolver.clone()),
                         proxy.map(|p| (p, outbounds.clone())),
                     );
                     (
