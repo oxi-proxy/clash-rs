@@ -62,24 +62,13 @@ pub(crate) async fn run(
     network: impl NetworkChanges,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
-    let res = forward(
+    forward(
         || DeviceFramed::new(device.clone(), BytesCodec::new()),
         host,
         network,
         cancellation_token,
     )
-    .await;
-
-    #[cfg(windows)]
-    if let Err(e) = crate::device::close_device(&device).await {
-        error!("failed to close TUN device: {e}");
-    }
-
-    match &res {
-        Ok(()) => info!("tun runner exited"),
-        Err(e) => error!("tun runner error: {}", e),
-    }
-    res
+    .await
 }
 
 async fn forward<D>(
@@ -95,7 +84,11 @@ where
     // changes, so sessions started afterwards bind to the new one. TCP
     // sessions accepted by the old stack end with it.
     loop {
-        let handler = host.handler().await;
+        let handler = tokio::select! {
+            biased;
+            () = cancellation_token.cancelled() => return Ok(()),
+            handler = host.handler() => handler,
+        };
         let generation = CancellationToken::new();
         let _close_streams = generation.clone().drop_guard();
         let (stack, tcp_listener, udp_socket) = NetStack::new();
