@@ -133,8 +133,22 @@ async fn handshake(
     Ok((buf[1], dst))
 }
 
+/// Records the connection as failed if it ends with an error.
 #[instrument(skip(sess, s, dispatcher, authenticator))]
 pub async fn handle_tcp(
+    sess: &mut Session,
+    s: TcpStream,
+    dispatcher: Arc<Dispatcher>,
+    authenticator: ThreadSafeAuthenticator,
+) -> io::Result<()> {
+    let result = serve(sess, s, dispatcher.clone(), authenticator).await;
+    if let Err(err) = &result {
+        dispatcher.record_failed_connection(sess, &err.to_string());
+    }
+    result
+}
+
+async fn serve(
     sess: &mut Session,
     mut s: TcpStream,
     dispatcher: Arc<Dispatcher>,
@@ -165,13 +179,7 @@ pub async fn handle_tcp(
             .map(|_| ())
             .map_err(|err| io::Error::other(err.to_string())),
     );
-    let (cmd, dst) = match handshake_result {
-        Ok(request) => request,
-        Err(err) => {
-            dispatcher.record_failed_connection(sess, &err.to_string());
-            return Err(err);
-        }
-    };
+    let (cmd, dst) = handshake_result?;
 
     match cmd {
         socks_command::CONNECT => {

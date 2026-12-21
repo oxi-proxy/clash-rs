@@ -86,7 +86,10 @@ impl Handler {
             (sess.destination.host(), sess.destination.port()),
         );
 
-        Ok(Box::new(SendHeader::new(ShadowSocksStream::new(stream))))
+        Ok(Box::new(SendHeader::new(ShadowSocksStream::new(
+            stream,
+            Some(sess.connect_diagnostics.clone()),
+        ))))
     }
 
     fn server_config(&self) -> Result<ServerConfig, io::Error> {
@@ -183,17 +186,19 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
+        // On success the stream records the handshake once the address is
+        // sent with the first write.
         let handshake_started = std::time::Instant::now();
-        let handshake_result = self.proxy_stream(stream, sess, resolver).await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyHandshake,
-            handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
-        );
-        let s = handshake_result?;
+        let s = self
+            .proxy_stream(stream, sess, resolver)
+            .await
+            .inspect_err(|err| {
+                sess.connect_diagnostics.record(
+                    ConnectStageName::ProxyHandshake,
+                    handshake_started,
+                    &Err(io::Error::new(err.kind(), err.to_string())),
+                );
+            })?;
         Ok(Connected::via(s, self.name(), chain))
     }
 
