@@ -23,7 +23,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -41,6 +44,8 @@ struct ProviderHandleEntry {
 /// Per-listener handle entry for static (non-provider) inbounds.
 struct StaticHandleEntry {
     handle: Option<JoinHandle<()>>,
+    /// Set when one of the handle's runners failed while others keep it alive.
+    failed: Arc<AtomicBool>,
     /// Present only for AnyTLS (and Shadowsocks) listeners — used to push
     /// updated user lists without restarting the listener.
     #[allow(dead_code)]
@@ -148,6 +153,7 @@ impl InboundManager {
                             opts,
                             StaticHandleEntry {
                                 handle: None,
+                                failed: Default::default(),
                                 users_tx: None,
                             },
                         )
@@ -448,6 +454,8 @@ impl InboundManager {
             };
 
             entry.users_tx = users_tx;
+            let failed = Arc::new(AtomicBool::new(false));
+            entry.failed = failed.clone();
             entry.handle = build_network_listeners(
                 opts,
                 &allow_lan,
@@ -460,9 +468,11 @@ impl InboundManager {
                 let failures = failures.clone();
                 let r = r.into_iter().map(move |f| {
                     let failures = failures.clone();
+                    let failed = failed.clone();
                     let name = name.clone();
                     async move {
                         if let Err(e) = f.await {
+                            failed.store(true, Ordering::Relaxed);
                             failures.lock().unwrap().push(format!("{name}: {e}"));
                         }
                     }
@@ -527,6 +537,20 @@ impl InboundManager {
     /// that fail, such as a port in use. Other listeners keep running.
     pub async fn restart(&self) -> Result<(), crate::Error> {
         let _restart = self.restart_lock.lock().await;
+        // Stop listeners with a failed runner so every address is rebound.
+        {
+            let mut guard = self.inbound_handlers.write().await;
+            let mut stopping =
+                self.stopping.lock().unwrap_or_else(|e| e.into_inner());
+            for (opts, entry) in guard.iter_mut() {
+                if entry.failed.load(Ordering::Relaxed)
+                    && let Some(h) = entry.handle.take()
+                {
+                    h.abort();
+                    stopping.push((opts.clone(), h));
+                }
+            }
+        }
         // Wait for the stopped tasks to exit so their sockets are closed
         // before rebinding; they stay listed until then.
         loop {
