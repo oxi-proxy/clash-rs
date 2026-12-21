@@ -72,7 +72,7 @@ jobs:
           delete-branch: true
 
       - name: Merge once checks pass
-        if: steps.pr.outputs.pull-request-operation == 'created'
+        if: steps.pr.outputs.pull-request-number
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR: ${{ steps.pr.outputs.pull-request-number }}
