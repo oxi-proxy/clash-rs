@@ -168,9 +168,15 @@ fn build_ios_unspecified_listeners(
 ) -> Option<Vec<BoxFuture<'static, Result<(), crate::Error>>>> {
     let name = &inbound_opts.common_opts().name;
 
-    let all_ifaces = network_interface::NetworkInterface::show()
-        .inspect_err(|e| error!("failed to get network interfaces: {e}"))
-        .ok()?;
+    let all_ifaces = match network_interface::NetworkInterface::show() {
+        Ok(ifaces) => ifaces,
+        Err(e) => {
+            error!("failed to get network interfaces: {e}");
+            return Some(failed_listener(crate::Error::Operation(format!(
+                "{name}: failed to get network interfaces: {e}"
+            ))));
+        }
+    };
 
     let iface_v4s = all_ifaces.into_iter().map(|iface| {
         iface.addr.into_iter().filter_map(|addr| match addr {
@@ -197,9 +203,19 @@ fn build_ios_unspecified_listeners(
 
     if runners.is_empty() {
         warn!("no listener for {}", name);
-        return None;
+        return Some(failed_listener(crate::Error::Operation(format!(
+            "{name}: no listener on any IPv4 interface"
+        ))));
     }
     Some(runners)
+}
+
+/// A runner that fails immediately, so callers record the error instead of
+/// treating the inbound as started.
+fn failed_listener(
+    err: crate::Error,
+) -> Vec<BoxFuture<'static, Result<(), crate::Error>>> {
+    vec![Box::pin(async move { Err(err) })]
 }
 
 fn build_handler(
@@ -390,10 +406,23 @@ fn build_handler(
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{ipv4_bind_addrs, is_ipv4_wildcard};
+    use super::{failed_listener, ipv4_bind_addrs, is_ipv4_wildcard};
 
     fn collect(ifaces: Vec<Vec<Ipv4Addr>>) -> Vec<Ipv4Addr> {
         ipv4_bind_addrs(ifaces).collect()
+    }
+
+    #[tokio::test]
+    async fn failed_listener_reports_error() {
+        let runners =
+            failed_listener(crate::Error::Operation("no listener".to_owned()));
+        assert_eq!(runners.len(), 1);
+        for runner in runners {
+            match runner.await {
+                Err(crate::Error::Operation(msg)) => assert_eq!(msg, "no listener"),
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
     }
 
     #[test]
