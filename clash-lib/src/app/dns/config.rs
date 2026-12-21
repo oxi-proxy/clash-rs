@@ -30,6 +30,9 @@ pub struct NameServer {
     pub net: DNSNetMode,
     pub host: url::Host<String>,
     pub port: u16,
+    /// HTTP path (and optional query) for DoH upstreams; `None` defaults to
+    /// `/dns-query`.
+    pub path: Option<String>,
     pub interface: Option<OutboundInterface>,
     pub proxy: Option<String>,
 }
@@ -155,6 +158,12 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostValue {
+    Ips(Vec<IpAddr>),
+    Domain(String),
+}
+
 #[derive(Default)]
 pub struct Config {
     pub enable: bool,
@@ -172,7 +181,7 @@ pub struct Config {
     pub fake_ip_filter: Vec<String>,
     pub fake_ip_filter_rule_sets: Vec<String>,
     pub store_fake_ip: bool,
-    pub hosts: Option<trie::StringTrie<Vec<IpAddr>>>,
+    pub hosts: Option<trie::StringTrie<HostValue>>,
     pub nameserver_policy: Vec<NameServerPolicy>,
     pub rule_sets: super::RuleSets,
     pub edns_client_subnet: Option<EdnsClientSubnet>,
@@ -282,6 +291,7 @@ impl Config {
             let proxy = Self::parse_outbound_proxy(&url);
             let net: &str;
             let port: u16;
+            let mut path = None;
 
             match url.scheme() {
                 "udp" => {
@@ -299,6 +309,12 @@ impl Config {
                 "https" => {
                     port = url.port().unwrap_or(443);
                     net = "DoH";
+                    let p = url.path();
+                    path = match url.query().filter(|q| !q.is_empty()) {
+                        Some(q) => Some(format!("{p}?{q}")),
+                        None if p != "/" => Some(p.to_owned()),
+                        None => None,
+                    };
                 }
                 "dhcp" => {
                     port = url.port().unwrap_or(0);
@@ -319,6 +335,7 @@ impl Config {
                 host: host.to_owned(),
                 port,
                 net,
+                path,
                 // `auto` follows the outbound interface as it changes.
                 interface: iface
                     .filter(|name| name != "auto")
@@ -391,32 +408,80 @@ impl Config {
 
     pub fn parse_hosts(
         hosts_mapping: &HashMap<String, OneOrMany>,
-    ) -> anyhow::Result<trie::StringTrie<Vec<IpAddr>>> {
+    ) -> anyhow::Result<trie::StringTrie<HostValue>> {
         let mut tree = trie::StringTrie::new();
-        tree.insert("localhost", Arc::new(vec![IpAddr::from([127, 0, 0, 1])]));
+        tree.insert(
+            "localhost",
+            Arc::new(HostValue::Ips(vec![IpAddr::from([127, 0, 0, 1])])),
+        );
 
         for (host, values) in hosts_mapping {
             // Skip a bad entry instead of failing: the caller drops the
             // whole table on error, `localhost` included.
-            let ips = values
-                .as_slice()
-                .iter()
-                .filter_map(|value| {
-                    value
-                        .parse::<IpAddr>()
-                        .inspect_err(|_| {
-                            warn!("ignoring invalid hosts entry {host}: {value}")
-                        })
-                        .ok()
-                })
-                .collect::<Vec<_>>();
+            let mut ips = Vec::new();
+            let mut target_domain = None;
+            for value in values.as_slice() {
+                if let Ok(ip) = value.parse::<IpAddr>() {
+                    ips.push(ip);
+                } else if let Some(domain) = parse_host_domain(value) {
+                    if target_domain.is_none() {
+                        target_domain = Some(domain);
+                    } else {
+                        warn!("ignoring extra hosts domain entry {host}: {value}");
+                    }
+                } else {
+                    warn!("ignoring invalid hosts entry {host}: {value}");
+                }
+            }
             if !ips.is_empty() {
-                tree.insert(&normalize_domain(host), Arc::new(ips));
+                if let Some(domain) = target_domain {
+                    warn!(
+                        "ignoring hosts domain target {host}: {domain} because IP \
+                         addresses are also configured"
+                    );
+                }
+                tree.insert(&normalize_domain(host), Arc::new(HostValue::Ips(ips)));
+            } else if let Some(domain) = target_domain {
+                tree.insert(
+                    &normalize_domain(host),
+                    Arc::new(HostValue::Domain(domain)),
+                );
             }
         }
 
         Ok(tree)
     }
+}
+
+/// Validates and normalizes a domain-to-domain `hosts` target (e.g.
+/// `alias.example: target.example`). Requires at least two valid DNS labels
+/// and rejects numeric-only IP-like strings so typos like `not-an-ip` or
+/// `999.999.999.999` are still rejected as invalid entries.
+fn parse_host_domain(raw: &str) -> Option<String> {
+    let normalized = normalize_domain(raw.trim());
+    if normalized.is_empty() || normalized.len() > 253 || !normalized.contains('.') {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels
+        .last()
+        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    for label in labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+    }
+    Some(normalized)
 }
 
 /// `Url` percent-encodes non-ASCII names in the fragment.
@@ -677,7 +742,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
                 let mut tree = trie::StringTrie::new();
                 tree.insert(
                     "localhost",
-                    Arc::new(vec![IpAddr::from([127, 0, 0, 1])]),
+                    Arc::new(HostValue::Ips(vec![IpAddr::from([127, 0, 0, 1])])),
                 );
                 Some(tree)
             },
@@ -1008,12 +1073,49 @@ mod tests {
         )
         .unwrap();
         let hosts = dns.hosts.unwrap();
-        let ips = |host| hosts.search(host).unwrap().get_data().unwrap().clone();
+        let entry = |host| hosts.search(host).unwrap().get_data().unwrap().clone();
         assert_eq!(
-            ips("a.test"),
-            ["192.0.2.1", "2001:db8::1"].map(|x| x.parse::<IpAddr>().unwrap())
+            entry("a.test"),
+            HostValue::Ips(
+                ["192.0.2.1", "2001:db8::1"]
+                    .map(|x| x.parse::<IpAddr>().unwrap())
+                    .to_vec()
+            )
         );
-        assert_eq!(ips("b.test").len(), 1);
+        assert_eq!(
+            entry("b.test"),
+            HostValue::Ips(vec!["192.0.2.2".parse::<IpAddr>().unwrap()])
+        );
+    }
+
+    #[test]
+    fn hosts_accept_domain_mapping_and_reject_invalid_values() {
+        let dns = parse_dns(
+            "hosts:\n  alias.example.com: Target.Relay.Example.\n  multi.test: \
+             [first.example, second.example]\n  mixed.test: [192.0.2.1, \
+             target.example]\n  bad-ip.test: 999.999.999.999\n  num-tld.test: \
+             foo.123\n  empty-lbl.test: a..b.example\n  bad-dash.test: \
+             -bad.example\n  wild.test: '*.target.example'",
+        )
+        .unwrap();
+        let hosts = dns.hosts.unwrap();
+        assert_eq!(
+            hosts.search("alias.example.com").unwrap().get_data(),
+            Some(&HostValue::Domain("target.relay.example".to_owned()))
+        );
+        assert_eq!(
+            hosts.search("multi.test").unwrap().get_data(),
+            Some(&HostValue::Domain("first.example".to_owned()))
+        );
+        assert_eq!(
+            hosts.search("mixed.test").unwrap().get_data(),
+            Some(&HostValue::Ips(vec!["192.0.2.1".parse().unwrap()]))
+        );
+        assert!(hosts.search("bad-ip.test").is_none());
+        assert!(hosts.search("num-tld.test").is_none());
+        assert!(hosts.search("empty-lbl.test").is_none());
+        assert!(hosts.search("bad-dash.test").is_none());
+        assert!(hosts.search("wild.test").is_none());
     }
 
     #[test]
@@ -1203,6 +1305,39 @@ dns:
             Config::parse_outbound_interface(&url).as_deref(),
             Some("以太网")
         );
+    }
+
+    #[test]
+    fn parse_doh_path_and_query() -> Result<(), Error> {
+        for (server, expected_path, expected_proxy) in [
+            ("https://192.0.2.1", None, None),
+            ("https://192.0.2.1/", None, None),
+            ("https://192.0.2.1/?", None, None),
+            ("https://192.0.2.1/dns-query", Some("/dns-query"), None),
+            (
+                "https://192.0.2.1:8443/api-query/token",
+                Some("/api-query/token"),
+                None,
+            ),
+            (
+                "https://192.0.2.1/custom/dns?client=1#PROXY",
+                Some("/custom/dns?client=1"),
+                Some("PROXY"),
+            ),
+            ("https://192.0.2.1/dns-query?", Some("/dns-query"), None),
+            ("https://192.0.2.1/?token=abc", Some("/?token=abc"), None),
+            ("udp://192.0.2.1/ignored?x=1", None, None),
+        ] {
+            let ns = Config::parse_nameserver(&[server.to_owned()])?;
+            assert_eq!(ns[0].path.as_deref(), expected_path, "{server}");
+            assert_eq!(ns[0].proxy.as_deref(), expected_proxy, "{server}");
+        }
+        // Display must not leak path tokens into logs.
+        let ns = Config::parse_nameserver(&[
+            "https://192.0.2.1/api-query/secret-token".to_owned(),
+        ])?;
+        assert!(!ns[0].to_string().contains("secret-token"));
+        Ok(())
     }
 
     #[test]
