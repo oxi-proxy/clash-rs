@@ -74,24 +74,91 @@ pub(super) trait Transfer<R: ?Sized, W: ?Sized> {
     fn buffered(&self) -> usize;
 }
 
+use super::SMALL_BUFFER_SIZE as POOLED_SIZE;
+/// A stalled tail at most this large moves to its own allocation.
+const COMPACT_MAX: usize = POOLED_SIZE - POOLED_SIZE / 4;
+/// Compared against before zeroing, so clean pages are never written.
+const ZERO_BLOCK: [u8; 1024] = [0; 1024];
+thread_local! {
+    // A worker keeps at most one spare, always zeroed. A pending writer always
+    // owns its bytes.
+    static SPARE: std::cell::Cell<Option<Box<[u8]>>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug)]
 pub(super) struct CopyBuffer {
     pos: usize,
     cap: usize,
     buf: Box<[u8]>,
+    pooled: bool,
 }
 
 impl CopyBuffer {
     pub(super) fn new(size: usize) -> io::Result<Self> {
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty relay buffer",
+            ));
+        }
+        let pooled = cfg!(any(target_os = "ios", test)) && size == POOLED_SIZE;
+        let buf = if pooled {
+            Box::default()
+        } else {
+            Self::allocate(size)?
+        };
+        Ok(Self {
+            pooled,
+            pos: 0,
+            cap: 0,
+            buf,
+        })
+    }
+
+    fn reserve(size: usize) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         buf.try_reserve_exact(size)
             .map_err(|e| io::Error::other(format!("new buffer failed: {e}")))?;
+        Ok(buf)
+    }
+
+    fn allocate(size: usize) -> io::Result<Box<[u8]>> {
+        let mut buf = Self::reserve(size)?;
         buf.resize(size, 0);
-        Ok(Self {
-            pos: 0,
-            cap: 0,
-            buf: buf.into_boxed_slice(),
-        })
+        Ok(buf.into_boxed_slice())
+    }
+
+    fn acquire() -> io::Result<Box<[u8]>> {
+        match SPARE.try_with(std::cell::Cell::take) {
+            Ok(Some(buf)) => Ok(buf),
+            _ => Self::allocate(POOLED_SIZE),
+        }
+    }
+
+    /// A held pooled buffer has been exposed to a reader, so it is zeroed
+    /// before it becomes the spare. An existing spare is kept.
+    fn recycle(&mut self) {
+        if !self.pooled || self.buf.len() != POOLED_SIZE {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        let _ = SPARE.try_with(move |spare| match spare.take() {
+            Some(kept) => spare.set(Some(kept)),
+            None => {
+                for chunk in buf.chunks_mut(ZERO_BLOCK.len()) {
+                    if *chunk != ZERO_BLOCK[..chunk.len()] {
+                        chunk.fill(0);
+                    }
+                }
+                spare.set(Some(buf));
+            }
+        });
+    }
+}
+
+impl Drop for CopyBuffer {
+    fn drop(&mut self) {
+        self.recycle();
     }
 }
 
@@ -105,12 +172,32 @@ where
         cx: &mut Context<'_>,
         r: Pin<&mut R>,
     ) -> Poll<io::Result<usize>> {
-        let mut buf = ReadBuf::new(&mut self.buf);
-        ready!(r.poll_read(cx, &mut buf))?;
-        let n = buf.filled().len();
+        debug_assert_eq!(self.pos, self.cap);
         self.pos = 0;
-        self.cap = n;
-        Poll::Ready(Ok(n))
+        self.cap = 0;
+        if self.pooled && self.buf.len() != POOLED_SIZE {
+            // Drops a compacted tail first; allocation fails before any byte
+            // is consumed.
+            self.buf = Box::default();
+            self.buf = Self::acquire()?;
+        }
+        let mut buf = ReadBuf::new(&mut self.buf);
+        let poll = r.poll_read(cx, &mut buf);
+        let n = buf.filled().len();
+        match poll {
+            Poll::Pending => {
+                self.recycle();
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                result?;
+                self.cap = n;
+                if n == 0 {
+                    self.recycle();
+                }
+                Poll::Ready(Ok(n))
+            }
+        }
     }
 
     fn poll_drain(
@@ -120,7 +207,28 @@ where
         max: usize,
     ) -> Poll<io::Result<usize>> {
         let end = self.cap.min(self.pos.saturating_add(max));
-        let n = ready!(w.poll_write(cx, &self.buf[self.pos..end]))?;
+        let n = match w.poll_write(cx, &self.buf[self.pos..end]) {
+            Poll::Ready(result) => result?,
+            Poll::Pending => {
+                // Keep the entire unwritten tail, including bytes beyond this
+                // poll's budget. A stalled writer is compacted at most once,
+                // and only when that frees a meaningful part of the buffer.
+                let left = self.cap - self.pos;
+                if self.pooled
+                    && self.buf.len() == POOLED_SIZE
+                    && left <= COMPACT_MAX
+                    && let Ok(mut tail) = Self::reserve(left)
+                {
+                    tail.extend_from_slice(&self.buf[self.pos..self.cap]);
+                    let tail = tail.into_boxed_slice();
+                    self.recycle();
+                    self.buf = tail;
+                    self.pos = 0;
+                    self.cap = left;
+                }
+                return Poll::Pending;
+            }
+        };
         debug_assert!(
             n <= end - self.pos,
             "writer returned length larger than input slice"
@@ -482,6 +590,338 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     use super::*;
+
+    #[tokio::test]
+    async fn idle_burst_returns_buffers_without_losing_pending_bytes()
+    -> io::Result<()> {
+        type Relay = CopyBuffer;
+        let mut streams = Vec::new();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for _ in 0..272 {
+            let (mut reader, peer) = duplex(64);
+            let mut xfer = Relay::new(POOLED_SIZE)?;
+            assert!(
+                <Relay as Transfer<DuplexStream, DuplexStream>>::poll_fill(
+                    &mut xfer,
+                    &mut cx,
+                    Pin::new(&mut reader)
+                )
+                .is_pending()
+            );
+            assert!(xfer.buf.is_empty());
+            streams.push((reader, peer, xfer));
+        }
+        for (i, (reader, peer, xfer)) in streams.iter_mut().enumerate() {
+            peer.write_all(&i.to_be_bytes()).await?;
+            let n = std::future::poll_fn(|cx| {
+                <Relay as Transfer<DuplexStream, DuplexStream>>::poll_fill(
+                    xfer,
+                    cx,
+                    Pin::new(reader),
+                )
+            })
+            .await?;
+            assert_eq!(n, size_of::<usize>());
+        }
+        for (i, (reader, peer, xfer)) in streams.iter_mut().enumerate() {
+            let n = std::future::poll_fn(|cx| {
+                <Relay as Transfer<DuplexStream, DuplexStream>>::poll_drain(
+                    xfer,
+                    cx,
+                    Pin::new(reader),
+                    64,
+                )
+            })
+            .await?;
+            let mut bytes = [0; size_of::<usize>()];
+            peer.read_exact(&mut bytes).await?;
+            assert_eq!(n, bytes.len());
+            assert_eq!(bytes, i.to_be_bytes());
+            assert!(
+                <Relay as Transfer<DuplexStream, DuplexStream>>::poll_fill(
+                    xfer,
+                    &mut cx,
+                    Pin::new(reader)
+                )
+                .is_pending()
+            );
+            assert!(xfer.buf.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocked_partial_write_keeps_bytes_beyond_poll_budget() -> io::Result<()>
+    {
+        type T = DuplexStream;
+        let (mut input, mut peer) = duplex(64);
+        let (mut output, mut sink) = duplex(3);
+        let mut buf = CopyBuffer::new(POOLED_SIZE)?;
+        peer.write_all(b"abcdefghi").await?;
+        std::future::poll_fn(|cx| {
+            <CopyBuffer as Transfer<T, T>>::poll_fill(
+                &mut buf,
+                cx,
+                Pin::new(&mut input),
+            )
+        })
+        .await?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut bytes = [0; 9];
+        for chunk in bytes.chunks_mut(3) {
+            std::future::poll_fn(|cx| {
+                <CopyBuffer as Transfer<T, T>>::poll_drain(
+                    &mut buf,
+                    cx,
+                    Pin::new(&mut output),
+                    3,
+                )
+            })
+            .await?;
+            if buf.pos < buf.cap {
+                assert!(
+                    <CopyBuffer as Transfer<T, T>>::poll_drain(
+                        &mut buf,
+                        &mut cx,
+                        Pin::new(&mut output),
+                        1
+                    )
+                    .is_pending()
+                );
+                assert_eq!(buf.buf.len(), 6);
+            }
+            sink.read_exact(chunk).await?;
+        }
+        assert_eq!(&bytes, b"abcdefghi");
+        peer.write_all(b"next").await?;
+        std::future::poll_fn(|cx| {
+            <CopyBuffer as Transfer<T, T>>::poll_fill(
+                &mut buf,
+                cx,
+                Pin::new(&mut input),
+            )
+        })
+        .await?;
+        assert_eq!(buf.buf.len(), POOLED_SIZE);
+        assert_eq!(&buf.buf[..buf.cap], b"next");
+        Ok(())
+    }
+
+    /// Records whether it was shown non-zero bytes, scribbles over everything
+    /// it can reach, then stays pending.
+    #[derive(Default)]
+    struct Scribbler {
+        saw_data: bool,
+    }
+
+    impl AsyncRead for Scribbler {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let unfilled = buf.initialize_unfilled();
+            self.saw_data |= unfilled.iter().any(|&b| b != 0);
+            unfilled.fill(0xAA);
+            Poll::Pending
+        }
+    }
+
+    struct Stalled;
+
+    impl AsyncWrite for Stalled {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Polls once with a `Scribbler`; returns whether it saw non-zero bytes.
+    fn fill_pending(xfer: &mut CopyBuffer) -> bool {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut r = Scribbler::default();
+        assert!(
+            <CopyBuffer as Transfer<Scribbler, Stalled>>::poll_fill(
+                xfer,
+                &mut cx,
+                Pin::new(&mut r),
+            )
+            .is_pending()
+        );
+        r.saw_data
+    }
+
+    /// Address of the spare and whether it is all zero.
+    fn spare() -> Option<(usize, bool)> {
+        SPARE.with(|s| {
+            let buf = s.take();
+            let state = buf
+                .as_ref()
+                .map(|b| (b.as_ptr() as usize, b.iter().all(|&x| x == 0)));
+            s.set(buf);
+            state
+        })
+    }
+
+    #[test]
+    fn idle_reads_reuse_one_spare_and_rezero_it() -> io::Result<()> {
+        SPARE.set(Some(CopyBuffer::allocate(POOLED_SIZE)?));
+        let before = spare();
+        let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
+        for _ in 0..3 {
+            // each read sees zeros, although the last one scribbled
+            assert!(!fill_pending(&mut xfer));
+            assert!(xfer.buf.is_empty());
+        }
+        assert_eq!(spare(), before);
+        assert!(matches!(before, Some((_, true))));
+        Ok(())
+    }
+
+    #[test]
+    fn exposed_buffer_is_zeroed_and_never_replaces_the_spare() -> io::Result<()> {
+        SPARE.set(None);
+        let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
+        xfer.buf = CopyBuffer::acquire()?;
+        xfer.buf.fill(7);
+        assert!(fill_pending(&mut xfer));
+        assert!(xfer.buf.is_empty());
+        let kept = spare();
+        assert!(matches!(kept, Some((_, true))));
+
+        let mut other = CopyBuffer::new(POOLED_SIZE)?;
+        other.buf = CopyBuffer::allocate(POOLED_SIZE)?;
+        assert!(!fill_pending(&mut other));
+        assert!(other.buf.is_empty());
+        assert_eq!(spare(), kept);
+
+        // another stream gets the spare without the first stream's bytes
+        assert!(!fill_pending(&mut CopyBuffer::new(POOLED_SIZE)?));
+        assert_eq!(spare(), kept);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sizes_are_never_pooled() -> io::Result<()> {
+        for size in [4 * 1024, 32 * 1024, 64 * 1024] {
+            let mut xfer = CopyBuffer::new(size)?;
+            assert!(!xfer.pooled);
+            assert!(!fill_pending(&mut xfer));
+            assert_eq!(xfer.buf.len(), size);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_bursts_fill_in_one_read_and_survive_pending() -> io::Result<()>
+    {
+        type T = DuplexStream;
+        let (mut input, mut peer) = duplex(2 * POOLED_SIZE);
+        // a 4 KiB pipe stalls a full burst with exactly COMPACT_MAX left
+        let (mut output, mut sink) = duplex(4 * 1024);
+        let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for (round, len) in [1200, POOLED_SIZE, 1200, POOLED_SIZE]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                <CopyBuffer as Transfer<T, T>>::poll_fill(
+                    &mut xfer,
+                    &mut cx,
+                    Pin::new(&mut input)
+                )
+                .is_pending()
+            );
+            assert!(xfer.buf.is_empty());
+
+            let burst: Vec<u8> = (0..len).map(|i| (i + round) as u8).collect();
+            peer.write_all(&burst).await?;
+            let n = std::future::poll_fn(|cx| {
+                <CopyBuffer as Transfer<T, T>>::poll_fill(
+                    &mut xfer,
+                    cx,
+                    Pin::new(&mut input),
+                )
+            })
+            .await?;
+            assert_eq!(n, len);
+
+            let mut got = Vec::new();
+            let mut chunk = [0; 4 * 1024];
+            while <CopyBuffer as Transfer<T, T>>::buffered(&xfer) > 0 {
+                match <CopyBuffer as Transfer<T, T>>::poll_drain(
+                    &mut xfer,
+                    &mut cx,
+                    Pin::new(&mut output),
+                    usize::MAX,
+                ) {
+                    Poll::Ready(r) => {
+                        r?;
+                    }
+                    Poll::Pending => {
+                        assert_eq!(xfer.buf.len(), COMPACT_MAX);
+                        let n = sink.read(&mut chunk).await?;
+                        got.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+            let mut rest = vec![0; len - got.len()];
+            sink.read_exact(&mut rest).await?;
+            got.extend_from_slice(&rest);
+            assert_eq!(got, burst);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_tail_compacts_only_when_much_smaller() -> io::Result<()> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for (left, compacted) in
+            [(10 * 1024, true), (COMPACT_MAX, true), (15 * 1024, false)]
+        {
+            let mut xfer = CopyBuffer::new(POOLED_SIZE)?;
+            xfer.buf = CopyBuffer::allocate(POOLED_SIZE)?;
+            for (i, b) in xfer.buf.iter_mut().enumerate() {
+                *b = i as u8;
+            }
+            xfer.pos = POOLED_SIZE - left;
+            xfer.cap = POOLED_SIZE;
+            // a budget of one byte must not drop the rest of the tail
+            assert!(
+                <CopyBuffer as Transfer<Scribbler, Stalled>>::poll_drain(
+                    &mut xfer,
+                    &mut cx,
+                    Pin::new(&mut Stalled),
+                    1,
+                )
+                .is_pending()
+            );
+            let len = if compacted { left } else { POOLED_SIZE };
+            assert_eq!(xfer.buf.len(), len);
+            let expected: Vec<u8> =
+                (POOLED_SIZE - left..POOLED_SIZE).map(|i| i as u8).collect();
+            assert_eq!(&xfer.buf[xfer.pos..xfer.cap], &expected[..]);
+        }
+        Ok(())
+    }
 
     /// Duplex wrapper with injectable faults.
     struct Faulty {

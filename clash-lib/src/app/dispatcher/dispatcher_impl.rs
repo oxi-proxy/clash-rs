@@ -50,6 +50,16 @@ use super::{
 // Classic AEAD ciphers cap at 0x3FFF (16383 bytes) so they are unaffected.
 const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
 
+/// An explicit size wins; iOS defaults small to fit the Network Extension
+/// memory limit.
+fn relay_buffer_size(explicit: Option<usize>, ios: bool) -> usize {
+    explicit.unwrap_or(if ios {
+        super::relay::SMALL_BUFFER_SIZE
+    } else {
+        DEFAULT_BUFFER_SIZE
+    })
+}
+
 pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
     router: ArcRouter,
@@ -88,7 +98,10 @@ impl Dispatcher {
             mode: Arc::new(AtomicU8::new(mode as u8)),
             manager: statistics_manager,
             dial_failures: DialFailures::default(),
-            tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
+            tcp_buffer_size: relay_buffer_size(
+                tcp_buffer_size,
+                cfg!(target_os = "ios"),
+            ),
         }
     }
 
@@ -1296,6 +1309,16 @@ impl Drop for OutboundHandleMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_buffer_size_defaults_per_target_and_keeps_explicit() {
+        assert_eq!(relay_buffer_size(None, true), 16 * 1024);
+        assert_eq!(relay_buffer_size(None, false), 64 * 1024);
+        for ios in [true, false] {
+            assert_eq!(relay_buffer_size(Some(32 * 1024), ios), 32 * 1024);
+            assert_eq!(relay_buffer_size(Some(64 * 1024), ios), 64 * 1024);
+        }
+    }
 
     fn src() -> SocketAddr {
         "127.0.0.1:40000".parse().unwrap()

@@ -8,6 +8,9 @@ use tokio::sync::oneshot::Receiver;
 mod copy;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 mod splice;
+
+/// iOS default relay buffer; buffers of exactly this size are pooled there.
+pub(super) const SMALL_BUFFER_SIZE: usize = 16 * 1024;
 pub use copy::copy_buf_bidirectional_with_timeout;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 use splice::zero_copy_bidirectional;
