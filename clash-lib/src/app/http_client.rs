@@ -104,16 +104,23 @@ impl HttpClient {
                     )
                 })?
             }
-            HttpRouting::Bootstrap(registry) => {
-                let handler = match (registry, outbound_name) {
-                    (Some(registry), Some(name)) => {
-                        registry.read().await.get(name).cloned()
-                    }
-                    _ => None,
-                };
-                handler
-                    .unwrap_or_else(|| Arc::new(direct::Handler::new(PROXY_DIRECT)))
-            }
+            HttpRouting::Bootstrap(registry) => match (registry, outbound_name) {
+                (_, None) | (_, Some(PROXY_DIRECT)) => {
+                    Arc::new(direct::Handler::new(PROXY_DIRECT))
+                }
+                (registry, Some(name)) => {
+                    let found = match registry {
+                        Some(registry) => registry.read().await.get(name).cloned(),
+                        None => None,
+                    };
+                    found.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("outbound '{name}' not found"),
+                        )
+                    })?
+                }
+            },
         };
         trace!(outbound = %outbound.name(), "using outbound");
         outbound
@@ -232,13 +239,24 @@ impl HttpClient {
     pub async fn get(
         &self,
         url: &str,
+        headers: HeaderMap,
+    ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
+        self.get_via(url, headers, fragment_param(url, "_clash_outbound"))
+            .await
+    }
+
+    /// [`Self::get`] through `outbound`, DIRECT if `None`.
+    pub async fn get_via(
+        &self,
+        url: &str,
         mut headers: HeaderMap,
+        outbound: Option<&str>,
     ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
         headers
             .entry(header::USER_AGENT)
             .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
         let ext = ClashHTTPClientExt {
-            outbound: fragment_param(url, "_clash_outbound").map(str::to_owned),
+            outbound: outbound.map(str::to_owned),
         };
         let mut url = url::Url::parse(url)?;
         let mut redirects = 0;

@@ -33,7 +33,7 @@ use anyhow::Result;
 use erased_serde::Serialize;
 use hyper::Uri;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
@@ -141,7 +141,8 @@ impl OutboundManager {
         }
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
+        let after_groups = m
+            .load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
             .await?;
 
         debug!("initializing handlers");
@@ -169,6 +170,7 @@ impl OutboundManager {
                 })
                 .collect();
         }
+        initialize_providers(after_groups).await;
 
         Ok(m)
     }
@@ -621,10 +623,11 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         plugins: Plugins,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<ArcProxyProvider>, Error> {
         let proxy_health = &self.proxy_health;
         let provider_registry = &mut self.proxy_providers;
         let registry = self.registry.clone();
+        let outbounds = self.registry.clone();
         // Shared by every provider closure below; cloning a `PathBuf` per
         // provider is cheap and keeps Tailscale `state-dir` resolution
         // consistent with plain outbounds.
@@ -650,10 +653,18 @@ impl OutboundManager {
                 })
             };
 
+        // Downloaded through a group, so loaded once the groups are.
+        let mut after_groups = HashSet::new();
         for (name, provider) in proxy_providers.into_iter() {
             let (vehicle, interval_secs, health_check) = match provider {
                 OutboundProxyProviderDef::Http(mut http) => {
                     let header = std::mem::take(&mut http.header);
+                    let proxy = http.proxy.take().filter(|p| p != PROXY_DIRECT);
+                    if let Some(proxy) = &proxy
+                        && !outbounds.read().await.contains_key(proxy)
+                    {
+                        after_groups.insert(name.clone());
+                    }
                     let vehicle = http_vehicle::Vehicle::new(
                         http.url.parse::<Uri>().map_err(|e| {
                             Error::InvalidConfig(format!(
@@ -665,6 +676,7 @@ impl OutboundManager {
                         Some(cwd.as_str()),
                         header,
                         resolver.clone(),
+                        proxy.map(|p| (p, outbounds.clone())),
                     );
                     (
                         Arc::new(vehicle) as ThreadSafeProviderVehicle,
@@ -709,19 +721,26 @@ impl OutboundManager {
             provider_registry.insert(name, provider);
         }
 
-        for p in provider_registry.values() {
-            let name = p.name();
-            info!("initializing provider {}", name);
-            match p.initialize().await {
-                Ok(()) => info!("initialized provider {}", name),
-                // Kept without proxies: it retries in the background.
-                Err(err) => {
-                    error!("failed to initialize proxy provider {}: {}", name, err)
-                }
+        let (later, now) = provider_registry
+            .values()
+            .cloned()
+            .partition(|p| after_groups.contains(p.name()));
+        initialize_providers(now).await;
+        Ok(later)
+    }
+}
+
+async fn initialize_providers(providers: Vec<ArcProxyProvider>) {
+    for p in providers {
+        let name = p.name();
+        info!("initializing provider {}", name);
+        match p.initialize().await {
+            Ok(()) => info!("initialized provider {}", name),
+            // Kept without proxies: it retries in the background.
+            Err(err) => {
+                error!("failed to initialize proxy provider {}: {}", name, err)
             }
         }
-
-        Ok(())
     }
 }
 
