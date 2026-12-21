@@ -1921,6 +1921,12 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
     let build = |main_proxy: Option<&str>, net: DNSNetMode| {
         let (mut config, _) = make_proxy_nameserver_config();
         config.proxy_server_nameserver = None;
+        config.nameserver_policy = vec![crate::app::dns::config::NameServerPolicy {
+            matcher: crate::app::dns::config::PolicyMatcher::Domains(vec![
+                "corp.example".to_owned(),
+            ]),
+            nameservers: config.default_nameserver.clone(),
+        }];
         config.default_nameserver[0].proxy = Some("auto".to_owned());
         config.nameserver[0].proxy = main_proxy.map(str::to_owned);
         config.nameserver[0].net = net;
@@ -1954,6 +1960,7 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
     let clients = format!("{:?}", bootstrap.main);
     assert!(clients.contains("114.114.114.114"), "{clients}");
     assert!(clients.contains(r#"proxy: "DIRECT""#), "{clients}");
+    assert_eq!(bootstrap.policy.len(), 1);
     Ok(())
 }
 

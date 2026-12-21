@@ -149,28 +149,21 @@ impl EnhancedResolver {
             }
             None => vec![],
         };
-        let with_clients = |clients: Vec<ThreadSafeDNSClient>| {
-            (!clients.is_empty()).then(|| {
-                Arc::new(Self {
-                    ipv6: ipv6.clone(),
-                    hosts: hosts.clone(),
-                    lru_cache: Some(std::sync::RwLock::new(
-                        ResponseCacheState::new(1024),
-                    )),
-                    ..Self::with_main(clients)
-                })
-            })
-        };
-        let proxy_resolver = with_clients(proxy_clients);
-        // Main nameservers that dial through a proxy wait for the groups,
-        // which wait for the providers.
-        let provider_resolver = if main_uses_proxy {
-            proxy_resolver
-                .clone()
-                .or_else(|| with_clients(default_resolver.main.clone()))
+        let provider_clients = if proxy_clients.is_empty() {
+            default_resolver.main.clone()
         } else {
-            None
+            proxy_clients.clone()
         };
+        let proxy_resolver = (!proxy_clients.is_empty()).then(|| {
+            Arc::new(Self {
+                ipv6: ipv6.clone(),
+                hosts: hosts.clone(),
+                lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(
+                    1024,
+                ))),
+                ..Self::with_main(proxy_clients)
+            })
+        });
 
         // Only plain outbounds are available before the manager finishes
         // initialization.
@@ -228,6 +221,22 @@ impl EnhancedResolver {
                 }
             }
         }
+
+        // Main nameservers that dial through a proxy wait for the groups,
+        // which wait for the providers.
+        let provider_resolver = (main_uses_proxy && !provider_clients.is_empty())
+            .then(|| {
+                Arc::new(Self {
+                    ipv6: ipv6.clone(),
+                    hosts: hosts.clone(),
+                    lru_cache: Some(std::sync::RwLock::new(
+                        ResponseCacheState::new(1024),
+                    )),
+                    policy: policy.clone(),
+                    rule_sets: cfg.rule_sets.clone(),
+                    ..Self::with_main(provider_clients)
+                })
+            });
 
         Self {
             pending_lookups: Default::default(),

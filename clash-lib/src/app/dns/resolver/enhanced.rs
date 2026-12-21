@@ -53,6 +53,7 @@ impl ResponseCacheState {
 type LookupResult =
     Result<Vec<net::IpAddr>, Arc<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Clone)]
 enum Policy {
     /// Adjacent domain entries share a trie, so the most specific one applies.
     Domains(trie::StringTrie<Vec<ThreadSafeDNSClient>>),
@@ -103,7 +104,8 @@ pub struct EnhancedResolver {
     /// Asks `proxy-server-nameserver`.
     proxy_resolver: Option<Arc<EnhancedResolver>>,
     /// Set if a main, fallback or policy nameserver dials through a proxy:
-    /// `proxy_resolver`, else `default-nameserver`.
+    /// `policy` and, in place of `main` and `fallback`,
+    /// `proxy-server-nameserver` or else `default-nameserver`.
     provider_resolver: Option<Arc<EnhancedResolver>>,
     /// Upstream proxy names must bypass fake-IP resolution.
     proxy_server_domains: Option<trie::StringTrie<bool>>,
@@ -767,7 +769,10 @@ impl ClashResolver for EnhancedResolver {
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
         self.clear_answers();
-        if let Some(resolver) = &self.proxy_resolver {
+        for resolver in [&self.proxy_resolver, &self.provider_resolver]
+            .into_iter()
+            .flatten()
+        {
             resolver.clear_answers();
         }
     }
@@ -778,6 +783,9 @@ impl ClashResolver for EnhancedResolver {
         }) || self.fallback_filter.uses_rule_set(name)
         {
             self.clear_answers();
+            if let Some(resolver) = &self.provider_resolver {
+                resolver.clear_answers();
+            }
         }
     }
 
