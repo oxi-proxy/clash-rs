@@ -34,8 +34,8 @@ run_test() {
       if grep -q '; 1 ignored;' "$log"; then echo "test $1 ... ignored"; else echo "test $1 ... ok"; fi
       return 0
     fi
-    # Darling lacks some socket options, such as IP_BOUND_IF.
-    if grep -m1 'Operation not supported' "$log"; then
+    # EOPNOTSUPP: Darling lacks some socket options, such as IP_BOUND_IF.
+    if grep -m1 -E 'Os \{ code: 45,|\(os error 45\)' "$log"; then
       echo "test $1 ... ignored (unsupported in Darling)"
       return 0
     fi
