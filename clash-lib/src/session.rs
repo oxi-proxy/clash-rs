@@ -505,21 +505,43 @@ pub struct Session {
     pub connect_diagnostics: ConnectDiagnostics,
     /// Proxy handlers actually entered while dialing this session.
     #[serde(skip)]
-    pub(crate) attempted_proxies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) attempted_proxies: AttemptedProxies,
+}
+
+pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
+
+/// A proxy as told apart in statistics: names are only unique per provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyRef {
+    pub name: String,
+    /// The proxy provider it came from; `None` for the config's own proxies.
+    pub provider: Option<String>,
+    pub proto: crate::proxy::OutboundType,
 }
 
 impl Session {
-    pub(crate) fn record_proxy_attempt(&self, proxy: &str) {
+    pub(crate) fn record_proxy_attempt(
+        &self,
+        proxy: &dyn crate::proxy::OutboundHandler,
+        provider: Option<&str>,
+    ) {
         let mut attempted = self
             .attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attempted.iter().any(|name| name == proxy) {
-            attempted.push(proxy.to_owned());
+        if !attempted
+            .iter()
+            .any(|p| p.name == proxy.name() && p.provider.as_deref() == provider)
+        {
+            attempted.push(ProxyRef {
+                name: proxy.name().to_owned(),
+                provider: provider.map(str::to_owned),
+                proto: proxy.proto(),
+            });
         }
     }
 
-    pub(crate) fn attempted_proxy_names(&self) -> Vec<String> {
+    pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
         self.attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

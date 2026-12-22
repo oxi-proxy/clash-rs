@@ -700,6 +700,7 @@ mod selection_tests {
     fn member(name: &'static str, capable: bool) -> AnyOutboundHandler {
         let mut proxy = MockDummyOutboundHandler::new();
         proxy.expect_name().return_const(name.to_owned());
+        proxy.expect_proto().return_const(OutboundType::Shadowsocks);
         proxy.expect_support_udp().return_const(capable);
         proxy.expect_support_connector().returning(move || {
             if capable {
@@ -721,6 +722,7 @@ mod selection_tests {
     async fn group_of(site_stickiness: Option<f64>, slow_capable: bool) -> Handler {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
+        provider.expect_vehicle_type().return_const(crate::app::remote_content_manager::providers::ProviderVehicleType::Compatible);
         let proxies = [member("slow", slow_capable), member("fast", true)];
         provider.expect_proxies().return_const(proxies.to_vec());
         let health = ProxyHealth::for_test(Arc::new(NoopResolver));

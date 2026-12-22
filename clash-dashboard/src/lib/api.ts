@@ -140,6 +140,7 @@ export interface ConnectionDiagnostic {
   error?: string;
   failureStage?: string;
   failureCategory?: string;
+  failureReason?: string;
   stages?: ConnectStage[];
   connectTrace?: ConnectStage[];
 }
@@ -151,17 +152,15 @@ export interface ConnectionDiagnosticDetail {
   error?: string;
   failureStage?: string;
   failureCategory?: string;
-}
-
-export interface ProxyQualitySample {
-  id: string;
-  recordedAt: string;
-  success: boolean;
-  connectDurationMs?: number;
-  firstResponseMs?: number;
+  failureReason?: string;
 }
 
 export interface ProxyQuality {
+  proxyId: string;
+  name: string;
+  provider?: string;
+  type: string;
+  isGroup: boolean;
   sampleCount: number;
   successes: number;
   failures: number;
@@ -170,7 +169,16 @@ export interface ProxyQuality {
   connectDurationMsAverage?: number;
   firstResponseSamples: number;
   firstResponseMsAverage?: number;
-  recentSamples: ProxyQualitySample[];
+  lastSuccessAt?: string;
+  lastFailureAt?: string;
+}
+
+export interface ProxyQualityReport {
+  runId: string;
+  startedAt: string;
+  updatedAt?: string;
+  sampleCapacity: number;
+  proxies: ProxyQuality[];
 }
 
 export interface DnsStats {
@@ -386,7 +394,7 @@ export const previewCandidateRules = (host: string, port: number, network: 'tcp'
   });
 
 // Diagnostics
-export const getProxyQuality = () => request<{ [name: string]: ProxyQuality }>('/diagnostics/proxies/quality');
+export const getProxyQuality = () => request<ProxyQualityReport>('/diagnostics/proxies/quality');
 export const getDnsStats = () => request<DnsStats>('/dns/stats');
 export const diagnoseNetwork = (host: string, port: number, network: 'tcp' | 'udp') =>
   request<NetworkDiagnostic>(`/diagnostics/network?host=${encodeURIComponent(host)}&port=${port}&network=${network}`);

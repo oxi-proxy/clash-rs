@@ -5,7 +5,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     response::IntoResponse,
     routing::get,
 };
@@ -40,6 +40,7 @@ pub fn routes(
     Router::new()
         .route("/network", get(network_diagnostic))
         .route("/proxies/quality", get(proxy_quality))
+        .route("/proxies/quality/{id}", get(proxy_quality_history))
         .with_state(DiagnosticState { components })
 }
 
@@ -49,7 +50,22 @@ async fn proxy_quality(State(state): State<DiagnosticState>) -> impl IntoRespons
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    Json(components.statistics_manager.proxy_quality_snapshot())
+    Json(components.statistics_manager.proxy_quality_report())
+}
+
+async fn proxy_quality_history(
+    State(state): State<DiagnosticState>,
+    Path(id): Path<uuid::Uuid>,
+) -> impl IntoResponse {
+    let components = state
+        .components
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match components.statistics_manager.proxy_quality_history(id) {
+        Some(history) => Json(history).into_response(),
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn network_diagnostic(

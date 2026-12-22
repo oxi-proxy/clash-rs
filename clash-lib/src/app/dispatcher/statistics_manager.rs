@@ -17,9 +17,14 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
+use super::proxy_quality::{
+    ProxyQualityHistory, ProxyQualityReport, ProxyQualityStats,
+};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    session::{ConnectStageName, ConnectStageOutcome, Session},
+    session::{
+        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
+    },
 };
 
 /// Memory limit mode for the manager.
@@ -74,6 +79,9 @@ pub struct TrackerInfo {
     pub rule: String,
     #[serde(rename = "rulePayload")]
     pub rule_payload: String,
+    /// Filled in snapshots only.
+    #[serde(flatten)]
+    pub timings: ConnectionTimings,
 
     #[serde(skip)]
     pub session_holder: Session,
@@ -89,6 +97,43 @@ pub struct TrackerInfo {
     pub(crate) last_activity: AtomicU64,
     #[serde(skip)]
     pub(crate) quality_run_id: String,
+    /// The proxies of `proxy_chain`, as told apart in quality statistics.
+    #[serde(skip)]
+    pub(crate) quality_proxies: Vec<ProxyRef>,
+}
+
+/// Key durations of a connection, so lists can be sorted without fetching
+/// each timeline.
+#[derive(Serialize, Clone, Copy, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTimings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_duration_ms: Option<f64>,
+    /// Outbound connect, or UDP association.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_connect_ms: Option<f64>,
+    /// Since the connection was accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_response_ms: Option<f64>,
+}
+
+impl ConnectionTimings {
+    pub fn from_stages(stages: &[ConnectStage]) -> Self {
+        let stage = |names: &[ConnectStageName]| {
+            stages.iter().find(|stage| names.contains(&stage.name))
+        };
+        Self {
+            route_duration_ms: stage(&[ConnectStageName::RouteSelection])
+                .map(|s| s.duration_ms),
+            outbound_connect_ms: stage(&[
+                ConnectStageName::OutboundConnect,
+                ConnectStageName::UdpAssociation,
+            ])
+            .map(|s| s.duration_ms),
+            first_response_ms: stage(&[ConnectStageName::FirstResponseReceived])
+                .map(|s| s.offset_ms),
+        }
+    }
 }
 
 impl TrackerInfo {
@@ -166,11 +211,11 @@ pub struct FailedConnection {
     #[serde(skip)]
     pub stages: Arc<[crate::session::ConnectStage]>,
     pub error: String,
-    pub failure_stage: Option<ConnectStageName>,
-    pub failure_category: FailureCategory,
+    #[serde(flatten)]
+    pub failure: FailureClass,
 }
 
-#[derive(Serialize, Clone, Copy, Debug)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCategory {
     Dns,
@@ -181,6 +226,76 @@ pub enum FailureCategory {
     Unknown,
 }
 
+/// What went wrong, read from the error text since errors arrive as text.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    Timeout,
+    ConnectionRefused,
+    NetworkUnreachable,
+    AuthenticationFailed,
+    TlsFailed,
+    DnsNoAnswer,
+    Cancelled,
+    Other,
+}
+
+impl FailureReason {
+    fn classify(category: FailureCategory, error: &str) -> Self {
+        let error = error.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
+        if has(&["cancel", "aborted", "interrupted"]) {
+            Self::Cancelled
+        } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
+            Self::Timeout
+        } else if has(&["refused"]) {
+            Self::ConnectionRefused
+        } else if has(&["unreachable", "no route to host"]) {
+            Self::NetworkUnreachable
+        } else if has(&["tls", "ssl", "certificate"]) {
+            Self::TlsFailed
+        } else if has(&["auth", "password", "unauthorized", "invalid user"]) {
+            Self::AuthenticationFailed
+        } else if category == FailureCategory::Dns {
+            Self::DnsNoAnswer
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Where and why a connection failed. Shared by every failure record.
+#[derive(Serialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureClass {
+    pub failure_stage: Option<ConnectStageName>,
+    pub failure_category: FailureCategory,
+    pub failure_reason: FailureReason,
+}
+
+impl FailureClass {
+    /// Prefers the failed stage inside the outbound connect to the connect
+    /// itself, which only wraps it.
+    pub fn from_stages(stages: &[ConnectStage], error: &str) -> Self {
+        let failed = || {
+            stages.iter().rev().filter(|stage| {
+                matches!(stage.outcome, ConnectStageOutcome::Failure)
+            })
+        };
+        let failure_stage = failed()
+            .find(|stage| stage.name != ConnectStageName::OutboundConnect)
+            .or_else(|| failed().next())
+            .map(|stage| stage.name);
+        let failure_category =
+            failure_stage.map_or(FailureCategory::Unknown, failure_category);
+        Self {
+            failure_stage,
+            failure_category,
+            failure_reason: FailureReason::classify(failure_category, error),
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionDiagnosticDetail {
@@ -188,34 +303,8 @@ pub struct ConnectionDiagnosticDetail {
     pub status: String,
     pub stages: Vec<crate::session::ConnectStage>,
     pub error: Option<String>,
-    pub failure_stage: Option<ConnectStageName>,
-    pub failure_category: Option<FailureCategory>,
-}
-
-#[derive(Serialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ProxyQuality {
-    pub sample_count: u64,
-    pub successes: u64,
-    pub failures: u64,
-    pub success_rate: f64,
-    pub connect_samples: u64,
-    pub connect_duration_ms_total: f64,
-    pub connect_duration_ms_average: Option<f64>,
-    pub first_response_samples: u64,
-    pub first_response_ms_total: f64,
-    pub first_response_ms_average: Option<f64>,
-    pub recent_samples: VecDeque<ProxyQualitySample>,
-}
-
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ProxyQualitySample {
-    pub id: uuid::Uuid,
-    pub recorded_at: chrono::DateTime<Utc>,
-    pub success: bool,
-    pub connect_duration_ms: Option<f64>,
-    pub first_response_ms: Option<f64>,
+    #[serde(flatten)]
+    pub failure: Option<FailureClass>,
 }
 
 type ConnectionMap = HashMap<uuid::Uuid, (Arc<TrackerInfo>, Option<Sender<()>>)>;
@@ -257,6 +346,8 @@ pub struct ClosedFlowInfo {
     pub inbound: String,
     pub country: Option<String>,
     pub asn: Option<String>,
+    #[serde(flatten)]
+    pub timings: ConnectionTimings,
     /// Shared, so copying a summary doesn't copy the timeline.
     #[serde(skip)]
     pub connect_trace: Arc<[crate::session::ConnectStage]>,
@@ -290,6 +381,7 @@ impl ClosedFlowInfo {
             inbound: info.session_holder.typ.to_string(),
             country: info.session_holder.country.clone(),
             asn: info.session_holder.asn.clone(),
+            timings: ConnectionTimings::from_stages(&connect_trace),
             connect_trace: connect_trace.into(),
         }
     }
@@ -307,8 +399,7 @@ enum TickerState {
 
 pub struct Manager {
     events: std::sync::RwLock<Option<crate::app::events::EventPublisher>>,
-    proxy_quality: std::sync::Mutex<HashMap<String, ProxyQuality>>,
-    proxy_quality_run_id: std::sync::Mutex<String>,
+    proxy_quality: ProxyQualityStats,
     connections: std::sync::Mutex<ConnectionMap>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
@@ -419,26 +510,12 @@ fn rejected_sample(
 
 impl Manager {
     pub fn set_event_publisher(&self, events: crate::app::events::EventPublisher) {
-        let run_id = events.run_id().to_owned();
-        let mut current = self
-            .proxy_quality_run_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *current != run_id {
-            self.proxy_quality
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            *current = run_id;
-        }
+        self.proxy_quality.start_run(events.run_id());
         *self.events.write().unwrap_or_else(PoisonError::into_inner) = Some(events);
     }
 
     pub(crate) fn proxy_quality_run_id(&self) -> String {
-        self.proxy_quality_run_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.proxy_quality.run_id()
     }
 
     fn publish_event(
@@ -515,7 +592,6 @@ impl Manager {
         let manager = Arc::new(Self {
             events: std::sync::RwLock::new(None),
             proxy_quality: Default::default(),
-            proxy_quality_run_id: Default::default(),
             connections: Default::default(),
             closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
@@ -615,38 +691,17 @@ impl Manager {
 
         let mut connections = self.connections.lock().unwrap();
         info.touch(self);
-        let connect_ms = info
-            .session_holder
-            .connect_diagnostics
-            .snapshot()
-            .iter()
-            .find(|stage| stage.name == ConnectStageName::OutboundConnect)
-            .map(|stage| stage.duration_ms);
-        let current_run_id = self
-            .proxy_quality_run_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if current_run_id.as_str() == info.quality_run_id
-            && let Ok(mut quality) = self.proxy_quality.lock()
-        {
-            for proxy in &info.proxy_chain {
-                let entry = quality.entry(proxy.clone()).or_default();
-                entry.successes += 1;
-                if let Some(duration) = connect_ms {
-                    entry.connect_samples += 1;
-                    entry.connect_duration_ms_total += duration;
-                }
-                entry.recent_samples.push_back(ProxyQualitySample {
-                    id: info.uuid,
-                    recorded_at: Utc::now(),
-                    success: true,
-                    connect_duration_ms: connect_ms,
-                    first_response_ms: None,
-                });
-                trim_quality_samples(&mut entry.recent_samples);
-            }
-        }
-        drop(current_run_id);
+        let connect_ms = ConnectionTimings::from_stages(
+            &info.session_holder.connect_diagnostics.snapshot(),
+        )
+        .outbound_connect_ms;
+        self.proxy_quality.record(
+            &info.quality_run_id,
+            &info.quality_proxies,
+            info.uuid,
+            connect_ms,
+            true,
+        );
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
@@ -713,25 +768,13 @@ impl Manager {
         &self,
         session: &Session,
         error: impl Into<String>,
-    ) {
+    ) -> FailureClass {
         const CAP: usize = 128;
         let error = error.into();
-        let prior_stages = session.connect_diagnostics.snapshot();
-        let failure_stage = prior_stages
-            .iter()
-            .rev()
-            .find(|stage| {
-                matches!(stage.outcome, ConnectStageOutcome::Failure)
-                    && stage.name != ConnectStageName::OutboundConnect
-            })
-            .or_else(|| {
-                prior_stages.iter().rev().find(|stage| {
-                    matches!(stage.outcome, ConnectStageOutcome::Failure)
-                })
-            })
-            .map(|stage| stage.name);
-        let failure_category =
-            failure_stage.map_or(FailureCategory::Unknown, failure_category);
+        let failure = FailureClass::from_stages(
+            &session.connect_diagnostics.snapshot(),
+            &error,
+        );
         session.connect_diagnostics.record_event(
             ConnectStageName::ConnectionFailed,
             ConnectStageOutcome::Failure,
@@ -761,99 +804,44 @@ impl Manager {
                 .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
             stages: stages.into(),
             error,
-            failure_stage,
-            failure_category,
+            failure,
         });
         while failures.len() > CAP {
             failures.pop_front();
         }
+        failure
     }
 
-    pub fn record_proxy_failure(&self, proxy: &str, run_id: &str) {
-        let current_run_id = self
-            .proxy_quality_run_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if current_run_id.as_str() != run_id {
-            return;
-        }
-        if let Ok(mut quality) = self.proxy_quality.lock() {
-            let entry = quality.entry(proxy.to_owned()).or_default();
-            entry.failures += 1;
-            entry.recent_samples.push_back(ProxyQualitySample {
-                id: uuid::Uuid::new_v4(),
-                recorded_at: Utc::now(),
-                success: false,
-                connect_duration_ms: None,
-                first_response_ms: None,
-            });
-            trim_quality_samples(&mut entry.recent_samples);
-        }
+    pub fn record_proxy_failure(&self, proxies: &[ProxyRef], run_id: &str) {
+        self.proxy_quality.record(
+            run_id,
+            proxies,
+            uuid::Uuid::new_v4(),
+            None,
+            false,
+        );
     }
 
     pub fn record_proxy_first_response(
         &self,
-        proxies: &[String],
+        proxies: &[ProxyRef],
         id: uuid::Uuid,
         duration_ms: f64,
         run_id: &str,
     ) {
-        let current_run_id = self
-            .proxy_quality_run_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if current_run_id.as_str() != run_id {
-            return;
-        }
-        if let Ok(mut quality) = self.proxy_quality.lock() {
-            for proxy in proxies {
-                let Some(entry) = quality.get_mut(proxy) else {
-                    continue;
-                };
-                if let Some(sample) = entry
-                    .recent_samples
-                    .iter_mut()
-                    .rev()
-                    .find(|sample| sample.id == id)
-                {
-                    sample.first_response_ms = Some(duration_ms);
-                }
-                entry.first_response_samples += 1;
-                entry.first_response_ms_total += duration_ms;
-            }
-        }
+        self.proxy_quality
+            .record_first_response(run_id, proxies, id, duration_ms);
     }
 
-    pub fn proxy_quality_snapshot(&self) -> HashMap<String, ProxyQuality> {
-        self.proxy_quality
-            .lock()
-            .map(|quality| {
-                quality
-                    .iter()
-                    .map(|(name, stats)| {
-                        let sample_count = stats.successes + stats.failures;
-                        let mut stats = stats.clone();
-                        stats.sample_count = sample_count;
-                        stats.success_rate = if sample_count == 0 {
-                            0.0
-                        } else {
-                            stats.successes as f64 / sample_count as f64
-                        };
-                        stats.connect_duration_ms_average =
-                            (stats.connect_samples > 0).then(|| {
-                                stats.connect_duration_ms_total
-                                    / stats.connect_samples as f64
-                            });
-                        stats.first_response_ms_average =
-                            (stats.first_response_samples > 0).then(|| {
-                                stats.first_response_ms_total
-                                    / stats.first_response_samples as f64
-                            });
-                        (name.clone(), stats)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub fn proxy_quality_report(&self) -> ProxyQualityReport {
+        self.proxy_quality.report()
+    }
+
+    pub fn proxy_quality_history(
+        &self,
+        proxy_id: uuid::Uuid,
+    ) -> Option<ProxyQualityHistory> {
+        self.proxy_quality.history(proxy_id)
     }
 
     pub fn recent_failures_snapshot(&self) -> Vec<FailedConnection> {
@@ -884,8 +872,7 @@ impl Manager {
                 status: "active".to_owned(),
                 stages: info.session_holder.connect_diagnostics.snapshot(),
                 error: None,
-                failure_stage: None,
-                failure_category: None,
+                failure: None,
             });
         }
 
@@ -905,28 +892,15 @@ impl Manager {
                 .connect_trace
                 .iter()
                 .find(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
-                .and_then(|stage| stage.error.clone());
+                .map(|stage| stage.error.clone().unwrap_or_default());
             return Some(ConnectionDiagnosticDetail {
                 id,
                 status: "closed".to_owned(),
+                failure: error.as_deref().map(|error| {
+                    FailureClass::from_stages(&flow.connect_trace, error)
+                }),
                 stages: flow.connect_trace.to_vec(),
                 error,
-                failure_stage: flow
-                    .connect_trace
-                    .iter()
-                    .rev()
-                    .find(|stage| {
-                        matches!(stage.outcome, ConnectStageOutcome::Failure)
-                    })
-                    .map(|stage| stage.name),
-                failure_category: flow
-                    .connect_trace
-                    .iter()
-                    .rev()
-                    .find(|stage| {
-                        matches!(stage.outcome, ConnectStageOutcome::Failure)
-                    })
-                    .map(|stage| failure_category(stage.name)),
             });
         }
 
@@ -940,8 +914,7 @@ impl Manager {
                 status: "failed".to_owned(),
                 stages: failure.stages.to_vec(),
                 error: Some(failure.error.clone()),
-                failure_stage: failure.failure_stage,
-                failure_category: Some(failure.failure_category),
+                failure: Some(failure.failure),
             })
     }
 
@@ -1048,6 +1021,9 @@ impl Manager {
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
                 session: t.session_holder.as_map(),
+                timings: ConnectionTimings::from_stages(
+                    &t.session_holder.connect_diagnostics.snapshot(),
+                ),
                 ..Default::default()
             });
         }
@@ -1383,13 +1359,6 @@ impl Manager {
     }
 }
 
-fn trim_quality_samples(samples: &mut VecDeque<ProxyQualitySample>) {
-    const CAP: usize = 256;
-    while samples.len() > CAP {
-        samples.pop_front();
-    }
-}
-
 /// Prompts the system allocator to return idle freed pages to the OS.
 fn release_allocator_memory() {
     #[cfg(target_vendor = "apple")]
@@ -1411,6 +1380,87 @@ fn release_allocator_memory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stage(name: ConnectStageName, outcome: ConnectStageOutcome) -> ConnectStage {
+        ConnectStage {
+            name,
+            offset_ms: 5.0,
+            duration_ms: 2.0,
+            outcome,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn failures_name_the_inner_stage_and_reason() {
+        let stages = [
+            stage(
+                ConnectStageName::RouteSelection,
+                ConnectStageOutcome::Success,
+            ),
+            stage(ConnectStageName::TcpConnect, ConnectStageOutcome::Failure),
+            stage(
+                ConnectStageName::OutboundConnect,
+                ConnectStageOutcome::Failure,
+            ),
+        ];
+        let failure =
+            FailureClass::from_stages(&stages, "Connection refused (os error 111)");
+        assert_eq!(failure.failure_stage, Some(ConnectStageName::TcpConnect));
+        assert_eq!(failure.failure_category, FailureCategory::OutboundConnect);
+        assert_eq!(failure.failure_reason, FailureReason::ConnectionRefused);
+
+        let dns = [stage(
+            ConnectStageName::DestinationDns,
+            ConnectStageOutcome::Failure,
+        )];
+        let cases = [
+            (&dns[..], "no record found", FailureReason::DnsNoAnswer),
+            (&dns[..], "deadline has elapsed", FailureReason::Timeout),
+            (&[][..], "tls handshake eof", FailureReason::TlsFailed),
+            (
+                &[][..],
+                "authentication failed",
+                FailureReason::AuthenticationFailed,
+            ),
+            (
+                &[][..],
+                "Network is unreachable",
+                FailureReason::NetworkUnreachable,
+            ),
+            (&[][..], "connection reset", FailureReason::Other),
+        ];
+        for (stages, error, reason) in cases {
+            assert_eq!(
+                FailureClass::from_stages(stages, error).failure_reason,
+                reason,
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn timings_come_from_the_stages() {
+        let mut first = stage(
+            ConnectStageName::FirstResponseReceived,
+            ConnectStageOutcome::Success,
+        );
+        first.offset_ms = 40.0;
+        let timings = ConnectionTimings::from_stages(&[
+            stage(
+                ConnectStageName::RouteSelection,
+                ConnectStageOutcome::Success,
+            ),
+            stage(
+                ConnectStageName::UdpAssociation,
+                ConnectStageOutcome::Success,
+            ),
+            first,
+        ]);
+        assert_eq!(timings.route_duration_ms, Some(2.0));
+        assert_eq!(timings.outbound_connect_ms, Some(2.0));
+        assert_eq!(timings.first_response_ms, Some(40.0));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn ticker_resumes_interrupted_stop_and_stops_sampling() {

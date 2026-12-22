@@ -225,7 +225,7 @@ impl<T> Connected<T> {
 pub type ConnectedStream = Connected<AnyStream>;
 pub type ConnectedDatagram = Connected<AnyDatagram>;
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboundType {
     Shadowsocks,
     Vmess,

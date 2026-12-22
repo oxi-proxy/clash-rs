@@ -226,7 +226,7 @@ impl Dispatcher {
             &Ok(()),
         );
 
-        sess.record_proxy_attempt(&outbound_name);
+        sess.record_proxy_attempt(handler.as_ref(), None);
         let quality_run_id = self.manager.proxy_quality_run_id();
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
@@ -241,13 +241,6 @@ impl Dispatcher {
                 .map(|_| ())
                 .map_err(|err| std::io::Error::other(err.to_string())),
         );
-        if let Err(err) = &connect_result {
-            for proxy in sess.attempted_proxy_names() {
-                self.manager.record_proxy_failure(&proxy, &quality_run_id);
-            }
-            self.manager
-                .record_failed_connection(&sess, err.to_string());
-        }
         match connect_result {
             Ok(rhs) => {
                 debug!("remote connection established {}", sess);
@@ -341,11 +334,19 @@ impl Dispatcher {
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
+                self.manager.record_proxy_failure(
+                    &sess.attempted_proxies(),
+                    &quality_run_id,
+                );
+                let failure = self
+                    .manager
+                    .record_failed_connection(&sess, err.to_string());
                 self.dial_failures.record(
                     &sess,
                     &outbound_name,
                     rule.map(|r| r.matcher()),
                     &err,
+                    failure,
                 );
                 if let Err(e) = lhs.shutdown().await {
                     warn!("error closing local connection {}: {}", sess, e)
@@ -819,7 +820,7 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    sess.record_proxy_attempt(handler.name());
+    sess.record_proxy_attempt(handler.as_ref(), None);
     let quality_run_id = manager.proxy_quality_run_id();
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
@@ -835,10 +836,8 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
-            for proxy in sess.attempted_proxy_names() {
-                manager.record_proxy_failure(&proxy, &quality_run_id);
-            }
-            manager.record_failed_connection(&sess, err.to_string());
+            manager.record_proxy_failure(&sess.attempted_proxies(), &quality_run_id);
+            let failure = manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
                 .and_then(|(router, index)| router.rule_at(*index));
@@ -847,6 +846,7 @@ async fn connect_udp_association(
                 handler.name(),
                 rule.map(|r| r.matcher()),
                 &err,
+                failure,
             );
             return;
         }
@@ -1652,6 +1652,9 @@ mod tests {
             handler
                 .expect_name()
                 .return_const("test outbound".to_owned());
+            handler
+                .expect_proto()
+                .return_const(crate::proxy::OutboundType::Direct);
             handler.expect_connect_datagram().return_once(|_, _| {
                 Ok(crate::proxy::Connected::new(Box::new(io), "test"))
             });

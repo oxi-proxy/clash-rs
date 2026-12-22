@@ -31,6 +31,11 @@ impl Tracker {
     ) -> (Self, Receiver<()>) {
         let (close, closed) = channel();
         let quality_run_id = manager.proxy_quality_run_id();
+        let quality_proxies = sess
+            .attempted_proxies()
+            .into_iter()
+            .filter(|proxy| proxy_chain.contains(&proxy.name))
+            .collect();
         let info = Arc::new(TrackerInfo {
             uuid: uuid::Uuid::new_v4(),
             session_holder: sess,
@@ -39,6 +44,7 @@ impl Tracker {
             rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
             proxy_chain,
             quality_run_id,
+            quality_proxies,
             ..Default::default()
         });
         manager.track(info.clone(), close);
@@ -90,7 +96,7 @@ impl Tracker {
                 .find(|stage| stage.name == ConnectStageName::FirstResponseReceived)
             {
                 self.manager.record_proxy_first_response(
-                    &self.info.proxy_chain,
+                    &self.info.quality_proxies,
                     self.info.uuid,
                     stage.offset_ms,
                     &self.info.quality_run_id,

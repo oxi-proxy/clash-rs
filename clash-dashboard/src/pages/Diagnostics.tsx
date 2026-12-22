@@ -34,9 +34,9 @@ export function Diagnostics() {
       return [...previous, event].slice(-100);
     });
   });
-  const rankedQuality = Object.entries(quality ?? {}).sort((a, b) => {
-    const score = (item: (typeof a)[1]) => (item.successes + 1) / (item.sampleCount + 2);
-    return score(b[1]) - score(a[1]) || b[1].sampleCount - a[1].sampleCount;
+  const rankedQuality = (quality?.proxies ?? []).filter((item) => !item.isGroup).sort((a, b) => {
+    const score = (item: typeof a) => (item.successes + 1) / (item.sampleCount + 2);
+    return score(b) - score(a) || b.sampleCount - a.sampleCount;
   });
 
   async function runDiagnostic(event: React.FormEvent) {
@@ -88,7 +88,7 @@ export function Diagnostics() {
       <div className="grid gap-4 lg:grid-cols-2">
         <section className={cards}>
           <div className="flex items-center gap-2 mb-3"><ShieldAlert size={17} color="#34c759" /><h2 className="font-semibold">{t('diagnostics.qualityTitle')}</h2></div>
-          {rankedQuality.length > 0 ? <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr style={{ color: 'var(--color-text-tertiary)' }}><th className="py-2">{t('diagnostics.proxy')}</th><th>{t('diagnostics.successRate')}</th><th>{t('diagnostics.samples')}</th><th>{t('diagnostics.connectTime')}</th><th>{t('diagnostics.firstResponse')}</th><th>{t('diagnostics.trend')}</th></tr></thead><tbody>{rankedQuality.map(([name, item], index) => <tr key={name} style={{ borderTop: '1px solid var(--color-separator-subtle)' }}><td className="py-2 pr-2 font-medium">{name}{index === 0 && item.sampleCount > 0 && <span className="ml-1.5 rounded-full px-1.5 py-0.5 text-[10px]" style={{ color: '#34c759', background: 'rgba(52,199,89,0.1)' }}>{t('diagnostics.recommended')}</span>}</td><td>{percent(item.successRate)}</td><td>{item.sampleCount}</td><td>{milliseconds(item.connectDurationMsAverage)}</td><td>{milliseconds(item.firstResponseMsAverage)}</td><td><span className="inline-flex items-center gap-0.5" aria-label={t('diagnostics.trend')}>{item.recentSamples.slice(-12).map((sample) => <span key={sample.id} className="inline-block h-3 w-1 rounded-sm" style={{ background: sample.success ? '#34c759' : '#ff3b30' }} />)}</span></td></tr>)}</tbody></table><p className="mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.recommendationBasis')}</p></div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noQuality')}</p>}
+          {rankedQuality.length > 0 ? <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr style={{ color: 'var(--color-text-tertiary)' }}><th className="py-2">{t('diagnostics.proxy')}</th><th>{t('diagnostics.successRate')}</th><th>{t('diagnostics.samples')}</th><th>{t('diagnostics.connectTime')}</th><th>{t('diagnostics.firstResponse')}</th><th>{t('diagnostics.provider')}</th></tr></thead><tbody>{rankedQuality.map((item, index) => <tr key={item.proxyId} style={{ borderTop: '1px solid var(--color-separator-subtle)' }}><td className="py-2 pr-2 font-medium">{item.name}{index === 0 && item.sampleCount > 0 && <span className="ml-1.5 rounded-full px-1.5 py-0.5 text-[10px]" style={{ color: '#34c759', background: 'rgba(52,199,89,0.1)' }}>{t('diagnostics.recommended')}</span>}</td><td>{percent(item.successRate)}</td><td>{item.sampleCount}</td><td>{milliseconds(item.connectDurationMsAverage)}</td><td>{milliseconds(item.firstResponseMsAverage)}</td><td>{item.provider ?? '-'}</td></tr>)}</tbody></table><p className="mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.recommendationBasis')}</p></div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noQuality')}</p>}
         </section>
         <section className={cards}>
           <div className="flex items-center gap-2 mb-3"><Server size={17} color="#0071e3" /><h2 className="font-semibold">{t('diagnostics.dnsTitle')}</h2></div>

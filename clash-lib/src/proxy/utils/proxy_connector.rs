@@ -156,7 +156,7 @@ pub struct ProxyConnector {
     /// The destination that the relay carries. The other addresses it dials
     /// are the servers of its proxies.
     destination: SocksAddr,
-    attempted_proxies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    attempted_proxies: crate::session::AttemptedProxies,
 }
 
 impl ProxyConnector {
@@ -211,7 +211,7 @@ impl RemoteConnector for ProxyConnector {
             attempted_proxies: self.attempted_proxies.clone(),
             ..hop_session(Network::Tcp, destination, iface, so_mark)
         };
-        sess.record_proxy_attempt(self.proxy.name());
+        sess.record_proxy_attempt(self.proxy.as_ref(), None);
 
         trace!(
             "proxy connector `{}` connecting to {}:{}",
@@ -246,7 +246,7 @@ impl RemoteConnector for ProxyConnector {
             attempted_proxies: self.attempted_proxies.clone(),
             ..hop_session(Network::Udp, destination, iface, so_mark)
         };
-        sess.record_proxy_attempt(self.proxy.name());
+        sess.record_proxy_attempt(self.proxy.as_ref(), None);
         match &self.connector {
             Some(connector) => {
                 self.proxy

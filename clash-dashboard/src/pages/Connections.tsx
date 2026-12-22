@@ -112,7 +112,7 @@ function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow[
               : <>
                 {(diagnostic.data.failureCategory || diagnostic.data.failureStage) && (
                   <div className="mb-2 text-xs" style={{ color: '#ff3b30' }}>
-                    {diagnostic.data.failureCategory ?? ''}{diagnostic.data.failureStage ? ` · ${diagnostic.data.failureStage.replaceAll('_', ' ')}` : ''}
+                    {diagnostic.data.failureCategory ?? ''}{diagnostic.data.failureStage ? ` · ${diagnostic.data.failureStage.replaceAll('_', ' ')}` : ''}{diagnostic.data.failureReason ? ` · ${diagnostic.data.failureReason.replaceAll('_', ' ')}` : ''}
                   </div>
                 )}
                 <TraceStages stages={diagnostic.data.stages} />
