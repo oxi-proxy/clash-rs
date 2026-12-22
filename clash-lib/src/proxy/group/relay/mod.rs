@@ -324,6 +324,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        app::remote_content_manager::providers::ProviderVehicleType,
         proxy::{
             mocks::MockDummyProxyProvider,
             utils::test_utils::{
@@ -380,6 +381,9 @@ mod tests {
 
         provider.expect_touch().returning(|| ());
         provider.expect_healthcheck().returning(|| ());
+        provider
+            .expect_vehicle_type()
+            .return_const(ProviderVehicleType::Compatible);
 
         provider
             .expect_proxies()
@@ -419,6 +423,9 @@ mod tests {
 
         provider.expect_touch().returning(|| ());
         provider.expect_healthcheck().returning(|| ());
+        provider
+            .expect_vehicle_type()
+            .return_const(ProviderVehicleType::Compatible);
 
         provider
             .expect_proxies()
