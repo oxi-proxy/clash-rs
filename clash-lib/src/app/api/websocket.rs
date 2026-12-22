@@ -135,12 +135,7 @@ async fn events(
     State(state): State<Arc<AppState>>,
     Query(query): Query<EventQuery>,
 ) -> Response {
-    let events = state
-        .components
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .events
-        .clone();
+    let events = state.components().events.clone();
     let rx = events.subscribe();
     let reader = events.reader();
     let revoked = events.subscribe_revocation();

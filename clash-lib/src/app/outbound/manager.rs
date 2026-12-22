@@ -277,16 +277,7 @@ impl OutboundManager {
         &self,
         proxy: &AnyOutboundHandler,
     ) -> Option<bool> {
-        let mut effective = proxy.clone();
-        let mut depth = 0;
-        while depth < 16 {
-            let Some(group) = effective.try_as_group_handler() else {
-                break;
-            };
-            let active = group.get_active_proxy().await?;
-            effective = active;
-            depth += 1;
-        }
+        let effective = crate::app::dispatcher::active_chain(proxy).await.pop()?;
         self.proxy_health.observed_alive(&effective).await
     }
 

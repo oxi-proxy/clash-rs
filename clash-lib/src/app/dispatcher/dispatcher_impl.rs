@@ -227,7 +227,6 @@ impl Dispatcher {
         );
 
         sess.record_proxy_attempt(handler.as_ref(), None);
-        let quality_run_id = self.manager.proxy_quality_run_id();
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -333,10 +332,6 @@ impl Dispatcher {
                 warn!(
                     "failed to establish remote connection {}, error: {}",
                     sess, err
-                );
-                self.manager.record_proxy_failure(
-                    &sess.attempted_proxies(),
-                    &quality_run_id,
                 );
                 let failure = self
                     .manager
@@ -622,7 +617,7 @@ async fn select_outbound<'a>(
 
 /// Picks the outbound name (and matching rule) for `sess`, applying the
 /// rule's interface binding.
-async fn route_session<'a>(
+pub(crate) async fn route_session<'a>(
     sess: &mut Session,
     mode: RunMode,
     router: &'a ArcRouter,
@@ -660,7 +655,7 @@ async fn route_session<'a>(
 
 /// Looks up the handler for `outbound_name`; an unknown name falls back to
 /// DIRECT unless it is a tunnel's fixed proxy.
-async fn outbound_handler(
+pub(crate) async fn outbound_handler(
     mgr: &ThreadSafeOutboundManager,
     outbound_name: &str,
     tunnel: bool,
@@ -680,7 +675,9 @@ async fn outbound_handler(
 
 /// `handler` and the members selected below it. Ends at a plain outbound or at
 /// a group that picks its member on connect.
-async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
+pub(crate) async fn active_chain(
+    handler: &AnyOutboundHandler,
+) -> Vec<AnyOutboundHandler> {
     let mut chain = vec![];
     let mut next = Some(handler.clone());
     while let Some(handler) = next {
@@ -822,7 +819,6 @@ async fn connect_udp_association(
 ) {
     debug!("building {} outbound datagram connecting", sess);
     sess.record_proxy_attempt(handler.as_ref(), None);
-    let quality_run_id = manager.proxy_quality_run_id();
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
@@ -837,7 +833,6 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
-            manager.record_proxy_failure(&sess.attempted_proxies(), &quality_run_id);
             let failure = manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
@@ -989,12 +984,6 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
-                sess.connect_diagnostics.record_event_once(
-                    ConnectStageName::FirstResponseReceived,
-                    ConnectStageOutcome::Success,
-                    None,
-                );
-                tracker.record_first_response();
                 tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.

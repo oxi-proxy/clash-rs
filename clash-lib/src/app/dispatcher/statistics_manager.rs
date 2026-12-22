@@ -17,9 +17,7 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
-use super::proxy_quality::{
-    ProxyQualityHistory, ProxyQualityReport, ProxyQualityStats,
-};
+use super::proxy_quality::ProxyQualityStats;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     session::{
@@ -96,7 +94,7 @@ pub struct TrackerInfo {
     #[serde(skip)]
     pub(crate) last_activity: AtomicU64,
     #[serde(skip)]
-    pub(crate) quality_run_id: String,
+    pub(crate) quality_run: u64,
     /// The proxies of `proxy_chain`, as told apart in quality statistics.
     #[serde(skip)]
     pub(crate) quality_proxies: Vec<ProxyRef>,
@@ -514,8 +512,8 @@ impl Manager {
         *self.events.write().unwrap_or_else(PoisonError::into_inner) = Some(events);
     }
 
-    pub(crate) fn proxy_quality_run_id(&self) -> String {
-        self.proxy_quality.run_id()
+    pub(crate) fn proxy_quality(&self) -> &ProxyQualityStats {
+        &self.proxy_quality
     }
 
     fn publish_event(
@@ -689,19 +687,20 @@ impl Manager {
             }
         }
 
-        let mut connections = self.connections.lock().unwrap();
-        info.touch(self);
-        let connect_ms = ConnectionTimings::from_stages(
-            &info.session_holder.connect_diagnostics.snapshot(),
-        )
-        .outbound_connect_ms;
+        let connect_ms = info
+            .session_holder
+            .connect_diagnostics
+            .with_stages(ConnectionTimings::from_stages)
+            .outbound_connect_ms;
         self.proxy_quality.record(
-            &info.quality_run_id,
+            info.quality_run,
             &info.quality_proxies,
             info.uuid,
             connect_ms,
             true,
         );
+        let mut connections = self.connections.lock().unwrap();
+        info.touch(self);
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
@@ -764,6 +763,7 @@ impl Manager {
         closed_flows.ring.iter().cloned().collect()
     }
 
+    /// Also counts a failure against every proxy the session tried.
     pub fn record_failed_connection(
         &self,
         session: &Session,
@@ -771,10 +771,17 @@ impl Manager {
     ) -> FailureClass {
         const CAP: usize = 128;
         let error = error.into();
-        let failure = FailureClass::from_stages(
-            &session.connect_diagnostics.snapshot(),
-            &error,
+        let id = uuid::Uuid::new_v4();
+        self.proxy_quality.record(
+            self.proxy_quality.run(),
+            &session.attempted_proxies(),
+            id,
+            None,
+            false,
         );
+        let failure = session
+            .connect_diagnostics
+            .with_stages(|stages| FailureClass::from_stages(stages, &error));
         session.connect_diagnostics.record_event(
             ConnectStageName::ConnectionFailed,
             ConnectStageOutcome::Failure,
@@ -790,7 +797,7 @@ impl Manager {
         failures.retain(|entry| entry.recorded_at >= cutoff);
         let stages = session.connect_diagnostics.snapshot();
         failures.push_back(FailedConnection {
-            id: uuid::Uuid::new_v4(),
+            id,
             recorded_at: Utc::now(),
             host: session.destination.host(),
             inbound: session.typ.to_string(),
@@ -810,38 +817,6 @@ impl Manager {
             failures.pop_front();
         }
         failure
-    }
-
-    pub fn record_proxy_failure(&self, proxies: &[ProxyRef], run_id: &str) {
-        self.proxy_quality.record(
-            run_id,
-            proxies,
-            uuid::Uuid::new_v4(),
-            None,
-            false,
-        );
-    }
-
-    pub fn record_proxy_first_response(
-        &self,
-        proxies: &[ProxyRef],
-        id: uuid::Uuid,
-        duration_ms: f64,
-        run_id: &str,
-    ) {
-        self.proxy_quality
-            .record_first_response(run_id, proxies, id, duration_ms);
-    }
-
-    pub fn proxy_quality_report(&self) -> ProxyQualityReport {
-        self.proxy_quality.report()
-    }
-
-    pub fn proxy_quality_history(
-        &self,
-        proxy_id: uuid::Uuid,
-    ) -> Option<ProxyQualityHistory> {
-        self.proxy_quality.history(proxy_id)
     }
 
     pub fn recent_failures_snapshot(&self) -> Vec<FailedConnection> {
@@ -1021,9 +996,10 @@ impl Manager {
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
                 session: t.session_holder.as_map(),
-                timings: ConnectionTimings::from_stages(
-                    &t.session_holder.connect_diagnostics.snapshot(),
-                ),
+                timings: t
+                    .session_holder
+                    .connect_diagnostics
+                    .with_stages(ConnectionTimings::from_stages),
                 ..Default::default()
             });
         }

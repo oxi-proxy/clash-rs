@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -12,46 +9,25 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{
-    RuntimeComponents,
-    app::api::{AppState, handlers::utils::destination_addr},
-    session::{Network, Session},
-};
+use crate::app::api::{AppState, handlers::utils::TargetQuery};
 
-#[derive(Clone)]
-struct RuleState {
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-}
-
-pub fn routes(
-    components: Arc<RwLock<Arc<RuntimeComponents>>>,
-) -> Router<Arc<AppState>> {
+pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_rules))
         .route("/preview", get(preview_rule).post(preview_candidate_rules))
-        .with_state(RuleState { components })
 }
 
 #[derive(Deserialize)]
-struct PreviewQuery {
-    host: String,
-    port: Option<u16>,
-    network: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct PreviewRequest {
-    host: String,
-    port: Option<u16>,
-    network: Option<String>,
+    #[serde(flatten)]
+    target: TargetQuery,
     /// Complete candidate rule list in the same comma-separated format as
     /// configuration rules.
     rules: Vec<String>,
 }
 
 async fn preview_candidate_rules(
-    State(state): State<RuleState>,
+    State(state): State<Arc<AppState>>,
     JsonBody(request): JsonBody<PreviewRequest>,
 ) -> impl IntoResponse {
     let rules = match request
@@ -66,78 +42,48 @@ async fn preview_candidate_rules(
                 .into_response();
         }
     };
-    let network = match request.network.as_deref() {
-        None | Some("tcp") => Network::Tcp,
-        Some("udp") => Network::Udp,
-        Some(_) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                "network must be tcp or udp",
-            )
-                .into_response();
-        }
+    let mut session = match request.target.session() {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
     };
-    let components = state
-        .components
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let mut session = Session {
-        network,
-        destination: destination_addr(request.host, request.port.unwrap_or(443)),
-        ..Default::default()
-    };
-    match components.router.preview_rules(&mut session, rules).await {
+    match state
+        .components()
+        .router
+        .preview_rules(&mut session, rules)
+        .await
+    {
         Ok((target, rule)) => Json(json!({
             "target": target,
-            "rule": rule.map(|(kind, payload)| json!({ "type": kind, "payload": payload })),
+            "rule": rule.map(|entry| entry.as_map()),
             "source": "candidate",
         }))
         .into_response(),
-        Err(error) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            error.to_string(),
-        )
-            .into_response(),
+        Err(error) => {
+            (axum::http::StatusCode::BAD_REQUEST, error.to_string()).into_response()
+        }
     }
 }
 
 async fn preview_rule(
-    State(state): State<RuleState>,
-    Query(query): Query<PreviewQuery>,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TargetQuery>,
 ) -> impl IntoResponse {
-    let components = state
-        .components
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let network = match query.network.as_deref() {
-        None | Some("tcp") => Network::Tcp,
-        Some("udp") => Network::Udp,
-        Some(_) => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                "network must be tcp or udp",
-            )
-                .into_response();
-        }
+    let mut session = match query.session() {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
     };
-    let destination = destination_addr(query.host, query.port.unwrap_or(443));
-    let mut session = Session {
-        network,
-        destination,
-        ..Default::default()
-    };
+    let components = state.components();
     let (target, rule) = components.router.match_route(&mut session).await;
     Json(json!({
         "target": target,
-        "rule": rule.map(|entry| json!({ "type": entry.matcher().type_name(), "payload": entry.matcher().payload() })),
-    })).into_response()
+        "rule": rule.map(|entry| entry.as_map()),
+    }))
+    .into_response()
 }
 
-async fn get_rules(State(state): State<RuleState>) -> impl IntoResponse {
-    let comps = state.components.read().unwrap().clone();
-    let rules = comps.router.get_all_rules();
+async fn get_rules(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let components = state.components();
+    let rules = components.router.get_all_rules();
     let mut r = HashMap::new();
     r.insert(
         "rules",

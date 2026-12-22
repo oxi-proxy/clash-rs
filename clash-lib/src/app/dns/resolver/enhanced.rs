@@ -132,19 +132,32 @@ struct ResolverCounters {
 }
 
 impl EnhancedResolver {
+    /// At most one `event_type` event every 5 seconds.
     fn publish_rate_limited(
         &self,
-        key: &'static str,
         event_type: &'static str,
-        interval: Duration,
         severity: crate::app::events::EventSeverity,
-        data: serde_json::Value,
+        reason: &'static str,
     ) {
         if let Some(events) = &self.events {
             events.publish_rate_limited(
-                key, interval, event_type, severity, "dns", data,
+                event_type,
+                Duration::from_secs(5),
+                event_type,
+                severity,
+                "dns",
+                serde_json::json!({ "reason": reason }),
             );
         }
+    }
+
+    fn note_fallback(
+        &self,
+        severity: crate::app::events::EventSeverity,
+        reason: &'static str,
+    ) {
+        self.stats.fallback_queries.fetch_add(1, Relaxed);
+        self.publish_rate_limited("dns.fallback_used", severity, reason);
     }
 
     #[instrument(skip(message), level = "trace")]
@@ -312,9 +325,7 @@ impl EnhancedResolver {
             .queries
             .first()
             .ok_or_else(|| anyhow!("invalid query"))?;
-        self.stats
-            .queries
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stats.queries.fetch_add(1, Relaxed);
 
         trace!(q = q.to_string(), "start");
 
@@ -324,9 +335,7 @@ impl EnhancedResolver {
             if let Some(Ok(cached)) = guard.entries.get(q, Instant::now()).map(|c| {
                 c.inspect_err(|x| warn!("failed to get cached message: {}", x))
             }) {
-                self.stats
-                    .cache_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.stats.cache_hits.fetch_add(1, Relaxed);
                 trace!(
                     q = q.to_string(),
                     "cache hit for DNS query, returning cached response",
@@ -354,24 +363,20 @@ impl EnhancedResolver {
                 });
         self.stats.upstream_duration_us_total.fetch_add(
             upstream_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-            std::sync::atomic::Ordering::Relaxed,
+            Relaxed,
         );
-        self.stats
-            .upstream_queries
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stats.upstream_queries.fetch_add(1, Relaxed);
         let failed = res.as_ref().map_or(true, is_server_failure);
         if failed {
-            self.stats
-                .failures
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stats.failures.fetch_add(1, Relaxed);
             self.publish_rate_limited(
                 "dns.query_failed",
-                "dns.query_failed",
-                std::time::Duration::from_secs(5),
                 crate::app::events::EventSeverity::Warning,
-                serde_json::json!({
-                    "reason": if res.is_err() { "resolver_error" } else { "server_failure" }
-                }),
+                if res.is_err() {
+                    "resolver_error"
+                } else {
+                    "server_failure"
+                },
             );
         }
         trace!(q = q.to_string(), "query completed");
@@ -529,15 +534,9 @@ impl EnhancedResolver {
         match self.fallback_decision(&domain, None) {
             Decision::Nameserver => return main_query.await,
             Decision::Fallback => {
-                self.stats
-                    .fallback_queries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.publish_rate_limited(
-                    "dns.fallback_used",
-                    "dns.fallback_used",
-                    std::time::Duration::from_secs(5),
+                self.note_fallback(
                     crate::app::events::EventSeverity::Info,
-                    serde_json::json!({ "reason": "fallback_filter" }),
+                    "fallback_filter",
                 );
                 return EnhancedResolver::batch_exchange(fallback, message).await;
             }
@@ -576,28 +575,16 @@ impl EnhancedResolver {
 
         match fallback_result {
             Some(r) => {
-                self.stats
-                    .fallback_queries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.publish_rate_limited(
-                    "dns.fallback_used",
-                    "dns.fallback_used",
-                    std::time::Duration::from_secs(5),
+                self.note_fallback(
                     crate::app::events::EventSeverity::Info,
-                    serde_json::json!({ "reason": main_reason }),
+                    main_reason,
                 );
                 r
             }
             None => {
-                self.stats
-                    .fallback_queries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.publish_rate_limited(
-                    "dns.fallback_used",
-                    "dns.fallback_used",
-                    std::time::Duration::from_secs(5),
+                self.note_fallback(
                     crate::app::events::EventSeverity::Warning,
-                    serde_json::json!({ "reason": main_reason }),
+                    main_reason,
                 );
                 fallback_query.await
             }
@@ -682,7 +669,7 @@ impl EnhancedResolver {
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
     fn statistics(&self) -> Option<ResolverStats> {
-        use std::sync::atomic::Ordering::Relaxed;
+        use Relaxed;
         Some(ResolverStats {
             queries: self.stats.queries.load(Relaxed),
             cache_hits: self.stats.cache_hits.load(Relaxed),

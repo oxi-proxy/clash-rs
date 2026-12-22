@@ -11,7 +11,7 @@ use hickory_proto::{
     rr::RecordType,
 };
 use http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -40,18 +40,22 @@ pub fn routes(
         .with_state(state)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DnsStats {
+    #[serde(flatten)]
+    stats: crate::app::dns::ResolverStats,
+    cache_hit_rate: f64,
+    upstream_duration_ms_average: Option<f64>,
+}
+
 async fn dns_stats(State(state): State<DNSState>) -> impl IntoResponse {
     match state.resolver().statistics() {
-        Some(stats) => Json(serde_json::json!({
-            "queries": stats.queries,
-            "cacheHits": stats.cache_hits,
-            "cacheHitRate": stats.cache_hit_rate(),
-            "upstreamQueries": stats.upstream_queries,
-            "failures": stats.failures,
-            "fallbackQueries": stats.fallback_queries,
-            "upstreamDurationUsTotal": stats.upstream_duration_us_total,
-            "upstreamDurationMsAverage": stats.upstream_duration_ms_average(),
-        }))
+        Some(stats) => Json(DnsStats {
+            cache_hit_rate: stats.cache_hit_rate(),
+            upstream_duration_ms_average: stats.upstream_duration_ms_average(),
+            stats,
+        })
         .into_response(),
         None => (
             StatusCode::NOT_IMPLEMENTED,

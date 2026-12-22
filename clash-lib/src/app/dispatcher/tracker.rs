@@ -30,7 +30,7 @@ impl Tracker {
         rule: Option<&dyn RuleMatcher>,
     ) -> (Self, Receiver<()>) {
         let (close, closed) = channel();
-        let quality_run_id = manager.proxy_quality_run_id();
+        let quality_run = manager.proxy_quality().run();
         let quality_proxies = sess.proxies_in_chain(&proxy_chain);
         let info = Arc::new(TrackerInfo {
             uuid: uuid::Uuid::new_v4(),
@@ -39,7 +39,7 @@ impl Tracker {
             rule: rule.map(|x| x.type_name().to_owned()).unwrap_or_default(),
             rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
             proxy_chain,
-            quality_run_id,
+            quality_run,
             quality_proxies,
             ..Default::default()
         });
@@ -67,37 +67,32 @@ impl Tracker {
 
     /// Bytes received from the outbound.
     pub fn download(&self, n: usize) {
-        if n > 0 {
+        if n > 0 && !self.first_response_recorded.load(Ordering::Relaxed) {
             self.record_first_response();
         }
         self.info.account_download(&self.manager, n);
     }
 
-    pub(crate) fn record_first_response(&self) {
-        if !self.first_response_recorded.swap(true, Ordering::AcqRel) {
-            self.info
-                .session_holder
-                .connect_diagnostics
-                .record_event_once(
-                    ConnectStageName::FirstResponseReceived,
-                    ConnectStageOutcome::Success,
-                    None,
-                );
-            if let Some(stage) = self
-                .info
-                .session_holder
-                .connect_diagnostics
-                .snapshot()
-                .iter()
-                .find(|stage| stage.name == ConnectStageName::FirstResponseReceived)
-            {
-                self.manager.record_proxy_first_response(
-                    &self.info.quality_proxies,
-                    self.info.uuid,
-                    stage.offset_ms,
-                    &self.info.quality_run_id,
-                );
-            }
+    fn record_first_response(&self) {
+        if self.first_response_recorded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(offset_ms) = self
+            .info
+            .session_holder
+            .connect_diagnostics
+            .record_event_once(
+                ConnectStageName::FirstResponseReceived,
+                ConnectStageOutcome::Success,
+                None,
+            )
+        {
+            self.manager.proxy_quality().record_first_response(
+                self.info.quality_run,
+                &self.info.quality_proxies,
+                self.info.uuid,
+                offset_ms,
+            );
         }
     }
 

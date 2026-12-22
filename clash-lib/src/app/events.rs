@@ -42,7 +42,6 @@ pub struct EventPublisher {
 
 #[derive(Clone)]
 pub struct EventReader {
-    run_id: Arc<String>,
     history: Arc<Mutex<EventHistory>>,
 }
 
@@ -81,7 +80,6 @@ impl EventPublisher {
 
     pub fn reader(&self) -> EventReader {
         EventReader {
-            run_id: self.run_id.clone(),
             history: self.history.clone(),
         }
     }
@@ -177,9 +175,5 @@ impl EventReader {
                 .collect(),
             history.events.front().map(|event| event.id),
         )
-    }
-
-    pub fn run_id(&self) -> &str {
-        self.run_id.as_str()
     }
 }

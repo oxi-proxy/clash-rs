@@ -144,8 +144,8 @@ impl Router {
         &self,
         sess: &mut Session,
         rules: Vec<RuleType>,
-    ) -> Result<(String, Option<(String, String)>), Error> {
-        let entries = rules
+    ) -> Result<(String, Option<RuleEntry>), Error> {
+        let mut entries = rules
             .into_iter()
             .map(|rule| {
                 map_rule_entry(
@@ -159,11 +159,8 @@ impl Router {
         let Some(index) = self.match_entries(sess, &entries).await else {
             return Ok((MATCH.to_owned(), None));
         };
-        let matcher = entries[index].matcher();
-        Ok((
-            matcher.target().to_owned(),
-            Some((matcher.type_name().to_owned(), matcher.payload())),
-        ))
+        let entry = entries.swap_remove(index);
+        Ok((entry.matcher().target().to_owned(), Some(entry)))
     }
 
     async fn match_entries(

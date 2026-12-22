@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use chrono::{DateTime, Utc};
@@ -14,12 +17,6 @@ use crate::{proxy::OutboundType, session::ProxyRef};
 const SAMPLE_CAPACITY: usize = 2048;
 #[cfg(not(target_vendor = "apple"))]
 const SAMPLE_CAPACITY: usize = 16384;
-
-/// The same proxy keeps its id across restarts and reloads.
-pub fn proxy_id(provider: Option<&str>, name: &str) -> uuid::Uuid {
-    let key = format!("{}\0{name}", provider.unwrap_or_default());
-    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
-}
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -47,21 +44,13 @@ pub struct ProxyQuality {
 }
 
 impl ProxyQuality {
-    fn new(proxy: &ProxyRef, proxy_id: uuid::Uuid) -> Self {
+    fn new(proxy: &ProxyRef) -> Self {
         Self {
-            proxy_id,
+            proxy_id: proxy.id,
             name: proxy.name.clone(),
             provider: proxy.provider.clone(),
             proto: proxy.proto,
-            is_group: matches!(
-                proxy.proto,
-                OutboundType::UrlTest
-                    | OutboundType::Selector
-                    | OutboundType::Relay
-                    | OutboundType::LoadBalance
-                    | OutboundType::Smart
-                    | OutboundType::Fallback
-            ),
+            is_group: proxy.proto.is_group(),
             sample_count: 0,
             successes: 0,
             failures: 0,
@@ -143,11 +132,10 @@ impl State {
         success: bool,
     ) {
         let now = Utc::now();
-        let id = proxy_id(proxy.provider.as_deref(), &proxy.name);
         let entry = self
             .proxies
-            .entry(id)
-            .or_insert_with(|| ProxyQuality::new(proxy, id));
+            .entry(proxy.id)
+            .or_insert_with(|| ProxyQuality::new(proxy));
         if success {
             entry.successes += 1;
             entry.last_success_at = Some(now);
@@ -163,7 +151,7 @@ impl State {
             self.samples.pop_front();
         }
         self.samples.push_back(ProxyQualitySample {
-            proxy_id: id,
+            proxy_id: proxy.id,
             id: connection,
             recorded_at: now,
             success,
@@ -175,57 +163,65 @@ impl State {
 }
 
 /// Connect outcomes per proxy for the current run.
-pub struct ProxyQualityStats(Mutex<State>);
+#[derive(Default)]
+pub struct ProxyQualityStats {
+    /// Bumped with each new run, so writers check it without the lock.
+    run: AtomicU64,
+    state: Mutex<State>,
+}
 
-impl Default for ProxyQualityStats {
+impl Default for State {
     fn default() -> Self {
-        Self(Mutex::new(State {
+        Self {
             run_id: String::new(),
             started_at: Utc::now(),
             updated_at: None,
             proxies: HashMap::new(),
             samples: VecDeque::new(),
-        }))
+        }
     }
 }
 
 impl ProxyQualityStats {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state, if `run` is still the current run.
+    fn state_of(&self, run: u64) -> Option<MutexGuard<'_, State>> {
+        let state = self.lock();
+        (run == self.run()).then_some(state)
     }
 
     /// The current run, to pass back when recording.
-    pub fn run_id(&self) -> String {
-        self.state().run_id.clone()
+    pub fn run(&self) -> u64 {
+        self.run.load(Ordering::Acquire)
     }
 
     /// Starts over when `run_id` is a new run.
     pub fn start_run(&self, run_id: &str) {
-        let mut state = self.state();
+        let mut state = self.lock();
         if state.run_id != run_id {
             *state = State {
                 run_id: run_id.to_owned(),
-                started_at: Utc::now(),
-                updated_at: None,
-                proxies: HashMap::new(),
-                samples: VecDeque::new(),
+                ..Default::default()
             };
+            self.run.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     /// Outcomes from an earlier run are dropped.
     pub fn record(
         &self,
-        run_id: &str,
+        run: u64,
         proxies: &[ProxyRef],
         connection: uuid::Uuid,
         connect_ms: Option<f64>,
         success: bool,
     ) {
-        let mut state = self.state();
-        if state.run_id != run_id {
+        let Some(mut state) = self.state_of(run) else {
             return;
-        }
+        };
         for proxy in proxies {
             state.record(proxy, connection, connect_ms, success);
         }
@@ -233,17 +229,16 @@ impl ProxyQualityStats {
 
     pub fn record_first_response(
         &self,
-        run_id: &str,
+        run: u64,
         proxies: &[ProxyRef],
         connection: uuid::Uuid,
         duration_ms: f64,
     ) {
-        let mut state = self.state();
-        if state.run_id != run_id {
+        let Some(mut state) = self.state_of(run) else {
             return;
-        }
+        };
         for proxy in proxies {
-            let id = proxy_id(proxy.provider.as_deref(), &proxy.name);
+            let id = proxy.id;
             let Some(entry) = state.proxies.get_mut(&id) else {
                 continue;
             };
@@ -261,7 +256,7 @@ impl ProxyQualityStats {
     }
 
     pub fn report(&self) -> ProxyQualityReport {
-        let state = self.state();
+        let state = self.lock();
         ProxyQualityReport {
             run_id: state.run_id.clone(),
             started_at: state.started_at,
@@ -272,7 +267,7 @@ impl ProxyQualityStats {
     }
 
     pub fn history(&self, proxy_id: uuid::Uuid) -> Option<ProxyQualityHistory> {
-        let state = self.state();
+        let state = self.lock();
         let proxy = state.proxies.get(&proxy_id)?.summary();
         Some(ProxyQualityHistory {
             run_id: state.run_id.clone(),
@@ -292,28 +287,23 @@ mod tests {
     use super::*;
 
     fn proxy(name: &str, provider: Option<&str>) -> ProxyRef {
-        ProxyRef {
-            name: name.to_owned(),
-            provider: provider.map(str::to_owned),
-            proto: OutboundType::Shadowsocks,
-        }
+        ProxyRef::new(name, provider, OutboundType::Shadowsocks)
     }
 
     #[test]
     fn same_name_in_two_providers_is_two_proxies() {
         let stats = ProxyQualityStats::default();
         stats.start_run("run");
+        let run = stats.run();
         let a = proxy("hk", Some("a"));
         let b = proxy("hk", Some("b"));
         let id = uuid::Uuid::new_v4();
-        stats.record("run", std::slice::from_ref(&a), id, Some(10.0), true);
-        stats.record("run", std::slice::from_ref(&b), id, None, false);
-        let report = stats.report();
-        assert_eq!(report.proxies.len(), 2);
-        let a_id = proxy_id(Some("a"), "hk");
-        assert_ne!(a_id, proxy_id(Some("b"), "hk"));
-        assert_eq!(a_id, proxy_id(Some("a"), "hk"));
-        let history = stats.history(a_id);
+        stats.record(run, std::slice::from_ref(&a), id, Some(10.0), true);
+        stats.record(run, std::slice::from_ref(&b), id, None, false);
+        assert_eq!(stats.report().proxies.len(), 2);
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.id, proxy("hk", Some("a")).id);
+        let history = stats.history(a.id);
         assert_eq!(
             history.map(|h| (h.proxy.successes, h.samples.len())),
             Some((1, 1))
@@ -323,27 +313,28 @@ mod tests {
     #[test]
     fn samples_stay_within_capacity_and_old_runs_are_dropped() {
         let stats = ProxyQualityStats::default();
+        stats.start_run("old");
+        let old = stats.run();
         stats.start_run("run");
+        let run = stats.run();
         let p = proxy("p", None);
-        for _ in 0..SAMPLE_CAPACITY + 10 {
+        let record = |run| {
             stats.record(
-                "run",
+                run,
                 std::slice::from_ref(&p),
                 uuid::Uuid::new_v4(),
                 None,
                 true,
-            );
+            )
+        };
+        for _ in 0..SAMPLE_CAPACITY + 10 {
+            record(run);
         }
-        stats.record(
-            "old",
-            std::slice::from_ref(&p),
-            uuid::Uuid::new_v4(),
-            None,
-            true,
-        );
-        let history = stats.history(proxy_id(None, "p"));
+        record(old);
         assert_eq!(
-            history.map(|h| (h.proxy.successes, h.samples.len())),
+            stats
+                .history(p.id)
+                .map(|h| (h.proxy.successes, h.samples.len())),
             Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
         );
         stats.start_run("next");

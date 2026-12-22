@@ -375,8 +375,12 @@ impl TryFrom<SocksAddr> for SocketAddr {
     }
 }
 
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug, Serialize)]
+#[derive(
+    PartialEq, Eq, Hash, Clone, Copy, Debug, Default, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all(deserialize = "lowercase"))]
 pub enum Network {
+    #[default]
     Tcp,
     Udp,
 }
@@ -513,10 +517,28 @@ pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
 /// A proxy as told apart in statistics: names are only unique per provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyRef {
+    /// Stable across restarts and reloads.
+    pub id: uuid::Uuid,
     pub name: String,
     /// The proxy provider it came from; `None` for the config's own proxies.
     pub provider: Option<String>,
     pub proto: crate::proxy::OutboundType,
+}
+
+impl ProxyRef {
+    pub fn new(
+        name: &str,
+        provider: Option<&str>,
+        proto: crate::proxy::OutboundType,
+    ) -> Self {
+        let key = format!("{}\0{name}", provider.unwrap_or_default());
+        Self {
+            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
+            name: name.to_owned(),
+            provider: provider.map(str::to_owned),
+            proto,
+        }
+    }
 }
 
 impl Session {
@@ -533,11 +555,7 @@ impl Session {
             .iter()
             .any(|p| p.name == proxy.name() && p.provider.as_deref() == provider)
         {
-            attempted.push(ProxyRef {
-                name: proxy.name().to_owned(),
-                provider: provider.map(str::to_owned),
-                proto: proxy.proto(),
-            });
+            attempted.push(ProxyRef::new(proxy.name(), provider, proxy.proto()));
         }
     }
 
@@ -680,11 +698,18 @@ impl ConnectDiagnostics {
     }
 
     pub fn snapshot(&self) -> Vec<ConnectStage> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stages
-            .clone()
+        self.with_stages(<[ConnectStage]>::to_vec)
+    }
+
+    /// Reads the stages without copying them.
+    pub fn with_stages<R>(&self, read: impl FnOnce(&[ConnectStage]) -> R) -> R {
+        read(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stages,
+        )
     }
 
     pub fn fork(&self) -> Self {
@@ -739,27 +764,30 @@ impl ConnectDiagnostics {
         });
     }
 
+    /// Returns the offset in ms when this recorded the event, `None` when it
+    /// was already there.
     pub fn record_event_once(
         &self,
         name: ConnectStageName,
         outcome: ConnectStageOutcome,
         error: Option<String>,
-    ) {
+    ) -> Option<f64> {
         let mut state = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stages.iter().any(|stage| stage.name == name) {
-            return;
+            return None;
         }
-        let offset = state.started.elapsed();
+        let offset_ms = state.started.elapsed().as_secs_f64() * 1_000.0;
         state.push_stage(ConnectStage {
             name,
-            offset_ms: offset.as_secs_f64() * 1_000.0,
+            offset_ms,
             duration_ms: 0.0,
             outcome,
             error,
         });
+        Some(offset_ms)
     }
 }
 
@@ -879,10 +907,12 @@ mod tests {
 
     #[test]
     fn a_retried_name_counts_its_last_attempt() {
-        let attempt = |name: &str, provider: &str| ProxyRef {
-            name: name.to_owned(),
-            provider: Some(provider.to_owned()),
-            proto: crate::proxy::OutboundType::Shadowsocks,
+        let attempt = |name: &str, provider: &str| {
+            ProxyRef::new(
+                name,
+                Some(provider),
+                crate::proxy::OutboundType::Shadowsocks,
+            )
         };
         let sess = Session::default();
         sess.attempted_proxies

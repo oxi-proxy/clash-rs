@@ -1,17 +1,32 @@
 use std::{io, time::Duration};
 
-use http::{HeaderMap, header};
+use http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 
 use crate::{
-    app::outbound::manager::ThreadSafeOutboundManager, proxy::AnyOutboundHandler,
-    session::SocksAddr,
+    app::outbound::manager::ThreadSafeOutboundManager,
+    proxy::AnyOutboundHandler,
+    session::{Network, Session, SocksAddr},
 };
 
-pub fn destination_addr(host: String, port: u16) -> SocksAddr {
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => SocksAddr::Ip((ip, port).into()),
-        Err(_) => SocksAddr::Domain(host, port),
+/// A destination to route, as the diagnostic endpoints take it.
+#[derive(Deserialize)]
+pub struct TargetQuery {
+    pub host: String,
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub network: Network,
+}
+
+impl TargetQuery {
+    pub fn session(self) -> Result<Session, (StatusCode, String)> {
+        let destination = SocksAddr::try_from((self.host, self.port.unwrap_or(443)))
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        Ok(Session {
+            network: self.network,
+            destination,
+            ..Default::default()
+        })
     }
 }
 
