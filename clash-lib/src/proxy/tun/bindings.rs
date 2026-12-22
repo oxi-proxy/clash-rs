@@ -1,8 +1,9 @@
 //! Refresh the shared outbound binding and upstream DNS connections.
 
-use std::io;
+use std::{io, sync::Arc};
 
 use oxi_tun::{BindingChange, LinkEvents, NetworkBindings};
+use tokio::{sync::Mutex, task::JoinHandle};
 use tracing::{debug, info};
 
 use crate::app::{
@@ -38,6 +39,7 @@ pub(crate) struct Bindings<R = ThreadSafeDNSResolver> {
     dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
     pub(super) resolver: R,
+    resets: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl<R: ResetDns> Bindings<R> {
@@ -52,6 +54,7 @@ impl<R: ResetDns> Bindings<R> {
             dispatch_iface,
             selection,
             resolver,
+            resets: Default::default(),
         }
     }
 }
@@ -91,6 +94,8 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
             return BindingChange::Unchanged;
         }
 
+        let mut resets = self.resets.lock().await;
+        resets.retain(|reset| !reset.is_finished());
         if rebound {
             info!("network changed, outbound interface is now {next}");
             // Same lock order as publishing at activation: the handle, then
@@ -105,9 +110,9 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
 
         // Accepted requests can still use this resolver after the host retires.
         let resolver = self.resolver.clone();
-        tokio::spawn(async move {
+        resets.push(tokio::spawn(async move {
             resolver.reset_connections().await;
-        });
+        }));
 
         if rebound {
             BindingChange::Rebound
@@ -175,6 +180,12 @@ mod tests {
         drop(watch);
         let restored = runtime.tun_runner.host.network_changes();
         assert!(Arc::ptr_eq(&restored.resolver, &runtime.dns_resolver));
+        let resets = std::mem::take(&mut *restored.resets.lock().await);
+        for reset in resets {
+            timeout(Duration::from_secs(3), reset)
+                .await?
+                .context("DNS reset task panicked")?;
+        }
         Ok(())
     }
 
