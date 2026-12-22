@@ -95,28 +95,7 @@ impl EnhancedResolver {
         )
     }
 
-    #[cfg(test)]
     pub(crate) async fn new(
-        cfg: Config,
-        store: ThreadSafeCacheFile,
-        mmdb: Option<PendingMmdb>,
-        outbounds: crate::proxy::utils::OutboundHandlerRegistry,
-        rule_dispatch: Option<Arc<RuleDispatch>>,
-        interface: Option<SharedOutboundInterface>,
-    ) -> Self {
-        Self::new_with_events(
-            cfg,
-            store,
-            mmdb,
-            outbounds,
-            rule_dispatch,
-            interface,
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn new_with_events(
         cfg: Config,
         store: ThreadSafeCacheFile,
         mmdb: Option<PendingMmdb>,

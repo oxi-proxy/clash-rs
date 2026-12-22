@@ -224,6 +224,7 @@ dns:
                 Default::default(),
                 None,
                 None,
+                None,
             )
             .await,
         );
@@ -686,6 +687,7 @@ async fn test_proxy_server_nameserver_initialization() {
         Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         None,
         None,
+        None,
     )
     .await;
 
@@ -742,6 +744,7 @@ async fn test_proxy_server_nameserver_without_config() {
         cache_store,
         None,
         Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        None,
         None,
         None,
     )
@@ -840,9 +843,16 @@ async fn test_proxy_server_domains_populated_from_outbounds() {
         ("proxy-ip", "1.2.3.4"),
     ]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     assert!(resolver.proxy_resolver.is_some());
     let domains = resolver.proxy_server_domains.as_ref().expect(
@@ -868,9 +878,16 @@ async fn test_proxy_server_domain_resolved_via_proxy_nameserver() {
     // Register "one.one.one.one" as a proxy server domain.
     let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     // Sanity: the trie was built
     assert!(resolver.proxy_server_domains.is_some());
@@ -913,9 +930,16 @@ async fn test_proxy_server_domains_tracked_without_proxy_nameserver() {
     config.proxy_server_nameserver = None;
     let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     assert!(resolver.is_proxy_server_domain("proxy.example.com"));
     assert!(!resolver.is_proxy_server_domain("target.example.com"));
@@ -939,9 +963,16 @@ async fn test_proxy_server_domain_never_uses_fake_ip() {
     config.ipv6 = true;
     let outbounds = make_outbound_registry(&[("proxy", "Proxy.Example.COM.")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     assert!(resolver.fake_ip_enabled());
     assert!(resolver.fake_dns_for("proxy.example.com").is_none());
@@ -995,9 +1026,16 @@ async fn test_fake_ip_lookup_skipped_for_proxy_server_domain() {
     };
     let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     let result = tokio::time::timeout(
         Duration::from_millis(500),
@@ -1078,6 +1116,7 @@ async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
             ThreadSafeCacheFile::new("", false),
             None,
             Default::default(),
+            None,
             None,
             None,
         )
@@ -1446,6 +1485,7 @@ async fn test_nameserver_policy_without_fallback_matches_policy() {
         cache_store,
         None,
         Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        None,
         None,
         None,
     )
@@ -1940,6 +1980,7 @@ async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
             Default::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -1978,6 +2019,7 @@ async fn providers_keep_the_main_resolver_without_proxied_nameservers()
         ),
         None,
         Default::default(),
+        None,
         None,
         None,
     )

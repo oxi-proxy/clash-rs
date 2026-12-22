@@ -33,7 +33,7 @@ pub(crate) async fn new(
     if cfg.enable {
         match store {
             Some(store) => Arc::new(
-                EnhancedResolver::new_with_events(
+                EnhancedResolver::new(
                     cfg,
                     store,
                     mmdb,

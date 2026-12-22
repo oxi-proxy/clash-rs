@@ -2127,6 +2127,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                None,
             )
             .await,
         );
@@ -2301,6 +2302,7 @@ mod tests {
                 ThreadSafeCacheFile::new("", false),
                 None,
                 Default::default(),
+                None,
                 None,
                 None,
             )
