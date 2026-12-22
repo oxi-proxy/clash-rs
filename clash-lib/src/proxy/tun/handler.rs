@@ -24,10 +24,8 @@ use tracing::debug;
 
 #[derive(Clone)]
 pub(crate) struct ClashHost {
-    interface: SharedOutboundInterface,
-    selection: InterfaceSelection,
+    bindings: Bindings,
     dispatcher: Arc<Dispatcher>,
-    resolver: ThreadSafeDNSResolver,
     hijack: TunDnsHijack,
     mark: Option<SocketMark>,
 }
@@ -41,10 +39,13 @@ impl TunRunner {
         resolver: ThreadSafeDNSResolver,
     ) -> Self {
         let host = ClashHost {
-            interface,
-            selection,
+            bindings: Bindings::new(
+                interface,
+                dispatcher.default_interface().clone(),
+                selection,
+                resolver,
+            ),
             dispatcher,
-            resolver,
             hijack: cfg.dns_interception.clone(),
             mark: cfg.so_mark,
         };
@@ -61,12 +62,7 @@ impl TunHost for ClashHost {
     }
 
     fn network_changes(&self) -> Self::Network {
-        Bindings::new(
-            self.interface.clone(),
-            self.dispatcher.default_interface().clone(),
-            self.selection.clone(),
-            self.resolver.clone(),
-        )
+        self.bindings.clone()
     }
 }
 
@@ -77,8 +73,8 @@ impl HandlerFactory for ClashHost {
         Generation {
             state: Arc::new(GenerationState {
                 dispatcher: self.dispatcher.clone(),
-                interface: self.interface.read().await.clone(),
-                resolver: self.resolver.clone(),
+                interface: self.bindings.iface.read().await.clone(),
+                resolver: self.bindings.resolver.clone(),
                 mark: self.mark,
                 hijack: self.hijack.clone(),
                 tcp_dns: Arc::new(Semaphore::new(dns::MAX_TCP_SESSIONS)),

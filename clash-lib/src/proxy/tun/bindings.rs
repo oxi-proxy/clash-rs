@@ -1,9 +1,9 @@
 //! Refresh the shared outbound binding and upstream DNS connections.
 
-use std::io;
+use std::{io, sync::Arc};
 
 use oxi_tun::{BindingChange, LinkEvents, NetworkBindings};
-use tokio::task::JoinSet;
+use tokio::{sync::Mutex, task::JoinSet};
 use tracing::{debug, info};
 
 use crate::app::{
@@ -32,13 +32,15 @@ impl ResetDns for ThreadSafeDNSResolver {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Bindings<R = ThreadSafeDNSResolver> {
-    iface: SharedOutboundInterface,
+    pub(super) iface: SharedOutboundInterface,
     /// What the dispatcher uses, published with `iface`.
     dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
-    resolver: R,
-    resets: JoinSet<()>,
+    pub(super) resolver: R,
+    // A failed reload restores the same resolver with a new watch.
+    resets: Arc<Mutex<JoinSet<()>>>,
 }
 
 impl<R: ResetDns> Bindings<R> {
@@ -53,7 +55,7 @@ impl<R: ResetDns> Bindings<R> {
             dispatch_iface,
             selection,
             resolver,
-            resets: JoinSet::new(),
+            resets: Default::default(),
         }
     }
 }
@@ -93,6 +95,8 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
             return BindingChange::Unchanged;
         }
 
+        // Leave no cancellation point between publication and scheduling.
+        let mut resets = self.resets.lock().await;
         if rebound {
             info!("network changed, outbound interface is now {next}");
             // Same lock order as publishing at activation: the handle, then
@@ -105,11 +109,10 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
             info!("network changed on outbound interface {}", next.name);
         }
 
-        // A DNS client in the middle of reconnecting holds its lock for
-        // seconds; that must not hold up the rebind.
+        // Resetting busy clients must not hold up the rebind.
         let resolver = self.resolver.clone();
-        while self.resets.try_join_next().is_some() {}
-        self.resets.spawn(async move {
+        while resets.try_join_next().is_some() {}
+        resets.spawn(async move {
             resolver.reset_connections().await;
         });
 
@@ -123,7 +126,7 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
 
     use anyhow::Context;
     #[cfg(not(target_os = "freebsd"))]
@@ -175,9 +178,13 @@ mod tests {
         assert!(matches!(watch.selection, InterfaceSelection::Explicit(_)));
         assert!(Arc::ptr_eq(&watch.resolver, &runtime.dns_resolver));
         assert_eq!(watch.refresh(true).await, BindingChange::Reset);
-        timeout(Duration::from_secs(3), watch.resets.join_next())
+        // Suspend the watch before the reset gets a chance to run.
+        drop(watch);
+        let restored = runtime.tun_runner.host.network_changes();
+        let mut resets = restored.resets.lock().await;
+        timeout(Duration::from_secs(3), resets.join_next())
             .await?
-            .context("network change did not start a DNS reset")??;
+            .context("suspending the watch lost the pending DNS reset")??;
         Ok(())
     }
 
@@ -250,7 +257,7 @@ mod tests {
             }
             let first = rx.recv().await.context("missing rebind reset")?;
             assert_eq!(watch.refresh(false).await, BindingChange::Unchanged);
-            assert_eq!(watch.resets.len(), 1);
+            assert_eq!(watch.resets.lock().await.len(), 1);
             assert_eq!(watch.refresh(true).await, BindingChange::Reset);
             let second = rx.recv().await.context("missing flap reset")?;
             *iface.write().await = Some(previous);
