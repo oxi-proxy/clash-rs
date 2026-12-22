@@ -19,12 +19,14 @@ struct Script {
     sources: VecDeque<io::Result<Channel>>,
     outcomes: VecDeque<BindingChange>,
     inspections: Vec<bool>,
+    opens: usize,
 }
 
 impl NetworkBindings for Script {
     type Source = Channel;
 
     fn open(&mut self) -> io::Result<Channel> {
+        self.opens += 1;
         self.sources.pop_front().ok_or(io::ErrorKind::Unsupported)?
     }
 
@@ -100,6 +102,7 @@ async fn unsupported_initial_open_stays_disabled() -> anyhow::Result<()> {
         ..Default::default()
     });
     assert!(timeout(REOPEN_FIRST * 2, watch.rebound()).await.is_err());
+    assert_eq!(watch.bindings.opens, 1);
     assert!(watch.bindings.sources.is_empty());
     Ok(())
 }
