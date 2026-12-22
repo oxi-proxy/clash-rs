@@ -172,10 +172,13 @@ fn stream_core_events(
             }
             let mut last_id = since;
             let (history, oldest) = events.replay_after(last_id);
-            if send_event_replay(&mut socket, history, oldest, &mut last_id)
+            if send_event_replay(&mut socket, history, oldest, &mut last_id, &mut revoked)
                 .await
                 .is_err()
             {
+                return;
+            }
+            if *revoked.borrow() {
                 return;
             }
             loop {
@@ -187,7 +190,10 @@ fn stream_core_events(
                 if let Some(message) = incoming.1 {
                     match message {
                         Some(Ok(Message::Ping(payload))) => {
-                            if socket.send(Message::Pong(payload)).await.is_err() {
+                            if tokio::select! {
+                                result = socket.send(Message::Pong(payload)) => result.is_err(),
+                                _ = revoked.changed() => true,
+                            } {
                                 break;
                             }
                         }
@@ -209,10 +215,14 @@ fn stream_core_events(
                             history,
                             oldest,
                             &mut last_id,
+                            &mut revoked,
                         )
                         .await
                         .is_err()
                         {
+                            break;
+                        }
+                        if *revoked.borrow() {
                             break;
                         }
                         continue;
@@ -226,7 +236,10 @@ fn stream_core_events(
                 let Ok(body) = serde_json::to_string(&event) else {
                     continue;
                 };
-                if socket.send(Message::Text(body.into())).await.is_err() {
+                if tokio::select! {
+                    result = socket.send(Message::Text(body.into())) => result.is_err(),
+                    _ = revoked.changed() => true,
+                } {
                     break;
                 }
             }
@@ -239,6 +252,7 @@ async fn send_event_replay(
     history: Vec<CoreEvent>,
     oldest: Option<u64>,
     last_id: &mut u64,
+    revoked: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), axum::Error> {
     if let Some(oldest) = oldest
         && oldest > last_id.saturating_add(1)
@@ -252,7 +266,10 @@ async fn send_event_replay(
             "source": "event_bus",
             "data": { "firstAvailableId": oldest },
         });
-        socket.send(Message::Text(gap.to_string().into())).await?;
+        tokio::select! {
+            result = socket.send(Message::Text(gap.to_string().into())) => result?,
+            _ = revoked.changed() => return Ok(()),
+        }
         *last_id = oldest - 1;
     }
     for event in history {
@@ -262,7 +279,10 @@ async fn send_event_replay(
         let Ok(body) = serde_json::to_string(&event) else {
             continue;
         };
-        socket.send(Message::Text(body.into())).await?;
+        tokio::select! {
+            result = socket.send(Message::Text(body.into())) => result?,
+            _ = revoked.changed() => return Ok(()),
+        }
         *last_id = event.id;
     }
     Ok(())

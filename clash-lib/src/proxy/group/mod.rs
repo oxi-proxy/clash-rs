@@ -98,6 +98,7 @@ async fn picked<G: SelectingGroup + ?Sized>(
         .pick(sess, udp)
         .await
         .ok_or_else(|| io::Error::other(format!("no proxy found for {name}")))?;
+    sess.record_proxy_attempt(proxy.name());
     debug!("{name} use proxy {}", proxy.name());
     Ok(proxy)
 }

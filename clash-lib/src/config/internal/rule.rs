@@ -544,7 +544,7 @@ impl RuleType {
             )));
         }
 
-        let mut preview_line = if payload.is_empty() {
+        let mut preview_line = if proto == "MATCH" {
             format!("{proto},{target}")
         } else {
             format!("{proto},{payload},{target}")

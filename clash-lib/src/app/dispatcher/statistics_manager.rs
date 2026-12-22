@@ -622,7 +622,13 @@ impl Manager {
             .iter()
             .find(|stage| stage.name == ConnectStageName::OutboundConnect)
             .map(|stage| stage.duration_ms);
-        if let Ok(mut quality) = self.proxy_quality.lock() {
+        let current_run_id = self
+            .proxy_quality_run_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current_run_id.as_str() == info.quality_run_id
+            && let Ok(mut quality) = self.proxy_quality.lock()
+        {
             for proxy in &info.proxy_chain {
                 let entry = quality.entry(proxy.clone()).or_default();
                 entry.successes += 1;
@@ -640,6 +646,7 @@ impl Manager {
                 trim_quality_samples(&mut entry.recent_samples);
             }
         }
+        drop(current_run_id);
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
@@ -762,7 +769,14 @@ impl Manager {
         }
     }
 
-    pub fn record_proxy_failure(&self, proxy: &str) {
+    pub fn record_proxy_failure(&self, proxy: &str, run_id: &str) {
+        let current_run_id = self
+            .proxy_quality_run_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current_run_id.as_str() != run_id {
+            return;
+        }
         if let Ok(mut quality) = self.proxy_quality.lock() {
             let entry = quality.entry(proxy.to_owned()).or_default();
             entry.failures += 1;

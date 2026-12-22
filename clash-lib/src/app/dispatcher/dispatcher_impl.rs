@@ -226,7 +226,8 @@ impl Dispatcher {
             &Ok(()),
         );
 
-        let attempted_chain = active_chain(&handler).await;
+        sess.record_proxy_attempt(&outbound_name);
+        let quality_run_id = self.manager.proxy_quality_run_id();
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -241,11 +242,8 @@ impl Dispatcher {
                 .map_err(|err| std::io::Error::other(err.to_string())),
         );
         if let Err(err) = &connect_result {
-            let mut recorded = std::collections::HashSet::new();
-            for proxy in &attempted_chain {
-                if recorded.insert(proxy.name()) {
-                    self.manager.record_proxy_failure(proxy.name());
-                }
+            for proxy in sess.attempted_proxy_names() {
+                self.manager.record_proxy_failure(&proxy, &quality_run_id);
             }
             self.manager
                 .record_failed_connection(&sess, err.to_string());
@@ -821,7 +819,8 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    let attempted_chain = active_chain(&handler).await;
+    sess.record_proxy_attempt(handler.name());
+    let quality_run_id = manager.proxy_quality_run_id();
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
@@ -836,11 +835,8 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
-            let mut recorded = std::collections::HashSet::new();
-            for proxy in &attempted_chain {
-                if recorded.insert(proxy.name()) {
-                    manager.record_proxy_failure(proxy.name());
-                }
+            for proxy in sess.attempted_proxy_names() {
+                manager.record_proxy_failure(&proxy, &quality_run_id);
             }
             manager.record_failed_connection(&sess, err.to_string());
             let rule = rule

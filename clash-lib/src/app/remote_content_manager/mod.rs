@@ -76,6 +76,7 @@ fn push_delay(history: &mut VecDeque<DelayHistory>, delay: DelayHistory) {
 
 struct ProxyState {
     alive: bool,
+    observed: bool,
     /// Tests against any URL.
     delay_history: VecDeque<DelayHistory>,
     url_health: hashlink::LruCache<String, UrlHealth>,
@@ -103,6 +104,7 @@ impl Default for ProxyState {
         Self {
             // Until a test fails.
             alive: true,
+            observed: false,
             delay_history: VecDeque::new(),
             url_health: hashlink::LruCache::new(MAX_TEST_URLS),
             consecutive_failures: 0,
@@ -474,7 +476,7 @@ impl ProxyHealth {
             .read()
             .await
             .get(proxy)
-            .map(|state| state.alive)
+            .and_then(|state| state.observed.then_some(state.alive))
     }
 
     #[cfg(test)]
@@ -573,6 +575,7 @@ impl ProxyHealth {
         let mut entry = state.entry(proxy);
         let changed = entry.alive != alive;
         entry.alive = alive;
+        entry.observed = true;
         // Reset consecutive failures on success
         if alive {
             entry.consecutive_failures = 0;

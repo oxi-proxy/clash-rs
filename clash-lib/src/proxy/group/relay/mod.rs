@@ -132,6 +132,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let (last, connector) = self.last_hop(sess).await?;
+        sess.record_proxy_attempt(last.name());
         let Some(connector) = connector else {
             let stream = last.connect_stream(sess, resolver).await?;
             return Ok(stream.through(self.name()));
@@ -148,6 +149,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         let (last, connector) = self.last_hop(sess).await?;
+        sess.record_proxy_attempt(last.name());
         let Some(connector) = connector else {
             let datagram = last.connect_datagram(sess, resolver).await?;
             return Ok(datagram.through(self.name()));

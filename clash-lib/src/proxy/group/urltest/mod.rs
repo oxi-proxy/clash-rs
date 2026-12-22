@@ -560,7 +560,7 @@ impl Handler {
                     "group": self.name(),
                     "from": from,
                     "to": selected.name(),
-                    "reason": if current_tripped { "circuit_breaker" } else if current_missing { "current_node_missing" } else { "latency" },
+                    "reason": if current_missing { "current_node_missing" } else if current_tripped { "circuit_breaker" } else { "latency" },
                     "delayMs": u64::try_from(selected_delay.as_millis()).ok(),
                 }),
             );

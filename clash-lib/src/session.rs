@@ -503,6 +503,28 @@ pub struct Session {
     /// Shared timing data for one proxied connection.
     #[serde(skip)]
     pub connect_diagnostics: ConnectDiagnostics,
+    /// Proxy handlers actually entered while dialing this session.
+    #[serde(skip)]
+    pub(crate) attempted_proxies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Session {
+    pub(crate) fn record_proxy_attempt(&self, proxy: &str) {
+        let mut attempted = self
+            .attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !attempted.iter().any(|name| name == proxy) {
+            attempted.push(proxy.to_owned());
+        }
+    }
+
+    pub(crate) fn attempted_proxy_names(&self) -> Vec<String> {
+        self.attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -760,6 +782,7 @@ impl Default for Session {
             inbound_user: None,
             process: None,
             connect_diagnostics: ConnectDiagnostics::default(),
+            attempted_proxies: Default::default(),
         }
     }
 }
