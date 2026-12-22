@@ -2228,6 +2228,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostics_route_respects_modes_and_explicit_proxy()
+    -> anyhow::Result<()> {
+        use crate::app::{dns::MockClashResolver, router::Router};
+
+        let router = Arc::new(Router::new(
+            vec!["MATCH,rule-outbound".parse()?],
+            HashMap::new(),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )?);
+        let default_interface = SharedOutboundInterface::default();
+        let cases = [
+            (RunMode::Rule, None, "rule-outbound", true),
+            (RunMode::Direct, None, "DIRECT", false),
+            (RunMode::Global, None, "GLOBAL", false),
+            (RunMode::Rule, Some("fixed-proxy"), "fixed-proxy", false),
+        ];
+
+        for (mode, proxy, expected_target, expected_rule) in cases {
+            let mut session = Session::default();
+            let (target, rule) =
+                route_session(&mut session, mode, &router, &default_interface, proxy)
+                    .await;
+            assert_eq!(target, expected_target);
+            assert_eq!(rule.is_some(), expected_rule);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sessions_without_an_interface_get_the_default() -> anyhow::Result<()> {
         use crate::app::{
             dns::MockClashResolver,

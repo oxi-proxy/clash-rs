@@ -311,6 +311,62 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_quality_attributes_response_to_latest_attempt_in_current_run()
+    -> anyhow::Result<()> {
+        let stats = ProxyQualityStats::default();
+        let leaf = proxy("node", Some("provider"));
+        let group = ProxyRef::new("group", None, OutboundType::Fallback);
+        let chain = [group.clone(), leaf.clone()];
+        let connection = uuid::Uuid::new_v4();
+
+        stats.start_run("old");
+        let old_run = stats.run();
+        stats.record(old_run, &chain, connection, Some(99.0), true);
+        stats.start_run("current");
+        let run = stats.run();
+        stats.record(run, &chain, connection, None, false);
+        stats.record(run, &chain, connection, Some(10.0), true);
+        let later = uuid::Uuid::new_v4();
+        stats.record(run, &chain, later, Some(30.0), true);
+        stats.record_first_response(old_run, &chain, connection, 99.0);
+        stats.record_first_response(run, &chain, connection, 40.0);
+        stats.record_first_response(run, &chain, later, 60.0);
+
+        stats.start_run("current");
+        assert_eq!(stats.run(), run);
+        for proxy in &chain {
+            let history = stats
+                .history(proxy.id)
+                .ok_or_else(|| anyhow::anyhow!("missing history for {}", proxy.name))?;
+            assert_eq!(history.run_id, "current");
+            let summary = history.proxy;
+            assert_eq!(summary.is_group, proxy.id == group.id);
+            assert_eq!(
+                (summary.sample_count, summary.successes, summary.failures),
+                (3, 2, 1)
+            );
+            assert_eq!(summary.success_rate, 2.0 / 3.0);
+            assert_eq!(summary.connect_samples, 2);
+            assert_eq!(summary.connect_duration_ms_average, Some(20.0));
+            assert_eq!(summary.first_response_samples, 2);
+            assert_eq!(summary.first_response_ms_average, Some(50.0));
+            assert_eq!(
+                history
+                    .samples
+                    .iter()
+                    .map(|s| (s.id, s.success, s.first_response_ms))
+                    .collect::<Vec<_>>(),
+                [
+                    (connection, false, None),
+                    (connection, true, Some(40.0)),
+                    (later, true, Some(60.0)),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn samples_stay_within_capacity_and_old_runs_are_dropped() {
         let stats = ProxyQualityStats::default();
         stats.start_run("old");

@@ -599,6 +599,54 @@ mod tests {
         tests::initialize,
     };
 
+    #[tokio::test]
+    async fn diagnostics_preview_matches_candidate_in_order_without_applying_it()
+    -> anyhow::Result<()> {
+        use crate::session::{Network, SocksAddr};
+
+        let router = super::Router::new(
+            vec!["MATCH,DIRECT".parse()?],
+            Default::default(),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )?;
+        let make_session = |network| Session {
+            network,
+            destination: SocksAddr::Domain("example.test".into(), 443),
+            ..Default::default()
+        };
+        let specific = "AND,((DOMAIN,example.test),(NETWORK,UDP)),REJECT";
+        let candidates: Vec<RuleType> = vec![specific.parse()?, "MATCH,PROXY".parse()?];
+
+        let (target, rule) = router
+            .preview_rules(&mut make_session(Network::Udp), candidates.clone())
+            .await?;
+        assert_eq!(target, "REJECT");
+        let rule = rule.ok_or_else(|| anyhow::anyhow!("missing matching rule"))?;
+        let metadata = serde_json::to_value(rule.as_map())?;
+        assert_eq!(metadata["preview"], specific);
+
+        let mut tcp = make_session(Network::Tcp);
+        assert_eq!(router.preview_rules(&mut tcp, candidates).await?.0, "PROXY");
+        let (target, rule) =
+            router.preview_rules(&mut tcp, vec![specific.parse()?]).await?;
+        assert_eq!(target, "MATCH");
+        assert!(rule.is_none());
+
+        let missing_provider = vec!["RULE-SET,missing,REJECT".parse()?];
+        assert!(
+            router
+                .preview_rules(&mut tcp, missing_provider)
+                .await
+                .is_err()
+        );
+        assert_eq!(router.match_route(&mut tcp).await.0, "DIRECT");
+        Ok(())
+    }
+
     #[test]
     fn test_interface_metadata_is_mapped() -> anyhow::Result<()> {
         let entry = super::map_rule_entry(

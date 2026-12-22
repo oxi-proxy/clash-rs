@@ -338,6 +338,46 @@ mod tests {
         received
     }
 
+    #[tokio::test]
+    async fn diagnostics_websocket_reports_gap_before_retained_history()
+    -> anyhow::Result<()> {
+        use crate::app::events::{EventPublisher, EventSeverity};
+
+        let publisher = EventPublisher::new(3);
+        for id in 1..=5 {
+            publisher.publish("test.event", EventSeverity::Info, "test", json!(id));
+        }
+        let run_id = publisher.run_id().to_owned();
+        let handler = move |ws| {
+            stream_core_events(
+                ws,
+                publisher.subscribe(),
+                publisher.reader(),
+                publisher.subscribe_revocation(),
+                1,
+            )
+        };
+        let received =
+            tokio::time::timeout(Duration::from_secs(3), messages(handler, 4))
+                .await??;
+        let frames = received
+            .iter()
+            .map(|body| serde_json::from_str::<serde_json::Value>(body))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0]["type"], "events.gap");
+        assert_eq!(frames[0]["id"], 2);
+        assert_eq!(frames[0]["data"]["firstAvailableId"], 3);
+        for (frame, id) in frames[1..].iter().zip(3..=5) {
+            assert_eq!(frame["runId"], run_id.as_str());
+            assert_eq!(frame["type"], "test.event");
+            assert_eq!(frame["id"], id);
+            assert_eq!(frame["data"], id);
+        }
+        assert_eq!(frames[0]["runId"], run_id.as_str());
+        Ok(())
+    }
+
     /// `interval=0` used to panic, which aborts a release build.
     #[tokio::test]
     async fn zero_interval_keeps_streaming() -> anyhow::Result<()> {

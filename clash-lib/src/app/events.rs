@@ -177,3 +177,72 @@ impl EventReader {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn diagnostics_event_history_replays_in_order() -> anyhow::Result<()> {
+        let publisher = EventPublisher::new(2);
+        let reader = publisher.reader();
+        assert_eq!(reader.replay_after(0).1, None);
+
+        for value in 1..=3 {
+            publisher.publish("test.event", EventSeverity::Info, "test", json!(value));
+        }
+        let mut live = publisher.subscribe();
+        publisher.publish("test.event", EventSeverity::Warning, "test", json!(4));
+        let live = live.try_recv()?;
+
+        let (replay, oldest) = reader.replay_after(0);
+        assert_eq!(oldest, Some(3));
+        assert_eq!(replay.iter().map(|e| e.id).collect::<Vec<_>>(), [3, 4]);
+        let (after_three, oldest) = reader.replay_after(3);
+        assert_eq!(oldest, Some(3));
+        assert_eq!(
+            serde_json::to_value(&after_three)?,
+            json!([serde_json::to_value(&live)?])
+        );
+        assert!(reader.replay_after(4).0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_event_rate_limit_is_per_key_and_revocation_is_sticky() {
+        let publisher = EventPublisher::new(0);
+        let watcher = publisher.subscribe_revocation();
+        assert!(!*watcher.borrow());
+
+        let publish = |key, data| {
+            publisher.publish_rate_limited(
+                key,
+                Duration::from_secs(60),
+                "test.event",
+                EventSeverity::Info,
+                "test",
+                json!(data),
+            );
+        };
+        publish("a", "first");
+        publish("a", "suppressed");
+        assert_eq!(
+            publisher.reader().replay_after(0).0.first().map(|e| &e.data),
+            Some(&json!("first"))
+        );
+        publish("b", "independent");
+        let (history, oldest) = publisher.reader().replay_after(0);
+        assert_eq!(oldest, Some(2));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].data, json!("independent"));
+
+        publisher.revoke();
+        assert!(*watcher.borrow());
+        assert!(*publisher.subscribe_revocation().borrow());
+        let next = EventPublisher::default();
+        assert_ne!(next.run_id(), publisher.run_id());
+        assert!(!*next.subscribe_revocation().borrow());
+        assert!(next.reader().replay_after(0).0.is_empty());
+    }
+}
