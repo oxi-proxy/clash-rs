@@ -510,6 +510,9 @@ pub struct Session {
     /// Proxy handlers actually entered while dialing this session.
     #[serde(skip)]
     pub(crate) attempted_proxies: AttemptedProxies,
+    /// The quality statistics run current when the dial started.
+    #[serde(skip)]
+    pub(crate) quality_run: u64,
 }
 
 pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
@@ -847,6 +850,7 @@ impl Default for Session {
             process: None,
             connect_diagnostics: ConnectDiagnostics::default(),
             attempted_proxies: Default::default(),
+            quality_run: 0,
         }
     }
 }

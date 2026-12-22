@@ -30,7 +30,6 @@ impl Tracker {
         rule: Option<&dyn RuleMatcher>,
     ) -> (Self, Receiver<()>) {
         let (close, closed) = channel();
-        let quality_run = manager.proxy_quality().run();
         let quality_proxies = sess.proxies_in_chain(&proxy_chain);
         let info = Arc::new(TrackerInfo {
             uuid: uuid::Uuid::new_v4(),
@@ -39,7 +38,6 @@ impl Tracker {
             rule: rule.map(|x| x.type_name().to_owned()).unwrap_or_default(),
             rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
             proxy_chain,
-            quality_run,
             quality_proxies,
             ..Default::default()
         });
@@ -67,14 +65,17 @@ impl Tracker {
 
     /// Bytes received from the outbound.
     pub fn download(&self, n: usize) {
-        if n > 0 && !self.first_response_recorded.load(Ordering::Relaxed) {
-            self.record_first_response();
+        if n > 0 {
+            self.response_received();
         }
         self.info.account_download(&self.manager, n);
     }
 
-    fn record_first_response(&self) {
-        if self.first_response_recorded.swap(true, Ordering::AcqRel) {
+    /// A reply arrived, even one with no payload such as an empty datagram.
+    pub(crate) fn response_received(&self) {
+        if self.first_response_recorded.load(Ordering::Relaxed)
+            || self.first_response_recorded.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         if let Some(offset_ms) = self
@@ -88,7 +89,7 @@ impl Tracker {
             )
         {
             self.manager.proxy_quality().record_first_response(
-                self.info.quality_run,
+                self.info.session_holder.quality_run,
                 &self.info.quality_proxies,
                 self.info.uuid,
                 offset_ms,

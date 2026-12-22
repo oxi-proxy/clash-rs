@@ -295,12 +295,11 @@ impl Handler {
             .clone()
     }
 
-    fn set_current(&self, name: &str) {
+    /// The node it replaced, if this changed the current node.
+    fn set_current(&self, name: &str) -> Option<Option<String>> {
         let mut current =
             self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.as_deref() != Some(name) {
-            *current = Some(name.to_owned());
-        }
+        (current.as_deref() != Some(name)).then(|| current.replace(name.to_owned()))
     }
 
     /// Select fastest node, including adaptive tolerance + traffic skip + force
@@ -352,7 +351,6 @@ impl Handler {
         // Look the current node up by name. If it was removed (e.g. by a
         // provider refresh), treat it as dead so the fastest node takes over.
         let current_name = self.current_name();
-        let had_current = current_name.is_some();
         let (current_fastest_index, current_missing) = match current_name.as_deref()
         {
             None => (0, false),
@@ -420,18 +418,14 @@ impl Handler {
         let force_switch = self.force_switch.swap(false, Ordering::Relaxed);
         if force_switch {
             if let Some((fastest_index, fastest_delay)) = fastest {
-                let from = current_name.clone().unwrap_or_else(|| {
-                    proxies[current_fastest_index].name().to_owned()
-                });
-                let to = proxies[fastest_index].name().to_owned();
                 warn!(
                     fastest = %proxies[fastest_index].name(),
                     delay = ?fastest_delay,
                     from = %proxies[current_fastest_index].name(),
                     "force_switch: manual test triggered, selecting fastest"
                 );
-                self.set_current(proxies[fastest_index].name());
-                if had_current && from != to {
+                let to = proxies[fastest_index].name();
+                if let Some(Some(from)) = self.set_current(to) {
                     self.proxy_health.publish_event(
                         "proxy.group_switched",
                         crate::app::events::EventSeverity::Info,
@@ -526,7 +520,7 @@ impl Handler {
         }
 
         let selected = &proxies[selected_index];
-        self.set_current(selected.name());
+        let replaced = self.set_current(selected.name());
         let selected_delay = if selected_index == fastest_index {
             fastest_delay
         } else {
@@ -549,10 +543,7 @@ impl Handler {
                 "switched node"
             );
         }
-        if switched && had_current {
-            let from = current_name
-                .as_deref()
-                .unwrap_or_else(|| proxies[current_fastest_index].name());
+        if let Some(Some(from)) = replaced {
             self.proxy_health.publish_event(
                 "proxy.group_switched",
                 crate::app::events::EventSeverity::Info,

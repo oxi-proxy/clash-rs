@@ -93,8 +93,6 @@ pub struct TrackerInfo {
     pub user_download: AtomicU64,
     #[serde(skip)]
     pub(crate) last_activity: AtomicU64,
-    #[serde(skip)]
-    pub(crate) quality_run: u64,
     /// The proxies of `proxy_chain`, as told apart in quality statistics.
     #[serde(skip)]
     pub(crate) quality_proxies: Vec<ProxyRef>,
@@ -693,7 +691,7 @@ impl Manager {
             .with_stages(ConnectionTimings::from_stages)
             .outbound_connect_ms;
         self.proxy_quality.record(
-            info.quality_run,
+            info.session_holder.quality_run,
             &info.quality_proxies,
             info.uuid,
             connect_ms,
@@ -773,7 +771,7 @@ impl Manager {
         let error = error.into();
         let id = uuid::Uuid::new_v4();
         self.proxy_quality.record(
-            self.proxy_quality.run(),
+            session.quality_run,
             &session.attempted_proxies(),
             id,
             None,
@@ -1365,6 +1363,34 @@ mod tests {
             outcome,
             error: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_dial_from_before_a_reload_is_not_counted_in_the_new_run() {
+        let mgr = Manager::new();
+        mgr.proxy_quality().start_run("old");
+        let mut sess = Session {
+            quality_run: mgr.proxy_quality().run(),
+            ..Default::default()
+        };
+        let proxy =
+            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        sess.attempted_proxies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(proxy.clone());
+        mgr.proxy_quality().start_run("new");
+        mgr.record_failed_connection(&sess, "connection refused");
+        assert!(mgr.proxy_quality().history(proxy.id).is_none());
+
+        sess.quality_run = mgr.proxy_quality().run();
+        mgr.record_failed_connection(&sess, "connection refused");
+        assert_eq!(
+            mgr.proxy_quality()
+                .history(proxy.id)
+                .map(|h| h.proxy.failures),
+            Some(1)
+        );
     }
 
     #[test]

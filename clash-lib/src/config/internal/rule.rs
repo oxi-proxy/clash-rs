@@ -553,6 +553,14 @@ impl RuleType {
             preview_line.push(',');
             preview_line.push_str(param);
         }
+        // Composite rules may span lines; keep the preview one rule per line.
+        if preview_line.contains('\n') {
+            preview_line = preview_line
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
         Ok(Self {
             kind,
             options,
@@ -636,6 +644,20 @@ mod tests {
         ] {
             assert!(process_path_warning(path).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_multiline_composite_previews_as_one_line() -> Result<(), Error> {
+        let rule = RuleType::try_from(
+            "AND,((DOMAIN,example.com),\n  (NETWORK,UDP)),REJECT".to_string(),
+        )?;
+        assert_eq!(
+            rule.preview_line(),
+            "AND,((DOMAIN,example.com), (NETWORK,UDP)),REJECT"
+        );
+        let reparsed = RuleType::try_from(rule.preview_line().to_owned())?;
+        assert_eq!(reparsed.preview_line(), rule.preview_line());
+        Ok(())
     }
 
     #[test]

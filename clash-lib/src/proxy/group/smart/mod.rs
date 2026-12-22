@@ -492,6 +492,10 @@ impl Handler {
                     // proxy is guaranteed to be new.  Record it now so the
                     // next iteration skips it even if scoring changes.
                     tried.insert(name.clone());
+                    sess.record_proxy_attempt(
+                        proxy.as_ref(),
+                        self.group.provider_of(&proxy).await,
+                    );
 
                     let start = Instant::now();
                     match proxy.connect_stream(sess, resolver.clone()).await {

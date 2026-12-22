@@ -226,6 +226,7 @@ impl Dispatcher {
             &Ok(()),
         );
 
+        sess.quality_run = self.manager.proxy_quality().run();
         sess.record_proxy_attempt(handler.as_ref(), None);
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
@@ -808,7 +809,7 @@ async fn route_udp_flow(
 #[allow(clippy::too_many_arguments)]
 async fn connect_udp_association(
     handler: AnyOutboundHandler,
-    sess: Session,
+    mut sess: Session,
     resolver: ThreadSafeDNSResolver,
     manager: Arc<Manager>,
     dial_failures: DialFailures,
@@ -818,6 +819,7 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
+    sess.quality_run = manager.proxy_quality().run();
     sess.record_proxy_attempt(handler.as_ref(), None);
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
@@ -984,6 +986,7 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
+                tracker.response_received();
                 tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.
