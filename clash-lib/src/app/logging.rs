@@ -119,10 +119,15 @@ pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
         .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
     static RELOAD: Mutex<()> = Mutex::new(());
     let _reload = RELOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    // `reload` also sets `log`'s level, which a host logger owns.
+    let host_level = (!guard.owns_log).then(tracing_log::log::max_level);
     guard
         .filter
         .reload(runtime_log_filter(&guard.runtime_base, level)?)?;
-    guard.sync_log_max_level();
+    match host_level {
+        Some(level) => tracing_log::log::set_max_level(level),
+        None => guard.sync_log_max_level(),
+    }
     Ok(())
 }
 
