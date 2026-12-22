@@ -14,8 +14,8 @@ use serde_json::json;
 
 use crate::{
     RuntimeComponents,
-    app::api::AppState,
-    session::{Network, Session, SocksAddr},
+    app::api::{AppState, handlers::utils::destination_addr},
+    session::{Network, Session},
 };
 
 #[derive(Clone)]
@@ -84,7 +84,7 @@ async fn preview_candidate_rules(
         .clone();
     let mut session = Session {
         network,
-        destination: SocksAddr::Domain(request.host, request.port.unwrap_or(443)),
+        destination: destination_addr(request.host, request.port.unwrap_or(443)),
         ..Default::default()
     };
     match components.router.preview_rules(&mut session, rules).await {
@@ -122,7 +122,7 @@ async fn preview_rule(
                 .into_response();
         }
     };
-    let destination = SocksAddr::Domain(query.host, query.port.unwrap_or(443));
+    let destination = destination_addr(query.host, query.port.unwrap_or(443));
     let mut session = Session {
         network,
         destination,

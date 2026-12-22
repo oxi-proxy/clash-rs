@@ -273,8 +273,21 @@ impl OutboundManager {
         r
     }
 
-    pub(crate) async fn proxy_alive(&self, proxy: &AnyOutboundHandler) -> bool {
-        self.proxy_health.alive(proxy).await
+    pub(crate) async fn proxy_health_status(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> Option<bool> {
+        let mut effective = proxy.clone();
+        let mut depth = 0;
+        while depth < 16 {
+            let Some(group) = effective.try_as_group_handler() else {
+                break;
+            };
+            let active = group.get_active_proxy().await?;
+            effective = active;
+            depth += 1;
+        }
+        self.proxy_health.observed_alive(&effective).await
     }
 
     async fn apply_common_proxy_fields(

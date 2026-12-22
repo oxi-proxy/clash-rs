@@ -31,11 +31,15 @@ impl Handler {
         }
     }
 
-    async fn find_alive_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
+    async fn find_alive_proxy(
+        &self,
+        touch: bool,
+        publish_event: bool,
+    ) -> Option<AnyOutboundHandler> {
         let proxies = self.group.proxies(touch).await;
         for (index, proxy) in proxies.iter().enumerate() {
             if self.proxy_health.alive(proxy).await {
-                if index > 0 {
+                if publish_event && index > 0 {
                     self.proxy_health.publish_event_rate_limited(
                         format!("proxy.fallback:{}", self.group.name),
                         "proxy.fallback_selected",
@@ -50,7 +54,7 @@ impl Handler {
                 return Some(proxy.clone());
             }
         }
-        if let Some(proxy) = proxies.first() {
+        if publish_event && let Some(proxy) = proxies.first() {
             self.proxy_health.publish_event_rate_limited(
                 format!("proxy.fallback:{}", self.group.name),
                 "proxy.fallback_selected",
@@ -70,7 +74,7 @@ impl SelectingGroup for Handler {
     const PROTO: OutboundType = OutboundType::Fallback;
 
     async fn pick(&self, _: &Session, _udp: bool) -> Option<AnyOutboundHandler> {
-        self.find_alive_proxy(true).await
+        self.find_alive_proxy(true, true).await
     }
 }
 
@@ -81,6 +85,6 @@ impl GroupProxyAPIResponse for Handler {
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
-        self.find_alive_proxy(false).await
+        self.find_alive_proxy(false, false).await
     }
 }

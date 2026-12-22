@@ -87,6 +87,8 @@ pub struct TrackerInfo {
     pub user_download: AtomicU64,
     #[serde(skip)]
     pub(crate) last_activity: AtomicU64,
+    #[serde(skip)]
+    pub(crate) quality_run_id: String,
 }
 
 impl TrackerInfo {
@@ -306,6 +308,7 @@ enum TickerState {
 pub struct Manager {
     events: std::sync::RwLock<Option<crate::app::events::EventPublisher>>,
     proxy_quality: std::sync::Mutex<HashMap<String, ProxyQuality>>,
+    proxy_quality_run_id: std::sync::Mutex<String>,
     connections: std::sync::Mutex<ConnectionMap>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
@@ -416,7 +419,26 @@ fn rejected_sample(
 
 impl Manager {
     pub fn set_event_publisher(&self, events: crate::app::events::EventPublisher) {
+        let run_id = events.run_id().to_owned();
+        let mut current = self
+            .proxy_quality_run_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *current != run_id {
+            self.proxy_quality
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            *current = run_id;
+        }
         *self.events.write().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    pub(crate) fn proxy_quality_run_id(&self) -> String {
+        self.proxy_quality_run_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn publish_event(
@@ -493,6 +515,7 @@ impl Manager {
         let manager = Arc::new(Self {
             events: std::sync::RwLock::new(None),
             proxy_quality: Default::default(),
+            proxy_quality_run_id: Default::default(),
             connections: Default::default(),
             closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
@@ -690,7 +713,15 @@ impl Manager {
         let failure_stage = prior_stages
             .iter()
             .rev()
-            .find(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
+            .find(|stage| {
+                matches!(stage.outcome, ConnectStageOutcome::Failure)
+                    && stage.name != ConnectStageName::OutboundConnect
+            })
+            .or_else(|| {
+                prior_stages.iter().rev().find(|stage| {
+                    matches!(stage.outcome, ConnectStageOutcome::Failure)
+                })
+            })
             .map(|stage| stage.name);
         let failure_category =
             failure_stage.map_or(FailureCategory::Unknown, failure_category);
@@ -751,12 +782,20 @@ impl Manager {
         proxies: &[String],
         id: uuid::Uuid,
         duration_ms: f64,
+        run_id: &str,
     ) {
+        let current_run_id = self
+            .proxy_quality_run_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current_run_id.as_str() != run_id {
+            return;
+        }
         if let Ok(mut quality) = self.proxy_quality.lock() {
             for proxy in proxies {
-                let entry = quality.entry(proxy.clone()).or_default();
-                entry.first_response_samples += 1;
-                entry.first_response_ms_total += duration_ms;
+                let Some(entry) = quality.get_mut(proxy) else {
+                    continue;
+                };
                 if let Some(sample) = entry
                     .recent_samples
                     .iter_mut()
@@ -765,6 +804,8 @@ impl Manager {
                 {
                     sample.first_response_ms = Some(duration_ms);
                 }
+                entry.first_response_samples += 1;
+                entry.first_response_ms_total += duration_ms;
             }
         }
     }

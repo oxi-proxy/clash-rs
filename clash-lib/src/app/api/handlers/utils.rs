@@ -5,7 +5,15 @@ use serde::Deserialize;
 
 use crate::{
     app::outbound::manager::ThreadSafeOutboundManager, proxy::AnyOutboundHandler,
+    session::SocksAddr,
 };
+
+pub fn destination_addr(host: String, port: u16) -> SocksAddr {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => SocksAddr::Ip((ip, port).into()),
+        Err(_) => SocksAddr::Domain(host, port),
+    }
+}
 
 /// Shared query-string parameters for all latency-test endpoints.
 #[derive(Deserialize)]

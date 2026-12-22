@@ -7,7 +7,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +37,7 @@ pub struct EventPublisher {
     history: Arc<Mutex<EventHistory>>,
     history_capacity: usize,
     last_published: Arc<Mutex<HashMap<String, Instant>>>,
+    revoked: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -60,6 +61,7 @@ impl EventPublisher {
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
         let (tx, _) = broadcast::channel(capacity);
+        let (revoked, _) = watch::channel(false);
         Self {
             tx,
             run_id: Arc::new(uuid::Uuid::new_v4().to_string()),
@@ -69,6 +71,7 @@ impl EventPublisher {
             })),
             history_capacity: capacity,
             last_published: Arc::new(Mutex::new(HashMap::new())),
+            revoked,
         }
     }
 
@@ -81,6 +84,23 @@ impl EventPublisher {
             run_id: self.run_id.clone(),
             history: self.history.clone(),
         }
+    }
+
+    pub fn subscribe_revocation(&self) -> watch::Receiver<bool> {
+        self.revoked.subscribe()
+    }
+
+    pub fn revoke(&self) {
+        self.revoked.send_replace(true);
+    }
+
+    pub fn clear_history(&self) {
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.events.clear();
+        history.next_id = 1;
     }
 
     pub fn run_id(&self) -> &str {

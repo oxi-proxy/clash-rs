@@ -226,6 +226,7 @@ impl Dispatcher {
             &Ok(()),
         );
 
+        let attempted_chain = active_chain(&handler).await;
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -240,7 +241,12 @@ impl Dispatcher {
                 .map_err(|err| std::io::Error::other(err.to_string())),
         );
         if let Err(err) = &connect_result {
-            self.manager.record_proxy_failure(&outbound_name);
+            let mut recorded = std::collections::HashSet::new();
+            for proxy in &attempted_chain {
+                if recorded.insert(proxy.name()) {
+                    self.manager.record_proxy_failure(proxy.name());
+                }
+            }
             self.manager
                 .record_failed_connection(&sess, err.to_string());
         }
@@ -815,6 +821,7 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
+    let attempted_chain = active_chain(&handler).await;
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
@@ -829,7 +836,12 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
-            manager.record_proxy_failure(handler.name());
+            let mut recorded = std::collections::HashSet::new();
+            for proxy in &attempted_chain {
+                if recorded.insert(proxy.name()) {
+                    manager.record_proxy_failure(proxy.name());
+                }
+            }
             manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
@@ -985,6 +997,7 @@ async fn relay_udp_session<W, R>(
                     ConnectStageOutcome::Success,
                     None,
                 );
+                tracker.record_first_response();
                 tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.

@@ -533,7 +533,12 @@ pub async fn start(
             new_components.apply_runtime_settings().await;
             new_components.start_listeners();
             tokio::task::yield_now().await;
+            new_components.events.clear_history();
             *shared_components.write().unwrap() = new_components.clone();
+            new_components
+                .statistics_manager
+                .set_event_publisher(new_components.events.clone());
+            old_components.events.revoke();
 
             if new_controller_cfg != current_controller_cfg {
                 info!("controller config changed, restarting API server");

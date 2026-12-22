@@ -50,7 +50,6 @@ pub fn routes(
     let state = ProxyState { components };
     Router::new()
         .route("/", get(get_proxies))
-        .route("/quality", get(get_proxy_quality))
         .nest(
             "/{name}",
             Router::new()
@@ -63,15 +62,6 @@ pub fn routes(
                 .with_state(state.clone()),
         )
         .with_state(state)
-}
-
-async fn get_proxy_quality(State(state): State<ProxyState>) -> impl IntoResponse {
-    Json(
-        state
-            .components()
-            .statistics_manager
-            .proxy_quality_snapshot(),
-    )
 }
 
 async fn get_proxies(State(state): State<ProxyState>) -> impl IntoResponse {

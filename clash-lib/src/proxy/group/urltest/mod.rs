@@ -353,7 +353,8 @@ impl Handler {
         // provider refresh), treat it as dead so the fastest node takes over.
         let current_name = self.current_name();
         let had_current = current_name.is_some();
-        let (current_fastest_index, current_missing) = match current_name {
+        let (current_fastest_index, current_missing) = match current_name.as_deref()
+        {
             None => (0, false),
             Some(name) => match proxies.iter().position(|p| p.name() == name) {
                 Some(index) => (index, false),
@@ -419,7 +420,9 @@ impl Handler {
         let force_switch = self.force_switch.swap(false, Ordering::Relaxed);
         if force_switch {
             if let Some((fastest_index, fastest_delay)) = fastest {
-                let from = proxies[current_fastest_index].name().to_owned();
+                let from = current_name.clone().unwrap_or_else(|| {
+                    proxies[current_fastest_index].name().to_owned()
+                });
                 let to = proxies[fastest_index].name().to_owned();
                 warn!(
                     fastest = %proxies[fastest_index].name(),
@@ -428,7 +431,7 @@ impl Handler {
                     "force_switch: manual test triggered, selecting fastest"
                 );
                 self.set_current(proxies[fastest_index].name());
-                if had_current {
+                if had_current && from != to {
                     self.proxy_health.publish_event(
                         "proxy.group_switched",
                         crate::app::events::EventSeverity::Info,
@@ -547,15 +550,18 @@ impl Handler {
             );
         }
         if switched && had_current {
+            let from = current_name
+                .as_deref()
+                .unwrap_or_else(|| proxies[current_fastest_index].name());
             self.proxy_health.publish_event(
                 "proxy.group_switched",
                 crate::app::events::EventSeverity::Info,
                 serde_json::json!({
                     "group": self.name(),
-                    "from": proxies[current_fastest_index].name(),
+                    "from": from,
                     "to": selected.name(),
                     "reason": if current_tripped { "circuit_breaker" } else if current_missing { "current_node_missing" } else { "latency" },
-                    "delayMs": selected_delay.as_millis(),
+                    "delayMs": u64::try_from(selected_delay.as_millis()).ok(),
                 }),
             );
         }

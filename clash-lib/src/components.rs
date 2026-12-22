@@ -226,8 +226,7 @@ pub(crate) async fn create_components(
     config: InternalConfig,
     active: Option<&RuntimeComponents>,
 ) -> Result<RuntimeComponents> {
-    let events =
-        active.map_or_else(EventPublisher::default, |active| active.events.clone());
+    let events = EventPublisher::default();
     let config_facts = Arc::new(config::internal::facts::ConfigFacts::from(&config));
     let (selection, default_interface) = if config.tun.enable {
         let selection = tun_interface_selection(&config)?;
@@ -472,7 +471,9 @@ pub(crate) async fn create_components(
     };
 
     debug!("initializing dispatcher");
-    statistics_manager.set_event_publisher(events.clone());
+    if active.is_none() {
+        statistics_manager.set_event_publisher(events.clone());
+    }
     let dispatcher = Arc::new(Dispatcher::new(DispatcherOptions {
         outbound_manager: outbound_manager.clone(),
         router: router.clone(),

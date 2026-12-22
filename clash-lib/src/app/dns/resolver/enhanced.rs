@@ -341,9 +341,6 @@ impl EnhancedResolver {
         };
 
         trace!(q = q.to_string(), "querying resolver");
-        self.stats
-            .upstream_queries
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let upstream_started = Instant::now();
         let res =
             self.exchange_no_cache(message, cache_generation)
@@ -359,7 +356,11 @@ impl EnhancedResolver {
             upstream_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        if res.is_err() {
+        self.stats
+            .upstream_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let failed = res.as_ref().map_or(true, is_server_failure);
+        if failed {
             self.stats
                 .failures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -368,7 +369,9 @@ impl EnhancedResolver {
                 "dns.query_failed",
                 std::time::Duration::from_secs(5),
                 crate::app::events::EventSeverity::Warning,
-                serde_json::json!({ "reason": "resolver_error" }),
+                serde_json::json!({
+                    "reason": if res.is_err() { "resolver_error" } else { "server_failure" }
+                }),
             );
         }
         trace!(q = q.to_string(), "query completed");
@@ -557,6 +560,10 @@ impl EnhancedResolver {
                 }
             }
         };
+        let main_reason = match &main_result {
+            Ok(_) => "main_answer_rejected",
+            Err(_) => "main_answer_unavailable",
+        };
 
         if let Ok(main_result) = main_result {
             let ip_list = EnhancedResolver::ip_list_of_message(&main_result);
@@ -577,7 +584,7 @@ impl EnhancedResolver {
                     "dns.fallback_used",
                     std::time::Duration::from_secs(5),
                     crate::app::events::EventSeverity::Info,
-                    serde_json::json!({ "reason": "main_answer_rejected" }),
+                    serde_json::json!({ "reason": main_reason }),
                 );
                 r
             }
@@ -590,7 +597,7 @@ impl EnhancedResolver {
                     "dns.fallback_used",
                     std::time::Duration::from_secs(5),
                     crate::app::events::EventSeverity::Warning,
-                    serde_json::json!({ "reason": "main_answer_unavailable" }),
+                    serde_json::json!({ "reason": main_reason }),
                 );
                 fallback_query.await
             }

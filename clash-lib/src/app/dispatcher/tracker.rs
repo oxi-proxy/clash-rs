@@ -30,6 +30,7 @@ impl Tracker {
         rule: Option<&dyn RuleMatcher>,
     ) -> (Self, Receiver<()>) {
         let (close, closed) = channel();
+        let quality_run_id = manager.proxy_quality_run_id();
         let info = Arc::new(TrackerInfo {
             uuid: uuid::Uuid::new_v4(),
             session_holder: sess,
@@ -37,6 +38,7 @@ impl Tracker {
             rule: rule.map(|x| x.type_name().to_owned()).unwrap_or_default(),
             rule_payload: rule.map(|x| x.payload()).unwrap_or_default(),
             proxy_chain,
+            quality_run_id,
             ..Default::default()
         });
         manager.track(info.clone(), close);
@@ -63,7 +65,14 @@ impl Tracker {
 
     /// Bytes received from the outbound.
     pub fn download(&self, n: usize) {
-        if n > 0 && !self.first_response_recorded.swap(true, Ordering::AcqRel) {
+        if n > 0 {
+            self.record_first_response();
+        }
+        self.info.account_download(&self.manager, n);
+    }
+
+    pub(crate) fn record_first_response(&self) {
+        if !self.first_response_recorded.swap(true, Ordering::AcqRel) {
             self.info
                 .session_holder
                 .connect_diagnostics
@@ -84,10 +93,10 @@ impl Tracker {
                     &self.info.proxy_chain,
                     self.info.uuid,
                     stage.offset_ms,
+                    &self.info.quality_run_id,
                 );
             }
         }
-        self.info.account_download(&self.manager, n);
     }
 
     pub(crate) fn record_terminal(

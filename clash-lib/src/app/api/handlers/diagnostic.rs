@@ -14,8 +14,12 @@ use serde_json::json;
 
 use crate::{
     RuntimeComponents,
-    app::api::AppState,
-    session::{Network, Session, SocksAddr},
+    app::api::{AppState, handlers::utils::destination_addr},
+    config::{
+        def::RunMode,
+        internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
+    },
+    session::{Network, Session},
 };
 
 #[derive(Clone)]
@@ -35,7 +39,17 @@ pub fn routes(
 ) -> Router<Arc<AppState>> {
     Router::new()
         .route("/network", get(network_diagnostic))
+        .route("/proxies/quality", get(proxy_quality))
         .with_state(DiagnosticState { components })
+}
+
+async fn proxy_quality(State(state): State<DiagnosticState>) -> impl IntoResponse {
+    let components = state
+        .components
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Json(components.statistics_manager.proxy_quality_snapshot())
 }
 
 async fn network_diagnostic(
@@ -62,7 +76,6 @@ async fn network_diagnostic(
     let dns_started = Instant::now();
     let dns_result = components.dns_resolver.resolve(&query.host, false).await;
     let dns_duration_ms = dns_started.elapsed().as_secs_f64() * 1_000.0;
-    let resolved_ip = dns_result.as_ref().ok().copied().flatten();
     let dns_stage = match dns_result {
         Ok(Some(ip)) => json!({
             "name": "dns",
@@ -83,33 +96,49 @@ async fn network_diagnostic(
         }),
     };
 
+    let destination = destination_addr(query.host, query.port.unwrap_or(443));
     let mut session = Session {
         network,
-        destination: SocksAddr::Domain(query.host, query.port.unwrap_or(443)),
-        resolved_ip,
+        destination,
         ..Default::default()
     };
     let route_started = Instant::now();
-    let (target, rule) = components.router.match_route(&mut session).await;
+    let (target, rule) = match components.dispatcher.get_mode() {
+        RunMode::Rule => components.router.match_route(&mut session).await,
+        RunMode::Direct => (PROXY_DIRECT, None),
+        RunMode::Global => (PROXY_GLOBAL, None),
+    };
     let route_duration_ms = route_started.elapsed().as_secs_f64() * 1_000.0;
 
     let outbound_started = Instant::now();
     let outbound = components.outbound_manager.get_outbound(target).await;
+    let (effective_target, outbound) = match outbound {
+        Some(outbound) => (target, Some(outbound)),
+        None => (
+            PROXY_DIRECT,
+            components.outbound_manager.get_outbound(PROXY_DIRECT).await,
+        ),
+    };
     let outbound_stage = match outbound {
         Some(proxy) => {
-            let alive = components.outbound_manager.proxy_alive(&proxy).await;
+            let alive = components
+                .outbound_manager
+                .proxy_health_status(&proxy)
+                .await;
             json!({
                 "name": "outbound_health",
-                "status": if alive { "healthy" } else { "unhealthy" },
+                "status": match alive { Some(true) => "healthy", Some(false) => "unhealthy", None => "unknown" },
                 "durationMs": outbound_started.elapsed().as_secs_f64() * 1_000.0,
-                "outbound": target,
+                "outbound": effective_target,
+                "requestedOutbound": target,
             })
         }
         None => json!({
             "name": "outbound_health",
             "status": "not_found",
             "durationMs": outbound_started.elapsed().as_secs_f64() * 1_000.0,
-            "outbound": target,
+            "outbound": effective_target,
+            "requestedOutbound": target,
         }),
     };
 
@@ -122,7 +151,7 @@ async fn network_diagnostic(
                 "name": "route_selection",
                 "status": "success",
                 "durationMs": route_duration_ms,
-                "target": target,
+                "target": effective_target,
                 "rule": rule.map(|entry| json!({ "type": entry.matcher().type_name(), "payload": entry.matcher().payload() })),
             },
             outbound_stage,

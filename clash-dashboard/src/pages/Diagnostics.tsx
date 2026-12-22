@@ -78,7 +78,7 @@ export function Diagnostics() {
         {diagnostic ? <div className="grid gap-2 mt-4 sm:grid-cols-3">{diagnostic.stages.map((stage) => (
           <div key={stage.name} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
             <div className="flex justify-between gap-2 text-sm font-medium"><span>{stage.name.replaceAll('_', ' ')}</span><span>{stage.durationMs.toFixed(1)} ms</span></div>
-            <div className="mt-1 text-xs" style={{ color: stage.status === 'failure' || stage.status === 'unhealthy' || stage.status === 'not_found' ? '#ff3b30' : '#34c759' }}>{stage.status}</div>
+            <div className="mt-1 text-xs" style={{ color: stage.status === 'failure' || stage.status === 'unhealthy' || stage.status === 'not_found' ? '#ff3b30' : stage.status === 'unknown' || stage.status === 'no_answer' ? 'var(--color-text-tertiary)' : '#34c759' }}>{stage.status}</div>
             {stage.address && <div className="mt-1 text-xs font-mono">{stage.address}</div>}
             {stage.target && <div className="mt-1 text-xs">{t('diagnostics.target')}: {stage.target}</div>}
             {stage.rule && <div className="mt-1 text-xs">{t('diagnostics.rule')}: {stage.rule.type} {stage.rule.payload}</div>}

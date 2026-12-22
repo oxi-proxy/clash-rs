@@ -385,7 +385,7 @@ export const previewCandidateRules = (host: string, port: number, network: 'tcp'
   });
 
 // Diagnostics
-export const getProxyQuality = () => request<{ [name: string]: ProxyQuality }>('/proxies/quality');
+export const getProxyQuality = () => request<{ [name: string]: ProxyQuality }>('/diagnostics/proxies/quality');
 export const getDnsStats = () => request<DnsStats>('/dns/stats');
 export const diagnoseNetwork = (host: string, port: number, network: 'tcp' | 'udp') =>
   request<NetworkDiagnostic>(`/diagnostics/network?host=${encodeURIComponent(host)}&port=${port}&network=${network}`);

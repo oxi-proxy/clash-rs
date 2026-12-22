@@ -466,6 +466,17 @@ impl ProxyHealth {
             .unwrap_or(true) // if not found, assume it's alive
     }
 
+    pub(crate) async fn observed_alive(
+        &self,
+        proxy: &AnyOutboundHandler,
+    ) -> Option<bool> {
+        self.proxy_state
+            .read()
+            .await
+            .get(proxy)
+            .map(|state| state.alive)
+    }
+
     #[cfg(test)]
     pub(crate) async fn alive_and_last_delay(
         &self,

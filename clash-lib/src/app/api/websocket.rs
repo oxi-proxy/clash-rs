@@ -143,12 +143,13 @@ async fn events(
         .clone();
     let rx = events.subscribe();
     let reader = events.reader();
+    let revoked = events.subscribe_revocation();
     let since = if query.run_id.as_deref() == Some(events.run_id()) {
         query.since.unwrap_or(0)
     } else {
         0
     };
-    stream_core_events(ws, rx, reader, since)
+    stream_core_events(ws, rx, reader, revoked, since)
 }
 
 #[derive(Deserialize)]
@@ -161,10 +162,14 @@ fn stream_core_events(
     ws: WebSocketUpgrade,
     mut rx: Receiver<CoreEvent>,
     events: crate::app::events::EventReader,
+    mut revoked: tokio::sync::watch::Receiver<bool>,
     since: u64,
 ) -> Response {
     ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
         move |mut socket| async move {
+            if *revoked.borrow() {
+                return;
+            }
             let mut last_id = since;
             let (history, oldest) = events.replay_after(last_id);
             if send_event_replay(&mut socket, history, oldest, &mut last_id)
@@ -174,7 +179,28 @@ fn stream_core_events(
                 return;
             }
             loop {
-                let event = match rx.recv().await {
+                let incoming = tokio::select! {
+                    event = rx.recv() => (Some(event), None),
+                    message = socket.recv() => (None, Some(message)),
+                    _ = revoked.changed() => break,
+                };
+                if let Some(message) = incoming.1 {
+                    match message {
+                        Some(Ok(Message::Ping(payload))) => {
+                            if socket.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_)))
+                        | Some(Ok(Message::Text(_)))
+                        | Some(Ok(Message::Binary(_))) => continue,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    }
+                }
+                let Some(event_result) = incoming.0 else {
+                    continue;
+                };
+                let event = match event_result {
                     Ok(event) => event,
                     Err(RecvError::Lagged(_)) => {
                         let (history, oldest) = events.replay_after(last_id);
