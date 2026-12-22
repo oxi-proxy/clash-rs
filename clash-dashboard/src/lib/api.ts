@@ -59,6 +59,7 @@ export interface Rule {
   payload: string;
   proxy: string;
   size?: number;
+  preview?: string;
 }
 
 export interface Connection {
@@ -180,7 +181,7 @@ export interface DnsStats {
   failures: number;
   fallbackQueries: number;
   upstreamDurationUsTotal: number;
-  upstreamDurationMsAverage: number;
+  upstreamDurationMsAverage: number | null;
 }
 
 export interface NetworkDiagnostic {

@@ -378,6 +378,7 @@ impl Router {
 pub struct RuleEntry {
     matcher: Box<dyn RuleMatcher>,
     interface: Option<String>,
+    preview_line: Option<String>,
 }
 
 impl RuleEntry {
@@ -396,6 +397,9 @@ impl RuleEntry {
         if let Some(interface) = &self.interface {
             map.insert("interface".to_string(), Box::new(interface.clone()));
         }
+        if let Some(preview_line) = &self.preview_line {
+            map.insert("preview".to_string(), Box::new(preview_line.clone()));
+        }
         map
     }
 }
@@ -407,9 +411,12 @@ fn map_rule_entry(
     rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
 ) -> Result<RuleEntry, Error> {
     let interface = rule_type.interface().map(str::to_owned);
+    let preview_line = (!rule_type.preview_line().is_empty())
+        .then(|| rule_type.preview_line().to_owned());
     Ok(RuleEntry {
         matcher: map_rule_type(rule_type, mmdb, geodata, rule_provider_registry)?,
         interface,
+        preview_line,
     })
 }
 

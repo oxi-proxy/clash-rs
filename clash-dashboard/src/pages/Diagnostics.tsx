@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, Radio, Server, ShieldAlert } from 'lucide-react';
 import { diagnoseNetwork, getDnsStats, getProxyQuality, getWsUrl } from '../lib/api';
@@ -27,19 +27,17 @@ export function Diagnostics() {
   const { data: quality } = useQuery({ queryKey: ['proxy-quality'], queryFn: getProxyQuality, refetchInterval: 10000 });
   const { data: dns } = useQuery({ queryKey: ['dns-stats'], queryFn: getDnsStats, refetchInterval: 10000, retry: false });
   const wsUrl = getWsUrl('/ws/events');
-  const { lastMessage, readyState } = useWebSocket<CoreEvent>(wsUrl);
+  const { readyState } = useWebSocket<CoreEvent>(wsUrl, (event) => {
+    if (typeof event.id !== 'number') return;
+    setEvents((previous) => {
+      if (previous.some((item) => item.runId === event.runId && item.id === event.id)) return previous;
+      return [...previous, event].slice(-100);
+    });
+  });
   const rankedQuality = Object.entries(quality ?? {}).sort((a, b) => {
     const score = (item: (typeof a)[1]) => (item.successes + 1) / (item.sampleCount + 2);
     return score(b[1]) - score(a[1]) || b[1].sampleCount - a[1].sampleCount;
   });
-
-  useEffect(() => {
-    if (!lastMessage || typeof lastMessage.id !== 'number') return;
-    setEvents((previous) => {
-      if (previous.some((event) => event.runId === lastMessage.runId && event.id === lastMessage.id)) return previous;
-      return [...previous, lastMessage].slice(-100);
-    });
-  }, [lastMessage]);
 
   async function runDiagnostic(event: React.FormEvent) {
     event.preventDefault();
@@ -94,7 +92,7 @@ export function Diagnostics() {
         </section>
         <section className={cards}>
           <div className="flex items-center gap-2 mb-3"><Server size={17} color="#0071e3" /><h2 className="font-semibold">{t('diagnostics.dnsTitle')}</h2></div>
-          {dns ? <div className="grid grid-cols-2 gap-3 text-sm">{[[t('diagnostics.queries'), dns.queries], [t('diagnostics.cacheHitRate'), percent(dns.cacheHitRate)], [t('diagnostics.upstream'), dns.upstreamQueries], [t('diagnostics.failures'), dns.failures], [t('diagnostics.fallback'), dns.fallbackQueries], [t('diagnostics.upstreamTime'), `${dns.upstreamDurationMsAverage.toFixed(2)} ms`]].map(([label, value]) => <div key={String(label)} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}><div className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{label}</div><div className="mt-1 font-semibold">{value}</div></div>)}</div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDnsStats')}</p>}
+          {dns ? <div className="grid grid-cols-2 gap-3 text-sm">{[[t('diagnostics.queries'), dns.queries], [t('diagnostics.cacheHitRate'), percent(dns.cacheHitRate)], [t('diagnostics.upstream'), dns.upstreamQueries], [t('diagnostics.failures'), dns.failures], [t('diagnostics.fallback'), dns.fallbackQueries], [t('diagnostics.upstreamTime'), dns.upstreamDurationMsAverage == null ? '—' : `${dns.upstreamDurationMsAverage.toFixed(2)} ms`]].map(([label, value]) => <div key={String(label)} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}><div className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{label}</div><div className="mt-1 font-semibold">{value}</div></div>)}</div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDnsStats')}</p>}
         </section>
       </div>
 
