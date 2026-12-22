@@ -1649,6 +1649,9 @@ mod tests {
             let io =
                 crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
             let mut handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
+            handler
+                .expect_name()
+                .return_const("test outbound".to_owned());
             handler.expect_connect_datagram().return_once(|_, _| {
                 Ok(crate::proxy::Connected::new(Box::new(io), "test"))
             });
