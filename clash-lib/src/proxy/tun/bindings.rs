@@ -1,9 +1,8 @@
 //! Refresh the shared outbound binding and upstream DNS connections.
 
-use std::{io, sync::Arc};
+use std::io;
 
 use oxi_tun::{BindingChange, LinkEvents, NetworkBindings};
-use tokio::{sync::Mutex, task::JoinSet};
 use tracing::{debug, info};
 
 use crate::app::{
@@ -39,8 +38,6 @@ pub(crate) struct Bindings<R = ThreadSafeDNSResolver> {
     dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
     pub(super) resolver: R,
-    // A failed reload restores the same resolver with a new watch.
-    resets: Arc<Mutex<JoinSet<()>>>,
 }
 
 impl<R: ResetDns> Bindings<R> {
@@ -55,7 +52,6 @@ impl<R: ResetDns> Bindings<R> {
             dispatch_iface,
             selection,
             resolver,
-            resets: Default::default(),
         }
     }
 }
@@ -95,8 +91,6 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
             return BindingChange::Unchanged;
         }
 
-        // Leave no cancellation point between publication and scheduling.
-        let mut resets = self.resets.lock().await;
         if rebound {
             info!("network changed, outbound interface is now {next}");
             // Same lock order as publishing at activation: the handle, then
@@ -109,10 +103,9 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
             info!("network changed on outbound interface {}", next.name);
         }
 
-        // Resetting busy clients must not hold up the rebind.
+        // Accepted requests can still use this resolver after the host retires.
         let resolver = self.resolver.clone();
-        while resets.try_join_next().is_some() {}
-        resets.spawn(async move {
+        tokio::spawn(async move {
             resolver.reset_connections().await;
         });
 
@@ -126,13 +119,13 @@ impl<R: ResetDns> NetworkBindings for Bindings<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use anyhow::Context;
     #[cfg(not(target_os = "freebsd"))]
     use oxi_tun::TunHost;
     use tokio::{
-        sync::{RwLock, mpsc},
+        sync::{RwLock, mpsc, oneshot},
         time::timeout,
     };
     use tokio_util::sync::CancellationToken;
@@ -181,38 +174,42 @@ mod tests {
         // Suspend the watch before the reset gets a chance to run.
         drop(watch);
         let restored = runtime.tun_runner.host.network_changes();
-        let mut resets = restored.resets.lock().await;
-        timeout(Duration::from_secs(3), resets.join_next())
-            .await?
-            .context("suspending the watch lost the pending DNS reset")??;
+        assert!(Arc::ptr_eq(&restored.resolver, &runtime.dns_resolver));
         Ok(())
     }
 
     #[derive(Clone)]
-    struct SlowReset(mpsc::UnboundedSender<CancellationToken>);
+    struct SlowReset {
+        started: mpsc::UnboundedSender<oneshot::Receiver<()>>,
+        resume: CancellationToken,
+    }
 
     impl ResetDns for SlowReset {
         async fn reset_connections(&self) {
-            let released = CancellationToken::new();
-            let _guard = released.clone().drop_guard();
-            let _ = self.0.send(released);
-            std::future::pending().await
+            let (done, completed) = oneshot::channel();
+            let _ = self.started.send(completed);
+            self.resume.cancelled().await;
+            let _ = done.send(());
         }
     }
 
     #[tokio::test]
-    async fn slow_dns_resets_do_not_block_publication_or_survive_shutdown()
+    async fn slow_dns_resets_do_not_block_publication_and_survive_host_drop()
     -> anyhow::Result<()> {
         let local = local_interface()?;
         let previous = stale(&local);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (started, mut rx) = mpsc::unbounded_channel();
+        let resume = CancellationToken::new();
         let iface = Arc::new(RwLock::new(Some(previous.clone())));
         let dispatch = Arc::new(RwLock::new(Some(previous.clone())));
         let mut watch = Bindings::new(
             iface.clone(),
             dispatch.clone(),
             InterfaceSelection::Disabled,
-            SlowReset(tx),
+            SlowReset {
+                started,
+                resume: resume.clone(),
+            },
         );
         let check = async {
             assert!(
@@ -257,18 +254,18 @@ mod tests {
             }
             let first = rx.recv().await.context("missing rebind reset")?;
             assert_eq!(watch.refresh(false).await, BindingChange::Unchanged);
-            assert_eq!(watch.resets.lock().await.len(), 1);
             assert_eq!(watch.refresh(true).await, BindingChange::Reset);
             let second = rx.recv().await.context("missing flap reset")?;
             *iface.write().await = Some(previous);
             assert_eq!(watch.refresh(false).await, BindingChange::Rebound);
-            let third = rx.recv().await.context("missing second rebind reset")?;
-            assert!(!first.is_cancelled());
-            assert!(!second.is_cancelled());
+            // Retire the host with two blocked resets and one not yet polled.
             drop(watch);
-            first.cancelled().await;
-            second.cancelled().await;
-            third.cancelled().await;
+            let third = rx.recv().await.context("missing second rebind reset")?;
+            resume.cancel();
+            first.await?;
+            second.await?;
+            third.await?;
+            assert!(rx.recv().await.is_none());
             anyhow::Ok(())
         };
         timeout(Duration::from_secs(3), check).await?
