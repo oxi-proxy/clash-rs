@@ -10,7 +10,10 @@ use opentelemetry_semantic_conventions::{
     attribute::{DEPLOYMENT_ENVIRONMENT_NAME, SERVICE_VERSION},
 };
 use serde::Serialize;
-use std::{io::IsTerminal, sync::OnceLock};
+use std::{
+    io::IsTerminal,
+    sync::{Mutex, OnceLock, PoisonError},
+};
 use tokio::sync::broadcast::Sender;
 use tracing::{
     Level, dispatcher, event_enabled, level_filters::LevelFilter,
@@ -91,6 +94,8 @@ type LogFilter = Box<dyn Layer<Registry> + Send + Sync>;
 
 struct LoggingGuard {
     filter: reload::Handle<LogFilter, Registry>,
+    /// Whether our `LogTracer` is the `log` logger, so `log`'s level is ours.
+    owns_log: bool,
     runtime_base: EnvFilter,
     _file_appender: Option<tracing_appender::non_blocking::WorkerGuard>,
     #[cfg(feature = "telemetry")]
@@ -112,17 +117,31 @@ pub(crate) fn set_log_level(level: LogLevel) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow!("log filter is managed by the host"))?
         .as_ref()
         .map_err(|e| anyhow!("log filter unavailable: {e}"))?;
+    static RELOAD: Mutex<()> = Mutex::new(());
+    let _reload = RELOAD.lock().unwrap_or_else(PoisonError::into_inner);
     guard
         .filter
         .reload(runtime_log_filter(&guard.runtime_base, level)?)?;
-    sync_log_max_level();
+    guard.sync_log_max_level();
     Ok(())
 }
 
-/// `LogTracer` leaves `log` at TRACE, so every `log::trace!` would run the
-/// filter chain.
-fn sync_log_max_level() {
-    tracing_log::log::set_max_level(LevelFilter::current().as_log());
+impl LoggingGuard {
+    /// `LogTracer` leaves `log` at TRACE, so every `log::trace!` would run the
+    /// filter chain. The global filter's hint is used because per-layer
+    /// filters (iOS, telemetry) hide it from `LevelFilter::current()`.
+    fn sync_log_max_level(&self) {
+        if !self.owns_log {
+            return;
+        }
+        let hint = self
+            .filter
+            .with_current(|filter| filter.max_level_hint())
+            .ok()
+            .flatten()
+            .unwrap_or(LevelFilter::TRACE);
+        tracing_log::log::set_max_level(hint.min(LevelFilter::current()).as_log());
+    }
 }
 
 /// Report the core target's threshold, including any startup RUST_LOG override.
@@ -157,13 +176,15 @@ pub fn setup_logging(
         return;
     }
     LOGGING.get_or_init(|| {
-        LogTracer::init().unwrap_or_else(|e| {
-            eprintln!(
-                "Failed to init tracing-log: {e}, another env_logger might have \
-                 been initialized"
-            );
-        });
-        setup_logging_inner(level, collector, cwd, log_file)
+        let owns_log = LogTracer::init()
+            .inspect_err(|e| {
+                eprintln!(
+                    "Failed to init tracing-log: {e}, another env_logger might \
+                     have been initialized"
+                );
+            })
+            .is_ok();
+        setup_logging_inner(level, collector, cwd, log_file, owns_log)
             .inspect_err(|e| eprintln!("Failed to setup logging: {e}"))
     });
 }
@@ -173,6 +194,7 @@ fn setup_logging_inner(
     collector: EventCollector,
     cwd: &str,
     log_file: Option<String>,
+    owns_log: bool,
 ) -> anyhow::Result<LoggingGuard> {
     // Checked first: dropping a rejected telemetry subscriber can deadlock.
     if !dispatcher::get_default(|current| current.is::<NoSubscriber>()) {
@@ -346,17 +368,19 @@ fn setup_logging_inner(
 
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|x| anyhow!("setup logging error: {}", x))?;
-    sync_log_max_level();
 
-    Ok(LoggingGuard {
+    let guard = LoggingGuard {
         filter: filter_handle,
+        owns_log,
         runtime_base,
         _file_appender: guard,
         #[cfg(feature = "telemetry")]
         _tracing_chrome: tracing_chrome_g.map(std::sync::Mutex::new),
         #[cfg(feature = "telemetry")]
         _tracer_provider: Some(tracer_provider),
-    })
+    };
+    guard.sync_log_max_level();
+    Ok(guard)
 }
 
 fn is_core_target(target: &str) -> bool {
@@ -488,7 +512,9 @@ fn parse_log_filters(directives: &str) -> anyhow::Result<(EnvFilter, EnvFilter)>
             let target = directive
                 .split_once(['[', '='])
                 .map_or(*directive, |(target, _)| target);
-            !is_core_target(target)
+            // `runtime_log_filter` sets `clash` too, and EnvFilter can't
+            // lower a max level it once had.
+            !is_core_target(target) && target != "clash"
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -602,19 +628,21 @@ mod tests {
 
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
     #[test]
-    fn runtime_filter_reports_its_max_level() {
+    fn runtime_filter_reports_its_max_level() -> anyhow::Result<()> {
         use tracing_subscriber::{Layer, filter::LevelFilter};
-        let (_, runtime_base) = parse_log_filters("warn").unwrap();
-        let filter = runtime_log_filter(&runtime_base, LogLevel::Info).unwrap();
+        // Started at trace: lowering the level must lower the hint.
+        let (_, runtime_base) = parse_log_filters("warn,clash=trace")?;
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Info)?;
         assert_eq!(
             Layer::<tracing_subscriber::Registry>::max_level_hint(&filter),
             Some(LevelFilter::INFO)
         );
-        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug)?;
         assert_eq!(
             Layer::<tracing_subscriber::Registry>::max_level_hint(&filter),
             Some(LevelFilter::DEBUG)
         );
+        Ok(())
     }
 
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
