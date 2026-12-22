@@ -64,6 +64,47 @@ async fn bursts_keep_affected_events_and_the_same_source_across_rebinds()
 }
 
 #[tokio::test(start_paused = true)]
+async fn initial_open_retries_after_transient_failure_and_follows_changes()
+-> anyhow::Result<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut watch = NetworkWatch::new(Script {
+        sources: [
+            Err(io::Error::other("route socket temporarily unavailable")),
+            Ok(Channel(rx)),
+        ]
+        .into(),
+        outcomes: [BindingChange::Unchanged, BindingChange::Rebound].into(),
+        ..Default::default()
+    });
+    let started = Instant::now();
+    let change = async {
+        sleep(REOPEN_FIRST + Duration::from_millis(1)).await;
+        tx.send(1)
+    };
+    let (result, sent) =
+        tokio::join!(timeout(REOPEN_FIRST + QUIET * 3, watch.rebound()), change);
+    sent?;
+    result?;
+    assert_eq!(watch.bindings.inspections, [true, true]);
+    assert_eq!(
+        started.elapsed(),
+        REOPEN_FIRST + Duration::from_millis(1) + QUIET
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsupported_initial_open_stays_disabled() -> anyhow::Result<()> {
+    let mut watch = NetworkWatch::new(Script {
+        sources: [Err(io::ErrorKind::Unsupported.into())].into(),
+        ..Default::default()
+    });
+    assert!(timeout(REOPEN_FIRST * 2, watch.rebound()).await.is_err());
+    assert!(watch.bindings.sources.is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_burst_is_inspected_within_the_settle_limit() -> anyhow::Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     let mut watch = NetworkWatch::new(Script {

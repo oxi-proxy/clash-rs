@@ -51,27 +51,57 @@ pub trait NetworkBindings: Send + Sync + 'static {
 pub(crate) struct NetworkWatch<B: NetworkBindings> {
     bindings: B,
     source: Option<B::Source>,
+    disabled: bool,
 }
 
 impl<B: NetworkBindings> NetworkWatch<B> {
     pub(crate) fn new(mut bindings: B) -> Self {
-        let source = match bindings.open() {
-            Ok(source) => Some(source),
+        let (source, disabled) = match bindings.open() {
+            Ok(source) => (Some(source), false),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => (None, true),
             Err(e) => {
-                if e.kind() != io::ErrorKind::Unsupported {
-                    warn!("not following network changes: {e}");
-                }
-                None
+                warn!("not following network changes yet: {e}");
+                (None, false)
             }
         };
-        Self { bindings, source }
+        Self {
+            bindings,
+            source,
+            disabled,
+        }
     }
 
     pub(crate) async fn rebound(&mut self) {
         let mut inspect_now = false;
         loop {
+            if self.source.is_none() {
+                if self.disabled {
+                    return std::future::pending().await;
+                }
+
+                let mut delay = REOPEN_FIRST;
+                loop {
+                    sleep(delay).await;
+                    match self.bindings.open() {
+                        Ok(source) => {
+                            self.source = Some(source);
+                            inspect_now = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            self.disabled = true;
+                            return std::future::pending().await;
+                        }
+                        Err(e) => {
+                            warn!("failed to follow network changes again: {e}");
+                            delay = (delay * 2).min(REOPEN_MAX);
+                        }
+                    }
+                }
+            }
+
             let Some(source) = &mut self.source else {
-                return std::future::pending().await;
+                continue;
             };
             let Err(e) =
                 until_rebound(&mut self.bindings, source, inspect_now).await
