@@ -33,10 +33,34 @@ impl Handler {
 
     async fn find_alive_proxy(&self, touch: bool) -> Option<AnyOutboundHandler> {
         let proxies = self.group.proxies(touch).await;
-        for proxy in proxies.iter() {
+        for (index, proxy) in proxies.iter().enumerate() {
             if self.proxy_health.alive(proxy).await {
+                if index > 0 {
+                    self.proxy_health.publish_event_rate_limited(
+                        format!("proxy.fallback:{}", self.group.name),
+                        "proxy.fallback_selected",
+                        crate::app::events::EventSeverity::Warning,
+                        serde_json::json!({
+                            "group": self.group.name,
+                            "selected": proxy.name(),
+                            "skippedUnhealthy": index,
+                        }),
+                    );
+                }
                 return Some(proxy.clone());
             }
+        }
+        if let Some(proxy) = proxies.first() {
+            self.proxy_health.publish_event_rate_limited(
+                format!("proxy.fallback:{}", self.group.name),
+                "proxy.fallback_selected",
+                crate::app::events::EventSeverity::Error,
+                serde_json::json!({
+                    "group": self.group.name,
+                    "selected": proxy.name(),
+                    "reason": "all_candidates_unhealthy",
+                }),
+            );
         }
         proxies.first().cloned()
     }

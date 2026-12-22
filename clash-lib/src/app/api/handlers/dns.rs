@@ -36,7 +36,29 @@ pub fn routes(
     let state = DNSState { components };
     Router::new()
         .route("/query", get(query_dns))
+        .route("/stats", get(dns_stats))
         .with_state(state)
+}
+
+async fn dns_stats(State(state): State<DNSState>) -> impl IntoResponse {
+    match state.resolver().statistics() {
+        Some(stats) => Json(serde_json::json!({
+            "queries": stats.queries,
+            "cacheHits": stats.cache_hits,
+            "cacheHitRate": stats.cache_hit_rate(),
+            "upstreamQueries": stats.upstream_queries,
+            "failures": stats.failures,
+            "fallbackQueries": stats.fallback_queries,
+            "upstreamDurationUsTotal": stats.upstream_duration_us_total,
+            "upstreamDurationMsAverage": stats.upstream_duration_ms_average(),
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_IMPLEMENTED,
+            "DNS statistics are unavailable for the system resolver",
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

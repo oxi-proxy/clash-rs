@@ -71,6 +71,16 @@ pub struct Dispatcher {
     default_interface: SharedOutboundInterface,
 }
 
+pub(crate) struct DispatcherOptions {
+    pub outbound_manager: ThreadSafeOutboundManager,
+    pub router: ArcRouter,
+    pub resolver: ThreadSafeDNSResolver,
+    pub mode: RunMode,
+    pub statistics_manager: Arc<Manager>,
+    pub tcp_buffer_size: Option<usize>,
+    pub default_interface: SharedOutboundInterface,
+}
+
 impl Debug for Dispatcher {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dispatcher").finish()
@@ -82,25 +92,17 @@ impl Dispatcher {
         self.manager.record_failed_connection(sess, error);
     }
 
-    pub fn new(
-        outbound_manager: ThreadSafeOutboundManager,
-        router: ArcRouter,
-        resolver: ThreadSafeDNSResolver,
-        mode: RunMode,
-        statistics_manager: Arc<Manager>,
-        tcp_buffer_size: Option<usize>,
-        default_interface: SharedOutboundInterface,
-    ) -> Self {
+    pub(crate) fn new(options: DispatcherOptions) -> Self {
         Self {
-            default_interface,
-            outbound_manager,
-            router,
-            resolver,
-            mode: Arc::new(AtomicU8::new(mode as u8)),
-            manager: statistics_manager,
+            default_interface: options.default_interface,
+            outbound_manager: options.outbound_manager,
+            router: options.router,
+            resolver: options.resolver,
+            mode: Arc::new(AtomicU8::new(options.mode as u8)),
+            manager: options.statistics_manager,
             dial_failures: DialFailures::default(),
             tcp_buffer_size: relay_buffer_size(
-                tcp_buffer_size,
+                options.tcp_buffer_size,
                 cfg!(target_os = "ios"),
             ),
         }
@@ -238,6 +240,7 @@ impl Dispatcher {
                 .map_err(|err| std::io::Error::other(err.to_string())),
         );
         if let Err(err) = &connect_result {
+            self.manager.record_proxy_failure(&outbound_name);
             self.manager
                 .record_failed_connection(&sess, err.to_string());
         }
@@ -826,6 +829,7 @@ async fn connect_udp_association(
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
+            manager.record_proxy_failure(handler.name());
             manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
@@ -2148,15 +2152,15 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(
-            Arc::new(outbounds),
-            Arc::new(router),
+        let dispatcher = Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
             resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            Default::default(),
-        );
+            mode: RunMode::Rule,
+            statistics_manager: Manager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        });
 
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
@@ -2341,15 +2345,15 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(
-            Arc::new(outbounds),
-            Arc::new(router),
+        let dispatcher = Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
             resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            Default::default(),
-        );
+            mode: RunMode::Rule,
+            statistics_manager: Manager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        });
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
         let _close = dispatcher

@@ -18,6 +18,7 @@ pub struct Tracker {
     manager: Arc<Manager>,
     info: Arc<TrackerInfo>,
     terminal_recorded: AtomicBool,
+    first_response_recorded: AtomicBool,
 }
 
 impl Tracker {
@@ -44,6 +45,7 @@ impl Tracker {
                 manager,
                 info,
                 terminal_recorded: AtomicBool::new(false),
+                first_response_recorded: AtomicBool::new(false),
             },
             closed,
         )
@@ -61,6 +63,30 @@ impl Tracker {
 
     /// Bytes received from the outbound.
     pub fn download(&self, n: usize) {
+        if n > 0 && !self.first_response_recorded.swap(true, Ordering::AcqRel) {
+            self.info
+                .session_holder
+                .connect_diagnostics
+                .record_event_once(
+                    ConnectStageName::FirstResponseReceived,
+                    ConnectStageOutcome::Success,
+                    None,
+                );
+            if let Some(stage) = self
+                .info
+                .session_holder
+                .connect_diagnostics
+                .snapshot()
+                .iter()
+                .find(|stage| stage.name == ConnectStageName::FirstResponseReceived)
+            {
+                self.manager.record_proxy_first_response(
+                    &self.info.proxy_chain,
+                    self.info.uuid,
+                    stage.offset_ms,
+                );
+            }
+        }
         self.info.account_download(&self.manager, n);
     }
 

@@ -37,6 +37,7 @@ pub struct Router {
 
     country_mmdb: Option<MmdbLookup>,
     asn_mmdb: Option<MmdbLookup>,
+    geodata: Option<GeoDataLookup>,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
 }
 
@@ -97,6 +98,7 @@ impl Router {
 
             country_mmdb,
             asn_mmdb,
+            geodata,
             rule_providers,
         })
     }
@@ -129,13 +131,53 @@ impl Router {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&RuleEntry>) {
+        let Some(index) = self.match_entries(sess, &self.rules).await else {
+            return (MATCH, None);
+        };
+        let rule = &self.rules[index];
+        (rule.matcher.target(), Some(rule))
+    }
+
+    /// Preview a complete candidate rule list without changing the active
+    /// router or starting outbound connections.
+    pub async fn preview_rules(
+        &self,
+        sess: &mut Session,
+        rules: Vec<RuleType>,
+    ) -> Result<(String, Option<(String, String)>), Error> {
+        let entries = rules
+            .into_iter()
+            .map(|rule| {
+                map_rule_entry(
+                    rule,
+                    self.country_mmdb.clone(),
+                    self.geodata.clone(),
+                    Some(&self.rule_providers),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(index) = self.match_entries(sess, &entries).await else {
+            return Ok((MATCH.to_owned(), None));
+        };
+        let matcher = entries[index].matcher();
+        Ok((
+            matcher.target().to_owned(),
+            Some((matcher.type_name().to_owned(), matcher.payload())),
+        ))
+    }
+
+    async fn match_entries(
+        &self,
+        sess: &mut Session,
+        rules: &[RuleEntry],
+    ) -> Option<usize> {
         // Resolve at most once per call: after a failure, later IP rules
         // must not retry, or a DNS outage costs one timeout per rule.
         let mut resolve_attempted = false;
         let mut process_attempted = false;
         self.populate_geo(sess);
 
-        for r in self.rules.iter() {
+        for (index, r) in rules.iter().enumerate() {
             // Resolve IP when needed
             if !resolve_attempted
                 && r.matcher.should_resolve_ip()
@@ -168,11 +210,11 @@ impl Router {
                     r.matcher.target(),
                     r.matcher.type_name()
                 );
-                return (r.matcher.target(), Some(r));
+                return Some(index);
             }
         }
 
-        (MATCH, None)
+        None
     }
 
     /// Attach the country and ASN of the session's IP, if it has one.

@@ -28,17 +28,19 @@ pub(crate) async fn new(
     outbounds: OutboundHandlerRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
     interface: Option<SharedOutboundInterface>,
+    events: crate::app::events::EventPublisher,
 ) -> ThreadSafeDNSResolver {
     if cfg.enable {
         match store {
             Some(store) => Arc::new(
-                EnhancedResolver::new(
+                EnhancedResolver::new_with_events(
                     cfg,
                     store,
                     mmdb,
                     outbounds,
                     rule_dispatch,
                     interface,
+                    Some(events),
                 )
                 .await,
             ),

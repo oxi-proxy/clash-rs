@@ -16,6 +16,7 @@ use crate::app::{
         AppState,
         handlers::{flows::build_flow_records, memory::GetMemoryResponse},
     },
+    events::CoreEvent,
     logging::LogEvent,
 };
 
@@ -37,6 +38,7 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(log))
+        .route("/events", get(events))
         .route("/flows", get(flows))
         .with_state(state)
 }
@@ -126,6 +128,118 @@ async fn flows(
 
 async fn log(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     stream_logs(ws, state.log_source_tx.subscribe())
+}
+
+async fn events(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<EventQuery>,
+) -> Response {
+    let events = state
+        .components
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .events
+        .clone();
+    let rx = events.subscribe();
+    let reader = events.reader();
+    let since = if query.run_id.as_deref() == Some(events.run_id()) {
+        query.since.unwrap_or(0)
+    } else {
+        0
+    };
+    stream_core_events(ws, rx, reader, since)
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    since: Option<u64>,
+    run_id: Option<String>,
+}
+
+fn stream_core_events(
+    ws: WebSocketUpgrade,
+    mut rx: Receiver<CoreEvent>,
+    events: crate::app::events::EventReader,
+    since: u64,
+) -> Response {
+    ws.on_failed_upgrade(on_failed_upgrade).on_upgrade(
+        move |mut socket| async move {
+            let mut last_id = since;
+            let (history, oldest) = events.replay_after(last_id);
+            if send_event_replay(&mut socket, history, oldest, &mut last_id)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let event = match rx.recv().await {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(_)) => {
+                        let (history, oldest) = events.replay_after(last_id);
+                        if send_event_replay(
+                            &mut socket,
+                            history,
+                            oldest,
+                            &mut last_id,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(RecvError::Closed) => break,
+                };
+                if event.id <= last_id {
+                    continue;
+                }
+                last_id = event.id;
+                let Ok(body) = serde_json::to_string(&event) else {
+                    continue;
+                };
+                if socket.send(Message::Text(body.into())).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
+}
+
+async fn send_event_replay(
+    socket: &mut axum::extract::ws::WebSocket,
+    history: Vec<CoreEvent>,
+    oldest: Option<u64>,
+    last_id: &mut u64,
+) -> Result<(), axum::Error> {
+    if let Some(oldest) = oldest
+        && oldest > last_id.saturating_add(1)
+    {
+        let gap = serde_json::json!({
+            "runId": history.first().map(|event| event.run_id.as_str()),
+            "id": oldest - 1,
+            "timestamp": chrono::Utc::now(),
+            "type": "events.gap",
+            "severity": "warning",
+            "source": "event_bus",
+            "data": { "firstAvailableId": oldest },
+        });
+        socket.send(Message::Text(gap.to_string().into())).await?;
+        *last_id = oldest - 1;
+    }
+    for event in history {
+        if event.id <= *last_id {
+            continue;
+        }
+        let Ok(body) = serde_json::to_string(&event) else {
+            continue;
+        };
+        socket.send(Message::Text(body.into())).await?;
+        *last_id = event.id;
+    }
+    Ok(())
 }
 
 fn stream_logs(ws: WebSocketUpgrade, mut rx: Receiver<LogEvent>) -> Response {

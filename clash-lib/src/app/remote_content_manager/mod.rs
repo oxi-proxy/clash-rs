@@ -148,6 +148,7 @@ fn handler_id(proxy: &AnyOutboundHandler) -> usize {
 /// Liveness and latency of every proxy, and the URL tests that measure them.
 #[derive(Clone)]
 pub struct ProxyHealth {
+    events: crate::app::events::EventPublisher,
     pub(crate) unified_delay: Arc<AtomicBool>,
     default_interface: Arc<RwLock<Option<OutboundInterface>>>,
     proxy_state: Arc<RwLock<ProxyStates>>,
@@ -221,7 +222,13 @@ impl ProxyHealth {
     /// Without a routing mark or an interface.
     #[cfg(test)]
     pub(crate) fn for_test(dns_resolver: ThreadSafeDNSResolver) -> Self {
-        Self::new(dns_resolver, None, false, Default::default())
+        Self::new(
+            dns_resolver,
+            None,
+            false,
+            Default::default(),
+            crate::app::events::EventPublisher::default(),
+        )
     }
 
     pub(crate) fn new(
@@ -229,6 +236,7 @@ impl ProxyHealth {
         fw_mark: Option<SocketMark>,
         unified_delay: bool,
         default_interface: Arc<RwLock<Option<OutboundInterface>>>,
+        events: crate::app::events::EventPublisher,
     ) -> Self {
         let backoff_rounds = std::env::var("CLASH_RS_BACKOFF_ROUNDS")
             .ok()
@@ -240,6 +248,7 @@ impl ProxyHealth {
             .and_then(|s| s.parse().ok())
             .filter(|v: &usize| *v > 0);
         Self {
+            events,
             unified_delay: Arc::new(AtomicBool::new(unified_delay)),
             dns_resolver,
             default_interface,
@@ -255,6 +264,33 @@ impl ProxyHealth {
             url_tests: Default::default(),
             finished_url_tests: Default::default(),
         }
+    }
+
+    pub(crate) fn publish_event(
+        &self,
+        event_type: &'static str,
+        severity: crate::app::events::EventSeverity,
+        data: serde_json::Value,
+    ) {
+        self.events
+            .publish(event_type, severity, "proxy_health", data);
+    }
+
+    pub(crate) fn publish_event_rate_limited(
+        &self,
+        key: String,
+        event_type: &'static str,
+        severity: crate::app::events::EventSeverity,
+        data: serde_json::Value,
+    ) {
+        self.events.publish_rate_limited(
+            key,
+            Duration::from_secs(5),
+            event_type,
+            severity,
+            "proxy_health",
+            data,
+        );
     }
 
     /// Parent token of the background tasks (health checks, provider
@@ -524,6 +560,7 @@ impl ProxyHealth {
     ) {
         let mut state = self.proxy_state.write().await;
         let mut entry = state.entry(proxy);
+        let changed = entry.alive != alive;
         entry.alive = alive;
         // Reset consecutive failures on success
         if alive {
@@ -540,6 +577,17 @@ impl ProxyHealth {
                     .url_health
                     .insert(url.to_owned(), UrlHealth { alive, history });
             }
+        }
+        if changed {
+            self.publish_event(
+                "proxy.health_changed",
+                if alive {
+                    crate::app::events::EventSeverity::Info
+                } else {
+                    crate::app::events::EventSeverity::Warning
+                },
+                serde_json::json!({ "proxy": proxy.name(), "alive": alive }),
+            );
         }
     }
 

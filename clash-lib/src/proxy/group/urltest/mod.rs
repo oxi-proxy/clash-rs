@@ -351,7 +351,9 @@ impl Handler {
 
         // Look the current node up by name. If it was removed (e.g. by a
         // provider refresh), treat it as dead so the fastest node takes over.
-        let (current_fastest_index, current_missing) = match self.current_name() {
+        let current_name = self.current_name();
+        let had_current = current_name.is_some();
+        let (current_fastest_index, current_missing) = match current_name {
             None => (0, false),
             Some(name) => match proxies.iter().position(|p| p.name() == name) {
                 Some(index) => (index, false),
@@ -417,6 +419,8 @@ impl Handler {
         let force_switch = self.force_switch.swap(false, Ordering::Relaxed);
         if force_switch {
             if let Some((fastest_index, fastest_delay)) = fastest {
+                let from = proxies[current_fastest_index].name().to_owned();
+                let to = proxies[fastest_index].name().to_owned();
                 warn!(
                     fastest = %proxies[fastest_index].name(),
                     delay = ?fastest_delay,
@@ -424,6 +428,13 @@ impl Handler {
                     "force_switch: manual test triggered, selecting fastest"
                 );
                 self.set_current(proxies[fastest_index].name());
+                if had_current {
+                    self.proxy_health.publish_event(
+                        "proxy.group_switched",
+                        crate::app::events::EventSeverity::Info,
+                        serde_json::json!({ "group": self.name(), "from": from, "to": to, "reason": "manual_healthcheck" }),
+                    );
+                }
                 // Reset adaptive state
                 if let Ok(mut state) = self.adaptive_state.lock() {
                     state.rounds_since_switch = 0;
@@ -533,6 +544,19 @@ impl Handler {
                 delay = ?selected_delay,
                 tolerance_ms = effective_tolerance,
                 "switched node"
+            );
+        }
+        if switched && had_current {
+            self.proxy_health.publish_event(
+                "proxy.group_switched",
+                crate::app::events::EventSeverity::Info,
+                serde_json::json!({
+                    "group": self.name(),
+                    "from": proxies[current_fastest_index].name(),
+                    "to": selected.name(),
+                    "reason": if current_tripped { "circuit_breaker" } else if current_missing { "current_node_missing" } else { "latency" },
+                    "delayMs": selected_delay.as_millis(),
+                }),
             );
         }
 

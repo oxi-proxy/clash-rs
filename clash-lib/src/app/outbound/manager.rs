@@ -273,6 +273,10 @@ impl OutboundManager {
         r
     }
 
+    pub(crate) async fn proxy_alive(&self, proxy: &AnyOutboundHandler) -> bool {
+        self.proxy_health.alive(proxy).await
+    }
+
     async fn apply_common_proxy_fields(
         &self,
         m: &mut HashMap<String, Box<dyn Serialize + Send>>,

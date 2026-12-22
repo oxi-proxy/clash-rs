@@ -164,6 +164,19 @@ pub struct FailedConnection {
     #[serde(skip)]
     pub stages: Arc<[crate::session::ConnectStage]>,
     pub error: String,
+    pub failure_stage: Option<ConnectStageName>,
+    pub failure_category: FailureCategory,
+}
+
+#[derive(Serialize, Clone, Copy, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    Dns,
+    Route,
+    OutboundConnect,
+    ProxyHandshake,
+    Network,
+    Unknown,
 }
 
 #[derive(Serialize, Clone)]
@@ -173,6 +186,34 @@ pub struct ConnectionDiagnosticDetail {
     pub status: String,
     pub stages: Vec<crate::session::ConnectStage>,
     pub error: Option<String>,
+    pub failure_stage: Option<ConnectStageName>,
+    pub failure_category: Option<FailureCategory>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQuality {
+    pub sample_count: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub success_rate: f64,
+    pub connect_samples: u64,
+    pub connect_duration_ms_total: f64,
+    pub connect_duration_ms_average: Option<f64>,
+    pub first_response_samples: u64,
+    pub first_response_ms_total: f64,
+    pub first_response_ms_average: Option<f64>,
+    pub recent_samples: VecDeque<ProxyQualitySample>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyQualitySample {
+    pub id: uuid::Uuid,
+    pub recorded_at: chrono::DateTime<Utc>,
+    pub success: bool,
+    pub connect_duration_ms: Option<f64>,
+    pub first_response_ms: Option<f64>,
 }
 
 type ConnectionMap = HashMap<uuid::Uuid, (Arc<TrackerInfo>, Option<Sender<()>>)>;
@@ -263,6 +304,8 @@ enum TickerState {
 }
 
 pub struct Manager {
+    events: std::sync::RwLock<Option<crate::app::events::EventPublisher>>,
+    proxy_quality: std::sync::Mutex<HashMap<String, ProxyQuality>>,
     connections: std::sync::Mutex<ConnectionMap>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
@@ -328,6 +371,23 @@ fn diagnostic_cutoff(retention_secs: u64) -> chrono::DateTime<Utc> {
         .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
 }
 
+fn failure_category(stage: ConnectStageName) -> FailureCategory {
+    match stage {
+        ConnectStageName::TargetResolution
+        | ConnectStageName::DestinationDns
+        | ConnectStageName::DestinationResolution => FailureCategory::Dns,
+        ConnectStageName::RouteSelection => FailureCategory::Route,
+        ConnectStageName::OutboundConnect | ConnectStageName::TcpConnect => {
+            FailureCategory::OutboundConnect
+        }
+        ConnectStageName::ProxyHandshake | ConnectStageName::ProxyTransport => {
+            FailureCategory::ProxyHandshake
+        }
+        ConnectStageName::ConnectionFailed => FailureCategory::Unknown,
+        _ => FailureCategory::Network,
+    }
+}
+
 /// Default hard-mode trigger: 2x the soft limit.
 const DEFAULT_HARD_RATIO_X100: u64 = 200;
 /// When Hard mode fires, close this fraction of connections (20%).
@@ -355,6 +415,26 @@ fn rejected_sample(
 }
 
 impl Manager {
+    pub fn set_event_publisher(&self, events: crate::app::events::EventPublisher) {
+        *self.events.write().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    fn publish_event(
+        &self,
+        event_type: &'static str,
+        severity: crate::app::events::EventSeverity,
+        data: serde_json::Value,
+    ) {
+        if let Some(events) = self
+            .events
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            events.publish(event_type, severity, "statistics", data);
+        }
+    }
+
     pub fn new() -> Arc<Self> {
         // Read memory limit from environment variable.
         // Format: CLASH_RS_MEM_LIMIT_MB=40  (soft limit, close oldest conns)
@@ -411,6 +491,8 @@ impl Manager {
         // instead of rejecting at 1x the limit. Caches are still cleared at
         // 1x. Only applies with `:hard` and a ratio above 1.
         let manager = Arc::new(Self {
+            events: std::sync::RwLock::new(None),
+            proxy_quality: Default::default(),
             connections: Default::default(),
             closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
@@ -494,6 +576,11 @@ impl Manager {
             {
                 let _ = close_notify.send(());
                 if self.rejected_since_sample.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.publish_event(
+                        "resource.connection_rejected",
+                        crate::app::events::EventSeverity::Warning,
+                        serde_json::json!({ "usageBytes": current, "limitBytes": threshold }),
+                    );
                     warn!(
                         "memory pressure: {current} bytes > {threshold} limit, \
                          rejected new connection"
@@ -505,6 +592,31 @@ impl Manager {
 
         let mut connections = self.connections.lock().unwrap();
         info.touch(self);
+        let connect_ms = info
+            .session_holder
+            .connect_diagnostics
+            .snapshot()
+            .iter()
+            .find(|stage| stage.name == ConnectStageName::OutboundConnect)
+            .map(|stage| stage.duration_ms);
+        if let Ok(mut quality) = self.proxy_quality.lock() {
+            for proxy in &info.proxy_chain {
+                let entry = quality.entry(proxy.clone()).or_default();
+                entry.successes += 1;
+                if let Some(duration) = connect_ms {
+                    entry.connect_samples += 1;
+                    entry.connect_duration_ms_total += duration;
+                }
+                entry.recent_samples.push_back(ProxyQualitySample {
+                    id: info.uuid,
+                    recorded_at: Utc::now(),
+                    success: true,
+                    connect_duration_ms: connect_ms,
+                    first_response_ms: None,
+                });
+                trim_quality_samples(&mut entry.recent_samples);
+            }
+        }
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
@@ -574,6 +686,14 @@ impl Manager {
     ) {
         const CAP: usize = 128;
         let error = error.into();
+        let prior_stages = session.connect_diagnostics.snapshot();
+        let failure_stage = prior_stages
+            .iter()
+            .rev()
+            .find(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
+            .map(|stage| stage.name);
+        let failure_category =
+            failure_stage.map_or(FailureCategory::Unknown, failure_category);
         session.connect_diagnostics.record_event(
             ConnectStageName::ConnectionFailed,
             ConnectStageOutcome::Failure,
@@ -603,10 +723,82 @@ impl Manager {
                 .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
             stages: stages.into(),
             error,
+            failure_stage,
+            failure_category,
         });
         while failures.len() > CAP {
             failures.pop_front();
         }
+    }
+
+    pub fn record_proxy_failure(&self, proxy: &str) {
+        if let Ok(mut quality) = self.proxy_quality.lock() {
+            let entry = quality.entry(proxy.to_owned()).or_default();
+            entry.failures += 1;
+            entry.recent_samples.push_back(ProxyQualitySample {
+                id: uuid::Uuid::new_v4(),
+                recorded_at: Utc::now(),
+                success: false,
+                connect_duration_ms: None,
+                first_response_ms: None,
+            });
+            trim_quality_samples(&mut entry.recent_samples);
+        }
+    }
+
+    pub fn record_proxy_first_response(
+        &self,
+        proxies: &[String],
+        id: uuid::Uuid,
+        duration_ms: f64,
+    ) {
+        if let Ok(mut quality) = self.proxy_quality.lock() {
+            for proxy in proxies {
+                let entry = quality.entry(proxy.clone()).or_default();
+                entry.first_response_samples += 1;
+                entry.first_response_ms_total += duration_ms;
+                if let Some(sample) = entry
+                    .recent_samples
+                    .iter_mut()
+                    .rev()
+                    .find(|sample| sample.id == id)
+                {
+                    sample.first_response_ms = Some(duration_ms);
+                }
+            }
+        }
+    }
+
+    pub fn proxy_quality_snapshot(&self) -> HashMap<String, ProxyQuality> {
+        self.proxy_quality
+            .lock()
+            .map(|quality| {
+                quality
+                    .iter()
+                    .map(|(name, stats)| {
+                        let sample_count = stats.successes + stats.failures;
+                        let mut stats = stats.clone();
+                        stats.sample_count = sample_count;
+                        stats.success_rate = if sample_count == 0 {
+                            0.0
+                        } else {
+                            stats.successes as f64 / sample_count as f64
+                        };
+                        stats.connect_duration_ms_average =
+                            (stats.connect_samples > 0).then(|| {
+                                stats.connect_duration_ms_total
+                                    / stats.connect_samples as f64
+                            });
+                        stats.first_response_ms_average =
+                            (stats.first_response_samples > 0).then(|| {
+                                stats.first_response_ms_total
+                                    / stats.first_response_samples as f64
+                            });
+                        (name.clone(), stats)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn recent_failures_snapshot(&self) -> Vec<FailedConnection> {
@@ -637,6 +829,8 @@ impl Manager {
                 status: "active".to_owned(),
                 stages: info.session_holder.connect_diagnostics.snapshot(),
                 error: None,
+                failure_stage: None,
+                failure_category: None,
             });
         }
 
@@ -662,6 +856,22 @@ impl Manager {
                 status: "closed".to_owned(),
                 stages: flow.connect_trace.to_vec(),
                 error,
+                failure_stage: flow
+                    .connect_trace
+                    .iter()
+                    .rev()
+                    .find(|stage| {
+                        matches!(stage.outcome, ConnectStageOutcome::Failure)
+                    })
+                    .map(|stage| stage.name),
+                failure_category: flow
+                    .connect_trace
+                    .iter()
+                    .rev()
+                    .find(|stage| {
+                        matches!(stage.outcome, ConnectStageOutcome::Failure)
+                    })
+                    .map(|stage| failure_category(stage.name)),
             });
         }
 
@@ -675,6 +885,8 @@ impl Manager {
                 status: "failed".to_owned(),
                 stages: failure.stages.to_vec(),
                 error: Some(failure.error.clone()),
+                failure_stage: failure.failure_stage,
+                failure_category: Some(failure.failure_category),
             })
     }
 
@@ -976,6 +1188,11 @@ impl Manager {
                     std::mem::take(&mut self.closed_flows.lock().unwrap().ring);
                 let freed = ring.len();
                 if freed > 0 {
+                    self.publish_event(
+                        "resource.closed_flows_cleared",
+                        crate::app::events::EventSeverity::Warning,
+                        serde_json::json!({ "entries": freed, "usageBytes": current, "limitBytes": limit_u64 }),
+                    );
                     drop(ring);
                     warn!(
                         "memory pressure: cleared {} closed_flows entries ({} \
@@ -1094,6 +1311,11 @@ impl Manager {
                 }
 
                 if closed > 0 {
+                    self.publish_event(
+                        "resource.connections_evicted",
+                        crate::app::events::EventSeverity::Error,
+                        serde_json::json!({ "connections": closed, "usageBytes": current, "limitBytes": threshold }),
+                    );
                     warn!(
                         "memory pressure SEVERE: {} bytes > {} limit, \
                          smart-evicted {}/{} connections (target {}, idle then UDP \
@@ -1103,6 +1325,13 @@ impl Manager {
                 }
             }
         }
+    }
+}
+
+fn trim_quality_samples(samples: &mut VecDeque<ProxyQualitySample>) {
+    const CAP: usize = 256;
+    while samples.len() > CAP {
+        samples.pop_front();
     }
 }
 
