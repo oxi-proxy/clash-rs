@@ -31,11 +31,7 @@ impl Tracker {
     ) -> (Self, Receiver<()>) {
         let (close, closed) = channel();
         let quality_run_id = manager.proxy_quality_run_id();
-        let quality_proxies = sess
-            .attempted_proxies()
-            .into_iter()
-            .filter(|proxy| proxy_chain.contains(&proxy.name))
-            .collect();
+        let quality_proxies = sess.proxies_in_chain(&proxy_chain);
         let info = Arc::new(TrackerInfo {
             uuid: uuid::Uuid::new_v4(),
             session_holder: sess,

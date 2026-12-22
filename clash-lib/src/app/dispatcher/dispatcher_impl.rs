@@ -424,6 +424,7 @@ impl Dispatcher {
                 let mut attempt_session = route.sess.clone();
                 attempt_session.connect_diagnostics =
                     route.sess.connect_diagnostics.fork();
+                attempt_session.attempted_proxies = Default::default();
                 let Some(handler) = outbound_handler(
                     &outbound_manager,
                     &route.outbound_name,

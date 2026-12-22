@@ -541,6 +541,20 @@ impl Session {
         }
     }
 
+    /// The attempts that make up `chain`. A name tried more than once, as
+    /// after a retry, is the last attempt with it, since that one connected.
+    pub(crate) fn proxies_in_chain(&self, chain: &[String]) -> Vec<ProxyRef> {
+        let attempted = self
+            .attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        chain
+            .iter()
+            .filter_map(|name| attempted.iter().rev().find(|p| &p.name == name))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
         self.attempted_proxies
             .lock()
@@ -862,6 +876,28 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retried_name_counts_its_last_attempt() {
+        let attempt = |name: &str, provider: &str| ProxyRef {
+            name: name.to_owned(),
+            provider: Some(provider.to_owned()),
+            proto: crate::proxy::OutboundType::Shadowsocks,
+        };
+        let sess = Session::default();
+        sess.attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                attempt("hk", "a"),
+                attempt("other", "a"),
+                attempt("hk", "b"),
+            ]);
+        assert_eq!(
+            sess.proxies_in_chain(&["hk".to_owned()]),
+            [attempt("hk", "b")]
+        );
+    }
 
     #[test]
     fn stage_cap_keeps_the_first_packet_and_response() {
