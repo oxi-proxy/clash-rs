@@ -191,7 +191,7 @@ mod tests {
         client.opts.port = addr.port();
         client.opts.net = DNSNetMode::Tcp;
         client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
-        let handle = client.connect().await.unwrap();
+        let (handle, _) = client.connect().await.unwrap();
         let mut msg = Message::query();
         msg.add_query(op::Query::query(
             Name::from_ascii("batch.test.").unwrap(),
@@ -302,9 +302,10 @@ mod tests {
         let query = build_message(RecordType::A);
         assert!(client.exchange(&query).await.is_err());
         assert!(client.exchange(&query).await.is_err());
-        for _ in 0..2 {
-            client.exchange(&query).await?;
-        }
+        client.exchange(&query).await?;
+        // A failure of an earlier connection must not drop this one.
+        client.forget_address(0).await;
+        client.exchange(&query).await?;
         Ok(())
     }
 
@@ -652,8 +653,8 @@ impl Opts {
 struct Inner {
     c: Option<client::Client<DnsRuntimeProvider>>,
     bg_handle: Option<JoinHandle<()>>,
-    /// Bumped by `reset`: a connection set up before it may use the old
-    /// interface, and is not kept.
+    /// Bumped when `c` is dropped: a connection set up before a `reset` may use
+    /// the old interface, and is not kept.
     generation: u64,
 }
 
@@ -682,11 +683,16 @@ impl DnsClient {
         }
     }
 
-    /// The current client handle, if its background task is still running.
-    async fn live_client(&self) -> Option<client::Client<DnsRuntimeProvider>> {
+    /// The current client handle and its generation, if its background task is
+    /// still running.
+    async fn live_client(
+        &self,
+    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
         let inner = self.inner.read().await;
         match (&inner.c, &inner.bg_handle) {
-            (Some(c), Some(bg)) if !bg.is_finished() => Some(c.clone()),
+            (Some(c), Some(bg)) if !bg.is_finished() => {
+                Some((c.clone(), inner.generation))
+            }
             _ => None,
         }
     }
@@ -694,12 +700,14 @@ impl DnsClient {
     /// Connects and publishes the new client. A connection that a reset
     /// overtook may use the interface from before it: it is dropped, and
     /// the connect repeated with the current one. Run under `rebuild_lock`.
-    async fn connect(&self) -> anyhow::Result<client::Client<DnsRuntimeProvider>> {
+    async fn connect(
+        &self,
+    ) -> anyhow::Result<(client::Client<DnsRuntimeProvider>, u64)> {
         loop {
             let generation = self.inner.read().await.generation;
             let (client, bg) = self.rebuild_with_retries().await?;
             if let Some(client) = self.publish(generation, client, bg).await {
-                return Ok(client);
+                return Ok((client, generation));
             }
             info!(
                 "network changed while connecting, reconnecting: {}",
@@ -827,9 +835,14 @@ impl DnsClient {
 
     /// Makes the next query look up the server's address again. Other queries
     /// can still finish on the old connection.
-    async fn forget_address(&self) {
-        if matches!(self.opts.host, url::Host::Domain(_)) {
-            self.inner.write().await.c = None;
+    async fn forget_address(&self, generation: u64) {
+        let mut inner = self.inner.write().await;
+        // Another failed query may have led to a new connection already.
+        if matches!(self.opts.host, url::Host::Domain(_))
+            && inner.generation == generation
+        {
+            inner.generation += 1;
+            inner.c = None;
         }
     }
 
@@ -947,7 +960,7 @@ impl Client for DnsClient {
         };
         // Neither lock is held across the upstream query: the client handle
         // is cloned out, and (re)connects run under `rebuild_lock` only.
-        let client = match self.live_client().await {
+        let (client, generation) = match self.live_client().await {
             Some(client) => client,
             None => {
                 let _rebuild = self.rebuild_lock.lock().await;
@@ -978,7 +991,7 @@ impl Client for DnsClient {
         let response = match client.send(req.clone()).first_answer().await {
             Ok(response) => response.into_message(),
             Err(err) => {
-                self.forget_address().await;
+                self.forget_address(generation).await;
                 return Err(err.into());
             }
         };
