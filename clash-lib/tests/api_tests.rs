@@ -2323,6 +2323,56 @@ async fn test_network_diagnostic_dials_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn network_diagnostic_sends_the_proxy_request() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let wd = tempfile::tempdir()?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let server_port = server.local_addr()?.port();
+    let config = format!(
+        r#"
+external-controller: 127.0.0.1:{port}
+dns: {{enable: true, enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, nameserver: [127.0.0.1]}}
+proxies:
+  - {{name: v, type: vless, server: 127.0.0.1, port: {server_port}, uuid: b831381d-6324-4d53-ad4f-8cda48b30811}}
+rules: ["MATCH,v"]
+"#
+    );
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(wd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let diagnose = async |host: &str| {
+        let url = format!("http://127.0.0.1:{port}/diagnostics/network?host={host}");
+        anyhow::Ok(send_http_request(url.parse()?, auth_get(&url)).await?)
+    };
+
+    let response = diagnose("198.18.0.77").await?;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+
+    let received = tokio::spawn(async move {
+        let mut request = Vec::new();
+        server.accept().await?.0.read_to_end(&mut request).await?;
+        std::io::Result::Ok(request)
+    });
+    let json = parse_json(diagnose("target.test").await?).await;
+    assert_eq!(json["chains"], serde_json::json!(["v"]), "{json}");
+    assert_eq!(json["network"], "TCP");
+    let request = tokio::time::timeout(Duration::from_secs(5), received).await???;
+    assert!(request.windows(11).any(|part| part == b"target.test"));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // GET /group and /group/{name}
 // ---------------------------------------------------------------------------

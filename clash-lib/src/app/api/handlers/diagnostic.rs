@@ -7,11 +7,13 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::StatusCode,
     response::IntoResponse,
     routing::get,
 };
 use futures::{FutureExt, TryFutureExt};
 use serde::Serialize;
+use tokio::io::AsyncWriteExt;
 
 use crate::{
     app::{
@@ -20,7 +22,8 @@ use crate::{
             handlers::{ApiError, utils::TargetQuery},
         },
         dispatcher::{
-            outbound_handler, proxy_quality::parse_proxy_id, route_session,
+            outbound_handler, proxy_quality::parse_proxy_id, reverse_lookup,
+            route_session,
         },
         router::RuleInfo,
     },
@@ -46,7 +49,7 @@ async fn proxy_quality_history(
         .and_then(|proxy| state.statistics_manager().proxy_quality_history(&proxy))
     {
         Some(history) => Json(history).into_response(),
-        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -56,7 +59,7 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Serialize)]
 struct NetworkDiagnostic {
     host: String,
-    network: Network,
+    network: String,
     /// The outbound that the rules select.
     target: String,
     rule: Option<RuleInfo>,
@@ -74,6 +77,15 @@ async fn network_diagnostic(
     let mut session = query.session()?;
     let components = state.components();
     let diagnostics = session.connect_diagnostics.clone();
+    let Some(destination) =
+        reverse_lookup(&components.dns_resolver, &session.destination).await
+    else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("no domain for fake IP {}", session.destination),
+        ));
+    };
+    session.destination = destination;
 
     let routing_started = Instant::now();
     let (target, rule) = route_session(
@@ -104,7 +116,13 @@ async fn network_diagnostic(
                 ConnectStageName::OutboundConnect,
                 outbound
                     .connect_stream(&session, resolver)
-                    .map_ok(|connected| connected.chain)
+                    .and_then(async |mut connected| {
+                        // Some protocols send their request with the first
+                        // write.
+                        let _none = connected.io.write(&[]).await?;
+                        connected.io.flush().await?;
+                        Ok(connected.chain)
+                    })
                     .boxed(),
             ),
             Network::Udp => (
@@ -128,7 +146,7 @@ async fn network_diagnostic(
 
     Ok(Json(NetworkDiagnostic {
         host: session.destination.host(),
-        network: session.network,
+        network: session.network.to_string(),
         target,
         rule: rule.map(|entry| entry.info()),
         chains,
