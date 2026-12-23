@@ -743,6 +743,14 @@ async fn a_failed_ipc_server_does_not_bring_back_the_old_secret()
         send(http::Method::GET, "/version", secret, String::new()).await
     };
 
+    // The TCP server starts first.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !wd.path().join("dir/api.sock").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
     // Nothing can be bound below a file.
     std::fs::remove_dir_all(wd.path().join("dir"))?;
     std::fs::write(wd.path().join("dir"), "")?;
