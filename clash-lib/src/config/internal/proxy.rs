@@ -1380,6 +1380,23 @@ mod anytls_tests {
     use super::{OutboundProxyProtocol, OutboundProxyProtocol::Anytls};
 
     #[test]
+    fn proxies_accept_unquoted_numeric_credentials() -> anyhow::Result<()> {
+        for yaml in [
+            "{name: a, type: trojan, server: a.test, port: 443, password: 123456}",
+            "{name: a, type: socks5, server: a.test, port: 1080, username: 1, \
+             password: 2}",
+            "{name: a, type: socks5, server: a.test, port: 1080}",
+            "{name: a, type: hysteria2, server: a.test, port: 443, password: 1, \
+             obfs-password: }",
+            "{name: a, type: vless, server: a.test, port: 443, uuid: u, \
+             reality-opts: {public-key: k, short-id: 12345678}}",
+        ] {
+            serde_yaml::from_str::<OutboundProxyProtocol>(yaml)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_anytls_deserialize() {
         let yaml = r#"
             name: anytls-test
