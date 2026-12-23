@@ -220,19 +220,22 @@ impl RuleProviderState {
     fn router(&self) -> ArcRouter {
         self.components.read().unwrap().router.clone()
     }
+}
 
-    fn provider(&self, name: &str) -> Result<ThreadSafeRuleProvider, ApiError> {
-        self.router()
-            .get_rule_providers()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    format!("rule provider {name} not found"),
-                )
-            })
-    }
+fn find_rule_provider(
+    router: &ArcRouter,
+    name: &str,
+) -> Result<ThreadSafeRuleProvider, ApiError> {
+    router
+        .get_rule_providers()
+        .get(name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("rule provider {name} not found"),
+            )
+        })
 }
 
 pub fn rule_routes(
@@ -269,15 +272,18 @@ async fn get_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(state.provider(&provider_name)?.info().await))
+    Ok(Json(
+        find_rule_provider(&state.router(), &provider_name)?
+            .info()
+            .await,
+    ))
 }
 
 async fn update_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<(StatusCode, Json<Message>), ApiError> {
-    state
-        .provider(&provider_name)?
+    find_rule_provider(&state.router(), &provider_name)?
         .update()
         .await
         .map_err(|err| {
@@ -296,7 +302,9 @@ async fn get_rule_provider_rules(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let rules = state.provider(&provider_name)?.list_rules(500).await;
+    let rules = find_rule_provider(&state.router(), &provider_name)?
+        .list_rules(500)
+        .await;
     Ok(Json(RulesResponse { rules }))
 }
 
@@ -318,7 +326,9 @@ async fn match_rule_provider(
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
     Query(q): Query<MatchQuery>,
 ) -> Result<Json<MatchResponse>, ApiError> {
-    let p = state.provider(&provider_name)?;
+    // One router for both steps, as a reload may replace it in between.
+    let router = state.router();
+    let p = find_rule_provider(&router, &provider_name)?;
     let destination = SocksAddr::from_str(&q.target)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid target"))?;
 
@@ -329,7 +339,7 @@ async fn match_rule_provider(
         destination,
         ..Default::default()
     };
-    state.router().populate_geo(&mut sess);
+    router.populate_geo(&mut sess);
 
     let rule = p.find_rule(&sess);
     Ok(Json(MatchResponse {
