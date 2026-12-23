@@ -320,6 +320,11 @@ impl ApiRunner {
         failures
     }
 
+    /// Whether any server could be started.
+    pub(crate) fn is_serving(&self) -> bool {
+        self.lock_task().is_some()
+    }
+
     fn lock_task(&self) -> MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
         self.task_handle
             .lock()

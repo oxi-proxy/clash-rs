@@ -698,6 +698,65 @@ async fn test_config_reload_explicit_and_stored_paths() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_ipc_server_does_not_bring_back_the_old_secret()
+-> anyhow::Result<()> {
+    use http::StatusCode;
+
+    let wd = tempfile::tempdir()?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    let config = |secret: &str| {
+        format!(
+            "external-controller: 127.0.0.1:{port}\nsecret: \
+             {secret}\nexternal-controller-ipc: {}\n",
+            wd.path().join("dir/api.sock").display()
+        )
+    };
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config("old")),
+            cwd: Some(wd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let send = async |method, path: &str, secret: &str, body: String| {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let request = hyper::Request::builder()
+            .uri(&url)
+            .method(method)
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(body)?;
+        anyhow::Ok(send_http_request(url.parse()?, request).await?.status())
+    };
+    let reload = async |secret: &str| {
+        let body = serde_json::json!({ "payload": config("new") }).to_string();
+        send(http::Method::PUT, "/configs", secret, body).await
+    };
+    let version = async |secret| {
+        send(http::Method::GET, "/version", secret, String::new()).await
+    };
+
+    // Nothing can be bound below a file.
+    std::fs::remove_dir_all(wd.path().join("dir"))?;
+    std::fs::write(wd.path().join("dir"), "")?;
+    assert!(!reload("old").await?.is_success());
+    assert_eq!(version("old").await?, StatusCode::UNAUTHORIZED);
+    assert_eq!(version("new").await?, StatusCode::OK);
+
+    // The same config again retries what failed.
+    std::fs::remove_file(wd.path().join("dir"))?;
+    assert_eq!(reload("new").await?, StatusCode::NO_CONTENT);
+    assert!(wd.path().join("dir/api.sock").exists());
+    Ok(())
+}
+
 #[cfg(feature = "shadowsocks")]
 #[tokio::test(flavor = "current_thread")]
 async fn test_connections_returns_proxy_chain_names() {

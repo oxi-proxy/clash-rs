@@ -4,7 +4,7 @@ use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-/// Checks the pipe options. The result creates the pipe and serves it.
+/// Creates the pipe. The result serves it until `closing` or an error.
 #[cfg(windows)]
 pub async fn serve_ipc(
     router: Router,
@@ -22,15 +22,14 @@ pub async fn serve_ipc(
             .map_err(|_| {
                 crate::Error::InvalidConfig("invalid NUL in pipe SDDL".into())
             })?;
-    // Validate before accept starts retrying pipe creation errors.
-    SecurityAttributesGuard::new(&sddl)?;
-
     info!("Starting API server on NamedPipe {path}");
+    // Later instances are retried, but the first one shows whether the pipe can
+    // be created at all.
+    let next = create_named_pipe_with_security(path, true, &sddl)?;
     let listener = NamedPipeListener {
         path: path.to_string(),
         sddl,
-        first_instance: true,
-        next: None,
+        next: Some(next),
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -194,24 +193,17 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 struct NamedPipeListener {
     path: String,
     sddl: std::ffi::CString,
-    first_instance: bool,
     /// Instance already listening for the next client.
     next: Option<NamedPipeServer>,
 }
 
 #[cfg(windows)]
 impl NamedPipeListener {
-    fn try_create(&mut self) -> crate::Result<NamedPipeServer> {
-        let server = create_named_pipe_with_security(
-            &self.path,
-            self.first_instance,
-            &self.sddl,
-        )?;
-        self.first_instance = false;
-        Ok(server)
+    fn try_create(&self) -> crate::Result<NamedPipeServer> {
+        create_named_pipe_with_security(&self.path, false, &self.sddl)
     }
 
-    async fn create(&mut self) -> NamedPipeServer {
+    async fn create(&self) -> NamedPipeServer {
         use tokio::time::{Duration, sleep};
         use tracing::{error, warn};
 

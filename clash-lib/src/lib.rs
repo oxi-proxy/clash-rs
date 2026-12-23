@@ -425,6 +425,8 @@ pub async fn start(
     let reload_token = stop_token.child_token();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
+        // Some of its servers failed to start: the next reload tries again.
+        let mut controller_incomplete = false;
         // Listen for config reload signal and reload config. A reload under
         // way is finished before shutting down, so that the components
         // left running are the ones stopped.
@@ -546,7 +548,8 @@ pub async fn start(
             new_components.apply_runtime_settings().await;
             let mut failures = new_components.start_listeners().await;
             new_components.events.clear_history();
-            let restart_controller = new_controller_cfg != current_controller_cfg;
+            let restart_controller = controller_incomplete
+                || new_controller_cfg != current_controller_cfg;
             if restart_controller {
                 // Drain requests authorized by the old controller policy
                 // before exposing the replacement runtime through shared state.
@@ -563,8 +566,12 @@ pub async fn start(
             if restart_controller {
                 api_runner = new_api_runner(new_controller_cfg.clone());
                 let api_failures = api_runner.start().await;
-                if api_failures.is_empty() {
+                controller_incomplete = !api_failures.is_empty();
+                if !controller_incomplete || api_runner.is_serving() {
+                    // Not restored if only one server failed: the previous
+                    // settings may hold a secret that this config replaced.
                     current_controller_cfg = new_controller_cfg;
+                    failures.extend(api_failures);
                 } else {
                     // Without an API nothing could correct the config.
                     warn!("restoring the previous controller settings");
