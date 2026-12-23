@@ -1,7 +1,6 @@
-use std::{borrow::Cow, collections::HashMap, io, sync::Arc, time::Duration};
+use std::{borrow::Cow, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
@@ -29,12 +28,12 @@ use crate::{
     common::errors::ProxyError,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse,
+    OutboundType, PlainProxyAPIResponse, ProxyInfo,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
 
@@ -42,7 +41,7 @@ impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
 
 #[derive(Debug)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -163,7 +162,7 @@ fn has_hardware_aes() -> bool {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -290,11 +289,7 @@ impl OutboundHandler for Handler {
         .await
         .map_err(|_| ProxyError::Timeout("ssh channel open"))?
         .map_err(io::Error::other)?;
-        Ok(Connected::via(
-            Box::new(channel.into_stream()),
-            self.name(),
-            chain,
-        ))
+        Ok(Connected::via(Box::new(channel.into_stream()), self, chain))
     }
 
     /// connect to remote target via UDP
@@ -311,23 +306,16 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert(
-            "username".to_owned(),
-            Box::new(self.opts.username.clone()) as _,
-        );
-        if self.opts.password.is_some() {
-            m.insert("password".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            username: Some(self.opts.username.clone()),
+            password: self.opts.password.is_some().then_some(true),
+            private_key: self.opts.private_key.is_some().then_some(true),
+            ..Default::default()
         }
-        if self.opts.private_key.is_some() {
-            m.insert("private-key".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 
@@ -580,7 +568,7 @@ mod tests {
         };
 
         let opts = HandlerOptions {
-            name: "test-ssh".to_owned(),
+            name: "test-ssh".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 2222,

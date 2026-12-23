@@ -11,10 +11,8 @@ use crate::{
         direct::datagram::DirectUdpIo,
         utils::{new_tcp_stream_happy_eyeballs, new_udp_socket},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session, Type},
 };
-use erased_serde::Serialize as ErasedSerialize;
-use std::collections::HashMap;
 
 use super::{
     ConnectorType, DialWithConnector, OutboundType, PlainProxyAPIResponse,
@@ -25,7 +23,7 @@ use futures::TryFutureExt;
 
 #[derive(Clone)]
 pub struct Handler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 impl Debug for Handler {
@@ -35,10 +33,8 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-        }
+    pub fn new(name: impl Into<ProxyName>) -> Self {
+        Self { name: name.into() }
     }
 }
 
@@ -46,7 +42,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
@@ -109,7 +105,7 @@ impl OutboundHandler for Handler {
         );
         let s = tcp_result?;
 
-        Ok(Connected::new(Box::new(s), self.name()))
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -121,15 +117,19 @@ impl OutboundHandler for Handler {
         // client (keyed by src_addr only in the dispatcher). Use a dual-stack
         // socket so one socket can send to both IPv4 and IPv6 destinations
         // without EAFNOSUPPORT.
-        let udp =
-            new_udp_socket(None, sess.iface.as_ref(), sess.so_mark, None).await?;
+        // Our own dials, like DNS, have one destination. A loopback one is
+        // unreachable through a physical interface.
+        let to_loopback = sess.typ == Type::Ignore
+            && sess.destination.ip().is_some_and(|ip| ip.is_loopback());
+        let iface = sess.iface.as_ref().filter(|_| !to_loopback);
+        let udp = new_udp_socket(None, iface, sess.so_mark, None).await?;
         Ok(Connected::new(
             Box::new(PacketDatagram::new(DirectUdpIo::with_diagnostics(
                 udp,
                 resolver,
                 sess.connect_diagnostics.clone(),
             ))),
-            self.name(),
+            self,
         ))
     }
 
@@ -152,7 +152,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -169,7 +169,7 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        Ok(Connected::via(d, self.name(), chain))
+        Ok(Connected::via(d, self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -177,12 +177,7 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
-impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        HashMap::new()
-    }
-}
+impl PlainProxyAPIResponse for Handler {}
 
 #[cfg(test)]
 mod tests {

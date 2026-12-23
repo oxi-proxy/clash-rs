@@ -1,20 +1,18 @@
 use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::{
-            ProviderVehicleType, proxy_provider::ArcProxyProvider,
-        },
+        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
     },
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType,
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize;
-use std::{collections::HashMap, future::Future, io};
+use serde::Serialize;
+use std::{future::Future, io};
 use tracing::debug;
 
 pub mod fallback;
@@ -27,7 +25,7 @@ pub mod urltest;
 /// What all groups have in common.
 #[derive(Default)]
 pub struct Group {
-    pub name: String,
+    pub name: ProxyName,
     pub icon: Option<String>,
     pub test_url: Option<String>,
     pub providers: Vec<ArcProxyProvider>,
@@ -37,25 +35,6 @@ impl Group {
     /// The proxies of all its providers. `touch` marks the providers as used.
     async fn proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
         get_proxies_from_providers(&self.providers, touch).await
-    }
-
-    /// The proxy provider that `proxy` came from; `None` for the config's own
-    /// proxies and groups.
-    async fn provider_of(&self, proxy: &AnyOutboundHandler) -> Option<&str> {
-        for provider in &self.providers {
-            if provider.vehicle_type() == ProviderVehicleType::Compatible {
-                continue;
-            }
-            if provider
-                .proxies()
-                .await
-                .iter()
-                .any(|p| std::sync::Arc::ptr_eq(p, proxy))
-            {
-                return Some(provider.name());
-            }
-        }
-        None
     }
 }
 
@@ -119,10 +98,7 @@ async fn picked<G: SelectingGroup + ?Sized>(
         .pick(sess, udp)
         .await
         .ok_or_else(|| io::Error::other(format!("no proxy found for {name}")))?;
-    sess.record_proxy_attempt(
-        proxy.as_ref(),
-        group.group().provider_of(&proxy).await,
-    );
+    sess.record_proxy_attempt(proxy.as_ref());
     debug!("{name} use proxy {}", proxy.name());
     Ok(proxy)
 }
@@ -131,7 +107,7 @@ impl<G: SelectingGroup> DialWithConnector for G {}
 
 #[async_trait]
 impl<G: SelectingGroup> OutboundHandler for G {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.group().name
     }
 
@@ -149,7 +125,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let stream = self.open_stream(sess, resolver).await?;
-        Ok(stream.through(self.name()))
+        Ok(stream.through(self))
     }
 
     async fn connect_datagram(
@@ -160,7 +136,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         let proxy = picked(self, sess, true).await?;
         let res = proxy.connect_datagram(sess, resolver).await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through(self.name()))
+        Ok(res?.through(self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -184,7 +160,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
             .connect_stream_with_connector(sess, resolver, connector)
             .await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through_hop(self.name()))
+        Ok(res?.through_hop(self))
     }
 
     async fn connect_datagram_with_connector(
@@ -204,12 +180,24 @@ impl<G: SelectingGroup> OutboundHandler for G {
             .connect_datagram_with_connector(sess, resolver, connector)
             .await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through_hop(self.name()))
+        Ok(res?.through_hop(self))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
         Some(self)
     }
+}
+
+/// The fields a group adds to its API entry.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    now: Option<String>,
+    icon: String,
+    hidden: bool,
+    test_url: String,
+    all: Vec<String>,
 }
 
 /// Convenience trait for group proxy serializing API responses.
@@ -228,32 +216,24 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// urltest, it returns the fastest proxy, etc.
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler>;
 
+    /// Why a smart group picks what it picks for `sess`; `None` for other
+    /// groups.
+    async fn smart_decision(&self, _sess: &Session) -> Option<smart::SmartDecision> {
+        None
+    }
+
     /// used in the API responses.
-    async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
+    async fn info(&self) -> GroupInfo {
+        let group = self.group();
+        // Before the active proxy, which could be removed in between.
         let all = self.get_proxies().await;
-
-        let mut m = HashMap::new();
-
-        if let Some(active) = self.get_active_proxy().await {
-            m.insert("now".to_string(), Box::new(active.name().to_owned()) as _);
+        GroupInfo {
+            now: self.get_active_proxy().await.map(|x| x.name().to_owned()),
+            icon: group.icon.clone().unwrap_or_default(),
+            hidden: false,
+            test_url: group.test_url.clone().unwrap_or_default(),
+            all: all.iter().map(|x| x.name().to_owned()).collect(),
         }
-
-        m.insert(
-            "icon".to_string(),
-            Box::new(self.group().icon.clone().unwrap_or_default()) as _,
-        );
-        m.insert("hidden".to_string(), Box::new(false) as _);
-        m.insert(
-            "testUrl".to_string(),
-            Box::new(self.group().test_url.clone().unwrap_or_default()) as _,
-        );
-
-        m.insert(
-            "all".to_string(),
-            Box::new(all.iter().map(|x| x.name().to_owned()).collect::<Vec<_>>())
-                as _,
-        );
-        m
     }
 
     /// Switches to the node with the lowest delay after a manual test, ignoring

@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -14,15 +13,17 @@ use axum::{
 };
 
 use http::{StatusCode, header};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     RuntimeComponents,
     app::{
         api::{
             AppState,
-            handlers::utils::{DelayRequest, group_url_test},
+            handlers::{
+                ApiError, Message,
+                utils::{DelayRequest, group_url_test},
+            },
         },
         outbound::manager::ThreadSafeOutboundManager,
     },
@@ -64,12 +65,15 @@ pub fn routes(
         .with_state(state)
 }
 
+#[derive(Serialize)]
+pub(super) struct ProxiesResponse<T> {
+    pub proxies: T,
+}
+
 async fn get_proxies(State(state): State<ProxyState>) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager();
-    let mut res = HashMap::new();
-    let proxies = outbound_manager.get_proxies().await;
-    res.insert("proxies".to_owned(), proxies);
-    axum::response::Json(res)
+    Json(ProxiesResponse {
+        proxies: state.outbound_manager().get_proxies().await,
+    })
 }
 
 async fn find_proxy_by_name(
@@ -77,26 +81,23 @@ async fn find_proxy_by_name(
     Path(name): Path<String>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     let components = state.components();
     let outbound_manager = components.outbound_manager.clone();
-    match outbound_manager.get_outbound(&name).await {
-        Some(proxy) => {
-            req.extensions_mut().insert(components);
-            req.extensions_mut().insert(outbound_manager);
-            req.extensions_mut().insert(proxy);
-            next.run(req).await
-        }
-        _ => (StatusCode::NOT_FOUND, format!("proxy {name} not found"))
-            .into_response(),
-    }
+    let proxy = outbound_manager.get_outbound(&name).await.ok_or_else(|| {
+        ApiError::new(StatusCode::NOT_FOUND, format!("proxy {name} not found"))
+    })?;
+    req.extensions_mut().insert(components);
+    req.extensions_mut().insert(outbound_manager);
+    req.extensions_mut().insert(proxy);
+    Ok(next.run(req).await)
 }
 
 pub(super) async fn get_proxy(
     Extension(outbound_manager): Extension<ThreadSafeOutboundManager>,
     Extension(proxy): Extension<AnyOutboundHandler>,
 ) -> impl IntoResponse {
-    axum::response::Json(outbound_manager.get_proxy(&proxy).await)
+    Json(outbound_manager.get_proxy(&proxy).await)
 }
 
 #[derive(Deserialize)]
@@ -109,38 +110,37 @@ async fn update_proxy(
     Extension(components): Extension<Arc<RuntimeComponents>>,
     Extension(proxy): Extension<AnyOutboundHandler>,
     Json(payload): Json<UpdateProxyRequest>,
-) -> impl IntoResponse {
-    let outbound_manager = components.outbound_manager.clone();
-    match outbound_manager.get_selector_control(proxy.name()) {
-        Some(ctrl) => match ctrl.select(&payload.name).await {
-            Ok(_) => {
-                let cache_store = components.cache_store.clone();
-                cache_store.set_selected(proxy.name(), &payload.name).await;
-                (
-                    StatusCode::ACCEPTED,
-                    axum::response::Json(json!({
-                        "message": format!("selected proxy {} for {}", payload.name, proxy.name())
-                    })),
-                )
-                    .into_response()
-            }
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "select {} for {} failed with error: {}",
-                    payload.name,
-                    proxy.name(),
-                    err
-                ),
+) -> Result<(StatusCode, Json<Message>), ApiError> {
+    let group = proxy.name();
+    let ctrl = components
+        .outbound_manager
+        .get_selector_control(group)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("proxy {group} is not a Select"),
             )
-                .into_response(),
-        },
-        _ => (
-            StatusCode::NOT_FOUND,
-            format!("proxy {} is not a Select", proxy.name()),
+        })?;
+    ctrl.select(&payload.name).await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "select {} for {group} failed with error: {err}",
+                payload.name
+            ),
         )
-            .into_response(),
-    }
+    })?;
+    components
+        .cache_store
+        .set_selected(group, &payload.name)
+        .await;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Message::new(format!(
+            "selected proxy {} for {group}",
+            payload.name
+        ))),
+    ))
 }
 
 async fn get_proxy_delay(
@@ -173,24 +173,28 @@ pub(super) async fn test_delay(
     delay_response(&name, result)
 }
 
+#[derive(Serialize)]
+struct DelayResponse {
+    delay: u128,
+    overall: u128,
+}
+
 fn delay_response(
     name: &str,
     result: std::io::Result<(Duration, Duration)>,
 ) -> Response {
-    let headers = [(header::CONNECTION, "close")];
-    match result {
-        Ok((actual, overall)) => {
-            let delays = HashMap::from([
-                ("delay", actual.as_millis()),
-                ("overall", overall.as_millis()),
-            ]);
-            (headers, Json(delays)).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            headers,
-            format!("get delay for {name} failed with error: {err}"),
-        )
-            .into_response(),
-    }
+    let result = result
+        .map(|(actual, overall)| {
+            Json(DelayResponse {
+                delay: actual.as_millis(),
+                overall: overall.as_millis(),
+            })
+        })
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("get delay for {name} failed with error: {err}"),
+            )
+        });
+    ([(header::CONNECTION, "close")], result).into_response()
 }
