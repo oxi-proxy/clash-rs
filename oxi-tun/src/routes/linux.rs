@@ -28,16 +28,16 @@ const MAIN_TABLE: u32 = 254;
 
 /// Sends `dest` through `via`, in the main table.
 pub fn add_route(via: &NetworkInterface, dest: &IpNet) -> io::Result<()> {
-    // The kernel adds the route of the interface's own subnet itself.
     let own_subnet = via.addr.iter().any(|addr| {
         addr.netmask()
             .and_then(|mask| IpNet::with_netmask(addr.ip(), mask).ok())
             .is_some_and(|subnet| subnet.trunc() == dest.trunc())
     });
-    if own_subnet {
-        return Ok(());
+    match PolicyEntry::route(Some(dest.trunc()), via.index, MAIN_TABLE).add() {
+        // The kernel usually adds the route of the own subnet itself.
+        Err(e) if own_subnet && e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
     }
-    PolicyEntry::route(Some(dest.trunc()), via.index, MAIN_TABLE).add()
 }
 
 /// A route or rule of ours, with how `ip` would show it.
@@ -438,9 +438,11 @@ fn a_listed_route_may_equal_the_own_subnet() -> anyhow::Result<()> {
         let _ = ip(&["link", "del", "tun-test"]);
     }
     ip(&["addr", "add", "198.18.0.1/16", "dev", "tun-test"])?;
+    let no_route = ["198.51.100.1/24", "dev", "tun-test", "noprefixroute"];
+    ip(&[&["addr", "add"], &no_route[..]].concat())?;
     ip(&["link", "set", "tun-test", "up"])?;
     let iface = super::tun_interface("tun-test")?;
-    for dest in ["198.18.0.0/16", "192.0.2.0/24"] {
+    for dest in ["198.18.0.0/16", "192.0.2.0/24", "198.51.100.0/24"] {
         add_route(&iface, &dest.parse()?)?;
         let route = ip(&["route", "show", dest])?;
         assert!(route.contains("dev tun-test"), "{dest}: {route}");
