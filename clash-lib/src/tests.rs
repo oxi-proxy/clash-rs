@@ -568,6 +568,27 @@ async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<(
     Ok(())
 }
 
+/// Binds the same local port for TCP and UDP.
+pub(crate) async fn bind_tcp_and_udp()
+-> anyhow::Result<(tokio::net::TcpListener, tokio::net::UdpSocket)> {
+    // Windows reserves port ranges per protocol, and its ephemeral TCP ports
+    // are near-sequential, so pick random ports below that range.
+    let mut attempts_left = 50;
+    loop {
+        let addr = ("127.0.0.1", rand::random_range(20000..32000));
+        let bound = async {
+            anyhow::Ok((
+                tokio::net::TcpListener::bind(addr).await?,
+                tokio::net::UdpSocket::bind(addr).await?,
+            ))
+        };
+        match bound.await {
+            Err(_) if attempts_left > 0 => attempts_left -= 1,
+            bound => return bound,
+        }
+    }
+}
+
 /// Clients of these inbounds share the listening UDP socket.
 #[cfg(feature = "shadowsocks")]
 #[tokio::test]
@@ -577,8 +598,8 @@ async fn stopping_listeners_frees_udp_ports_in_use() -> anyhow::Result<()> {
 
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir()?;
-    let free_port = || UdpSocket::bind("127.0.0.1:0")?.local_addr();
-    let (ss, hy2) = (free_port()?, free_port()?);
+    let ss = bind_tcp_and_udp().await?.0.local_addr()?;
+    let hy2 = bind_tcp_and_udp().await?.0.local_addr()?;
     let create = async || {
         let config = Config::Str(format!(
             "listeners:
