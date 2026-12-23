@@ -1,14 +1,12 @@
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
 
 use hickory_net::NetError;
 use hickory_proto::{op, rr};
+use portable_atomic::AtomicU64;
 
 use crate::app::dns::{
     QueryTypeCounts, ResolverStats, ThreadSafeDNSClient, Upstream, UpstreamStats,
