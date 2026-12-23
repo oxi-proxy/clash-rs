@@ -910,6 +910,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metadata_json_keeps_its_fields() -> anyhow::Result<()> {
+        let mut json = serde_json::to_value(Session::default().as_map())?;
+        let expected = serde_json::json!({
+            "network": "Tcp",
+            "type": "Http",
+            "sourceIP": "0.0.0.0",
+            "sourcePort": 0,
+            "destinationIP": "0.0.0.0",
+            "destinationPort": 0,
+            "host": "0.0.0.0",
+            "asn": null,
+            "country": null,
+        });
+        assert_eq!(json, expected);
+
+        json = serde_json::to_value(
+            Session {
+                network: Network::Udp,
+                destination: SocksAddr::Domain("a.test".into(), 53),
+                resolved_ip: Some("192.0.2.1".parse()?),
+                asn: Some("TEST".into()),
+                country: Some("ZZ".into()),
+                inbound_user: Some("user".into()),
+                process: Some(
+                    ProcessInfo {
+                        pid: 1,
+                        name: "curl".into(),
+                        path: "/usr/bin/curl".into(),
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+            .as_map(),
+        )?;
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "network": "Udp",
+                "type": "Http",
+                "sourceIP": "0.0.0.0",
+                "sourcePort": 0,
+                "destinationIP": "192.0.2.1(TEST)",
+                "destinationPort": 53,
+                "host": "a.test",
+                "asn": "TEST",
+                "country": "ZZ",
+                "inboundUser": "user",
+                "process": "curl",
+                "processPath": "/usr/bin/curl",
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_retried_name_counts_its_last_attempt() {
         let attempt = |name: &str, provider: &str| {
             ProxyRef::new(
