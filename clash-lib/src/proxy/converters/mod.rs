@@ -100,9 +100,8 @@ mod tests {
     #[tokio::test]
     async fn a_connection_names_the_provider_of_its_proxy() -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let mut proxy: OutboundProxyProtocol =
-            serde_yaml::from_str("{name: hk, type: direct}")?;
-        proxy.set_provider("a");
+        let entry = serde_yaml::from_str("{name: hk, type: direct}")?;
+        let proxy = OutboundProxyProtocol::from_provider(entry, "a")?;
         let handler = proxy.into_handler(None, &Default::default())?;
         let sess = Session {
             destination: listener.local_addr()?.into(),

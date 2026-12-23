@@ -136,10 +136,14 @@ impl OutboundProxyProtocol {
         name_field!(self, &)
     }
 
-    /// Marks it as loaded by this proxy provider.
-    pub fn set_provider(&mut self, provider: &str) {
-        let name = ProxyName::new(self.name(), Some(provider));
-        *name_field!(self, &mut) = name;
+    /// An entry of this proxy provider.
+    pub fn from_provider(
+        mapping: HashMap<String, Value>,
+        provider: &str,
+    ) -> Result<Self, Error> {
+        let mut proxy = Self::try_from(mapping)?;
+        name_field!(&mut proxy, &mut).provider = Some(provider.to_owned());
+        Ok(proxy)
     }
 }
 

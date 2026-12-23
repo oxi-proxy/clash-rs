@@ -1354,6 +1354,7 @@ fn release_allocator_memory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::dispatcher::proxy_quality::proxy_id;
 
     fn stage(name: ConnectStageName, outcome: ConnectStageOutcome) -> ConnectStage {
         ConnectStage {
@@ -1380,13 +1381,13 @@ mod tests {
             .push((proxy.clone(), crate::proxy::OutboundType::Shadowsocks));
         mgr.proxy_quality().start_run("new");
         mgr.record_failed_connection(&sess, "connection refused");
-        assert!(mgr.proxy_quality().history(proxy.id).is_none());
+        assert!(mgr.proxy_quality().history(proxy_id(&proxy)).is_none());
 
         sess.quality_run = mgr.proxy_quality().run();
         mgr.record_failed_connection(&sess, "connection refused");
         assert_eq!(
             mgr.proxy_quality()
-                .history(proxy.id)
+                .history(proxy_id(&proxy))
                 .map(|h| h.proxy.failures),
             Some(1)
         );

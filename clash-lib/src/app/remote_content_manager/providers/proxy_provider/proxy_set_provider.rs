@@ -134,30 +134,31 @@ impl ProxySetProvider {
                 let mut error = None;
                 let handlers: Vec<_> = proxies
                     .into_iter()
-                    .filter_map(|x| match OutboundProxyProtocol::try_from(x) {
-                        #[cfg(feature = "plugin")]
-                        Ok(OutboundProxyProtocol::Plugin(p))
-                            if !plugins.contains(&p.plugin) =>
-                        {
-                            warn!(
-                                provider = n.as_str(),
-                                "skipping proxy {} with unknown type `{}`",
-                                p.name,
-                                p.plugin
-                            );
-                            None
-                        }
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            warn!(
-                                provider = n.as_str(),
-                                "skipping proxy due to parse error: {e}"
-                            );
-                            None
+                    .filter_map(|x| {
+                        match OutboundProxyProtocol::from_provider(x, &n) {
+                            #[cfg(feature = "plugin")]
+                            Ok(OutboundProxyProtocol::Plugin(p))
+                                if !plugins.contains(&p.plugin) =>
+                            {
+                                warn!(
+                                    provider = n.as_str(),
+                                    "skipping proxy {} with unknown type `{}`",
+                                    p.name,
+                                    p.plugin
+                                );
+                                None
+                            }
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                warn!(
+                                    provider = n.as_str(),
+                                    "skipping proxy due to parse error: {e}"
+                                );
+                                None
+                            }
                         }
                     })
                     .map(|mut x| {
-                        x.set_provider(&n);
                         let name = x.name().clone();
                         let build = || {
                             if let Some(root) = policy {

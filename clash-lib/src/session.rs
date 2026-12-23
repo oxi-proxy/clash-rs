@@ -520,23 +520,19 @@ pub(crate) type AttemptedProxies =
 
 /// Names a proxy or group. Two proxy providers can each have a proxy named
 /// "hk", so a name alone can't tell them apart. A plain string in the config.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "String")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub struct ProxyName {
-    /// Stable across restarts and reloads.
-    pub id: uuid::Uuid,
-    name: Arc<str>,
+    pub name: String,
     /// `None` for the config's own proxies and groups.
-    pub provider: Option<Arc<str>>,
+    pub provider: Option<String>,
 }
 
 impl ProxyName {
     pub fn new(name: &str, provider: Option<&str>) -> Self {
-        let key = format!("{}\0{name}", provider.unwrap_or_default());
         Self {
-            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
-            name: name.into(),
-            provider: provider.map(Into::into),
+            name: name.to_owned(),
+            provider: provider.map(str::to_owned),
         }
     }
 }
@@ -555,24 +551,15 @@ impl Display for ProxyName {
     }
 }
 
-impl Serialize for ProxyName {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self)
+impl From<ProxyName> for String {
+    fn from(proxy: ProxyName) -> Self {
+        proxy.name
     }
 }
 
 impl PartialEq<&str> for ProxyName {
     fn eq(&self, name: &&str) -> bool {
         **self == **name
-    }
-}
-
-impl Default for ProxyName {
-    fn default() -> Self {
-        Self::from("")
     }
 }
 
@@ -584,7 +571,10 @@ impl From<&str> for ProxyName {
 
 impl From<String> for ProxyName {
     fn from(name: String) -> Self {
-        Self::new(&name, None)
+        Self {
+            name,
+            provider: None,
+        }
     }
 }
 
