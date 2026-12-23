@@ -619,7 +619,8 @@ mod tests {
             ..Default::default()
         };
         let specific = "AND,((DOMAIN,example.test),(NETWORK,UDP)),REJECT";
-        let candidates: Vec<RuleType> = vec![specific.parse()?, "MATCH,PROXY".parse()?];
+        let candidates: Vec<RuleType> =
+            vec![specific.parse()?, "MATCH,PROXY".parse()?];
 
         let (target, rule) = router
             .preview_rules(&mut make_session(Network::Udp), candidates.clone())
@@ -631,8 +632,9 @@ mod tests {
 
         let mut tcp = make_session(Network::Tcp);
         assert_eq!(router.preview_rules(&mut tcp, candidates).await?.0, "PROXY");
-        let (target, rule) =
-            router.preview_rules(&mut tcp, vec![specific.parse()?]).await?;
+        let (target, rule) = router
+            .preview_rules(&mut tcp, vec![specific.parse()?])
+            .await?;
         assert_eq!(target, "MATCH");
         assert!(rule.is_none());
 

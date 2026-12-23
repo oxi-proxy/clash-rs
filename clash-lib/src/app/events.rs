@@ -190,7 +190,12 @@ mod tests {
         assert_eq!(reader.replay_after(0).1, None);
 
         for value in 1..=3 {
-            publisher.publish("test.event", EventSeverity::Info, "test", json!(value));
+            publisher.publish(
+                "test.event",
+                EventSeverity::Info,
+                "test",
+                json!(value),
+            );
         }
         let mut live = publisher.subscribe();
         publisher.publish("test.event", EventSeverity::Warning, "test", json!(4));
@@ -228,7 +233,12 @@ mod tests {
         publish("a", "first");
         publish("a", "suppressed");
         assert_eq!(
-            publisher.reader().replay_after(0).0.first().map(|e| &e.data),
+            publisher
+                .reader()
+                .replay_after(0)
+                .0
+                .first()
+                .map(|e| &e.data),
             Some(&json!("first"))
         );
         publish("b", "independent");

@@ -2251,9 +2251,14 @@ mod tests {
 
         for (mode, proxy, expected_target, expected_rule) in cases {
             let mut session = Session::default();
-            let (target, rule) =
-                route_session(&mut session, mode, &router, &default_interface, proxy)
-                    .await;
+            let (target, rule) = route_session(
+                &mut session,
+                mode,
+                &router,
+                &default_interface,
+                proxy,
+            )
+            .await;
             assert_eq!(target, expected_target);
             assert_eq!(rule.is_some(), expected_rule);
         }

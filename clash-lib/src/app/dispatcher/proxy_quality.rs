@@ -316,7 +316,7 @@ mod tests {
         let stats = ProxyQualityStats::default();
         let leaf = proxy("node", Some("provider"));
         let group = ProxyRef::new("group", None, OutboundType::Fallback);
-        let chain = [group.clone(), leaf.clone()];
+        let chain = [group.clone(), leaf];
         let connection = uuid::Uuid::new_v4();
 
         stats.start_run("old");
@@ -335,9 +335,9 @@ mod tests {
         stats.start_run("current");
         assert_eq!(stats.run(), run);
         for proxy in &chain {
-            let history = stats
-                .history(proxy.id)
-                .ok_or_else(|| anyhow::anyhow!("missing history for {}", proxy.name))?;
+            let history = stats.history(proxy.id).ok_or_else(|| {
+                anyhow::anyhow!("missing history for {}", proxy.name)
+            })?;
             assert_eq!(history.run_id, "current");
             let summary = history.proxy;
             assert_eq!(summary.is_group, proxy.id == group.id);
