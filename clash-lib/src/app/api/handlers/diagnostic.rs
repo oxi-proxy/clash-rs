@@ -85,6 +85,11 @@ async fn network_diagnostic(
             format!("no domain for fake IP {}", session.destination),
         ));
     };
+    // IP rules see the original address of UDP, but never a fake one.
+    if session.network == Network::Udp && !components.dns_resolver.fake_ip_enabled()
+    {
+        session.resolved_ip = session.destination.ip();
+    }
     session.destination = destination;
     session.so_mark = components.outbound_manager.routing_mark();
 
