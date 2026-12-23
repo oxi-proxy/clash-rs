@@ -169,7 +169,7 @@ impl Handler {
         };
         while let Some(session) = self.pool.take(&route) {
             match session.open_stream(destination, put_back()).await {
-                Ok(stream) => return Ok(Connected::new(stream, self.name())),
+                Ok(stream) => return Ok(Connected::new(stream, self)),
                 Err(err) => {
                     debug!("anytls {} idle session failed: {err}", self.name())
                 }
@@ -180,7 +180,7 @@ impl Handler {
             .await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, put_back()).await?;
-        Ok(Connected::via(stream, self.name(), chain))
+        Ok(Connected::via(stream, self, chain))
     }
 
     /// Opens a stream to `destination` on a session of its own, because the
@@ -196,7 +196,7 @@ impl Handler {
             self.dial(sess, resolver, connector).await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, drop).await?;
-        Ok(Connected::via(stream, self.name(), chain))
+        Ok(Connected::via(stream, self, chain))
     }
 
     async fn dial(

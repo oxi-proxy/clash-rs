@@ -139,7 +139,7 @@ impl Handler {
             relay_ip,
             datagram.io,
         );
-        Ok(Connected::via(Box::new(d), self.name(), datagram.chain))
+        Ok(Connected::via(Box::new(d), self, datagram.chain))
     }
 }
 
@@ -239,7 +239,7 @@ impl OutboundHandler for Handler {
         );
         let s = handshake_result?;
 
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(

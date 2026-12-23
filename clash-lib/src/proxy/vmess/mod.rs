@@ -191,7 +191,7 @@ impl OutboundHandler for Handler {
                 .map_err(|err| io::Error::other(err.to_string())),
         );
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -214,7 +214,7 @@ impl OutboundHandler for Handler {
 
         let stream = self.wrap_transport(stream).await?;
         let d = self.builder(sess)?.proxy_datagram(stream).await?;
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

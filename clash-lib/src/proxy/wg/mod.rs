@@ -57,7 +57,7 @@ pub struct HandlerOptions {
 }
 
 struct Inner {
-    dialer_chain: Vec<String>,
+    dialer_chain: Vec<crate::session::ProxyRef>,
     device_manager: Arc<device::DeviceManager>,
     wg_handle: tokio::task::JoinHandle<()>,
     device_manager_handle: tokio::task::JoinHandle<()>,
@@ -320,7 +320,7 @@ impl OutboundHandler for Handler {
         let socket = inner.device_manager.new_tcp_socket(remote).await;
         let chain = inner.dialer_chain.clone();
         let socket = Guarded::new(socket, inner);
-        Ok(Connected::via(Box::new(socket), self.name(), chain))
+        Ok(Connected::via(Box::new(socket), self, chain))
     }
 
     /// connect to remote target via UDP
@@ -340,7 +340,7 @@ impl OutboundHandler for Handler {
             .new_udp_socket(resolver)
             .await
             .with_guard(inner);
-        Ok(Connected::via(Box::new(socket), self.name(), chain))
+        Ok(Connected::via(Box::new(socket), self, chain))
     }
 
     async fn support_connector(&self) -> ConnectorType {

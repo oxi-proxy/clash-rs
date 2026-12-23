@@ -233,7 +233,7 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        Ok(Connected::new(Box::new(conn), self.name()))
+        Ok(Connected::new(Box::new(conn), self))
     }
 
     /// connect to remote target via UDP
@@ -274,7 +274,7 @@ impl OutboundHandler for Handler {
                 Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
             },
         );
-        Ok(Connected::new(Box::new(datagram), self.name()))
+        Ok(Connected::new(Box::new(datagram), self))
     }
 
     /// relay related

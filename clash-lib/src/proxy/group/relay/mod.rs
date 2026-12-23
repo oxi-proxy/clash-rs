@@ -135,12 +135,12 @@ impl OutboundHandler for Handler {
         sess.record_proxy_attempt(last.as_ref());
         let Some(connector) = connector else {
             let stream = last.connect_stream(sess, resolver).await?;
-            return Ok(stream.through(self.name()));
+            return Ok(stream.through(self));
         };
         Ok(last
             .connect_stream_with_connector(sess, resolver, connector.as_ref())
             .await?
-            .through(self.name()))
+            .through(self))
     }
 
     async fn connect_datagram(
@@ -152,12 +152,12 @@ impl OutboundHandler for Handler {
         sess.record_proxy_attempt(last.as_ref());
         let Some(connector) = connector else {
             let datagram = last.connect_datagram(sess, resolver).await?;
-            return Ok(datagram.through(self.name()));
+            return Ok(datagram.through(self));
         };
         Ok(last
             .connect_datagram_with_connector(sess, resolver, connector.as_ref())
             .await?
-            .through(self.name()))
+            .through(self))
     }
 
     async fn support_connector(&self) -> ConnectorType {

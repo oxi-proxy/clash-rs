@@ -192,7 +192,7 @@ impl OutboundHandler for Handler {
                 .map_err(|err| io::Error::other(err.to_string())),
         );
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -217,7 +217,7 @@ impl OutboundHandler for Handler {
 
         let d = FramedDatagram::new(stream, TrojanUdpCodec, "trojan");
 
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

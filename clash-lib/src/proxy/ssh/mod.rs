@@ -297,11 +297,7 @@ impl OutboundHandler for Handler {
             io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
         })?
         .map_err(io::Error::other)?;
-        Ok(Connected::via(
-            Box::new(channel.into_stream()),
-            self.name(),
-            chain,
-        ))
+        Ok(Connected::via(Box::new(channel.into_stream()), self, chain))
     }
 
     /// connect to remote target via UDP

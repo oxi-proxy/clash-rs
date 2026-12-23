@@ -71,7 +71,11 @@ impl OutboundHandler for ProviderProxy {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        self.inner.connect_stream(sess, resolver).await
+        Ok(self
+            .inner
+            .connect_stream(sess, resolver)
+            .await?
+            .loaded_by(self))
     }
 
     async fn connect_datagram(
@@ -79,7 +83,11 @@ impl OutboundHandler for ProviderProxy {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        self.inner.connect_datagram(sess, resolver).await
+        Ok(self
+            .inner
+            .connect_datagram(sess, resolver)
+            .await?
+            .loaded_by(self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -92,9 +100,11 @@ impl OutboundHandler for ProviderProxy {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        self.inner
+        Ok(self
+            .inner
             .connect_stream_with_connector(sess, resolver, connector)
-            .await
+            .await?
+            .loaded_by(self))
     }
 
     async fn connect_datagram_with_connector(
@@ -103,9 +113,11 @@ impl OutboundHandler for ProviderProxy {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedDatagram> {
-        self.inner
+        Ok(self
+            .inner
             .connect_datagram_with_connector(sess, resolver, connector)
-            .await
+            .await?
+            .loaded_by(self))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
@@ -114,5 +126,37 @@ impl OutboundHandler for ProviderProxy {
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
         self.inner.try_as_plain_handler()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proxy::{
+            Connected, mocks::MockDummyOutboundHandler,
+            utils::test_utils::noop::NoopResolver,
+        },
+        session::ProxyRef,
+    };
+
+    #[tokio::test]
+    async fn the_connection_names_the_provider() -> io::Result<()> {
+        let mut inner = MockDummyOutboundHandler::new();
+        inner.expect_name().return_const("hk".to_owned());
+        inner.expect_proto().return_const(OutboundType::Shadowsocks);
+        inner.expect_connect_stream().returning(|_, _| {
+            let io = tokio_test::io::Builder::new().build();
+            Ok(Connected::new(Box::new(io), "hk"))
+        });
+        let proxy = ProviderProxy::wrap(Arc::new(inner), "a");
+        let connected = proxy
+            .connect_stream(&Session::default(), Arc::new(NoopResolver))
+            .await?;
+        assert_eq!(
+            connected.chain,
+            [ProxyRef::new("hk", Some("a"), OutboundType::Shadowsocks)]
+        );
+        Ok(())
     }
 }

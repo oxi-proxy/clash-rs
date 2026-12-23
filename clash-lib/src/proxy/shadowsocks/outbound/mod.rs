@@ -199,7 +199,7 @@ impl OutboundHandler for Handler {
                     &Err(io::Error::new(err.kind(), err.to_string())),
                 );
             })?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -243,7 +243,7 @@ impl OutboundHandler for Handler {
             ShadowsocksUdpIo::new(socket),
         );
         let d = PacketDatagram::new(ShadowsocksPacketIo::new(socket, server_addr));
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

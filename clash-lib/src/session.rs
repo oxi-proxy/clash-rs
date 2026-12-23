@@ -544,36 +544,33 @@ impl ProxyRef {
     }
 }
 
+impl<T: crate::proxy::OutboundHandler + ?Sized> From<&T> for ProxyRef {
+    fn from(proxy: &T) -> Self {
+        Self::new(proxy.name(), proxy.provider(), proxy.proto())
+    }
+}
+
+/// A plain proxy with this name, for tests that only look at names.
+#[cfg(test)]
+impl From<&str> for ProxyRef {
+    fn from(name: &str) -> Self {
+        Self::new(name, None, crate::proxy::OutboundType::Direct)
+    }
+}
+
 impl Session {
     pub(crate) fn record_proxy_attempt(
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
     ) {
-        let provider = proxy.provider();
+        let proxy = ProxyRef::from(proxy);
         let mut attempted = self
             .attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attempted
-            .iter()
-            .any(|p| p.name == proxy.name() && p.provider.as_deref() == provider)
-        {
-            attempted.push(ProxyRef::new(proxy.name(), provider, proxy.proto()));
+        if !attempted.contains(&proxy) {
+            attempted.push(proxy);
         }
-    }
-
-    /// The attempts that make up `chain`. A name tried more than once, as
-    /// after a retry, is the last attempt with it, since that one connected.
-    pub(crate) fn proxies_in_chain(&self, chain: &[String]) -> Vec<ProxyRef> {
-        let attempted = self
-            .attempted_proxies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        chain
-            .iter()
-            .filter_map(|name| attempted.iter().rev().find(|p| &p.name == name))
-            .cloned()
-            .collect()
     }
 
     pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
@@ -908,30 +905,6 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_retried_name_counts_its_last_attempt() {
-        let attempt = |name: &str, provider: &str| {
-            ProxyRef::new(
-                name,
-                Some(provider),
-                crate::proxy::OutboundType::Shadowsocks,
-            )
-        };
-        let sess = Session::default();
-        sess.attempted_proxies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend([
-                attempt("hk", "a"),
-                attempt("other", "a"),
-                attempt("hk", "b"),
-            ]);
-        assert_eq!(
-            sess.proxies_in_chain(&["hk".to_owned()]),
-            [attempt("hk", "b")]
-        );
-    }
 
     #[test]
     fn stage_cap_keeps_the_first_packet_and_response() {

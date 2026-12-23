@@ -125,7 +125,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let stream = self.open_stream(sess, resolver).await?;
-        Ok(stream.through(self.name()))
+        Ok(stream.through(self))
     }
 
     async fn connect_datagram(
@@ -136,7 +136,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
         let proxy = picked(self, sess, true).await?;
         let res = proxy.connect_datagram(sess, resolver).await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through(self.name()))
+        Ok(res?.through(self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -160,7 +160,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
             .connect_stream_with_connector(sess, resolver, connector)
             .await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through_hop(self.name()))
+        Ok(res?.through_hop(self))
     }
 
     async fn connect_datagram_with_connector(
@@ -180,7 +180,7 @@ impl<G: SelectingGroup> OutboundHandler for G {
             .connect_datagram_with_connector(sess, resolver, connector)
             .await;
         self.report(proxy.name(), sess, res.is_ok()).await;
-        Ok(res?.through_hop(self.name()))
+        Ok(res?.through_hop(self))
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {

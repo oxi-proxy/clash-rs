@@ -1,5 +1,7 @@
 use crate::{
-    app::dns::ThreadSafeDNSResolver, proxy::datagram::UdpPacket, session::Session,
+    app::dns::ThreadSafeDNSResolver,
+    proxy::datagram::UdpPacket,
+    session::{ProxyRef, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize as ErasedSerialize;
@@ -176,14 +178,14 @@ pub type AnyDatagram = Box<dyn ProxyDatagram>;
 /// reaches the destination first, then each hop and group back to the client.
 pub struct Connected<T> {
     pub io: T,
-    pub chain: Vec<String>,
+    pub chain: Vec<ProxyRef>,
     /// How many names at the end of `chain` belong to the connection that
     /// carries this one.
     carrier_len: usize,
 }
 
 impl<T> Connected<T> {
-    pub fn new(io: T, proxy: &str) -> Self {
+    pub fn new(io: T, proxy: impl Into<ProxyRef>) -> Self {
         Self::via(io, proxy, Vec::new())
     }
 
@@ -197,9 +199,9 @@ impl<T> Connected<T> {
     }
 
     /// Opened by `proxy` over a connection that goes through `chain`.
-    pub fn via(io: T, proxy: &str, mut chain: Vec<String>) -> Self {
+    pub fn via(io: T, proxy: impl Into<ProxyRef>, mut chain: Vec<ProxyRef>) -> Self {
         let carrier_len = chain.len();
-        chain.insert(0, proxy.to_owned());
+        chain.insert(0, proxy.into());
         Self {
             io,
             chain,
@@ -208,17 +210,30 @@ impl<T> Connected<T> {
     }
 
     /// Adds the group that chose this connection.
-    pub fn through(mut self, group: &str) -> Self {
-        self.chain.push(group.to_owned());
+    pub fn through(mut self, group: impl Into<ProxyRef>) -> Self {
+        self.chain.push(group.into());
         self
     }
 
     /// Adds the group that chose this hop of a relay. The hops that carry it
     /// stay behind it.
-    pub fn through_hop(mut self, group: &str) -> Self {
+    pub fn through_hop(mut self, group: impl Into<ProxyRef>) -> Self {
         let carrier = self.chain.len() - self.carrier_len;
-        self.chain.insert(carrier, group.to_owned());
+        self.chain.insert(carrier, group.into());
         self
+    }
+
+    /// Credits the proxy that opened it to the provider that loaded it.
+    pub(crate) fn loaded_by(mut self, proxy: impl Into<ProxyRef>) -> Self {
+        if let Some(first) = self.chain.first_mut() {
+            *first = proxy.into();
+        }
+        self
+    }
+
+    /// The names of `chain`, for display.
+    pub fn names(&self) -> Vec<String> {
+        self.chain.iter().map(|p| p.name.clone()).collect()
     }
 }
 

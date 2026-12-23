@@ -380,7 +380,7 @@ impl OutboundHandler for Handler {
         .map_err(timed_out)
         .flatten()
         .inspect_err(|_| engine.dial_failed())?;
-        Ok(Connected::new(Box::new(io), self.name()))
+        Ok(Connected::new(Box::new(io), self))
     }
 
     async fn connect_datagram(
@@ -411,7 +411,7 @@ impl OutboundHandler for Handler {
                 deadline,
                 self.cancel.child_token(),
             )),
-            self.name(),
+            self,
         ))
     }
 

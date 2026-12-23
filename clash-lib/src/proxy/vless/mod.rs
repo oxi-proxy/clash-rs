@@ -211,7 +211,7 @@ impl OutboundHandler for Handler {
 
         let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -239,7 +239,7 @@ impl OutboundHandler for Handler {
             "vless",
         );
 
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {

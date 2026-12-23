@@ -903,9 +903,9 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("no group {group}"))?;
             let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
             let stream = group.connect_stream(&sess, resolver.clone()).await?;
-            assert_eq!(stream.chain, expected);
+            assert_eq!(stream.names(), expected);
             let datagram = group.connect_datagram(&sess, resolver).await?;
-            assert_eq!(datagram.chain, expected);
+            assert_eq!(datagram.names(), expected);
         }
         Ok(())
     }
@@ -1070,12 +1070,12 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("no group {name}"))?;
                 let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
                 let stream = group.connect_stream(&sess, resolver.clone()).await?;
-                assert_eq!(stream.chain, expected, "{kind}");
+                assert_eq!(stream.names(), expected, "{kind}");
                 assert_eq!(group.support_udp().await, udp, "{kind}");
                 let datagram = group.connect_datagram(&sess, resolver).await;
                 assert_eq!(datagram.is_ok(), udp, "{kind}");
                 if let Ok(datagram) = datagram {
-                    assert_eq!(datagram.chain, expected, "{kind}");
+                    assert_eq!(datagram.names(), expected, "{kind}");
                 }
             }
             let all = serde_json::to_value(mgr.get_proxies().await)?;

@@ -293,7 +293,7 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        Ok(Connected::new(Box::new(s), self.name()))
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -342,7 +342,7 @@ impl OutboundHandler for Handler {
             })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
-        Ok(Connected::new(Box::new(d), self.name()))
+        Ok(Connected::new(Box::new(d), self))
     }
 
     async fn support_connector(&self) -> ConnectorType {

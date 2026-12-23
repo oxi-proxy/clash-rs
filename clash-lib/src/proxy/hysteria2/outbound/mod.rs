@@ -455,7 +455,7 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<ConnectedStream> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        Ok(Connected::new(hy_stream, self.name()))
+        Ok(Connected::new(hy_stream, self))
     }
 
     /// connect to remote target via UDP
@@ -469,7 +469,7 @@ impl OutboundHandler for Handler {
             .next_session_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
-        Ok(Connected::new(Box::new(hy_datagram), self.name()))
+        Ok(Connected::new(Box::new(hy_datagram), self))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
