@@ -226,7 +226,7 @@ impl Dispatcher {
             .record_success(ConnectStageName::RouteSelection, routing_started);
 
         sess.quality_run = self.manager.proxy_quality().run();
-        sess.record_proxy_attempt(handler.as_ref(), None);
+        sess.record_proxy_attempt(handler.as_ref());
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -808,7 +808,7 @@ async fn connect_udp_association(
 ) {
     debug!("building {} outbound datagram connecting", sess);
     sess.quality_run = manager.proxy_quality().run();
-    sess.record_proxy_attempt(handler.as_ref(), None);
+    sess.record_proxy_attempt(handler.as_ref());
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
@@ -1628,8 +1628,8 @@ mod tests {
                 crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
             let mut handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
             handler
-                .expect_name()
-                .return_const("test outbound".to_owned());
+                .expect_identity()
+                .return_const("test outbound".into());
             handler
                 .expect_proto()
                 .return_const(crate::proxy::OutboundType::Direct);
@@ -1874,7 +1874,7 @@ mod tests {
         let direct = outbound("direct");
         let vmess: AnyOutboundHandler =
             Arc::new(vmess::Handler::new(vmess::HandlerOptions {
-                name: "vmess".to_owned(),
+                name: "vmess".into(),
                 common_opts: Default::default(),
                 server: "a.test".to_owned(),
                 port: 1,
@@ -1887,7 +1887,7 @@ mod tests {
             }));
         let trojan: AnyOutboundHandler =
             Arc::new(trojan::Handler::new(trojan::HandlerOptions {
-                name: "trojan".to_owned(),
+                name: "trojan".into(),
                 common_opts: Default::default(),
                 server: "a.test".to_owned(),
                 port: 1,
@@ -1914,7 +1914,7 @@ mod tests {
             let provider = Arc::new(provider);
             let balance: AnyOutboundHandler = Arc::new(loadbalance::Handler::new(
                 Group {
-                    name: "balance".to_owned(),
+                    name: "balance".into(),
                     providers: vec![provider.clone()],
                     ..Default::default()
                 },
@@ -1939,7 +1939,7 @@ mod tests {
             Arc::new(
                 selector::Handler::new(
                     Group {
-                        name: name.to_owned(),
+                        name: name.into(),
                         providers: vec![provider(members)],
                         ..Default::default()
                     },

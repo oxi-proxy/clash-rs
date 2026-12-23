@@ -1,7 +1,6 @@
 mod datagram;
 
 use std::{
-    collections::HashMap,
     fmt::Debug,
     io,
     net::IpAddr,
@@ -13,7 +12,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use tailscale::config::{BadFormatBehavior, load_key_file};
 use tokio::sync::OnceCell;
 
@@ -21,12 +19,12 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 
 const TAILSCALE_CLIENT_NAME: &str = "clash-rs";
@@ -85,7 +83,7 @@ fn is_tailnet_name(name: &str) -> bool {
 
 #[derive(Clone)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub state_dir: Option<String>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
@@ -253,7 +251,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -293,7 +291,7 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        Ok(Connected::new(Box::new(s), self.name()))
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -342,7 +340,7 @@ impl OutboundHandler for Handler {
             })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
-        Ok(Connected::new(Box::new(d), self.name()))
+        Ok(Connected::new(Box::new(d), self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -354,37 +352,25 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        if let Some(state_dir) = &self.opts.state_dir {
-            m.insert("state-dir".to_owned(), Box::new(state_dir.clone()) as _);
-        }
-        if let Some(hostname) = &self.opts.hostname {
-            m.insert("hostname".to_owned(), Box::new(hostname.clone()) as _);
-        }
-        if let Some(control_url) = &self.opts.control_url {
-            m.insert("control-url".to_owned(), Box::new(control_url.clone()) as _);
-        }
-        m.insert(
-            "client-name".to_owned(),
-            Box::new(
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            state_dir: self.opts.state_dir.clone(),
+            hostname: self.opts.hostname.clone(),
+            control_url: self.opts.control_url.clone(),
+            client_name: Some(
                 self.opts
                     .client_name
                     .as_deref()
                     .unwrap_or(TAILSCALE_CLIENT_NAME)
                     .to_owned(),
-            ) as _,
-        );
-        m.insert("ephemeral".to_owned(), Box::new(self.opts.ephemeral) as _);
-        m.insert(
-            "auth-key-set".to_owned(),
-            Box::new(self.opts.auth_key.is_some()) as _,
-        );
-        // Cached runtime state: reading it never waits on the tailnet.
-        m.insert("status".to_owned(), Box::new(self.status()) as _);
-        m
+            ),
+            ephemeral: Some(self.opts.ephemeral),
+            auth_key_set: Some(self.opts.auth_key.is_some()),
+            // Cached runtime state: reading it never waits on the tailnet.
+            status: Some(self.status()),
+            ..Default::default()
+        }
     }
 }
 
@@ -632,7 +618,7 @@ mod tests {
 
     fn handler() -> Handler {
         Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: None,
             hostname: None,
@@ -649,10 +635,10 @@ mod tests {
         assert_eq!(h.status(), serde_json::json!({ "state": "idle" }));
         assert!(h.device.get().is_none());
 
-        let map = h.as_map().await;
-        let status =
-            serde_json::to_value(map.get("status").unwrap().as_ref()).unwrap();
-        assert_eq!(status["state"], "idle");
+        assert_eq!(
+            h.info().status,
+            Some(serde_json::json!({ "state": "idle" }))
+        );
     }
 
     #[tokio::test]
@@ -740,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_support_udp_is_enabled() {
         let h = Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: None,
             hostname: None,
@@ -754,7 +740,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_api_response_redacts_auth_key() {
         let h = Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: Some("tskey-auth-xxxx".to_owned()),
             hostname: None,
@@ -762,14 +748,14 @@ mod tests {
             client_name: None,
             ephemeral: false,
         });
-        let map = h.as_map().await;
-        assert!(
-            map.contains_key("auth-key-set"),
-            "auth-key-set should be present"
-        );
-        assert!(
-            !map.contains_key("auth-key"),
-            "raw auth-key must not be present"
+        assert_eq!(
+            serde_json::to_value(h.info()).unwrap(),
+            serde_json::json!({
+                "client-name": super::TAILSCALE_CLIENT_NAME,
+                "ephemeral": false,
+                "auth-key-set": true,
+                "status": { "state": "idle" },
+            })
         );
     }
 
@@ -801,7 +787,7 @@ mod tests {
         let udp_addr: SocketAddr = "10.1.0.5:53".parse().unwrap();
 
         let h = Handler::new(HandlerOptions {
-            name: "ts-live-auth".to_owned(),
+            name: "ts-live-auth".into(),
             state_dir: None,
             auth_key: Some(auth_key),
             hostname: None,

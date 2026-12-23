@@ -48,12 +48,17 @@ pub enum Error {
     ProfileError(String),
     #[error("dns error: {0}")]
     DNSError(String),
+    #[error("dns error: {0}")]
+    DNSTransport(#[source] hickory_net::NetError),
     #[error(transparent)]
     DNSServerError(#[from] watfaq_dns::DNSError),
     #[error("crypto error: {0}")]
     Crypto(String),
     #[error("operation error: {0}")]
     Operation(String),
+    #[cfg(feature = "tun")]
+    #[error(transparent)]
+    Tun(oxi_tun::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

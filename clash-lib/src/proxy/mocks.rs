@@ -1,6 +1,5 @@
-use std::{collections::HashMap, io};
+use std::io;
 
-use erased_serde::Serialize;
 use mockall::mock;
 
 use super::{AnyOutboundHandler, DialWithConnector, OutboundHandler, OutboundType};
@@ -8,12 +7,12 @@ use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::{
-            Provider, ProviderType, ProviderVehicleType,
+            Provider, ProviderInfo, ProviderType, ProviderVehicleType,
             proxy_provider::ProxyProvider,
         },
     },
     proxy::{ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 mock! {
@@ -27,8 +26,7 @@ mock! {
         async fn initialize(&self) -> std::io::Result<()>;
         async fn update(&self) -> std::io::Result<()>;
 
-        async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>>;
-
+        async fn info(&self) -> ProviderInfo;
     }
 
     #[async_trait::async_trait]
@@ -45,8 +43,8 @@ mock! {
 
     #[async_trait::async_trait]
     impl OutboundHandler for DummyOutboundHandler {
-        /// The name of the outbound handler
-        fn name(&self) -> &str;
+        /// Its name, and the proxy provider that loaded it
+        fn identity(&self) -> &ProxyName;
 
         /// The protocol of the outbound handler
         /// only contains Type information, do not rely on the underlying value

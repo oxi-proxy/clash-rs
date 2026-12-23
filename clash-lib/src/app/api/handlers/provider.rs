@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::{
-    Extension, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::{Request, StatusCode},
     middleware::{self, Next},
@@ -14,8 +14,6 @@ use axum::{
     routing::get,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-
 use std::sync::RwLock;
 
 use crate::{
@@ -23,10 +21,16 @@ use crate::{
     app::{
         api::{
             AppState,
-            handlers::{proxy::test_delay, utils::DelayRequest},
+            handlers::{
+                ApiError, Message, proxy::test_delay, rule::RulesResponse,
+                utils::DelayRequest,
+            },
         },
-        outbound::manager::ThreadSafeOutboundManager,
-        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
+        outbound::manager::{ProxyEntry, ThreadSafeOutboundManager},
+        remote_content_manager::providers::{
+            ProviderInfo, proxy_provider::ArcProxyProvider,
+            rule_provider::ThreadSafeRuleProvider,
+        },
         router::ArcRouter,
     },
     proxy::AnyOutboundHandler,
@@ -74,24 +78,77 @@ pub fn routes(
         .with_state(state)
 }
 
+#[derive(Serialize)]
+struct ProvidersResponse<T> {
+    providers: HashMap<String, T>,
+}
+
+#[derive(Serialize)]
+struct ProxyProviderEntry<'a> {
+    #[serde(flatten)]
+    info: ProviderInfo,
+    proxies: Vec<&'a ProxyEntry>,
+}
+
+struct UniqueHandlers {
+    handlers: Vec<AnyOutboundHandler>,
+    by_ptr: HashMap<usize, usize>,
+}
+
+impl UniqueHandlers {
+    fn new() -> Self {
+        Self {
+            handlers: Vec::new(),
+            by_ptr: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, proxy: AnyOutboundHandler) -> usize {
+        let key = Arc::as_ptr(&proxy) as *const () as usize;
+        *self.by_ptr.entry(key).or_insert_with(|| {
+            let next = self.handlers.len();
+            self.handlers.push(proxy);
+            next
+        })
+    }
+}
+
 async fn get_providers(State(state): State<ProviderState>) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
-    let mut res = HashMap::new();
-
-    let mut providers = HashMap::new();
+    let mut provider_rows = Vec::new();
+    let mut unique = UniqueHandlers::new();
 
     for (name, p) in outbound_manager.get_proxy_providers() {
         let proxies = p.proxies().await;
-        let proxies = futures::future::join_all(
-            proxies.iter().map(|x| outbound_manager.get_proxy(x)),
-        );
-        let mut m = p.as_map().await;
-        m.insert("proxies".to_owned(), Box::new(proxies.await));
-        providers.insert(name, m);
+        let indices: Vec<usize> = proxies
+            .into_iter()
+            .map(|proxy| unique.intern(proxy))
+            .collect();
+        let info = p.info().await;
+        provider_rows.push((name, info, indices));
     }
 
-    res.insert("providers".to_owned(), providers);
-    axum::response::Json(res)
+    // Resolve each shared outbound handler once instead of once per provider.
+    // `unique.handlers` stays alive across interning and lookups so pointer
+    // keys cannot be reused.
+    let unique_proxies = futures::future::join_all(
+        unique
+            .handlers
+            .iter()
+            .map(|x| outbound_manager.get_proxy(x)),
+    )
+    .await;
+    drop(unique);
+
+    let providers = provider_rows
+        .into_iter()
+        .map(|(name, info, indices)| {
+            let proxies = indices.iter().map(|&idx| &unique_proxies[idx]).collect();
+            (name, ProxyProviderEntry { info, proxies })
+        })
+        .collect();
+
+    Json(ProvidersResponse { providers }).into_response()
 }
 
 #[derive(Deserialize)]
@@ -103,37 +160,31 @@ async fn find_proxy_provider_by_name(
     Path(ProviderNamePath { provider_name }): Path<ProviderNamePath>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
-    let outbound_manager = state.outbound_manager();
-    match outbound_manager.get_proxy_provider(&provider_name) {
-        Some(provider) => {
-            req.extensions_mut().insert(provider);
-            next.run(req).await
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            format!("proxy provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let provider = state
+        .outbound_manager()
+        .get_proxy_provider(&provider_name)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("proxy provider {provider_name} not found"),
+            )
+        })?;
+    req.extensions_mut().insert(provider);
+    Ok(next.run(req).await)
 }
 
 async fn get_provider(
     Extension(provider): Extension<ArcProxyProvider>,
 ) -> impl IntoResponse {
-    axum::response::Json(provider.as_map().await)
+    Json(provider.info().await)
 }
 
 async fn update_provider(
     Extension(provider): Extension<ArcProxyProvider>,
-) -> impl IntoResponse {
-    match provider.update().await {
-        Ok(_) => (
-            StatusCode::ACCEPTED,
-            axum::response::Json(json!({"message": "provider update started"})),
-        )
-            .into_response(),
-        Err(err) => (
+) -> Result<(StatusCode, Json<Message>), ApiError> {
+    provider.update().await.map_err(|err| {
+        ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
                 "update proxy provider {} failed with error {}",
@@ -141,8 +192,11 @@ async fn update_provider(
                 err
             ),
         )
-            .into_response(),
-    }
+    })?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Message::new("provider update started")),
+    ))
 }
 
 async fn provider_healthcheck(
@@ -152,7 +206,7 @@ async fn provider_healthcheck(
 
     (
         StatusCode::ACCEPTED,
-        axum::response::Json(json!({"message": "provider healthcheck started"})),
+        Json(Message::new("provider healthcheck started")),
     )
 }
 
@@ -165,24 +219,24 @@ async fn find_proxy_provider_proxy_by_name(
     Path(ProviderProxyPath { proxy_name }): Path<ProviderProxyPath>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     let proxies = provider.proxies().await;
-    let proxy = proxies.iter().find(|x| x.name() == proxy_name);
-
-    if let Some(proxy) = proxy {
-        req.extensions_mut().insert(proxy.clone());
-        next.run(req).await
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            format!(
-                "proxy {} not found in provider {}",
-                proxy_name,
-                provider.name()
-            ),
-        )
-            .into_response()
-    }
+    let proxy =
+        proxies
+            .iter()
+            .find(|x| x.name() == proxy_name)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "proxy {} not found in provider {}",
+                        proxy_name,
+                        provider.name()
+                    ),
+                )
+            })?;
+    req.extensions_mut().insert(proxy.clone());
+    Ok(next.run(req).await)
 }
 
 async fn get_proxy(
@@ -190,7 +244,7 @@ async fn get_proxy(
     State(state): State<ProviderState>,
 ) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
-    axum::response::Json(outbound_manager.get_proxy(&proxy).await)
+    Json(outbound_manager.get_proxy(&proxy).await)
 }
 
 async fn get_proxy_delay(
@@ -214,6 +268,22 @@ impl RuleProviderState {
     }
 }
 
+fn find_rule_provider(
+    router: &ArcRouter,
+    name: &str,
+) -> Result<ThreadSafeRuleProvider, ApiError> {
+    router
+        .get_rule_providers()
+        .get(name)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("rule provider {name} not found"),
+            )
+        })
+}
+
 pub fn rule_routes(
     components: Arc<RwLock<Arc<RuntimeComponents>>>,
 ) -> Router<Arc<AppState>> {
@@ -234,11 +304,9 @@ async fn get_rule_providers(
 ) -> impl IntoResponse {
     let mut providers = HashMap::new();
     for (name, p) in state.router().get_rule_providers() {
-        providers.insert(name.clone(), p.as_map().await);
+        providers.insert(name.clone(), p.info().await);
     }
-    let mut res = HashMap::new();
-    res.insert("providers", providers);
-    axum::response::Json(res)
+    Json(ProvidersResponse { providers })
 }
 
 #[derive(Deserialize)]
@@ -249,61 +317,41 @@ struct RuleProviderNamePath {
 async fn get_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
-) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
-        Some(p) => axum::response::Json(p.as_map().await).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        find_rule_provider(&state.router(), &provider_name)?
+            .info()
+            .await,
+    ))
 }
 
 async fn update_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
-) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
-        Some(p) => match p.update().await {
-            Ok(_) => (
-                StatusCode::ACCEPTED,
-                axum::response::Json(
-                    json!({"message": "rule provider update started"}),
-                ),
-            )
-                .into_response(),
-            Err(err) => (
+) -> Result<(StatusCode, Json<Message>), ApiError> {
+    find_rule_provider(&state.router(), &provider_name)?
+        .update()
+        .await
+        .map_err(|err| {
+            ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("update rule provider {provider_name} failed: {err}"),
             )
-                .into_response(),
-        },
-        None => (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+        })?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(Message::new("rule provider update started")),
+    ))
 }
 
 async fn get_rule_provider_rules(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
-) -> impl IntoResponse {
-    match state.router().get_rule_providers().get(&provider_name) {
-        Some(p) => {
-            let rules = p.list_rules(500).await;
-            let mut res = HashMap::new();
-            res.insert("rules", rules);
-            axum::response::Json(res).into_response()
-        }
-        None => (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response(),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    let rules = find_rule_provider(&state.router(), &provider_name)?
+        .list_rules(500)
+        .await;
+    Ok(Json(RulesResponse { rules }))
 }
 
 #[derive(Deserialize)]
@@ -323,22 +371,12 @@ async fn match_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
     Query(q): Query<MatchQuery>,
-) -> impl IntoResponse {
+) -> Result<Json<MatchResponse>, ApiError> {
+    // One router for both steps, as a reload may replace it in between.
     let router = state.router();
-    let Some(p) = router.get_rule_providers().get(&provider_name) else {
-        return (
-            StatusCode::NOT_FOUND,
-            format!("rule provider {provider_name} not found"),
-        )
-            .into_response();
-    };
-
-    let destination = match SocksAddr::from_str(&q.target) {
-        Ok(addr) => addr,
-        Err(_) => {
-            return (StatusCode::BAD_REQUEST, "invalid target").into_response();
-        }
-    };
+    let p = find_rule_provider(&router, &provider_name)?;
+    let destination = SocksAddr::from_str(&q.target)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid target"))?;
 
     let mut sess = Session {
         network: Network::Tcp,
@@ -350,9 +388,101 @@ async fn match_rule_provider(
     router.populate_geo(&mut sess);
 
     let rule = p.find_rule(&sess);
-    axum::response::Json(MatchResponse {
+    Ok(Json(MatchResponse {
         matched: rule.is_some(),
         rule,
-    })
-    .into_response()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::direct;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn unique_handlers_deduplicates_by_pointer_not_name() {
+        let shared: AnyOutboundHandler = Arc::new(direct::Handler::new("same"));
+        let distinct_same_name: AnyOutboundHandler =
+            Arc::new(direct::Handler::new("same"));
+
+        let mut unique = UniqueHandlers::new();
+        let first = unique.intern(shared.clone());
+        let second = unique.intern(shared);
+        let third = unique.intern(distinct_same_name);
+
+        assert_eq!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(unique.handlers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn get_providers_serializes_shared_proxies_across_groups()
+    -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let cfg = crate::Config::Str(
+            r#"
+proxies:
+  - name: SharedSocks
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: GroupA
+    type: select
+    proxies:
+      - SharedSocks
+      - DIRECT
+  - name: GroupB
+    type: select
+    proxies:
+      - SharedSocks
+      - DIRECT
+"#
+            .into(),
+        )
+        .try_parse()?;
+
+        let components = Arc::new(
+            crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+                .await?,
+        );
+        let state = ProviderState {
+            components: Arc::new(RwLock::new(components)),
+        };
+
+        let response = get_providers(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(axum::http::header::CONTENT_TYPE),
+            Some(&axum::http::HeaderValue::from_static("application/json"))
+        );
+        let body = response.into_body().collect().await?.to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body)?;
+
+        let providers = parsed["providers"]
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("missing providers object"))?;
+        let group_a = providers
+            .get("GroupA")
+            .ok_or_else(|| anyhow::anyhow!("missing GroupA provider"))?;
+        let group_b = providers
+            .get("GroupB")
+            .ok_or_else(|| anyhow::anyhow!("missing GroupB provider"))?;
+
+        assert_eq!(group_a["name"], "GroupA");
+        assert_eq!(group_a["type"], "Proxy");
+        assert_eq!(group_a["vehicleType"], "Compatible");
+        assert_eq!(group_a["proxies"], group_b["proxies"]);
+
+        let entries = group_a["proxies"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing proxies array"))?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "SharedSocks");
+        assert_eq!(entries[0]["type"], "Socks5");
+        assert_eq!(entries[1]["name"], "DIRECT");
+        Ok(())
+    }
 }

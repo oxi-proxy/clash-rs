@@ -1,5 +1,4 @@
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{io, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -12,7 +11,7 @@ use crate::{
     common::utils,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 
 use self::datagram::TrojanUdpCodec;
@@ -20,7 +19,7 @@ use super::datagram::FramedDatagram;
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
     transport::TransportLayer,
     utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
 };
@@ -28,7 +27,7 @@ use super::{
 mod datagram;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -99,7 +98,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -189,7 +188,7 @@ impl OutboundHandler for Handler {
             &handshake_result,
         );
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -214,7 +213,7 @@ impl OutboundHandler for Handler {
 
         let d = FramedDatagram::new(stream, TrojanUdpCodec, "trojan");
 
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -222,16 +221,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if self.opts.tls.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            tls: self.opts.tls.is_some().then_some(true),
+            ..Default::default()
         }
-        m
     }
 }
 
@@ -371,7 +368,7 @@ mod tests {
         let container = get_ws_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-trojan-ws".to_owned(),
+            name: "test-trojan-ws".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,
@@ -432,7 +429,7 @@ mod tests {
         let runner = get_grpc_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-trojan-grpc".to_owned(),
+            name: "test-trojan-grpc".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,
