@@ -497,7 +497,9 @@ pub async fn dns_test(handler: Arc<dyn OutboundHandler>) -> anyhow::Result<()> {
     for _ in 0..3 {
         sink.send(udp_packet.clone()).await?;
 
-        if let Some(pkt) = stream.next().await {
+        // The request or its answer may be lost.
+        let answer = tokio::time::timeout(ATTEMPT_TIMEOUT, stream.next()).await;
+        if let Ok(Some(pkt)) = answer {
             assert!(!pkt.data.is_empty());
             tracing::debug!("dns test time cost: {:?}", start_time.elapsed());
             return Ok(());
