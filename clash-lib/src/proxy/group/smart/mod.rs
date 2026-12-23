@@ -700,7 +700,7 @@ mod selection_tests {
     /// neither of them.
     fn member(name: &'static str, capable: bool) -> AnyOutboundHandler {
         let mut proxy = MockDummyOutboundHandler::new();
-        proxy.expect_name().return_const(name.to_owned());
+        proxy.expect_identity().return_const(name.into());
         proxy.expect_proto().return_const(OutboundType::Shadowsocks);
         proxy.expect_support_udp().return_const(capable);
         proxy.expect_support_connector().returning(move || {
@@ -732,7 +732,7 @@ mod selection_tests {
                 .await;
         }
         let group = Group {
-            name: "smart".to_owned(),
+            name: "smart".into(),
             providers: vec![Arc::new(provider)],
             ..Default::default()
         };
@@ -879,7 +879,7 @@ mod tests {
         let docker_runner = get_ss_runner(ss_port).await?;
 
         let ss_opts = crate::proxy::shadowsocks::outbound::HandlerOptions {
-            name: "test-ss-for-smart".to_owned(),
+            name: "test-ss-for-smart".into(),
             common_opts: Default::default(),
             server: docker_runner
                 .container_ip()
@@ -901,7 +901,7 @@ mod tests {
             .expect_proxies()
             .returning(move || vec![ss_handler.clone()]);
         let group = Group {
-            name: "test-smart-group".to_string(),
+            name: "test-smart-group".into(),
             providers: vec![Arc::new(provider)],
             ..Default::default()
         };

@@ -9,7 +9,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::{proxy::OutboundType, session::ProxyRef};
+use crate::{proxy::OutboundType, session::ProxyName};
 
 /// Samples kept across all proxies, so memory stays bounded however many
 /// proxies there are.
@@ -44,13 +44,13 @@ pub struct ProxyQuality {
 }
 
 impl ProxyQuality {
-    fn new(proxy: &ProxyRef) -> Self {
+    fn new(proxy: &ProxyName, proto: OutboundType) -> Self {
         Self {
             proxy_id: proxy.id,
-            name: proxy.name.clone(),
-            provider: proxy.provider.clone(),
-            proto: proxy.proto,
-            is_group: proxy.proto.is_group(),
+            name: proxy.to_string(),
+            provider: proxy.provider.as_deref().map(str::to_owned),
+            proto,
+            is_group: proto.is_group(),
             sample_count: 0,
             successes: 0,
             failures: 0,
@@ -126,7 +126,7 @@ struct State {
 impl State {
     fn record(
         &mut self,
-        proxy: &ProxyRef,
+        (proxy, proto): &(ProxyName, OutboundType),
         connection: uuid::Uuid,
         connect_ms: Option<f64>,
         success: bool,
@@ -135,7 +135,7 @@ impl State {
         let entry = self
             .proxies
             .entry(proxy.id)
-            .or_insert_with(|| ProxyQuality::new(proxy));
+            .or_insert_with(|| ProxyQuality::new(proxy, *proto));
         if success {
             entry.successes += 1;
             entry.last_success_at = Some(now);
@@ -214,7 +214,7 @@ impl ProxyQualityStats {
     pub fn record(
         &self,
         run: u64,
-        proxies: &[ProxyRef],
+        proxies: &[(ProxyName, OutboundType)],
         connection: uuid::Uuid,
         connect_ms: Option<f64>,
         success: bool,
@@ -230,14 +230,14 @@ impl ProxyQualityStats {
     pub fn record_first_response(
         &self,
         run: u64,
-        proxies: &[ProxyRef],
+        proxies: &[(ProxyName, OutboundType)],
         connection: uuid::Uuid,
         duration_ms: f64,
     ) {
         let Some(mut state) = self.state_of(run) else {
             return;
         };
-        for proxy in proxies {
+        for (proxy, _) in proxies {
             let id = proxy.id;
             let Some(entry) = state.proxies.get_mut(&id) else {
                 continue;
@@ -286,8 +286,8 @@ impl ProxyQualityStats {
 mod tests {
     use super::*;
 
-    fn proxy(name: &str, provider: Option<&str>) -> ProxyRef {
-        ProxyRef::new(name, provider, OutboundType::Shadowsocks)
+    fn proxy(name: &str, provider: Option<&str>) -> (ProxyName, OutboundType) {
+        (ProxyName::new(name, provider), OutboundType::Shadowsocks)
     }
 
     #[test]
@@ -301,9 +301,9 @@ mod tests {
         stats.record(run, std::slice::from_ref(&a), id, Some(10.0), true);
         stats.record(run, std::slice::from_ref(&b), id, None, false);
         assert_eq!(stats.report().proxies.len(), 2);
-        assert_ne!(a.id, b.id);
-        assert_eq!(a.id, proxy("hk", Some("a")).id);
-        let history = stats.history(a.id);
+        assert_ne!(a.0.id, b.0.id);
+        assert_eq!(a.0.id, proxy("hk", Some("a")).0.id);
+        let history = stats.history(a.0.id);
         assert_eq!(
             history.map(|h| (h.proxy.successes, h.samples.len())),
             Some((1, 1))
@@ -315,7 +315,7 @@ mod tests {
     -> anyhow::Result<()> {
         let stats = ProxyQualityStats::default();
         let leaf = proxy("node", Some("provider"));
-        let group = ProxyRef::new("group", None, OutboundType::Fallback);
+        let group = (ProxyName::from("group"), OutboundType::Fallback);
         let chain = [group.clone(), leaf];
         let connection = uuid::Uuid::new_v4();
 
@@ -334,13 +334,13 @@ mod tests {
 
         stats.start_run("current");
         assert_eq!(stats.run(), run);
-        for proxy in &chain {
-            let history = stats.history(proxy.id).ok_or_else(|| {
-                anyhow::anyhow!("missing history for {}", proxy.name)
-            })?;
+        for (proxy, _) in &chain {
+            let history = stats
+                .history(proxy.id)
+                .ok_or_else(|| anyhow::anyhow!("missing history for {proxy}"))?;
             assert_eq!(history.run_id, "current");
             let summary = history.proxy;
-            assert_eq!(summary.is_group, proxy.id == group.id);
+            assert_eq!(summary.is_group, proxy.id == group.0.id);
             assert_eq!(
                 (summary.sample_count, summary.successes, summary.failures),
                 (3, 2, 1)
@@ -389,7 +389,7 @@ mod tests {
         record(old);
         assert_eq!(
             stats
-                .history(p.id)
+                .history(p.0.id)
                 .map(|h| (h.proxy.successes, h.samples.len())),
             Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
         );

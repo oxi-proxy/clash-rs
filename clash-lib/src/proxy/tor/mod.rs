@@ -8,7 +8,9 @@ use arti_client::{StreamPrefs, TorClientConfig};
 use async_trait::async_trait;
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver, common::errors::new_io_error, session::Session,
+    app::dns::ThreadSafeDNSResolver,
+    common::errors::new_io_error,
+    session::{ProxyName, Session},
 };
 
 use super::{
@@ -73,7 +75,7 @@ type TorRuntime = tor_rtcompat::CompoundRuntime<
 >;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub interface: Option<String>,
     pub routing_mark: Option<SocketMark>,
 }
@@ -128,7 +130,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 

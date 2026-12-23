@@ -11,7 +11,7 @@ use crate::{
         direct::datagram::DirectUdpIo,
         utils::{new_tcp_stream_happy_eyeballs, new_udp_socket},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use futures::TryFutureExt;
 
 #[derive(Clone)]
 pub struct Handler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 impl Debug for Handler {
@@ -35,10 +35,8 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-        }
+    pub fn new(name: impl Into<ProxyName>) -> Self {
+        Self { name: name.into() }
     }
 }
 
@@ -46,7 +44,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 

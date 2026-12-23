@@ -14,7 +14,7 @@ use crate::{
             ProxyConnector, RemoteConnector, provider_helper::any_provider_empty,
         },
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 pub struct Handler {
@@ -67,7 +67,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.group.name
     }
 
@@ -356,7 +356,7 @@ mod tests {
 
         debug!("container ip: {:?}", container_ip);
         let ss_opts = crate::proxy::shadowsocks::outbound::HandlerOptions {
-            name: "test-ss".to_owned(),
+            name: "test-ss".into(),
             common_opts: Default::default(),
             server: container_ip.unwrap_or(LOCAL_ADDR.to_owned()),
             port,
@@ -395,7 +395,7 @@ mod tests {
         let container_ip = container.container_ip();
 
         let ss_opts = crate::proxy::shadowsocks::outbound::HandlerOptions {
-            name: "test-ss".to_owned(),
+            name: "test-ss".into(),
             common_opts: Default::default(),
             server: container_ip.unwrap_or(LOCAL_ADDR.to_owned()),
             port,

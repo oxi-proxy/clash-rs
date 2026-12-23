@@ -12,7 +12,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, transport::TransportLayer,
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 
 use super::{
@@ -92,7 +92,7 @@ pub(crate) fn relay_buffer_size() -> usize {
 }
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -260,7 +260,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -453,7 +453,7 @@ mod tests {
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
         use crate::proxy::transport::{TLSOptions, TlsClient, TransportLayer};
         Handler::new(HandlerOptions {
-            name: "test".to_owned(),
+            name: "test".into(),
             common_opts: Default::default(),
             server: "127.0.0.1".to_owned(),
             port: 10002,
@@ -865,7 +865,7 @@ mod tests {
         let runner = get_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-anytls".to_owned(),
+            name: "test-anytls".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,

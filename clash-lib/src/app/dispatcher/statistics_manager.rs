@@ -21,7 +21,7 @@ use super::proxy_quality::ProxyQualityStats;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     session::{
-        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
+        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyName, Session,
     },
 };
 
@@ -95,7 +95,7 @@ pub struct TrackerInfo {
     pub(crate) last_activity: AtomicU64,
     /// The proxies of `proxy_chain`, as told apart in quality statistics.
     #[serde(skip)]
-    pub(crate) quality_proxies: Vec<ProxyRef>,
+    pub(crate) quality_proxies: Vec<(ProxyName, crate::proxy::OutboundType)>,
 }
 
 /// Key durations of a connection, so lists can be sorted without fetching
@@ -1373,12 +1373,11 @@ mod tests {
             quality_run: mgr.proxy_quality().run(),
             ..Default::default()
         };
-        let proxy =
-            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        let proxy = ProxyName::from("p");
         sess.attempted_proxies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(proxy.clone());
+            .push((proxy.clone(), crate::proxy::OutboundType::Shadowsocks));
         mgr.proxy_quality().start_run("new");
         mgr.record_failed_connection(&sess, "connection refused");
         assert!(mgr.proxy_quality().history(proxy.id).is_none());

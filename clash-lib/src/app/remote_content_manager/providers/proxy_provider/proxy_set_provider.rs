@@ -1,4 +1,4 @@
-use super::{ProviderProxy, ProxyProvider};
+use super::ProxyProvider;
 use crate::{
     Error,
     app::remote_content_manager::{
@@ -157,7 +157,8 @@ impl ProxySetProvider {
                         }
                     })
                     .map(|mut x| {
-                        let name = x.name().to_owned();
+                        x.set_provider(&n);
+                        let name = x.name().clone();
                         let build = || {
                             if let Some(root) = policy {
                                 root.outbound(&mut x)?;
@@ -168,7 +169,7 @@ impl ProxySetProvider {
                             }
                             x.into_handler(cwd.as_deref(), &plugins)
                         };
-                        let handler = match build() {
+                        match build() {
                             Ok(handler) => {
                                 usable = true;
                                 handler
@@ -181,10 +182,9 @@ impl ProxySetProvider {
                                     "proxy {name} rejects all traffic: {e}"
                                 );
                                 error = Some(e);
-                                Arc::new(reject::Handler::new(&name))
+                                Arc::new(reject::Handler::new(name))
                             }
-                        };
-                        ProviderProxy::wrap(handler, &n)
+                        }
                     })
                     .collect();
                 // Keep the previous proxies if none of the new ones work.
@@ -411,7 +411,7 @@ mod tests {
                 proxies
                     .iter()
                     .map(|p| {
-                        assert_eq!(p.provider(), Some("test"));
+                        assert_eq!(p.identity().provider.as_deref(), Some("test"));
                         let rejects = matches!(p.proto(), OutboundType::Reject);
                         (p.name().to_owned(), rejects)
                     })

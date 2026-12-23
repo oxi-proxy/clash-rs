@@ -8,7 +8,7 @@ use crate::{
         DialWithConnector, OutboundHandler, OutboundType,
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
 use erased_serde::Serialize;
@@ -25,7 +25,7 @@ pub mod urltest;
 /// What all groups have in common.
 #[derive(Default)]
 pub struct Group {
-    pub name: String,
+    pub name: ProxyName,
     pub icon: Option<String>,
     pub test_url: Option<String>,
     pub providers: Vec<ArcProxyProvider>,
@@ -107,7 +107,7 @@ impl<G: SelectingGroup> DialWithConnector for G {}
 
 #[async_trait]
 impl<G: SelectingGroup> OutboundHandler for G {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.group().name
     }
 

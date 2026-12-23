@@ -28,7 +28,7 @@ use crate::{
         Plugins,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 /// Compiles the plugins a configuration declares. Compiling a large component
@@ -197,7 +197,7 @@ impl DialWithConnector for Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.cfg.name
     }
 

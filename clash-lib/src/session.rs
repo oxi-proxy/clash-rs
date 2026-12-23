@@ -2,7 +2,7 @@ use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
 use erased_serde::Serialize as ESerialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fmt::{Debug, Display, Formatter},
@@ -515,46 +515,82 @@ pub struct Session {
     pub(crate) quality_run: u64,
 }
 
-pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
+pub(crate) type AttemptedProxies =
+    Arc<Mutex<Vec<(ProxyName, crate::proxy::OutboundType)>>>;
 
-/// A proxy as told apart in statistics: names are only unique per provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyRef {
+/// Names a proxy or group. Two proxy providers can each have a proxy named
+/// "hk", so a name alone can't tell them apart. A plain string in the config.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+pub struct ProxyName {
     /// Stable across restarts and reloads.
     pub id: uuid::Uuid,
-    pub name: String,
-    /// The proxy provider it came from; `None` for the config's own proxies.
-    pub provider: Option<String>,
-    pub proto: crate::proxy::OutboundType,
+    name: Arc<str>,
+    /// `None` for the config's own proxies and groups.
+    pub provider: Option<Arc<str>>,
 }
 
-impl ProxyRef {
-    pub fn new(
-        name: &str,
-        provider: Option<&str>,
-        proto: crate::proxy::OutboundType,
-    ) -> Self {
+impl ProxyName {
+    pub fn new(name: &str, provider: Option<&str>) -> Self {
         let key = format!("{}\0{name}", provider.unwrap_or_default());
         Self {
             id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
-            name: name.to_owned(),
-            provider: provider.map(str::to_owned),
-            proto,
+            name: name.into(),
+            provider: provider.map(Into::into),
         }
     }
 }
 
-impl<T: crate::proxy::OutboundHandler + ?Sized> From<&T> for ProxyRef {
-    fn from(proxy: &T) -> Self {
-        Self::new(proxy.name(), proxy.provider(), proxy.proto())
+impl std::ops::Deref for ProxyName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
     }
 }
 
-/// A plain proxy with this name, for tests that only look at names.
-#[cfg(test)]
-impl From<&str> for ProxyRef {
+impl Display for ProxyName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl Serialize for ProxyName {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self)
+    }
+}
+
+impl PartialEq<&str> for ProxyName {
+    fn eq(&self, name: &&str) -> bool {
+        **self == **name
+    }
+}
+
+impl Default for ProxyName {
+    fn default() -> Self {
+        Self::from("")
+    }
+}
+
+impl From<&str> for ProxyName {
     fn from(name: &str) -> Self {
-        Self::new(name, None, crate::proxy::OutboundType::Direct)
+        Self::new(name, None)
+    }
+}
+
+impl From<String> for ProxyName {
+    fn from(name: String) -> Self {
+        Self::new(&name, None)
+    }
+}
+
+impl<T: crate::proxy::OutboundHandler + ?Sized> From<&T> for ProxyName {
+    fn from(proxy: &T) -> Self {
+        proxy.identity().clone()
     }
 }
 
@@ -563,17 +599,19 @@ impl Session {
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
     ) {
-        let proxy = ProxyRef::from(proxy);
+        let attempt = (proxy.identity().clone(), proxy.proto());
         let mut attempted = self
             .attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attempted.contains(&proxy) {
-            attempted.push(proxy);
+        if !attempted.contains(&attempt) {
+            attempted.push(attempt);
         }
     }
 
-    pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
+    pub(crate) fn attempted_proxies(
+        &self,
+    ) -> Vec<(ProxyName, crate::proxy::OutboundType)> {
         self.attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

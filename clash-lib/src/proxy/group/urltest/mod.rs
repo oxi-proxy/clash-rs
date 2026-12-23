@@ -676,7 +676,7 @@ mod tests {
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         let handler = super::Handler::new(
             Group {
-                name: "test".to_owned(),
+                name: "test".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
@@ -709,7 +709,7 @@ mod tests {
             .await;
         let handler = super::Handler::new(
             Group {
-                name: "url-test".to_owned(),
+                name: "url-test".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
@@ -778,7 +778,7 @@ mod tests {
             .await;
         let handler = super::Handler::new(
             Group {
-                name: "url-test".to_owned(),
+                name: "url-test".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
@@ -822,7 +822,7 @@ mod tests {
             .await;
         let handler = super::Handler::new(
             Group {
-                name: "url-test".to_owned(),
+                name: "url-test".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
@@ -869,7 +869,7 @@ mod tests {
             .await;
         let handler = super::Handler::new(
             Group {
-                name: "url-test".to_owned(),
+                name: "url-test".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },
@@ -917,7 +917,7 @@ mod tests {
             .await;
         let handler = super::Handler::new(
             Group {
-                name: "url-test".to_owned(),
+                name: "url-test".into(),
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
             },

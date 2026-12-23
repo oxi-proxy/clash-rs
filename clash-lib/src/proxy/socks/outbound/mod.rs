@@ -12,7 +12,7 @@ use crate::{
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
@@ -22,7 +22,7 @@ use tracing::{debug, trace};
 
 #[derive(Default)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -145,7 +145,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -395,7 +395,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(false, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-no-auth".to_owned(),
+            name: "test-socks5-no-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,
@@ -416,7 +416,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(true, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-auth".to_owned(),
+            name: "test-socks5-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,
