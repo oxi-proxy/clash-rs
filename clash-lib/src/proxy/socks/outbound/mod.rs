@@ -8,21 +8,20 @@ use crate::{
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
+        PlainProxyAPIResponse, ProxyInfo,
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use std::{fmt::Debug, sync::Arc};
 use tracing::{debug, trace};
 
 #[derive(Default)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -136,13 +135,13 @@ impl Handler {
             relay_ip,
             datagram.io,
         );
-        Ok(Connected::via(Box::new(d), self.name(), datagram.chain))
+        Ok(Connected::via(Box::new(d), self, datagram.chain))
     }
 }
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -233,7 +232,7 @@ impl OutboundHandler for Handler {
         );
         let s = handshake_result?;
 
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -261,19 +260,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if let Some(username) = self.opts.user.as_ref() {
-            m.insert("username".to_owned(), Box::new(username.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            username: self.opts.user.clone(),
+            tls: self.opts.tls_client.is_some().then_some(true),
+            ..Default::default()
         }
-        if self.opts.tls_client.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 
@@ -389,7 +384,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(false, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-no-auth".to_owned(),
+            name: "test-socks5-no-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,
@@ -410,7 +405,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(true, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-auth".to_owned(),
+            name: "test-socks5-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,

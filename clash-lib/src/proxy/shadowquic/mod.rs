@@ -1,7 +1,4 @@
-use erased_serde::Serialize as ErasedSerialize;
-use std::{
-    collections::HashMap, fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc,
-};
+use std::{fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 
@@ -16,7 +13,7 @@ use crate::{
         datagram::{ChannelDatagram, UdpPacket},
         utils::{DialCache, must_bind_socket_on_interface},
     },
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 use bytes::Bytes;
 use shadowquic::{
@@ -30,7 +27,7 @@ use shadowquic::{
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 // This is ugly, it may be exposed better by shadowquic in the future
 type SQConn = shadowquic::squic::SQConn<<EndClient as QuicClient>::C>;
@@ -77,7 +74,7 @@ struct CachedConnection {
 }
 
 pub struct Handler {
-    name: String,
+    name: ProxyName,
     opts: HandlerOptions,
     conn: DialCache<Arc<CachedConnection>, (io::ErrorKind, String)>,
 }
@@ -87,7 +84,7 @@ impl Debug for Handler {
     }
 }
 impl Handler {
-    pub fn new(name: String, opts: HandlerOptions) -> Self {
+    pub fn new(name: ProxyName, opts: HandlerOptions) -> Self {
         Self {
             name,
             opts,
@@ -199,7 +196,7 @@ impl DialWithConnector for Handler {}
 #[async_trait]
 impl OutboundHandler for Handler {
     /// The name of the outbound handler
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
@@ -233,7 +230,7 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        Ok(Connected::new(Box::new(conn), self.name()))
+        Ok(Connected::new(Box::new(conn), self))
     }
 
     /// connect to remote target via UDP
@@ -274,7 +271,7 @@ impl OutboundHandler for Handler {
                 Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
             },
         );
-        Ok(Connected::new(Box::new(datagram), self.name()))
+        Ok(Connected::new(Box::new(datagram), self))
     }
 
     /// relay related
@@ -287,23 +284,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.addr.clone()) as _);
-        m.insert(
-            "server-name".to_owned(),
-            Box::new(self.opts.server_name.clone()) as _,
-        );
-        m.insert(
-            "username".to_owned(),
-            Box::new(self.opts.username.clone()) as _,
-        );
-        if !self.opts.alpn.is_empty() {
-            m.insert("alpn".to_owned(), Box::new(self.opts.alpn.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.addr.clone()),
+            server_name: Some(self.opts.server_name.clone()),
+            username: Some(self.opts.username.clone()),
+            alpn: self.opts.alpn.clone(),
+            ..Default::default()
         }
-        m
     }
 }
 

@@ -5,12 +5,17 @@ import { diagnoseNetwork, getDnsStats, getProxyQuality, getWsUrl } from '../lib/
 import type { CoreEvent, NetworkDiagnostic } from '../lib/api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { intlLocale, useI18n } from '../i18n';
+import { formatBytes } from '../lib/utils';
 
 function percent(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
-function milliseconds(value?: number): string {
+function bytes(value?: number): string {
+  return value == null ? '—' : formatBytes(value);
+}
+
+function milliseconds(value?: number | null): string {
   return value == null ? '—' : `${value.toFixed(1)} ms`;
 }
 
@@ -88,11 +93,14 @@ export function Diagnostics() {
       <div className="grid gap-4 lg:grid-cols-2">
         <section className={cards}>
           <div className="flex items-center gap-2 mb-3"><ShieldAlert size={17} color="#34c759" /><h2 className="font-semibold">{t('diagnostics.qualityTitle')}</h2></div>
-          {rankedQuality.length > 0 ? <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr style={{ color: 'var(--color-text-tertiary)' }}><th className="py-2">{t('diagnostics.proxy')}</th><th>{t('diagnostics.successRate')}</th><th>{t('diagnostics.samples')}</th><th>{t('diagnostics.connectTime')}</th><th>{t('diagnostics.firstResponse')}</th><th>{t('diagnostics.provider')}</th></tr></thead><tbody>{rankedQuality.map((item, index) => <tr key={item.proxyId} style={{ borderTop: '1px solid var(--color-separator-subtle)' }}><td className="py-2 pr-2 font-medium">{item.name}{index === 0 && item.sampleCount > 0 && <span className="ml-1.5 rounded-full px-1.5 py-0.5 text-[10px]" style={{ color: '#34c759', background: 'rgba(52,199,89,0.1)' }}>{t('diagnostics.recommended')}</span>}</td><td>{percent(item.successRate)}</td><td>{item.sampleCount}</td><td>{milliseconds(item.connectDurationMsAverage)}</td><td>{milliseconds(item.firstResponseMsAverage)}</td><td>{item.provider ?? '-'}</td></tr>)}</tbody></table><p className="mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.recommendationBasis')}</p></div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noQuality')}</p>}
+          {rankedQuality.length > 0 ? <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr style={{ color: 'var(--color-text-tertiary)' }}><th className="py-2">{t('diagnostics.proxy')}</th><th>{t('diagnostics.successRate')}</th><th>{t('diagnostics.samples')}</th><th>{t('diagnostics.connectTime')}</th><th>{t('diagnostics.firstResponse')}</th><th>{t('diagnostics.traffic')}</th><th>{t('diagnostics.activeConnections')}</th><th>{t('diagnostics.provider')}</th></tr></thead><tbody>{rankedQuality.map((item, index) => <tr key={item.proxyId} style={{ borderTop: '1px solid var(--color-separator-subtle)' }}><td className="py-2 pr-2 font-medium">{item.name}{index === 0 && item.sampleCount > 0 && <span className="ml-1.5 rounded-full px-1.5 py-0.5 text-[10px]" style={{ color: '#34c759', background: 'rgba(52,199,89,0.1)' }}>{t('diagnostics.recommended')}</span>}</td><td>{percent(item.successRate)}</td><td>{item.sampleCount}</td><td>{milliseconds(item.connectDurationMsAverage)}</td><td>{milliseconds(item.firstResponseMsAverage)}</td><td className="whitespace-nowrap">↑{bytes(item.uploadTotal)} ↓{bytes(item.downloadTotal)}</td><td>{item.activeConnections ?? '—'}</td><td>{item.provider ?? '-'}</td></tr>)}</tbody></table><p className="mt-2 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.recommendationBasis')}</p></div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noQuality')}</p>}
         </section>
         <section className={cards}>
           <div className="flex items-center gap-2 mb-3"><Server size={17} color="#0071e3" /><h2 className="font-semibold">{t('diagnostics.dnsTitle')}</h2></div>
-          {dns ? <div className="grid grid-cols-2 gap-3 text-sm">{[[t('diagnostics.queries'), dns.queries], [t('diagnostics.cacheHitRate'), percent(dns.cacheHitRate)], [t('diagnostics.upstream'), dns.upstreamQueries], [t('diagnostics.failures'), dns.failures], [t('diagnostics.fallback'), dns.fallbackQueries], [t('diagnostics.upstreamTime'), dns.upstreamDurationMsAverage == null ? '—' : `${dns.upstreamDurationMsAverage.toFixed(2)} ms`]].map(([label, value]) => <div key={String(label)} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}><div className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{label}</div><div className="mt-1 font-semibold">{value}</div></div>)}</div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDnsStats')}</p>}
+          {dns ? <>
+            <div className="grid grid-cols-2 gap-3 text-sm">{[[t('diagnostics.queries'), dns.queries], [`A / AAAA / ${t('diagnostics.otherTypes')}`, dns.queriesByType ? `${dns.queriesByType.a} / ${dns.queriesByType.aaaa} / ${dns.queriesByType.other}` : '—'], [t('diagnostics.cacheHitRate'), percent(dns.cacheHitRate)], [t('diagnostics.upstream'), dns.upstreamQueries], [t('diagnostics.fallback'), dns.fallbackQueries], [t('diagnostics.upstreamTime'), milliseconds(dns.upstreamDurationMsAverage)], [t('diagnostics.upstreamPercentiles'), `${milliseconds(dns.upstreamDurationMsP50)} / ${milliseconds(dns.upstreamDurationMsP95)}`], [t('diagnostics.failures'), dns.failures], [t('diagnostics.attemptFailures'), dns.upstreamAttemptFailures ?? '—'], [t('diagnostics.timeouts'), dns.timeouts ?? '—'], ['NXDOMAIN / SERVFAIL', `${dns.nxdomain ?? '—'} / ${dns.servfail ?? '—'}`]].map(([label, value]) => <div key={String(label)} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}><div className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{label}</div><div className="mt-1 font-semibold">{value}</div></div>)}</div>
+            {!!dns.upstreams?.length && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr style={{ color: 'var(--color-text-tertiary)' }}><th className="py-2">{t('diagnostics.nameserver')}</th><th>{t('diagnostics.successRate')}</th><th>{t('diagnostics.upstreamTime')}</th><th>{t('diagnostics.timeouts')}</th></tr></thead><tbody>{dns.upstreams.map((upstream) => <tr key={upstream.name} style={{ borderTop: '1px solid var(--color-separator-subtle)' }}><td className="py-2 pr-2 font-mono break-all">{upstream.name}{[upstream.proxy, upstream.interface].filter(Boolean).map((via) => ` · ${via}`)}</td><td>{upstream.successRate == null ? '—' : percent(upstream.successRate)}</td><td>{milliseconds(upstream.durationMsAverage)}</td><td>{upstream.timeouts}</td></tr>)}</tbody></table></div>}
+          </> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDnsStats')}</p>}
         </section>
       </div>
 

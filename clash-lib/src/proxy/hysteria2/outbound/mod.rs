@@ -12,6 +12,7 @@ use crate::{
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
+        ProxyInfo,
         converters::hysteria2::PortGenerator,
         datagram::{ChannelDatagram, UdpPacket},
         quic_offload::{
@@ -20,11 +21,10 @@ use crate::{
         },
         utils::{DialCache, new_udp_socket},
     },
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 use anyhow::anyhow;
 use bytes::{Bytes, BytesMut};
-use erased_serde::Serialize as ErasedSerialize;
 use futures::{SinkExt, StreamExt};
 use h3::client::SendRequest;
 use h3_quinn::{Connection as H3QuinnConnection, OpenStreams};
@@ -63,7 +63,7 @@ pub enum Obfs {
 
 #[derive(Clone)]
 pub struct HystOption {
-    pub name: String,
+    pub name: ProxyName,
     pub addr: SocksAddr,
     pub ports: Option<PortGenerator>,
     pub sni: String,
@@ -428,7 +428,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait::async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -455,7 +455,7 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<ConnectedStream> {
         let authed_conn = self.new_authed_connection(sess, resolver.clone()).await?;
         let hy_stream = authed_conn.connect_tcp(sess).await?;
-        Ok(Connected::new(hy_stream, self.name()))
+        Ok(Connected::new(hy_stream, self))
     }
 
     /// connect to remote target via UDP
@@ -469,7 +469,7 @@ impl OutboundHandler for Handler {
             .next_session_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hy_datagram = authed_conn.connect_udp(sess, next_session_id).await;
-        Ok(Connected::new(Box::new(hy_datagram), self.name()))
+        Ok(Connected::new(Box::new(hy_datagram), self))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -477,37 +477,19 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait::async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        let (server, port) = match &self.opts.addr {
-            crate::session::SocksAddr::Ip(addr) => {
-                (addr.ip().to_string(), addr.port())
-            }
-            crate::session::SocksAddr::Domain(host, port) => (host.clone(), *port),
-        };
-        m.insert("server".to_owned(), Box::new(server) as _);
-        m.insert("port".to_owned(), Box::new(port) as _);
-        m.insert("sni".to_owned(), Box::new(self.opts.sni.clone()) as _);
-        if self.opts.skip_cert_verify {
-            m.insert("skip-cert-verify".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.addr.host()),
+            port: Some(self.opts.addr.port()),
+            sni: Some(self.opts.sni.clone()),
+            skip_cert_verify: self.opts.skip_cert_verify.then_some(true),
+            obfs: self.opts.obfs.as_ref().map(|obfs| match obfs {
+                Obfs::Salamander(_) => "salamander",
+            }),
+            alpn: self.opts.alpn.clone(),
+            ..Default::default()
         }
-        if let Some(obfs) = self.opts.obfs.as_ref() {
-            m.insert(
-                "obfs".to_owned(),
-                Box::new(
-                    match obfs {
-                        Obfs::Salamander(_) => "salamander",
-                    }
-                    .to_owned(),
-                ) as _,
-            );
-        }
-        if !self.opts.alpn.is_empty() {
-            m.insert("alpn".to_owned(), Box::new(self.opts.alpn.clone()) as _);
-        }
-        m
     }
 }
 
@@ -869,7 +851,7 @@ mod tests {
         );
 
         let opts = HystOption {
-            name: "test-hysteria".to_owned(),
+            name: "test-hysteria".into(),
             sni: "example.org".to_owned(),
             addr: (ip, port).into(),
             alpn: vec![],
@@ -942,7 +924,7 @@ mod resolve_tests {
     #[tokio::test]
     async fn server_lookup_bypasses_fake_ip() {
         let handler = Handler::new(HystOption {
-            name: "hy2".to_owned(),
+            name: "hy2".into(),
             addr: SocksAddr::Domain("hy2.test".to_owned(), 443),
             ports: None,
             sni: "hy2.test".to_owned(),
