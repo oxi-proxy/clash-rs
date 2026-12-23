@@ -243,17 +243,14 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// used in the API responses.
     async fn info(&self) -> GroupInfo {
         let group = self.group();
+        // Before the active proxy, which could be removed in between.
+        let all = self.get_proxies().await;
         GroupInfo {
             now: self.get_active_proxy().await.map(|x| x.name().to_owned()),
             icon: group.icon.clone().unwrap_or_default(),
             hidden: false,
             test_url: group.test_url.clone().unwrap_or_default(),
-            all: self
-                .get_proxies()
-                .await
-                .iter()
-                .map(|x| x.name().to_owned())
-                .collect(),
+            all: all.iter().map(|x| x.name().to_owned()).collect(),
         }
     }
 
