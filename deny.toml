@@ -1,0 +1,6 @@
+[advisories]
+# Only vulnerabilities: no replacement for an unmaintained crate is urgent.
+unmaintained = "none"
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 is only affected when built with nightly" },
+]
