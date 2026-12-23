@@ -171,6 +171,9 @@ export interface ProxyQuality {
   firstResponseMsAverage?: number;
   lastSuccessAt?: string;
   lastFailureAt?: string;
+  uploadTotal: number;
+  downloadTotal: number;
+  activeConnections: number;
 }
 
 export interface ProxyQualityReport {
