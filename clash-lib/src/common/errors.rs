@@ -161,10 +161,9 @@ pub enum ProxyError {
 impl ProxyError {
     fn reason(&self) -> Option<FailureReason> {
         match self {
-            Self::Io(_)
-            | Self::General(_)
-            | Self::InvalidUrl(_)
-            | Self::NoOutbound => None,
+            // `transparent` hides the wrapped error from the source chain.
+            Self::Io(err) => Some(FailureReason::of(err)),
+            Self::General(_) | Self::InvalidUrl(_) | Self::NoOutbound => None,
             Self::AuthenticationFailed(_) => {
                 Some(FailureReason::AuthenticationFailed)
             }
@@ -278,6 +277,12 @@ mod tests {
         assert_eq!(
             reason(io::Error::other(auth)),
             FailureReason::AuthenticationFailed
+        );
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            reason(ProxyError::Io(refused)),
+            FailureReason::ConnectionRefused
         );
 
         let context = anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut))

@@ -233,32 +233,22 @@ pub struct FailureClass {
 }
 
 impl FailureClass {
-    /// Prefers the failed stage inside the outbound connect to the connect
-    /// itself, which only wraps it. The reason comes from that stage's error
-    /// type, then any other failed stage, then `error`; failing those, a
-    /// DNS stage means no answer.
+    /// The stage and the reason describe one failure, never an earlier attempt:
+    /// the reason is that stage's own, else the one of `error`. Failing both,
+    /// a DNS stage means no answer.
     pub fn from_stages(
         stages: &[ConnectStage],
         error: Option<&(dyn std::error::Error + 'static)>,
     ) -> Self {
-        let failed = || {
-            stages.iter().rev().filter(|stage| {
-                matches!(stage.outcome, ConnectStageOutcome::Failure)
-            })
-        };
-        let stage = failed()
-            .find(|stage| stage.name != ConnectStageName::OutboundConnect)
-            .or_else(|| failed().next());
+        let stage = failed_stage(stages);
         let failure_stage = stage.map(|stage| stage.name);
         let failure_category =
             failure_stage.map_or(FailureCategory::Unknown, failure_category);
-        let known = |reason: &FailureReason| *reason != FailureReason::Other;
         let failure_reason = stage
+            .and_then(|stage| stage.failure_reason)
             .into_iter()
-            .chain(failed())
-            .filter_map(|stage| stage.failure_reason)
             .chain(error.map(FailureReason::of))
-            .find(known)
+            .find(|reason| *reason != FailureReason::Other)
             .unwrap_or(if failure_category == FailureCategory::Dns {
                 FailureReason::DnsNoAnswer
             } else {
@@ -439,6 +429,20 @@ fn diagnostic_cutoff(retention_secs: u64) -> chrono::DateTime<Utc> {
     Utc::now()
         .checked_sub_signed(duration)
         .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
+}
+
+/// The last failure. Prefers the failed stage inside the outbound connect to
+/// the connect itself, which only wraps it.
+fn failed_stage(stages: &[ConnectStage]) -> Option<&ConnectStage> {
+    let failed = || {
+        stages
+            .iter()
+            .rev()
+            .filter(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
+    };
+    failed()
+        .find(|stage| stage.name != ConnectStageName::OutboundConnect)
+        .or_else(|| failed().next())
 }
 
 fn failure_category(stage: ConnectStageName) -> FailureCategory {
@@ -840,10 +844,7 @@ impl Manager {
             .find(|flow| flow.uuid == id && flow.closed_at >= cutoff)
             .cloned();
         if let Some(flow) = closed {
-            let error = flow
-                .connect_trace
-                .iter()
-                .find(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
+            let error = failed_stage(&flow.connect_trace)
                 .map(|stage| stage.error.clone().unwrap_or_default());
             return Some(ConnectionDiagnosticDetail {
                 id,
@@ -1395,6 +1396,24 @@ mod tests {
         assert_eq!(failure.failure_stage, Some(ConnectStageName::TcpConnect));
         assert_eq!(failure.failure_category, FailureCategory::OutboundConnect);
         assert_eq!(failure.failure_reason, FailureReason::ConnectionRefused);
+
+        // A retry's later failure does not take the earlier attempt's reason.
+        let retried = [
+            ConnectStage {
+                failure_reason: Some(FailureReason::ConnectionRefused),
+                ..stage(ConnectStageName::TcpConnect, ConnectStageOutcome::Failure)
+            },
+            stage(
+                ConnectStageName::ProxyHandshake,
+                ConnectStageOutcome::Failure,
+            ),
+        ];
+        let failure = FailureClass::from_stages(&retried, None);
+        assert_eq!(
+            failure.failure_stage,
+            Some(ConnectStageName::ProxyHandshake)
+        );
+        assert_eq!(failure.failure_reason, FailureReason::Other);
 
         let dns = [stage(
             ConnectStageName::DestinationDns,
