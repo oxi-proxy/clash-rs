@@ -2292,35 +2292,34 @@ async fn test_network_diagnostic_dials_the_target() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let diagnose = async || {
+    let diagnose = async |network: &str| {
         let url = format!(
-            "http://127.0.0.1:{api_port}/diagnostics/network?host=127.0.0.1&port={port}"
+            "http://127.0.0.1:{api_port}/diagnostics/network?host=127.0.0.1&port={port}&network={network}"
         );
         let response = send_http_request(url.parse()?, auth_get(&url)).await?;
         assert_eq!(response.status(), http::StatusCode::OK);
         anyhow::Ok(parse_json(response).await)
     };
-    let connect = |json: &serde_json::Value| {
+    let stage = |json: &serde_json::Value, name: &str| {
         json["stages"]
             .as_array()
-            .and_then(|stages| {
-                stages
-                    .iter()
-                    .find(|s| s["name"] == "outbound_connect")
-                    .cloned()
-            })
+            .and_then(|stages| stages.iter().find(|s| s["name"] == name).cloned())
             .unwrap_or_default()
     };
 
-    let json = diagnose().await?;
-    assert_eq!(connect(&json)["outcome"], "success", "{json}");
-    assert_eq!(json["chains"], serde_json::json!(["DIRECT"]));
+    for (network, name) in [("udp", "udp_association"), ("tcp", "outbound_connect")]
+    {
+        let json = diagnose(network).await?;
+        assert_eq!(stage(&json, name)["outcome"], "success", "{json}");
+        assert_eq!(json["chains"], serde_json::json!(["DIRECT"]));
+    }
     tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
 
     drop(listener);
-    let json = diagnose().await?;
-    assert_eq!(connect(&json)["outcome"], "failure", "{json}");
-    assert!(connect(&json)["error"].is_string());
+    let json = diagnose("tcp").await?;
+    let connect = stage(&json, "outbound_connect");
+    assert_eq!(connect["outcome"], "failure", "{json}");
+    assert!(connect["error"].is_string());
     Ok(())
 }
 
