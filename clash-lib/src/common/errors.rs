@@ -201,8 +201,24 @@ pub fn map_io_error<T>(err: T) -> io::Error
 where
     T: Into<anyhow::Error> + Send,
 {
-    let err: Box<dyn Error + Send + Sync> = err.into().into();
-    io::Error::other(err)
+    io::Error::other(AnyhowError(err.into()))
+}
+
+/// Keeps an `anyhow::Error` chain reachable through `source`; anyhow's own
+/// boxed form hides the original error type.
+#[derive(Debug)]
+struct AnyhowError(anyhow::Error);
+
+impl std::fmt::Display for AnyhowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl Error for AnyhowError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 #[macro_export]
@@ -218,10 +234,7 @@ pub trait IntoIoResultExt<T> {
 }
 impl<T: Send + Sync> IntoIoResultExt<T> for anyhow::Result<T> {
     fn into_io(self) -> std::io::Result<T> {
-        match self {
-            Ok(v) => Ok(v),
-            Err(v) => Err(std::io::Error::other(v)),
-        }
+        self.map_err(map_io_error)
     }
 }
 
