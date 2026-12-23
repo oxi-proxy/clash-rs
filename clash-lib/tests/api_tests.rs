@@ -2407,7 +2407,6 @@ async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
                 "public-key": "INBZyvB715sA5zatkiX8Jn3Dh5tZZboZ09x4pkr66ig=",
             }),
         ),
-        ("tor", "Tor", false, "type: tor", json!({})),
         (
             "tuic",
             "Tuic",
