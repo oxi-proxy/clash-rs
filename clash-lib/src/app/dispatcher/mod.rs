@@ -11,7 +11,7 @@ mod tracker;
 pub use dial_failures::DialFailure;
 pub use dispatcher_impl::Dispatcher;
 pub(crate) use dispatcher_impl::{
-    DispatcherOptions, active_chain, outbound_handler, route_session,
+    DispatcherOptions, outbound_handler, route_session,
 };
 #[cfg(feature = "mcp")]
 pub use statistics_manager::ClosedFlowInfo;
