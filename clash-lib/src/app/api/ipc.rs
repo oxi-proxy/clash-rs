@@ -4,10 +4,37 @@ use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-/// Pipes this process has created.
+/// Pipes of this process. The listener and each connection of a pipe hold its
+/// entry alive.
 #[cfg(windows)]
-static SERVED_PIPES: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static OPEN_PIPES: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Weak<()>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Creates the first instance of the pipe, or none if this process still has
+/// the pipe open. Also returns its entry in `OPEN_PIPES`.
+#[cfg(windows)]
+fn claim_pipe(
+    path: &str,
+    sddl: &std::ffi::CStr,
+) -> crate::Result<(Option<NamedPipeServer>, std::sync::Arc<()>)> {
+    use std::sync::{Arc, PoisonError, Weak};
+
+    let mut pipes = OPEN_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
+    let open = pipes.get(path).and_then(Weak::upgrade);
+    let first = match create_named_pipe_with_security(path, true, sddl) {
+        Ok(server) => Some(server),
+        // The client asking for this restart may still hold the pipe.
+        Err(crate::Error::Operation(e)) if open.is_some() => {
+            tracing::warn!("{path} is still in use, retrying: {e}");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let open = open.unwrap_or_default();
+    pipes.insert(path.to_string(), Arc::downgrade(&open));
+    Ok((first, open))
+}
 
 /// Creates the pipe. The result serves it until `closing` or an error.
 #[cfg(windows)]
@@ -18,9 +45,8 @@ pub async fn serve_ipc(
     closing: CancellationToken,
 ) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     use axum::ServiceExt;
-    use std::sync::PoisonError;
     use tower::{Layer, util::MapRequestLayer};
-    use tracing::{info, warn};
+    use tracing::info;
 
     use crate::app::api::middlewares::websocket_uri_rewrite::rewrite_websocket_uri;
     let sddl =
@@ -30,18 +56,13 @@ pub async fn serve_ipc(
             })?;
     info!("Starting API server on NamedPipe {path}");
     // Later instances are retried, but the first one shows whether the pipe can
-    // be created at all.
-    let next = {
-        let mut served = SERVED_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
-        match create_named_pipe_with_security(path, true, &sddl) {
-            Ok(server) => {
-                served.insert(path.to_string());
-                Some(server)
-            }
-            // The client asking for this restart may still hold the pipe.
-            Err(crate::Error::Operation(e)) if served.contains(path) => {
-                warn!("{path} is still in use, retrying: {e}");
-                None
+    // be created at all. The name of a closed pipe takes a moment to be free.
+    let mut retries = 0..10;
+    let (next, open) = loop {
+        match claim_pipe(path, &sddl) {
+            Ok(claimed) => break claimed,
+            Err(crate::Error::Operation(_)) if retries.next().is_some() => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             Err(e) => return Err(e),
         }
@@ -51,6 +72,7 @@ pub async fn serve_ipc(
         sddl,
         first_instance: next.is_none(),
         next,
+        open,
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -217,6 +239,8 @@ struct NamedPipeListener {
     first_instance: bool,
     /// Instance already listening for the next client.
     next: Option<NamedPipeServer>,
+    /// Its entry in `OPEN_PIPES`.
+    open: std::sync::Arc<()>,
 }
 
 #[cfg(windows)]
@@ -269,7 +293,9 @@ impl NamedPipeListener {
 #[cfg(windows)]
 impl axum::serve::Listener for NamedPipeListener {
     type Addr = ();
-    type Io = NamedPipeServer;
+    /// The closure does nothing, but holds the entry in `OPEN_PIPES`.
+    type Io =
+        tokio_util::io::InspectReader<NamedPipeServer, Box<dyn FnMut(&[u8]) + Send>>;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         use tokio::time::{Duration, sleep};
@@ -289,7 +315,11 @@ impl axum::serve::Listener for NamedPipeListener {
                         Ok(next) => self.next = Some(next),
                         Err(e) => warn!("Failed to create next named pipe: {e}"),
                     }
-                    return (server, ());
+                    let open = self.open.clone();
+                    let hold = Box::new(move |_: &[u8]| {
+                        let _ = &open;
+                    });
+                    return (Self::Io::new(server, hold), ());
                 }
                 Err(e) => {
                     warn!("Failed to connect named pipe: {}. Retrying...", e);
@@ -461,6 +491,8 @@ mod tests {
     #[tokio::test]
     #[cfg(windows)]
     async fn restarts_while_a_client_holds_the_pipe() -> anyhow::Result<()> {
+        use std::time::Duration;
+
         let path = test_pipe_path("clash_test_restart");
         let foreign =
             create_named_pipe_with_security(path, true, c"D:(A;;GA;;;WD)")?;
@@ -480,7 +512,21 @@ mod tests {
         drop(client);
         first.await??;
         wait_for_pipe(path).await?;
+
+        // Taken by someone else once this process no longer has it open.
         second.abort();
+        let _ = second.await;
+        let _foreign = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let sddl = c"D:(A;;GA;;;WD)";
+                match create_named_pipe_with_security(path, true, sddl) {
+                    Ok(server) => break server,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await?;
+        assert!(serve().await.is_err(), "taken by someone else again");
         Ok(())
     }
 
@@ -516,6 +562,7 @@ mod tests {
         let mut listener = NamedPipeListener {
             path: path.to_string(),
             first_instance: false,
+            open: Default::default(),
             next: Some(create_named_pipe_with_security(path, true, &sddl)?),
             sddl,
         };

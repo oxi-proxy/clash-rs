@@ -746,7 +746,8 @@ async fn failed_api_servers_are_retried_without_the_old_secret() -> anyhow::Resu
         send(http::Method::GET, "/version", secret, String::new()).await
     };
 
-    // The IPC server failed at the start.
+    // Requests are served once the start of the IPC server has failed.
+    assert_eq!(version("old").await?, StatusCode::OK);
     std::fs::remove_file(&blocked)?;
     assert_eq!(
         reload("old", config(port, "old")).await?,
