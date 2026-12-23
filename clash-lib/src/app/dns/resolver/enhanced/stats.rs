@@ -131,6 +131,7 @@ impl ResolverCounters {
             aaaa: self.aaaa_queries.load(Relaxed),
             other: self.other_queries.load(Relaxed),
         };
+        let [p50, p95] = self.upstream_durations.percentiles([0.5, 0.95]);
         ResolverStats {
             queries: queries_by_type.a
                 + queries_by_type.aaaa
@@ -147,8 +148,8 @@ impl ResolverCounters {
             upstream_duration_us_total: self
                 .upstream_duration_us_total
                 .load(Relaxed),
-            upstream_duration_ms_p50: self.upstream_durations.percentile(0.5),
-            upstream_duration_ms_p95: self.upstream_durations.percentile(0.95),
+            upstream_duration_ms_p50: p50,
+            upstream_duration_ms_p95: p95,
             upstreams,
         }
     }
@@ -258,16 +259,21 @@ impl LatencyHistogram {
         self.buckets[index].fetch_add(1, Relaxed);
     }
 
-    /// Interpolated within the bucket the percentile falls in.
-    fn percentile(&self, quantile: f64) -> Option<f64> {
+    /// All from one read of the buckets, so they agree with each other.
+    fn percentiles<const N: usize>(&self, quantiles: [f64; N]) -> [Option<f64>; N] {
         let counts = self.buckets.each_ref().map(|b| b.load(Relaxed));
+        quantiles.map(|quantile| Self::percentile(&counts, quantile))
+    }
+
+    /// Interpolated within the bucket the percentile falls in.
+    fn percentile(counts: &[u64], quantile: f64) -> Option<f64> {
         let total: u64 = counts.iter().sum();
         if total == 0 {
             return None;
         }
         let rank = quantile * total as f64;
         let mut below = 0;
-        for (index, count) in counts.into_iter().enumerate() {
+        for (index, &count) in counts.iter().enumerate() {
             if count > 0 && (below + count) as f64 >= rank {
                 let lower = index
                     .checked_sub(1)
@@ -291,18 +297,17 @@ mod tests {
     #[test]
     fn percentiles_come_from_the_buckets() {
         let histogram = LatencyHistogram::default();
-        assert_eq!(histogram.percentile(0.5), None);
+        assert_eq!(histogram.percentiles([0.5]), [None]);
         for ms in [3, 4, 4, 4, 4, 4, 4, 4, 4, 300] {
             histogram.record(Duration::from_millis(ms));
         }
         // Nine of ten samples are in the 2-5 ms bucket.
-        let p50 = histogram.percentile(0.5);
+        let [p50, p95] = histogram.percentiles([0.5, 0.95]);
         assert!(p50.is_some_and(|p| (2.0..=5.0).contains(&p)), "{p50:?}");
-        let p95 = histogram.percentile(0.95);
         assert!(p95.is_some_and(|p| (200.0..=500.0).contains(&p)), "{p95:?}");
 
         histogram.record(Duration::from_secs(60));
-        assert_eq!(histogram.percentile(1.0), Some(30_000.0));
+        assert_eq!(histogram.percentiles([1.0]), [Some(30_000.0)]);
     }
 
     #[test]
