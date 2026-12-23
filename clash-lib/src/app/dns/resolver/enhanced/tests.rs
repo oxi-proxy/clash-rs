@@ -776,7 +776,7 @@ fn make_outbound_registry(
     for (name, server) in entries {
         let h: Arc<dyn crate::proxy::OutboundHandler> =
             Arc::new(SocksHandler::new(SocksHandlerOptions {
-                name: name.to_string(),
+                name: (*name).into(),
                 common_opts: HandlerCommonOptions::default(),
                 server: server.to_string(),
                 port: 1080,

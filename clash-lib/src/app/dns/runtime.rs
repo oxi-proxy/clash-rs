@@ -387,7 +387,7 @@ mod tests {
         // Picks its member only when it connects.
         let group = loadbalance::Handler::new(
             Group {
-                name: "proxy".to_owned(),
+                name: "proxy".into(),
                 providers: vec![std::sync::Arc::new(members)],
                 ..Default::default()
             },
