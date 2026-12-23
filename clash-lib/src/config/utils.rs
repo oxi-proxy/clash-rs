@@ -75,6 +75,7 @@ where
 }
 
 /// WireGuard's reserved bytes, as a list or in base64.
+#[cfg(any(feature = "wireguard", test))]
 pub fn deserialize_reserved<'de, D>(d: D) -> Result<Option<[u8; 3]>, D::Error>
 where
     D: serde::Deserializer<'de>,
