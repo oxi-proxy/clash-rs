@@ -20,6 +20,7 @@ use tracing::warn;
 use super::proxy_quality::ProxyQualityStats;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::errors::FailureReason,
     session::{
         ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
     },
@@ -222,44 +223,6 @@ pub enum FailureCategory {
     Unknown,
 }
 
-/// What went wrong, read from the error text since errors arrive as text.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureReason {
-    Timeout,
-    ConnectionRefused,
-    NetworkUnreachable,
-    AuthenticationFailed,
-    TlsFailed,
-    DnsNoAnswer,
-    Cancelled,
-    Other,
-}
-
-impl FailureReason {
-    fn classify(category: FailureCategory, error: &str) -> Self {
-        let error = error.to_ascii_lowercase();
-        let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
-        if has(&["cancel", "aborted", "interrupted"]) {
-            Self::Cancelled
-        } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
-            Self::Timeout
-        } else if has(&["refused"]) {
-            Self::ConnectionRefused
-        } else if has(&["unreachable", "no route to host"]) {
-            Self::NetworkUnreachable
-        } else if has(&["tls", "ssl", "certificate"]) {
-            Self::TlsFailed
-        } else if has(&["auth", "password", "unauthorized", "invalid user"]) {
-            Self::AuthenticationFailed
-        } else if category == FailureCategory::Dns {
-            Self::DnsNoAnswer
-        } else {
-            Self::Other
-        }
-    }
-}
-
 /// Where and why a connection failed. Shared by every failure record.
 #[derive(Serialize, Clone, Copy, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -271,23 +234,40 @@ pub struct FailureClass {
 
 impl FailureClass {
     /// Prefers the failed stage inside the outbound connect to the connect
-    /// itself, which only wraps it.
-    pub fn from_stages(stages: &[ConnectStage], error: &str) -> Self {
+    /// itself, which only wraps it. The reason comes from that stage's error
+    /// type, then any other failed stage, then `error`; failing those, a
+    /// DNS stage means no answer.
+    pub fn from_stages(
+        stages: &[ConnectStage],
+        error: Option<&(dyn std::error::Error + 'static)>,
+    ) -> Self {
         let failed = || {
             stages.iter().rev().filter(|stage| {
                 matches!(stage.outcome, ConnectStageOutcome::Failure)
             })
         };
-        let failure_stage = failed()
+        let stage = failed()
             .find(|stage| stage.name != ConnectStageName::OutboundConnect)
-            .or_else(|| failed().next())
-            .map(|stage| stage.name);
+            .or_else(|| failed().next());
+        let failure_stage = stage.map(|stage| stage.name);
         let failure_category =
             failure_stage.map_or(FailureCategory::Unknown, failure_category);
+        let known = |reason: &FailureReason| *reason != FailureReason::Other;
+        let failure_reason = stage
+            .into_iter()
+            .chain(failed())
+            .filter_map(|stage| stage.failure_reason)
+            .chain(error.map(FailureReason::of))
+            .find(known)
+            .unwrap_or(if failure_category == FailureCategory::Dns {
+                FailureReason::DnsNoAnswer
+            } else {
+                FailureReason::Other
+            });
         Self {
             failure_stage,
             failure_category,
-            failure_reason: FailureReason::classify(failure_category, error),
+            failure_reason,
         }
     }
 }
@@ -765,10 +745,9 @@ impl Manager {
     pub fn record_failed_connection(
         &self,
         session: &Session,
-        error: impl Into<String>,
+        error: &(dyn std::error::Error + 'static),
     ) -> FailureClass {
         const CAP: usize = 128;
-        let error = error.into();
         let id = uuid::Uuid::new_v4();
         self.proxy_quality.record(
             session.quality_run,
@@ -779,11 +758,11 @@ impl Manager {
         );
         let failure = session
             .connect_diagnostics
-            .with_stages(|stages| FailureClass::from_stages(stages, &error));
+            .with_stages(|stages| FailureClass::from_stages(stages, Some(error)));
         session.connect_diagnostics.record_event(
             ConnectStageName::ConnectionFailed,
             ConnectStageOutcome::Failure,
-            Some(error.clone()),
+            Some(error),
         );
         let mut failures = self
             .recent_failures
@@ -808,7 +787,7 @@ impl Manager {
                 .last()
                 .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
             stages: stages.into(),
-            error,
+            error: error.to_string(),
             failure,
         });
         while failures.len() > CAP {
@@ -869,9 +848,9 @@ impl Manager {
             return Some(ConnectionDiagnosticDetail {
                 id,
                 status: "closed".to_owned(),
-                failure: error.as_deref().map(|error| {
-                    FailureClass::from_stages(&flow.connect_trace, error)
-                }),
+                failure: error
+                    .is_some()
+                    .then(|| FailureClass::from_stages(&flow.connect_trace, None)),
                 stages: flow.connect_trace.to_vec(),
                 error,
             });
@@ -1362,6 +1341,7 @@ mod tests {
             duration_ms: 2.0,
             outcome,
             error: None,
+            failure_reason: None,
         }
     }
 
@@ -1380,11 +1360,12 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .push(proxy.clone());
         mgr.proxy_quality().start_run("new");
-        mgr.record_failed_connection(&sess, "connection refused");
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        mgr.record_failed_connection(&sess, &refused);
         assert!(mgr.proxy_quality().history(proxy.id).is_none());
 
         sess.quality_run = mgr.proxy_quality().run();
-        mgr.record_failed_connection(&sess, "connection refused");
+        mgr.record_failed_connection(&sess, &refused);
         assert_eq!(
             mgr.proxy_quality()
                 .history(proxy.id)
@@ -1394,20 +1375,23 @@ mod tests {
     }
 
     #[test]
-    fn failures_name_the_inner_stage_and_reason() {
+    fn failures_name_the_inner_stage_and_its_reason() {
+        use std::io::{Error, ErrorKind};
         let stages = [
             stage(
                 ConnectStageName::RouteSelection,
                 ConnectStageOutcome::Success,
             ),
-            stage(ConnectStageName::TcpConnect, ConnectStageOutcome::Failure),
+            ConnectStage {
+                failure_reason: Some(FailureReason::ConnectionRefused),
+                ..stage(ConnectStageName::TcpConnect, ConnectStageOutcome::Failure)
+            },
             stage(
                 ConnectStageName::OutboundConnect,
                 ConnectStageOutcome::Failure,
             ),
         ];
-        let failure =
-            FailureClass::from_stages(&stages, "Connection refused (os error 111)");
+        let failure = FailureClass::from_stages(&stages, None);
         assert_eq!(failure.failure_stage, Some(ConnectStageName::TcpConnect));
         assert_eq!(failure.failure_category, FailureCategory::OutboundConnect);
         assert_eq!(failure.failure_reason, FailureReason::ConnectionRefused);
@@ -1416,27 +1400,20 @@ mod tests {
             ConnectStageName::DestinationDns,
             ConnectStageOutcome::Failure,
         )];
+        let timed_out = Error::from(ErrorKind::TimedOut);
+        let reset = Error::from(ErrorKind::ConnectionReset);
         let cases = [
-            (&dns[..], "no record found", FailureReason::DnsNoAnswer),
-            (&dns[..], "deadline has elapsed", FailureReason::Timeout),
-            (&[][..], "tls handshake eof", FailureReason::TlsFailed),
-            (
-                &[][..],
-                "authentication failed",
-                FailureReason::AuthenticationFailed,
-            ),
-            (
-                &[][..],
-                "Network is unreachable",
-                FailureReason::NetworkUnreachable,
-            ),
-            (&[][..], "connection reset", FailureReason::Other),
+            (&dns[..], None, FailureReason::DnsNoAnswer),
+            (&dns[..], Some(&timed_out), FailureReason::Timeout),
+            (&[][..], Some(&reset), FailureReason::Other),
+            (&[][..], None, FailureReason::Other),
         ];
         for (stages, error, reason) in cases {
+            let error = error.map(|e| e as &(dyn std::error::Error + 'static));
             assert_eq!(
                 FailureClass::from_stages(stages, error).failure_reason,
                 reason,
-                "{error}"
+                "{error:?}"
             );
         }
     }

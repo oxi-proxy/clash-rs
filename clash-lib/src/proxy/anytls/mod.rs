@@ -297,10 +297,7 @@ impl OutboundHandler for Handler {
                 sess.connect_diagnostics.record(
                     ConnectStageName::ProxyHandshake,
                     handshake_started,
-                    &result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|err| io::Error::other(err.to_string())),
+                    &result,
                 );
                 result
             }
@@ -340,10 +337,7 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyHandshake,
             handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
+            &handshake_result,
         );
         handshake_result
     }

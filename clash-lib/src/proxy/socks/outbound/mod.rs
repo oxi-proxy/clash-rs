@@ -17,7 +17,7 @@ use crate::{
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
+use std::{collections::HashMap, fmt::Debug, sync::Arc};
 use tracing::{debug, trace};
 
 #[derive(Default)]
@@ -232,10 +232,7 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyHandshake,
             handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
+            &handshake_result,
         );
         let s = handshake_result?;
 
