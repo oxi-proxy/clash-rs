@@ -29,7 +29,7 @@ use hickory_proto::{
 };
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
-    sync::{OnceCell, RwLock, Semaphore},
+    sync::{RwLock, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
@@ -77,6 +77,8 @@ mod tests {
         op,
         rr::{Name, rdata::opt::EdnsOption},
     };
+    use tokio::net::UdpSocket;
+
     fn client_with_ecs(ecs: Option<EdnsClientSubnet>) -> DnsClient {
         DnsClient::with_opts(Opts {
             father: None,
@@ -268,24 +270,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nameserver_lookup_is_repeated_until_it_succeeds() -> anyhow::Result<()>
-    {
+    async fn a_failed_query_looks_up_the_nameserver_again() -> anyhow::Result<()> {
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((len, peer)) = server.recv_from(&mut buf).await {
+                let mut reply = Message::from_vec(&buf[..len])?;
+                reply.metadata.message_type = op::MessageType::Response;
+                server.send_to(&reply.to_vec()?, peer).await?;
+            }
+            anyhow::Ok(())
+        });
+
         let mut father = dns::MockClashResolver::new();
         let mut results = vec![
-            Ok(Some(IpAddr::from([192, 0, 2, 1]))),
+            Ok(Some(IpAddr::from([127, 0, 0, 1]))),
+            // Nothing answers here.
+            Ok(Some(net::Ipv6Addr::LOCALHOST.into())),
             Err(anyhow!("no network")),
         ];
         father
             .expect_resolve()
-            .times(2)
+            .times(3)
             .returning(move |_, _| results.pop().unwrap_or(Ok(None)));
         let mut client = client_with_ecs(None);
         client.opts.host = url::Host::Domain("dns.example".to_owned());
+        client.opts.port = port;
         client.opts.father = Some(Arc::new(father));
 
-        assert!(client.server_addr().await.is_err());
+        let query = build_message(RecordType::A);
+        assert!(client.exchange(&query).await.is_err());
+        assert!(client.exchange(&query).await.is_err());
         for _ in 0..2 {
-            assert_eq!(client.server_addr().await?.to_string(), "192.0.2.1:53");
+            client.exchange(&query).await?;
         }
         Ok(())
     }
@@ -653,8 +671,6 @@ pub struct DnsClient {
     rebuild_lock: tokio::sync::Mutex<()>,
 
     opts: Opts,
-    /// The address of `opts.host`, looked up on the first connect.
-    ip: OnceCell<IpAddr>,
 }
 
 impl DnsClient {
@@ -788,28 +804,33 @@ impl DnsClient {
             inner: Default::default(),
             rebuild_lock: Default::default(),
             opts,
-            ip: OnceCell::new(),
         }
     }
 
-    /// Not looked up in advance: a failure then, such as no network at startup,
-    /// must not disable the nameserver for good.
+    /// Looked up on every connect, as the address can change and a failure,
+    /// such as no network at startup, must not disable the nameserver for
+    /// good.
     async fn server_addr(&self) -> anyhow::Result<net::SocketAddr> {
-        let lookup = || async {
-            match (&self.opts.host, &self.opts.father) {
-                (url::Host::Ipv4(ip), _) => Ok((*ip).into()),
-                (url::Host::Ipv6(ip), _) => Ok((*ip).into()),
-                (url::Host::Domain(domain), Some(father)) => father
-                    .resolve(domain, false)
-                    .await?
-                    .ok_or_else(|| anyhow!("no address for nameserver {domain}")),
-                (url::Host::Domain(domain), None) => {
-                    Err(anyhow!("no resolver for nameserver {domain}"))
-                }
+        let ip = match (&self.opts.host, &self.opts.father) {
+            (url::Host::Ipv4(ip), _) => (*ip).into(),
+            (url::Host::Ipv6(ip), _) => (*ip).into(),
+            (url::Host::Domain(domain), Some(father)) => father
+                .resolve(domain, false)
+                .await?
+                .ok_or_else(|| anyhow!("no address for nameserver {domain}"))?,
+            (url::Host::Domain(domain), None) => {
+                return Err(anyhow!("no resolver for nameserver {domain}"));
             }
         };
-        let ip = self.ip.get_or_try_init(lookup).await?;
-        Ok((*ip, self.opts.port).into())
+        Ok((ip, self.opts.port).into())
+    }
+
+    /// Makes the next query look up the server's address again. Other queries
+    /// can still finish on the old connection.
+    async fn forget_address(&self) {
+        if matches!(self.opts.host, url::Host::Domain(_)) {
+            self.inner.write().await.c = None;
+        }
     }
 
     /// Repeats a query whose UDP reply was cut off.
@@ -954,11 +975,13 @@ impl Client for DnsClient {
             outbound.metadata.id = rand::random();
         }
         let req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        let response = client
-            .send(req.clone())
-            .first_answer()
-            .await?
-            .into_message();
+        let response = match client.send(req.clone()).first_answer().await {
+            Ok(response) => response.into_message(),
+            Err(err) => {
+                self.forget_address().await;
+                return Err(err.into());
+            }
+        };
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
                 Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),
