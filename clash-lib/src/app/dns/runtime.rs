@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     app::{
+        dispatcher::active_chain,
         dns::{RuleDispatch, ThreadSafeDNSResolver},
         net::{OutboundInterface, get_interface_by_name},
     },
@@ -197,7 +198,8 @@ impl RuntimeProvider for DnsRuntimeProvider {
             // A local server is unreachable through a physical interface;
             // a proxy still needs it to reach its server.
             if server_addr.ip().is_loopback()
-                && matches!(outbound.proto(), OutboundType::Direct)
+                && let Some(leaf) = active_chain(&outbound).await.last()
+                && matches!(leaf.proto(), OutboundType::Direct)
             {
                 sess.iface = None;
             }
@@ -317,9 +319,32 @@ mod tests {
 
     use super::DnsRuntimeProvider;
     use crate::{
-        app::{dns::SystemResolver, net::OutboundInterface},
-        proxy::{AnyOutboundHandler, OutboundType, mocks::MockDummyOutboundHandler},
+        app::{
+            dns::SystemResolver, net::OutboundInterface,
+            remote_content_manager::providers::ProviderVehicleType,
+        },
+        config::proxy::PROXY_DIRECT,
+        proxy::{
+            AnyOutboundHandler, OutboundType, direct,
+            group::{Group, selector},
+            mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+        },
     };
+
+    fn provider_through(
+        proxy: AnyOutboundHandler,
+    ) -> anyhow::Result<DnsRuntimeProvider> {
+        let registry =
+            std::collections::HashMap::from([("proxy".to_owned(), proxy)]);
+        Ok(DnsRuntimeProvider::new(
+            "proxy".to_owned(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(registry)),
+            std::sync::Arc::new(SystemResolver::new(false)?),
+            Some(missing_interface()),
+            None,
+            None,
+        ))
+    }
 
     /// Binding to this interface fails on every platform.
     fn missing_interface() -> OutboundInterface {
@@ -346,18 +371,7 @@ mod tests {
             .withf(|sess, _| sess.iface.is_some())
             .times(1)
             .returning(|_, _| Err(std::io::ErrorKind::Unsupported.into()));
-        let registry = std::collections::HashMap::from([(
-            "ss".to_owned(),
-            std::sync::Arc::new(proxy) as AnyOutboundHandler,
-        )]);
-        let provider = DnsRuntimeProvider::new(
-            "ss".to_owned(),
-            std::sync::Arc::new(tokio::sync::RwLock::new(registry)),
-            std::sync::Arc::new(SystemResolver::new(false)?),
-            Some(missing_interface()),
-            None,
-            None,
-        );
+        let provider = provider_through(std::sync::Arc::new(proxy))?;
         let result = provider
             .bind_udp("0.0.0.0:0".parse()?, "127.0.0.1:53".parse()?)
             .await;
@@ -365,6 +379,33 @@ mod tests {
             result.err().map(|e| e.kind()),
             Some(std::io::ErrorKind::Unsupported)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_local_server_through_a_group_on_direct_is_not_bound()
+    -> anyhow::Result<()> {
+        let mut members = MockDummyProxyProvider::new();
+        members.expect_touch().return_const(());
+        members
+            .expect_vehicle_type()
+            .return_const(ProviderVehicleType::Compatible);
+        members.expect_proxies().returning(|| {
+            vec![std::sync::Arc::new(direct::Handler::new(PROXY_DIRECT))]
+        });
+        let group = selector::Handler::new(
+            Group {
+                name: "proxy".to_owned(),
+                providers: vec![std::sync::Arc::new(members)],
+                ..Default::default()
+            },
+            true,
+            None,
+        )
+        .await;
+        provider_through(std::sync::Arc::new(group))?
+            .bind_udp("0.0.0.0:0".parse()?, "127.0.0.1:53".parse()?)
+            .await?;
         Ok(())
     }
 
