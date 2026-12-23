@@ -2331,6 +2331,10 @@ async fn test_websocket_streams() -> anyhow::Result<()> {
 ))]
 #[tokio::test(flavor = "current_thread")]
 async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    // Windows keeps the drive of the working directory.
+    #[allow(clippy::join_absolute_paths)]
+    let state_dir = cwd.path().join("/nonexistent");
     use serde_json::{Value, json};
 
     let proxies = [
@@ -2526,7 +2530,7 @@ async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
              control-url: 'https://example.test', client-name: test, \
              ephemeral: true",
             json!({
-                "state-dir": "/nonexistent",
+                "state-dir": state_dir,
                 "hostname": "node",
                 "control-url": "https://example.test",
                 "client-name": "test",
@@ -2596,7 +2600,6 @@ async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
     };
 
     let port = alloc_ports(1);
-    let cwd = tempfile::tempdir()?;
     std::fs::write(
         cwd.path().join("nodes.yaml"),
         "proxies: [{name: node, type: socks5, server: 192.0.2.1, port: 1}]",
@@ -2647,7 +2650,7 @@ proxies:
         Ok(parse_json(response).await)
     };
 
-    let mut all = get("/proxies").await?;
+    let all = get("/proxies").await?;
     let text = all.to_string();
     for secret in ["HIDDEN", "b831381d", "KIlDUePHy"] {
         assert!(!text.contains(secret), "{secret} is exposed");
@@ -2673,10 +2676,37 @@ proxies:
         assert_eq!(get(&format!("/group/{name}")).await?, expected);
         group_entries.push(expected);
     }
-    group_entries.push(all["proxies"]["GLOBAL"].take());
+    let members: Vec<_> = ["DIRECT", "REJECT"]
+        .into_iter()
+        .chain(proxies.iter().map(|p| p.0))
+        .chain(groups.iter().map(|g| g.0))
+        .chain(["node"])
+        .collect();
+    let global = entry(
+        "GLOBAL",
+        "Selector",
+        true,
+        &json!({
+            "icon": "",
+            "hidden": false,
+            "testUrl": "",
+            "all": members,
+            "now": "DIRECT",
+        }),
+    );
+    assert_eq!(all["proxies"]["GLOBAL"], global);
+    group_entries.push(global);
     assert_eq!(get("/group").await?, json!({ "proxies": group_entries }));
 
+    // A watched file is read again shortly after the start, which moves its
+    // time.
+    let take_updated_at = |provider: &mut Value| {
+        let time = provider["updatedAt"].take();
+        chrono::DateTime::parse_from_rfc3339(time.as_str().unwrap_or_default())
+            .map(|_| ())
+    };
     let mut providers = get("/providers/proxies").await?;
+    take_updated_at(&mut providers["providers"]["nodes"])?;
     assert_eq!(
         providers["providers"]["select"],
         json!({
@@ -2690,12 +2720,11 @@ proxies:
         "name": "nodes",
         "type": "Proxy",
         "vehicleType": "File",
-        "updatedAt": providers["providers"]["nodes"]["updatedAt"],
+        "updatedAt": null,
     });
-    chrono::DateTime::parse_from_rfc3339(
-        nodes["updatedAt"].as_str().unwrap_or_default(),
-    )?;
-    assert_eq!(get("/providers/proxies/nodes").await?, nodes);
+    let mut provider = get("/providers/proxies/nodes").await?;
+    take_updated_at(&mut provider)?;
+    assert_eq!(provider, nodes);
     let node = entry(
         "node",
         "Socks5",
@@ -2706,20 +2735,20 @@ proxies:
     nodes["proxies"] = json!([node]);
     assert_eq!(providers["providers"]["nodes"].take(), nodes);
 
-    let providers = get("/providers/rules").await?;
+    let mut providers = get("/providers/rules").await?;
+    take_updated_at(&mut providers["providers"]["file"])?;
     let file = json!({
         "name": "file",
         "type": "Rule",
         "vehicleType": "File",
-        "updatedAt": providers["providers"]["file"]["updatedAt"],
+        "updatedAt": null,
         "behavior": "Domain",
         "format": "text",
         "ruleCount": 1,
     });
-    chrono::DateTime::parse_from_rfc3339(
-        file["updatedAt"].as_str().unwrap_or_default(),
-    )?;
-    assert_eq!(get("/providers/rules/file").await?, file);
+    let mut provider = get("/providers/rules/file").await?;
+    take_updated_at(&mut provider)?;
+    assert_eq!(provider, file);
     assert_eq!(
         providers,
         json!({ "providers": {
