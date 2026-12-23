@@ -154,6 +154,14 @@ pub enum ProxyError {
     Timeout(&'static str),
     #[error("target resolution failed")]
     TargetResolution,
+    #[error("failed to resolve {0}")]
+    Resolve(String),
+    #[error("{0} is not supported")]
+    Unsupported(String),
+    #[error("invalid config: {0}")]
+    InvalidConfig(String),
+    #[error("{0} cancelled")]
+    Cancelled(&'static str),
     #[error("no outbound selected")]
     NoOutbound,
 }
@@ -164,6 +172,8 @@ impl ProxyError {
             Self::Io(_)
             | Self::General(_)
             | Self::InvalidUrl(_)
+            | Self::Unsupported(_)
+            | Self::InvalidConfig(_)
             | Self::NoOutbound => None,
             Self::AuthenticationFailed(_) => {
                 Some(FailureReason::AuthenticationFailed)
@@ -171,7 +181,10 @@ impl ProxyError {
             Self::Protocol(_) => Some(FailureReason::ProtocolError),
             Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
-            Self::TargetResolution => Some(FailureReason::DnsNoAnswer),
+            Self::Cancelled(_) => Some(FailureReason::Cancelled),
+            Self::TargetResolution | Self::Resolve(_) => {
+                Some(FailureReason::DnsNoAnswer)
+            }
         }
     }
 }
@@ -181,9 +194,13 @@ impl From<ProxyError> for io::Error {
         match err {
             ProxyError::Io(err) => err,
             err => {
-                let kind = err
-                    .reason()
-                    .map_or(io::ErrorKind::Other, FailureReason::io_kind);
+                let kind = match &err {
+                    ProxyError::Unsupported(_) => io::ErrorKind::Unsupported,
+                    ProxyError::InvalidConfig(_) => io::ErrorKind::InvalidInput,
+                    err => err
+                        .reason()
+                        .map_or(io::ErrorKind::Other, FailureReason::io_kind),
+                };
                 io::Error::new(kind, err)
             }
         }
