@@ -2526,7 +2526,8 @@ async fn test_proxy_and_rule_json() -> anyhow::Result<()> {
              control-url: 'https://example.test', client-name: test, \
              ephemeral: true",
             json!({
-                "state-dir": "/nonexistent",
+                // Windows adds the drive of the working directory.
+                "state-dir": if cfg!(windows) { "C:/nonexistent" } else { "/nonexistent" },
                 "hostname": "node",
                 "control-url": "https://example.test",
                 "client-name": "test",
