@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use std::{
-    collections::HashMap,
     fmt::{Debug, Display},
     io,
     sync::Arc,
@@ -32,7 +31,7 @@ pub mod plugin;
 #[derive(Clone, Default)]
 pub struct Plugins {
     #[cfg(feature = "plugin")]
-    by_type: Arc<HashMap<String, Arc<plugin::LoadedPlugin>>>,
+    by_type: Arc<std::collections::HashMap<String, Arc<plugin::LoadedPlugin>>>,
 }
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tproxy"))]
 pub mod tproxy;
