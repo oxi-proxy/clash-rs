@@ -431,13 +431,21 @@ fn diagnostic_cutoff(retention_secs: u64) -> chrono::DateTime<Utc> {
         .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
 }
 
-/// The last failure. Prefers the failed stage inside the outbound connect to
+/// The last failure since a connect succeeded, which leaves out the attempts
+/// it recovered from. Prefers the failed stage inside the outbound connect to
 /// the connect itself, which only wraps it.
 fn failed_stage(stages: &[ConnectStage]) -> Option<&ConnectStage> {
+    let connected = |stage: &&ConnectStage| {
+        matches!(
+            stage.name,
+            ConnectStageName::OutboundConnect | ConnectStageName::UdpAssociation
+        ) && matches!(stage.outcome, ConnectStageOutcome::Success)
+    };
     let failed = || {
         stages
             .iter()
             .rev()
+            .take_while(|stage| !connected(stage))
             .filter(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
     };
     failed()
@@ -1372,6 +1380,20 @@ mod tests {
                 .history(proxy.id)
                 .map(|h| h.proxy.failures),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn a_connection_that_recovered_reports_only_later_failures() {
+        use ConnectStageName::{ConnectionEnded, OutboundConnect, TcpConnect};
+        use ConnectStageOutcome::{Failure, Success};
+        let mut stages =
+            vec![stage(TcpConnect, Failure), stage(OutboundConnect, Success)];
+        assert!(failed_stage(&stages).is_none());
+        stages.push(stage(ConnectionEnded, Failure));
+        assert_eq!(
+            failed_stage(&stages).map(|stage| stage.name),
+            Some(ConnectionEnded)
         );
     }
 
