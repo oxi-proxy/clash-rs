@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tokio::sync::oneshot::{Receiver, channel};
@@ -31,8 +34,11 @@ impl Tracker {
     ) -> (Self, Receiver<()>) {
         let (close, closed) = channel();
         let attempted = sess.attempted_proxies();
+        // A relay can use a proxy twice; it is still one connection for it.
+        let mut seen = HashSet::new();
         let quality_proxies = chain
             .iter()
+            .filter(|p| seen.insert(*p))
             .filter_map(|p| attempted.iter().find(|(tried, _)| tried == p))
             .cloned()
             .collect();
@@ -152,7 +158,7 @@ mod tests {
         drop(Tracker::new(chain, manager.clone(), sess, None));
         attempts
             .iter()
-            .map(|p| manager.proxy_quality().history(p))
+            .map(|p| manager.proxy_quality_history(p))
             .map(|h| h.map(|h| h.proxy.successes))
             .collect()
     }
@@ -190,5 +196,36 @@ mod tests {
             successes(&[&failed, &connected], vec![connected.clone()]),
             [None, Some(1)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_twice_in_the_chain_counts_the_connection_once() {
+        let manager = Manager::new();
+        let [a, b] = ["a", "b"].map(ProxyName::from);
+        let sess = Session {
+            quality_run: manager.proxy_quality().run(),
+            ..Default::default()
+        };
+        sess.attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([&a, &b, &a].map(|p| (p.clone(), OutboundType::Socks5)));
+        let chain = vec![a.clone(), b.clone(), a.clone()];
+        let (tracker, _closed) = Tracker::new(chain, manager.clone(), sess, None);
+        tracker.download(10);
+
+        let counts = |proxy: &ProxyName| {
+            manager.proxy_quality_history(proxy).map(|h| {
+                (
+                    h.proxy.successes,
+                    h.proxy.active_connections,
+                    h.proxy.download_total,
+                )
+            })
+        };
+        assert_eq!(counts(&a), Some((1, 1, 10)));
+        assert_eq!(counts(&b), Some((1, 1, 10)));
+        drop(tracker);
+        assert_eq!(counts(&a), Some((1, 0, 10)));
     }
 }
