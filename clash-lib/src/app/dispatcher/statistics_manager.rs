@@ -433,7 +433,7 @@ fn diagnostic_cutoff(retention_secs: u64) -> chrono::DateTime<Utc> {
 
 /// The last failure since a connect succeeded, which leaves out the attempts
 /// it recovered from. Prefers the failed stage inside the outbound connect to
-/// the connect itself, which only wraps it.
+/// the connect itself, which only wraps it, but not one of an earlier attempt.
 fn failed_stage(stages: &[ConnectStage]) -> Option<&ConnectStage> {
     let connected = |stage: &&ConnectStage| {
         matches!(
@@ -448,9 +448,11 @@ fn failed_stage(stages: &[ConnectStage]) -> Option<&ConnectStage> {
             .take_while(|stage| !connected(stage))
             .filter(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
     };
+    let last = failed().next()?;
     failed()
+        .take_while(|stage| stage.attempt == last.attempt)
         .find(|stage| stage.name != ConnectStageName::OutboundConnect)
-        .or_else(|| failed().next())
+        .or(Some(last))
 }
 
 fn failure_category(stage: ConnectStageName) -> FailureCategory {
@@ -1351,6 +1353,7 @@ mod tests {
             outcome,
             error: None,
             failure_reason: None,
+            attempt: 0,
         }
     }
 
@@ -1395,6 +1398,34 @@ mod tests {
             failed_stage(&stages).map(|stage| stage.name),
             Some(ConnectionEnded)
         );
+    }
+
+    #[test]
+    fn a_retry_does_not_report_the_earlier_attempts_failure() {
+        use ConnectStageName::{OutboundConnect, TcpConnect};
+        let sess = Session::default();
+        let proxy = crate::proxy::direct::Handler::new("p");
+        let failure = || {
+            sess.connect_diagnostics
+                .with_stages(|stages| FailureClass::from_stages(stages, None))
+        };
+        let fail = |name, error: std::io::Error| {
+            sess.connect_diagnostics.record_failure(
+                name,
+                std::time::Instant::now(),
+                &error,
+            )
+        };
+
+        sess.record_proxy_attempt(&proxy, None);
+        fail(TcpConnect, std::io::ErrorKind::ConnectionRefused.into());
+        fail(OutboundConnect, std::io::Error::other("failed"));
+        assert_eq!(failure().failure_stage, Some(TcpConnect));
+
+        sess.record_proxy_attempt(&proxy, None);
+        fail(OutboundConnect, std::io::Error::other("all failed"));
+        assert_eq!(failure().failure_stage, Some(OutboundConnect));
+        assert_eq!(failure().failure_reason, FailureReason::Other);
     }
 
     #[test]

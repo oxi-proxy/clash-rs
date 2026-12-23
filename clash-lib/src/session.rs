@@ -553,6 +553,7 @@ impl Session {
         proxy: &dyn crate::proxy::OutboundHandler,
         provider: Option<&str>,
     ) {
+        self.connect_diagnostics.start_attempt();
         let mut attempted = self
             .attempted_proxies
             .lock()
@@ -598,6 +599,9 @@ pub struct ConnectStage {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<FailureReason>,
+    /// How many proxies had been tried when it was recorded.
+    #[serde(skip)]
+    pub attempt: usize,
 }
 
 impl ConnectStage {
@@ -615,6 +619,7 @@ impl ConnectStage {
             outcome,
             error: error.map(ToString::to_string),
             failure_reason: error.map(FailureReason::of),
+            attempt: 0,
         }
     }
 }
@@ -657,12 +662,14 @@ pub struct ConnectDiagnostics(Arc<Mutex<DiagnosticState>>);
 struct DiagnosticState {
     started: Instant,
     stages: Vec<ConnectStage>,
+    attempt: usize,
 }
 
 impl DiagnosticState {
     const MAX_STAGES: usize = 64;
 
-    fn push_stage(&mut self, stage: ConnectStage) {
+    fn push_stage(&mut self, mut stage: ConnectStage) {
+        stage.attempt = self.attempt;
         if self.stages.len() == Self::MAX_STAGES {
             let index = self
                 .stages
@@ -696,7 +703,15 @@ impl ConnectDiagnostics {
         Self(Arc::new(Mutex::new(DiagnosticState {
             started,
             stages: Vec::new(),
+            attempt: 0,
         })))
+    }
+
+    fn start_attempt(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt += 1;
     }
 
     pub fn record<T, E: std::error::Error + 'static>(
@@ -763,6 +778,7 @@ impl ConnectDiagnostics {
         Self(Arc::new(Mutex::new(DiagnosticState {
             started: state.started,
             stages: state.stages.clone(),
+            attempt: state.attempt,
         })))
     }
 
