@@ -2054,7 +2054,8 @@ async fn patching_the_same_port_again_retries_it() -> anyhow::Result<()> {
     let _clash = ClashInstance::start(
         Options {
             config: Config::Str(format!(
-                "external-controller: 127.0.0.1:{port}\nmixed-port: {mixed_port}\n"
+                "external-controller: 127.0.0.1:{port}\nmixed-port: \
+                 {mixed_port}\nbind-address: 127.0.0.1\n"
             )),
             cwd: Some(wd.path().to_string_lossy().into_owned()),
             rt: None,
