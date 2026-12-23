@@ -287,6 +287,13 @@ impl Config {
                 v => v,
             };
 
+            // The DoH client takes one name for TLS and for the URL, and only
+            // the latter has brackets.
+            if url.scheme() == "https" && matches!(host, url::Host::Ipv6(_)) {
+                warn!("DoH by IPv6 address is not supported, skipping {host}");
+                continue;
+            }
+
             let iface = Self::parse_outbound_interface(&url);
             let proxy = Self::parse_outbound_proxy(&url);
             let net: &str;
@@ -1305,6 +1312,16 @@ dns:
             Config::parse_outbound_interface(&url).as_deref(),
             Some("以太网")
         );
+    }
+
+    #[test]
+    fn doh_by_ipv6_address_is_skipped() -> Result<(), Error> {
+        let servers = ["https://[2001:db8::1]/dns-query", "tls://[2001:db8::1]"]
+            .map(str::to_owned);
+        let parsed = Config::parse_nameserver(&servers)?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].port, 853);
+        Ok(())
     }
 
     #[test]

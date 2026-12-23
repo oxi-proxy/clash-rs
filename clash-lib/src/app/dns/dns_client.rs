@@ -457,7 +457,7 @@ mod tests {
             EdnsOption::Subnet(subnet) => {
                 assert_eq!(subnet.addr(), net::IpAddr::from([1, 2, 3, 0]));
                 assert_eq!(subnet.source_prefix(), 24);
-                assert_eq!(subnet.scope_prefix(), 24);
+                assert_eq!(subnet.scope_prefix(), 0);
             }
             _ => panic!("unexpected edns option"),
         }
@@ -932,7 +932,8 @@ impl DnsClient {
 
         let options = edns.options_mut();
         options.remove(EdnsCode::Subnet);
-        options.insert(EdnsOption::Subnet(ClientSubnet::new(addr, prefix, prefix)));
+        // RFC 7871: the scope is 0 in queries.
+        options.insert(EdnsOption::Subnet(ClientSubnet::new(addr, prefix, 0)));
     }
 }
 
