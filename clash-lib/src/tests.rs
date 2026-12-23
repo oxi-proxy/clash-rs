@@ -591,12 +591,11 @@ async fn stopping_listeners_frees_udp_ports_in_use() -> anyhow::Result<()> {
         .try_parse()?;
         super::create_components(cwd.path().into(), "cache.db", config, None).await
     };
-    let connect = async || {
+    let connect = async |port: u16| {
         let config: crate::config::internal::proxy::OutboundHysteria2 =
             serde_yaml::from_str(&format!(
-                "{{name: c, server: 127.0.0.1, port: {}, password: p, \
-                 skip-cert-verify: true}}",
-                hy2.port()
+                "{{name: c, server: 127.0.0.1, port: {port}, password: p, \
+                 skip-cert-verify: true}}"
             ))?;
         let client = Handler::try_from(config)?
             .new_authed_connection(
@@ -609,7 +608,24 @@ async fn stopping_listeners_frees_udp_ports_in_use() -> anyhow::Result<()> {
 
     let old = create().await?;
     assert_eq!(old.start_listeners().await, [""; 0]);
-    let _client = connect().await?;
+    let _client = connect(hy2.port()).await?;
+    // A client that gets no replies takes the longest to close.
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let relay_port = relay.local_addr()?.port();
+    let forward = async {
+        let mut buf = [0; 2048];
+        loop {
+            let (len, from) = relay.recv_from(&mut buf).await?;
+            if from != hy2 {
+                relay.send_to(&buf[..len], hy2).await?;
+            }
+        }
+    };
+    tokio::select! {
+        result = forward => return result,
+        _ = connect(relay_port) => anyhow::bail!("connected without replies"),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
     old.stop_listeners().await;
     for port in [ss, hy2] {
         UdpSocket::bind(port)?;
@@ -617,7 +633,7 @@ async fn stopping_listeners_frees_udp_ports_in_use() -> anyhow::Result<()> {
 
     let new = create().await?;
     assert_eq!(new.start_listeners().await, [""; 0]);
-    tokio::time::timeout(Duration::from_secs(5), connect()).await??;
+    tokio::time::timeout(Duration::from_secs(5), connect(hy2.port())).await??;
     new.stop_listeners().await;
     Ok(())
 }

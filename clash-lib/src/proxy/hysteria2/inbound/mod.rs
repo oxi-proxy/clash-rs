@@ -280,8 +280,9 @@ impl InboundHandlerTrait for Hysteria2Inbound {
     }
 }
 
-/// How long to wait for connections to end once the listener is stopped.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for connections to end once the listener is stopped. QUIC
+/// takes about three round trips, and 3 s for one whose client never replied.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct CloseOnDrop(Endpoint);
 
