@@ -22,6 +22,7 @@ use crate::{
         logging,
     },
     config::{def, internal::config::BindAddress, safe_paths::SafePaths},
+    runner::Runner,
 };
 
 #[derive(Serialize)]
@@ -357,10 +358,10 @@ async fn patch_configs(
         components.dispatcher.set_mode(mode);
     }
 
-    let restart = if need_restart {
-        inbound_manager.restart().await
+    let failures = if need_restart {
+        inbound_manager.start().await
     } else {
-        Ok(())
+        Vec::new()
     };
 
     if let Some(unified) = payload.unified_delay {
@@ -373,8 +374,14 @@ async fn patch_configs(
         components.dns_resolver.set_ipv6(ipv6);
     }
 
-    restart.map_err(|e| {
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
+    if !failures.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "settings applied, but listeners failed to start: {}",
+                failures.join("; ")
+            ),
+        ));
+    }
     Ok((StatusCode::ACCEPTED, Json(Message::new("configs updated"))))
 }

@@ -394,15 +394,24 @@ pub async fn start(
     // `shutdown_token` itself is only cancelled from outside.
     let stop_token = shutdown_token.child_token();
 
-    let mut api_runner = Arc::new(app::api::ApiRunner::new(
-        controller_cfg.clone(),
-        log_tx.clone(),
-        shared_components.clone(),
-        global_state.clone(),
-        process.clone(),
-        cwd.to_string_lossy().to_string(),
-        Some(stop_token.child_token()),
-    ));
+    let api_cwd = cwd.to_string_lossy().to_string();
+    let new_api_runner = {
+        let components = shared_components.clone();
+        let token = stop_token.clone();
+        let api_process = process.clone();
+        move |controller_cfg| {
+            app::api::ApiRunner::new(
+                controller_cfg,
+                log_tx.clone(),
+                components.clone(),
+                global_state.clone(),
+                api_process.clone(),
+                api_cwd.clone(),
+                Some(token.child_token()),
+            )
+        }
+    };
+    let mut api_runner = new_api_runner(controller_cfg.clone());
 
     // Keep reloads queued until the initial activation finishes.
     {
@@ -414,7 +423,6 @@ pub async fn start(
     let final_components = shared_components.clone();
 
     let reload_token = stop_token.child_token();
-    let reload_process = process.clone();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config. A reload under
@@ -536,8 +544,7 @@ pub async fn start(
             }
             old_components.stop_listeners().await;
             new_components.apply_runtime_settings().await;
-            new_components.start_listeners();
-            tokio::task::yield_now().await;
+            let mut failures = new_components.start_listeners().await;
             new_components.events.clear_history();
             let restart_controller = new_controller_cfg != current_controller_cfg;
             if restart_controller {
@@ -545,7 +552,7 @@ pub async fn start(
                 // before exposing the replacement runtime through shared state.
                 info!("controller config changed, restarting API server");
                 api_runner.shutdown();
-                let _ = api_runner.join().await;
+                api_runner.join().await;
             }
             *shared_components.write().unwrap() = new_components.clone();
             new_components
@@ -554,26 +561,34 @@ pub async fn start(
             old_components.events.revoke();
 
             if restart_controller {
-                let new_api_runner = Arc::new(app::api::ApiRunner::new(
-                    new_controller_cfg.clone(),
-                    log_tx.clone(),
-                    shared_components.clone(),
-                    global_state.clone(),
-                    reload_process.clone(),
-                    cwd_clone.to_string_lossy().to_string(),
-                    Some(reload_token.child_token()),
-                ));
-                new_api_runner.run_async();
-                api_runner = new_api_runner;
-                current_controller_cfg = new_controller_cfg;
+                api_runner = new_api_runner(new_controller_cfg.clone());
+                let api_failures = api_runner.start().await;
+                if api_failures.is_empty() {
+                    current_controller_cfg = new_controller_cfg;
+                } else {
+                    // Without an API nothing could correct the config.
+                    warn!("restoring the previous controller settings");
+                    failures.extend(api_failures);
+                    api_runner.shutdown();
+                    api_runner.join().await;
+                    api_runner = new_api_runner(current_controller_cfg.clone());
+                    failures.extend(api_runner.start().await);
+                }
             }
 
-            let _ = done.send(Ok(()));
+            let _ = done.send(if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Operation(format!(
+                    "config applied, but listeners failed to start: {}",
+                    failures.join("; ")
+                )))
+            });
         }
         // Release the API listener before the process restarts or `start`
         // returns.
         api_runner.shutdown();
-        let _ = api_runner.join().await;
+        api_runner.join().await;
         Ok::<(), Error>(())
     });
 
@@ -624,10 +639,11 @@ async fn start_controller_and_activate(
 ) -> Result<()> {
     // Recreating a Wintun adapter can exceed the service manager's
     // deadline for opening the controller pipe.
-    api.run_async();
+    // Failures are logged. The core works without an API.
+    api.start().await;
     if let Err(e) = components.activate().await {
         api.shutdown();
-        let _ = api.join().await;
+        api.join().await;
         return Err(e);
     }
     Ok(())

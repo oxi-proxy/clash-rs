@@ -1,12 +1,17 @@
 use axum::Router;
-use tracing::error;
+#[cfg(any(unix, windows))]
+use futures::TryFutureExt;
+use futures::future::BoxFuture;
+use tokio_util::sync::CancellationToken;
 
+/// Checks the pipe options. The result creates the pipe and serves it.
 #[cfg(windows)]
 pub async fn serve_ipc(
     router: Router,
     path: &str,
     sddl: Option<&str>,
-) -> crate::Result<()> {
+    closing: CancellationToken,
+) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     use axum::ServiceExt;
     use tower::{Layer, util::MapRequestLayer};
     use tracing::info;
@@ -29,17 +34,20 @@ pub async fn serve_ipc(
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
-    axum::serve(listener, app.into_make_service())
-        .await
-        .map_err(|e| {
-            error!("NamedPipe API server error: {}", e);
-            crate::Error::Operation(format!("NamedPipe API server error: {e}"))
-        })?;
-    Ok(())
+    let server = axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(closing.cancelled_owned());
+    Ok(Box::pin(server.into_future().map_err(|e| {
+        crate::Error::Operation(format!("NamedPipe API server error: {e}"))
+    })))
 }
 
+/// Binds the socket. The result serves it until `closing` or an error.
 #[cfg(unix)]
-pub async fn serve_ipc(router: Router, path: &str) -> crate::Result<()> {
+pub async fn serve_ipc(
+    router: Router,
+    path: &str,
+    closing: CancellationToken,
+) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     use axum::ServiceExt;
     use std::path::PathBuf;
     use tower::{Layer, util::MapRequestLayer};
@@ -70,17 +78,20 @@ pub async fn serve_ipc(router: Router, path: &str) -> crate::Result<()> {
 
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
-    axum::serve(uds, app.into_make_service())
-        .await
-        .map_err(|e| {
-            error!("IPC API Server error: {}", e);
-            crate::Error::Operation(format!("IPC API Server error: {e}"))
-        })
+    let server = axum::serve(uds, app.into_make_service())
+        .with_graceful_shutdown(closing.cancelled_owned());
+    Ok(Box::pin(server.into_future().map_err(|e| {
+        crate::Error::Operation(format!("IPC API Server error: {e}"))
+    })))
 }
 
 #[cfg(all(not(unix), not(windows)))]
-pub async fn serve_ipc(_router: Router, _path: &str) -> crate::Result<()> {
-    error!("IPC only get supported on Unix and Windows");
+pub async fn serve_ipc(
+    _router: Router,
+    _path: &str,
+    _closing: CancellationToken,
+) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
+    tracing::error!("IPC only get supported on Unix and Windows");
     Err(crate::Error::Operation(
         "IPC only get supported on Unix and Windows".to_string(),
     ))
@@ -422,7 +433,7 @@ mod tests {
     #[cfg(all(not(unix), not(windows)))]
     async fn test_serve_ipc_unsupported_platform() {
         let router = test_router();
-        let result = serve_ipc(router, "test_path").await;
+        let result = serve_ipc(router, "test_path", Default::default()).await;
         assert!(result.is_err());
         assert!(logs_contain("IPC only get supported on Unix and Windows"));
     }
@@ -436,7 +447,7 @@ mod tests {
         for sddl in ["D:(A;;GRGW;;;BU", "D:\0"] {
             let result = timeout(
                 Duration::from_secs(1),
-                serve_ipc(test_router(), path, Some(sddl)),
+                serve_ipc(test_router(), path, Some(sddl), Default::default()),
             )
             .await
             .expect("invalid SDDL should fail during setup");
@@ -489,7 +500,9 @@ mod tests {
         let server_handle = tokio::spawn({
             let router = router.clone();
             async move {
-                let _ = serve_ipc(router, path, None).await;
+                serve_ipc(router, path, None, Default::default())
+                    .await?
+                    .await
             }
         });
 
@@ -567,7 +580,8 @@ mod tests {
         let server_handle = tokio::spawn({
             let socket_path = socket_path.clone();
             async move {
-                let _ = serve_ipc(router, socket_path.to_str().unwrap()).await;
+                let path = socket_path.to_string_lossy();
+                serve_ipc(router, &path, Default::default()).await?.await
             }
         });
 
@@ -646,7 +660,8 @@ mod tests {
         let server_handle = tokio::spawn({
             let socket_path = socket_path.clone();
             async move {
-                let _ = serve_ipc(router, socket_path.to_str().unwrap()).await;
+                let path = socket_path.to_string_lossy();
+                serve_ipc(router, &path, Default::default()).await?.await
             }
         });
 
@@ -733,7 +748,9 @@ mod tests {
         let server_handle = tokio::spawn({
             let router = router.clone();
             async move {
-                let _ = serve_ipc(router, path, None).await;
+                serve_ipc(router, path, None, Default::default())
+                    .await?
+                    .await
             }
         });
 
@@ -818,7 +835,9 @@ mod tests {
         let server_handle = tokio::spawn({
             let router = router.clone();
             async move {
-                serve_ipc(router, path, None).await.unwrap();
+                serve_ipc(router, path, None, Default::default())
+                    .await?
+                    .await
             }
         });
 
