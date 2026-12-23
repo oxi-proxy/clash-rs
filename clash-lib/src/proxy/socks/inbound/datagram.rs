@@ -135,11 +135,17 @@ mod tests {
         assert_eq!(decode_datagram(&wire)?, (addr, b"hello".to_vec()));
         for bad in [
             &[0u8, 0][..],
+            &[0, 0, 0],
+            &[0, 0, 0, 1, 1, 2],
             &[0, 0, 1, 1, 1, 2, 3, 4, 0, 53],
             &[0, 0, 0, 9],
             &[0, 0, 0, 3, 3, b'a', b'b', b'c'],
         ] {
-            assert!(decode_datagram(bad).is_err());
+            // Any other kind counts as a socket fault and ends the stream.
+            assert_eq!(
+                decode_datagram(bad).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
         }
         Ok(())
     }
