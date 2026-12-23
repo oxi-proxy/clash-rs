@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
-use tracing::warn;
 
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
 
@@ -113,11 +112,7 @@ impl DirectUdpIo {
                 };
                 match ip {
                     Some(ip) => Ok(SocketAddr::from((ip, port))),
-                    None => {
-                        // The caller only logs the error, for any destination.
-                        warn!("no address found for udp destination {domain}");
-                        Err(ProxyError::TargetResolution.into())
-                    }
+                    None => Err(ProxyError::Resolve(domain.clone()).into()),
                 }
             }
             .await;

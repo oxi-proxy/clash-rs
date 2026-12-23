@@ -158,6 +158,8 @@ pub enum ProxyError {
     Timeout(&'static str),
     #[error("target resolution failed")]
     TargetResolution,
+    #[error("failed to resolve {0}")]
+    Resolve(String),
     #[error("no outbound selected")]
     NoOutbound,
     #[error("{0} is not supported")]
@@ -187,7 +189,9 @@ impl ProxyError {
             }
             Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
-            Self::TargetResolution => Some(FailureReason::DnsNoAnswer),
+            Self::TargetResolution | Self::Resolve(_) => {
+                Some(FailureReason::DnsNoAnswer)
+            }
         }
     }
 
