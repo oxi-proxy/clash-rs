@@ -20,7 +20,14 @@ use crate::{
 
 use async_trait::async_trait;
 use etherparse::PacketBuilder;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 use tokio::net::TcpListener;
 use tracing::{debug, info, trace, warn};
 use udp::UdpReceiver;
@@ -285,7 +292,8 @@ async fn sendto_with_src(
 /// header checksum.
 fn ip_fragments(packet: &[u8], ipv4: bool) -> impl Iterator<Item = Vec<u8>> {
     const DATA_LEN: usize = 1232;
-    let id: u32 = rand::random();
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (header, data) = packet.split_at(if ipv4 { 20 } else { 40 });
     data.chunks(DATA_LEN).enumerate().map(move |(i, chunk)| {
         let offset = i * DATA_LEN;
@@ -296,7 +304,8 @@ fn ip_fragments(packet: &[u8], ipv4: bool) -> impl Iterator<Item = Vec<u8>> {
             let flags = (offset / 8) as u16 | u16::from(more) << 13;
             fragment[2..4].copy_from_slice(&len.to_be_bytes());
             // The kernel replaces zero, differently for each fragment.
-            fragment[4..6].copy_from_slice(&(id as u16 | 1).to_be_bytes());
+            let id = (id % u32::from(u16::MAX)) as u16 + 1;
+            fragment[4..6].copy_from_slice(&id.to_be_bytes());
             fragment[6..8].copy_from_slice(&flags.to_be_bytes());
         } else {
             let len = (8 + chunk.len()) as u16;
