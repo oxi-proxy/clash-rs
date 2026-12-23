@@ -32,6 +32,9 @@ use tracing::{debug, error, instrument, trace, warn};
 mod build;
 mod stats;
 
+/// How long `batch_exchange` waits for any nameserver.
+const BATCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 use stats::ResolverCounters;
 
 struct ResponseCacheState {
@@ -202,7 +205,7 @@ impl EnhancedResolver {
             }
         };
 
-        let timeout = tokio::time::sleep(Duration::from_secs(10));
+        let timeout = tokio::time::sleep(BATCH_TIMEOUT);
 
         tokio::select! {
             result = race => result,

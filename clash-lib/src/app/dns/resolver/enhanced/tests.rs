@@ -2188,3 +2188,23 @@ async fn diagnostics_dns_breaks_down_types_codes_and_upstreams() -> anyhow::Resu
     assert_eq!(s.upstream_attempt_failures, 1);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn diagnostics_dns_counts_a_nameserver_cut_off_by_the_deadline()
+-> anyhow::Result<()> {
+    let resolver = EnhancedResolver::with_main(vec![FakeUpstream::answer(
+        Ipv4Addr::new(192, 0, 2, 1),
+        60_000,
+    )]);
+    assert!(resolver.exchange(&a_query("hung.test.")).await.is_err());
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    assert_eq!((s.failures, s.timeouts), (1, 1));
+    let upstream = s
+        .upstreams
+        .first()
+        .map(|u| (u.successes, u.failures, u.timeouts));
+    assert_eq!(upstream, Some((0, 1, 1)));
+    Ok(())
+}

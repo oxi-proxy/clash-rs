@@ -4,12 +4,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use hickory_net::NetError;
 use hickory_proto::{op, rr};
+// Follows tokio's clock, which the batch deadline uses.
+use tokio::time::Instant;
 
 use crate::app::dns::{
     Client, QueryTypeCounts, ResolverStats, ThreadSafeDNSClient, UpstreamStats,
@@ -204,8 +206,9 @@ impl UpstreamCounters {
     }
 }
 
-/// Counts one nameserver's finished exchanges. An exchange dropped because
-/// another nameserver answered first is not counted.
+/// Counts one nameserver's exchanges. An exchange dropped because another
+/// nameserver answered first is not counted; one dropped at the batch
+/// deadline counts as a timeout.
 struct CountedClient {
     inner: ThreadSafeDNSClient,
     counters: Arc<UpstreamCounters>,
@@ -224,9 +227,14 @@ impl Client for CountedClient {
     }
 
     async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
-        let started = Instant::now();
+        let mut attempt = Attempt {
+            counters: &self.counters,
+            started: Instant::now(),
+            finished: false,
+        };
         let result = self.inner.exchange(msg).await;
-        self.counters.record(&result, started.elapsed());
+        attempt.finished = true;
+        self.counters.record(&result, attempt.started.elapsed());
         result
     }
 
@@ -235,10 +243,32 @@ impl Client for CountedClient {
     }
 }
 
+struct Attempt<'a> {
+    counters: &'a UpstreamCounters,
+    started: Instant,
+    finished: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        // The batch deadline starts just before the attempt does.
+        let elapsed = self.started.elapsed();
+        if !self.finished
+            && elapsed + Duration::from_millis(100) >= super::BATCH_TIMEOUT
+        {
+            self.counters
+                .duration_us_total
+                .fetch_add(micros(elapsed), Relaxed);
+            self.counters.timeouts.fetch_add(1, Relaxed);
+            self.counters.failures.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// Upper bounds in milliseconds; the last bucket holds everything slower.
-const BUCKET_BOUNDS_MS: [f64; 13] = [
+const BUCKET_BOUNDS_MS: [f64; 15] = [
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0,
-    10_000.0,
+    10_000.0, 20_000.0, 30_000.0,
 ];
 
 /// Fixed-size latency histogram: percentiles without keeping samples.
@@ -300,8 +330,8 @@ mod tests {
         let p95 = histogram.percentile(0.95);
         assert!(p95.is_some_and(|p| (200.0..=500.0).contains(&p)), "{p95:?}");
 
-        histogram.record(Duration::from_secs(30));
-        assert_eq!(histogram.percentile(1.0), Some(10_000.0));
+        histogram.record(Duration::from_secs(60));
+        assert_eq!(histogram.percentile(1.0), Some(30_000.0));
     }
 
     #[test]
