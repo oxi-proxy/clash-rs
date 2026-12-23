@@ -2111,3 +2111,80 @@ async fn diagnostics_dns_counts_both_failure_paths() -> anyhow::Result<()> {
     assert_eq!(history[0].data["reason"], "server_failure");
     Ok(())
 }
+
+#[derive(Debug)]
+struct TimedOutUpstream;
+
+#[async_trait::async_trait]
+impl crate::dns::Client for TimedOutUpstream {
+    fn id(&self) -> String {
+        "timed-out".into()
+    }
+
+    async fn exchange(&self, _: &op::Message) -> anyhow::Result<op::Message> {
+        Err(hickory_net::NetError::Timeout.into())
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_dns_breaks_down_types_codes_and_upstreams() -> anyhow::Result<()>
+{
+    let stats = |resolver: &EnhancedResolver| {
+        resolver
+            .statistics()
+            .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))
+    };
+
+    // One nameserver times out, the other answers: the attempt failed, the
+    // resolution did not.
+    let resolver = EnhancedResolver::with_main(vec![
+        Arc::new(TimedOutUpstream),
+        FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 1), 20),
+    ]);
+    resolver.exchange(&a_query("ok.test.")).await?;
+    let s = stats(&resolver)?;
+    assert_eq!((s.queries_by_type.a, s.failures), (1, 0));
+    assert_eq!((s.upstream_attempt_failures, s.timeouts), (1, 0));
+    assert!(s.upstream_duration_ms_p50.is_some());
+    assert!(s.upstream_duration_ms_p95.is_some());
+    let upstream = |name: &str| {
+        s.upstreams
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| (u.successes, u.failures, u.timeouts, u.success_rate))
+    };
+    assert_eq!(upstream("timed-out"), Some((0, 1, 1, Some(0.0))));
+    assert_eq!(upstream("fake"), Some((1, 0, 0, Some(1.0))));
+
+    // Every nameserver timed out: a failed, timed-out resolution.
+    let resolver = EnhancedResolver::with_main(vec![Arc::new(TimedOutUpstream)]);
+    assert!(resolver.exchange(&a_query("slow.test.")).await.is_err());
+    let s = stats(&resolver)?;
+    assert_eq!(
+        (s.failures, s.timeouts, s.upstream_attempt_failures),
+        (1, 1, 1)
+    );
+
+    // NXDOMAIN is an answer, SERVFAIL a failure.
+    let resolver = EnhancedResolver::with_main(vec![FakeUpstream::rcode(
+        op::ResponseCode::NXDomain,
+        0,
+    )]);
+    resolver
+        .exchange(&query("missing.test.", rr::RecordType::AAAA))
+        .await?;
+    let s = stats(&resolver)?;
+    assert_eq!((s.queries_by_type.aaaa, s.nxdomain, s.failures), (1, 1, 0));
+
+    let resolver = EnhancedResolver::with_main(vec![FakeUpstream::rcode(
+        op::ResponseCode::ServFail,
+        0,
+    )]);
+    resolver
+        .exchange(&query("broken.test.", rr::RecordType::MX))
+        .await?;
+    let s = stats(&resolver)?;
+    assert_eq!((s.queries_by_type.other, s.servfail, s.failures), (1, 1, 1));
+    assert_eq!(s.upstream_attempt_failures, 1);
+    Ok(())
+}

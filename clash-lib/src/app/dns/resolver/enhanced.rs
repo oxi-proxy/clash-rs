@@ -22,7 +22,7 @@ use std::{
     net,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -30,6 +30,9 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, instrument, trace, warn};
 
 mod build;
+mod stats;
+
+use stats::ResolverCounters;
 
 struct ResponseCacheState {
     entries: hickory_resolver::ResponseCache,
@@ -121,16 +124,6 @@ pub struct EnhancedResolver {
     bootstrap: Option<Arc<EnhancedResolver>>,
 }
 
-#[derive(Default)]
-struct ResolverCounters {
-    queries: AtomicU64,
-    cache_hits: AtomicU64,
-    upstream_queries: AtomicU64,
-    failures: AtomicU64,
-    fallback_queries: AtomicU64,
-    upstream_duration_us_total: AtomicU64,
-}
-
 impl EnhancedResolver {
     /// At most one `event_type` event every 5 seconds.
     fn publish_rate_limited(
@@ -213,7 +206,11 @@ impl EnhancedResolver {
 
         tokio::select! {
             result = race => result,
-            _ = timeout => Err(Error::DNSError("DNS query timeout".into()).into())
+            _ = timeout => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "DNS query timeout",
+            )
+            .into())
         }
     }
 
@@ -325,7 +322,7 @@ impl EnhancedResolver {
             .queries
             .first()
             .ok_or_else(|| anyhow!("invalid query"))?;
-        self.stats.queries.fetch_add(1, Relaxed);
+        self.stats.note_query(q);
 
         trace!(q = q.to_string(), "start");
 
@@ -361,14 +358,7 @@ impl EnhancedResolver {
                     }
                     r
                 });
-        self.stats.upstream_duration_us_total.fetch_add(
-            upstream_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-            Relaxed,
-        );
-        self.stats.upstream_queries.fetch_add(1, Relaxed);
-        let failed = res.as_ref().map_or(true, is_server_failure);
-        if failed {
-            self.stats.failures.fetch_add(1, Relaxed);
+        if self.stats.note_resolution(&res, upstream_started.elapsed()) {
             self.publish_rate_limited(
                 "dns.query_failed",
                 crate::app::events::EventSeverity::Warning,
@@ -669,18 +659,7 @@ impl EnhancedResolver {
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
     fn statistics(&self) -> Option<ResolverStats> {
-        use Relaxed;
-        Some(ResolverStats {
-            queries: self.stats.queries.load(Relaxed),
-            cache_hits: self.stats.cache_hits.load(Relaxed),
-            upstream_queries: self.stats.upstream_queries.load(Relaxed),
-            failures: self.stats.failures.load(Relaxed),
-            fallback_queries: self.stats.fallback_queries.load(Relaxed),
-            upstream_duration_us_total: self
-                .stats
-                .upstream_duration_us_total
-                .load(Relaxed),
-        })
+        Some(self.stats.snapshot())
     }
 
     #[instrument(skip(self), level = "trace")]

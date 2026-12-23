@@ -950,8 +950,7 @@ impl Client for DnsClient {
         let response = client
             .send(req.clone())
             .first_answer()
-            .await
-            .map_err(|err| Error::DNSError(err.to_string()))?
+            .await?
             .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
