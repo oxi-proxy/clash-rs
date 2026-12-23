@@ -7,22 +7,19 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use hickory_net::NetError;
 use hickory_proto::{op, rr};
-// Follows tokio's clock, which the batch deadline uses.
-use tokio::time::Instant;
 
 use crate::app::dns::{
-    Client, QueryTypeCounts, ResolverStats, ThreadSafeDNSClient, UpstreamStats,
+    QueryTypeCounts, ResolverStats, ThreadSafeDNSClient, Upstream, UpstreamStats,
     helper::is_server_failure,
 };
 
 #[derive(Default)]
 pub(super) struct ResolverCounters {
-    queries: AtomicU64,
     a_queries: AtomicU64,
     aaaa_queries: AtomicU64,
+    other_queries: AtomicU64,
     pub cache_hits: AtomicU64,
     upstream_queries: AtomicU64,
     failures: AtomicU64,
@@ -32,33 +29,67 @@ pub(super) struct ResolverCounters {
     pub fallback_queries: AtomicU64,
     upstream_duration_us_total: AtomicU64,
     upstream_durations: LatencyHistogram,
-    /// One per configured nameserver.
-    upstreams: Vec<Arc<UpstreamCounters>>,
+    /// One per distinct nameserver this resolver was built with.
+    upstreams: Vec<UpstreamCounters>,
 }
 
 impl ResolverCounters {
-    /// Wraps `clients` so each one counts its own exchanges.
-    pub fn count_upstreams(
-        &mut self,
-        clients: Vec<ThreadSafeDNSClient>,
-    ) -> Vec<ThreadSafeDNSClient> {
-        clients
-            .into_iter()
-            .map(|inner| {
-                let counters = Arc::new(UpstreamCounters::new(inner.id()));
-                self.upstreams.push(counters.clone());
-                Arc::new(CountedClient { inner, counters }) as ThreadSafeDNSClient
-            })
-            .collect()
+    /// Counts exchanges with `clients`. Clients with the same configuration,
+    /// such as one nameserver listed in several policies, share a row.
+    pub fn track(&mut self, clients: &[ThreadSafeDNSClient]) {
+        for client in clients {
+            let upstream = client.upstream();
+            if let Some(same) =
+                self.upstreams.iter_mut().find(|u| u.upstream == upstream)
+            {
+                same.clients.push(client.clone());
+                continue;
+            }
+            let id = &upstream.id;
+            let namesakes = self
+                .upstreams
+                .iter()
+                .filter(|u| u.upstream.id == *id)
+                .count();
+            // The path that tells two DoH nameservers apart may be a secret.
+            let name = match namesakes {
+                0 => id.clone(),
+                n => format!("{id} ({})", n + 1),
+            };
+            self.upstreams.push(UpstreamCounters {
+                name,
+                upstream,
+                clients: vec![client.clone()],
+                successes: Default::default(),
+                failures: Default::default(),
+                timeouts: Default::default(),
+                duration_us_total: Default::default(),
+            });
+        }
+    }
+
+    pub fn note_attempt(
+        &self,
+        client: &ThreadSafeDNSClient,
+        result: &anyhow::Result<op::Message>,
+        elapsed: Duration,
+    ) {
+        if let Some(upstream) = self
+            .upstreams
+            .iter()
+            .find(|u| u.clients.iter().any(|c| Arc::ptr_eq(c, client)))
+        {
+            upstream.record(result, elapsed);
+        }
     }
 
     pub fn note_query(&self, query: &op::Query) {
-        self.queries.fetch_add(1, Relaxed);
-        match query.query_type() {
-            rr::RecordType::A => self.a_queries.fetch_add(1, Relaxed),
-            rr::RecordType::AAAA => self.aaaa_queries.fetch_add(1, Relaxed),
-            _ => 0,
+        let counter = match query.query_type() {
+            rr::RecordType::A => &self.a_queries,
+            rr::RecordType::AAAA => &self.aaaa_queries,
+            _ => &self.other_queries,
         };
+        counter.fetch_add(1, Relaxed);
     }
 
     /// Returns whether the resolution failed.
@@ -90,25 +121,21 @@ impl ResolverCounters {
     }
 
     pub fn snapshot(&self) -> ResolverStats {
-        let mut upstreams: Vec<UpstreamStats> = Vec::new();
-        for counters in &self.upstreams {
-            let next = counters.snapshot();
-            // The same nameserver can be listed for several policies.
-            match upstreams.iter_mut().find(|u| u.name == next.name) {
-                Some(same) => same.merge(&next),
-                None => upstreams.push(next),
-            }
-        }
-        let queries = self.queries.load(Relaxed);
-        let a = self.a_queries.load(Relaxed);
-        let aaaa = self.aaaa_queries.load(Relaxed);
+        let upstreams: Vec<UpstreamStats> = self
+            .upstreams
+            .iter()
+            .map(UpstreamCounters::snapshot)
+            .collect();
+        let queries_by_type = QueryTypeCounts {
+            a: self.a_queries.load(Relaxed),
+            aaaa: self.aaaa_queries.load(Relaxed),
+            other: self.other_queries.load(Relaxed),
+        };
         ResolverStats {
-            queries,
-            queries_by_type: QueryTypeCounts {
-                a,
-                aaaa,
-                other: queries.saturating_sub(a + aaaa),
-            },
+            queries: queries_by_type.a
+                + queries_by_type.aaaa
+                + queries_by_type.other,
+            queries_by_type,
             cache_hits: self.cache_hits.load(Relaxed),
             upstream_queries: self.upstream_queries.load(Relaxed),
             failures: self.failures.load(Relaxed),
@@ -164,7 +191,10 @@ fn micros(elapsed: Duration) -> u64 {
 }
 
 struct UpstreamCounters {
+    /// Unique among the resolver's rows.
     name: String,
+    upstream: Upstream,
+    clients: Vec<ThreadSafeDNSClient>,
     successes: AtomicU64,
     failures: AtomicU64,
     timeouts: AtomicU64,
@@ -172,16 +202,6 @@ struct UpstreamCounters {
 }
 
 impl UpstreamCounters {
-    fn new(name: String) -> Self {
-        Self {
-            name,
-            successes: Default::default(),
-            failures: Default::default(),
-            timeouts: Default::default(),
-            duration_us_total: Default::default(),
-        }
-    }
-
     fn record(&self, result: &anyhow::Result<op::Message>, elapsed: Duration) {
         self.duration_us_total.fetch_add(micros(elapsed), Relaxed);
         let counter = match Outcome::of(result) {
@@ -196,71 +216,22 @@ impl UpstreamCounters {
     }
 
     fn snapshot(&self) -> UpstreamStats {
-        UpstreamStats::new(
-            self.name.clone(),
-            self.successes.load(Relaxed),
-            self.failures.load(Relaxed),
-            self.timeouts.load(Relaxed),
-            self.duration_us_total.load(Relaxed),
-        )
-    }
-}
-
-/// Counts one nameserver's exchanges. An exchange dropped because another
-/// nameserver answered first is not counted; one dropped at the batch
-/// deadline counts as a timeout.
-struct CountedClient {
-    inner: ThreadSafeDNSClient,
-    counters: Arc<UpstreamCounters>,
-}
-
-impl std::fmt::Debug for CountedClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.inner.fmt(f)
-    }
-}
-
-#[async_trait]
-impl Client for CountedClient {
-    fn id(&self) -> String {
-        self.inner.id()
-    }
-
-    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
-        let mut attempt = Attempt {
-            counters: &self.counters,
-            started: Instant::now(),
-            finished: false,
-        };
-        let result = self.inner.exchange(msg).await;
-        attempt.finished = true;
-        self.counters.record(&result, attempt.started.elapsed());
-        result
-    }
-
-    async fn reset(&self) {
-        self.inner.reset().await
-    }
-}
-
-struct Attempt<'a> {
-    counters: &'a UpstreamCounters,
-    started: Instant,
-    finished: bool,
-}
-
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        // The batch deadline starts just before the attempt does.
-        let elapsed = self.started.elapsed();
-        if !self.finished
-            && elapsed + Duration::from_millis(100) >= super::BATCH_TIMEOUT
-        {
-            self.counters
-                .duration_us_total
-                .fetch_add(micros(elapsed), Relaxed);
-            self.counters.timeouts.fetch_add(1, Relaxed);
-            self.counters.failures.fetch_add(1, Relaxed);
+        let successes = self.successes.load(Relaxed);
+        let failures = self.failures.load(Relaxed);
+        let exchanges = successes + failures;
+        let per_exchange =
+            |total: f64| (exchanges > 0).then(|| total / exchanges as f64);
+        UpstreamStats {
+            name: self.name.clone(),
+            proxy: self.upstream.proxy.clone(),
+            interface: self.upstream.interface.clone(),
+            successes,
+            failures,
+            timeouts: self.timeouts.load(Relaxed),
+            success_rate: per_exchange(successes as f64),
+            duration_ms_average: per_exchange(
+                self.duration_us_total.load(Relaxed) as f64 / 1_000.0,
+            ),
         }
     }
 }

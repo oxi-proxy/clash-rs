@@ -183,6 +183,8 @@ export interface ProxyQualityReport {
 
 export interface DnsUpstreamStats {
   name: string;
+  proxy: string | null;
+  interface: string | null;
   successes: number;
   failures: number;
   timeouts: number;
@@ -192,21 +194,22 @@ export interface DnsUpstreamStats {
 
 export interface DnsStats {
   queries: number;
-  queriesByType: { a: number; aaaa: number; other: number };
   cacheHits: number;
   cacheHitRate: number;
   upstreamQueries: number;
   failures: number;
-  upstreamAttemptFailures: number;
-  timeouts: number;
-  nxdomain: number;
-  servfail: number;
   fallbackQueries: number;
   upstreamDurationUsTotal: number;
   upstreamDurationMsAverage: number | null;
-  upstreamDurationMsP50: number | null;
-  upstreamDurationMsP95: number | null;
-  upstreams: DnsUpstreamStats[];
+  // Missing from older cores.
+  queriesByType?: { a: number; aaaa: number; other: number };
+  upstreamAttemptFailures?: number;
+  timeouts?: number;
+  nxdomain?: number;
+  servfail?: number;
+  upstreamDurationMsP50?: number | null;
+  upstreamDurationMsP95?: number | null;
+  upstreams?: DnsUpstreamStats[];
 }
 
 export interface NetworkDiagnostic {

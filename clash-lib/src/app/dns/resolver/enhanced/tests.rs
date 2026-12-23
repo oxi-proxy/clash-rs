@@ -2208,3 +2208,134 @@ async fn diagnostics_dns_counts_a_nameserver_cut_off_by_the_deadline()
     assert_eq!(upstream, Some((0, 1, 1)));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn diagnostics_dns_ignores_a_nameserver_dropped_for_a_late_winner()
+-> anyhow::Result<()> {
+    let ip = Ipv4Addr::new(192, 0, 2, 1);
+    let resolver = EnhancedResolver::with_main(vec![
+        FakeUpstream::answer(ip, 60_000),
+        FakeUpstream::answer(ip, 9_950),
+    ]);
+    resolver.exchange(&a_query("late.test.")).await?;
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    // Both share the id "fake", and so a row.
+    let rows: Vec<_> = s
+        .upstreams
+        .iter()
+        .map(|u| (u.successes, u.failures, u.timeouts))
+        .collect();
+    assert_eq!(rows, [(1, 0, 0)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_dns_counts_shared_policy_nameservers_per_resolver()
+-> anyhow::Result<()> {
+    let shared = FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 1), 0);
+    let mut domains = crate::common::trie::StringTrie::new();
+    domains.insert("corp.test", Arc::new(vec![shared.clone() as _]));
+    let main = EnhancedResolver::with_main(vec![shared.clone()]);
+    let mut provider = EnhancedResolver::with_main(vec![]);
+    provider.policy = vec![super::Policy::Domains(domains)];
+
+    provider.exchange(&a_query("corp.test.")).await?;
+    assert_eq!(shared.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let s = main
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    assert_eq!(s.queries, 0);
+    assert_eq!(s.upstreams.first().map(|u| u.successes), Some(0));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
+    for net in [DNSNetMode::Tcp, DNSNetMode::DoT, DNSNetMode::DoH] {
+        let mut proxy = crate::proxy::mocks::MockDummyOutboundHandler::new();
+        proxy.expect_name().return_const("mock".to_owned());
+        proxy
+            .expect_connect_stream()
+            .returning(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
+        let client = DnsClient::new_client(Opts {
+            father: None,
+            host: url::Host::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+            port: 53,
+            net: net.clone(),
+            path: None,
+            iface: None,
+            default_iface: None,
+            proxy: Arc::new(proxy),
+            ecs: None,
+            fw_mark: None,
+            rule_dispatch: None,
+        })
+        .await?;
+        let Err(err) = client.exchange(&a_query("example.test.")).await else {
+            anyhow::bail!("{net}: connected");
+        };
+        assert!(super::stats::is_timeout(&err), "{net}: {err:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_dns_keeps_different_nameservers_apart() -> anyhow::Result<()> {
+    use crate::app::dns::config::{NameServerPolicy, PolicyMatcher};
+
+    let (mut config, _) = make_proxy_nameserver_config();
+    let doh = |path: &str, proxy: Option<&str>| NameServer {
+        net: DNSNetMode::DoH,
+        host: url::Host::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+        port: 443,
+        path: Some(path.to_owned()),
+        interface: None,
+        proxy: proxy.map(str::to_owned),
+    };
+    let first = doh("/first-secret", None);
+    config.nameserver = vec![
+        first.clone(),
+        doh("/second-secret", None),
+        doh("/first-secret", Some("auto")),
+    ];
+    // The same nameserver again: no row of its own.
+    config.nameserver_policy = vec![NameServerPolicy {
+        matcher: PolicyMatcher::Domains(vec!["corp.test".to_owned()]),
+        nameservers: vec![first],
+    }];
+    let dir = tempfile::tempdir()?;
+    let resolver = EnhancedResolver::new(
+        config,
+        ThreadSafeCacheFile::new(
+            &dir.path().join("cache.db").to_string_lossy(),
+            false,
+        ),
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    let rows: Vec<_> = s
+        .upstreams
+        .iter()
+        .map(|u| (u.name.as_str(), u.proxy.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("DoH#192.0.2.1:443", None),
+            ("DoH#192.0.2.1:443 (2)", None),
+            ("DoH#192.0.2.1:443 (3)", Some("auto")),
+        ]
+    );
+    let json = serde_json::to_string(&s)?;
+    assert!(!json.contains("secret"), "{json}");
+    Ok(())
+}

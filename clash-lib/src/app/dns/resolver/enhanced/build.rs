@@ -43,7 +43,7 @@ impl EnhancedResolver {
     /// Only asks `main`: no policies, cache or fake IPs.
     pub(super) fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
         let mut stats = ResolverCounters::default();
-        let main = stats.count_upstreams(main);
+        stats.track(&main);
         Self {
             stats,
             events: None,
@@ -209,7 +209,7 @@ impl EnhancedResolver {
                 interface.clone(),
             )
             .await;
-            let clients = stats.count_upstreams(clients);
+            stats.track(&clients);
             match &entry.matcher {
                 PolicyMatcher::RuleSets(names) => {
                     policy.push(Policy::RuleSets(names.clone(), clients));
@@ -255,7 +255,7 @@ impl EnhancedResolver {
             interface.clone(),
         )
         .await;
-        let main = stats.count_upstreams(main);
+        stats.track(&main);
         let fallback = if !cfg.fallback.is_empty() {
             let fallback = make_clients(
                 cfg.fallback.clone(),
@@ -267,7 +267,8 @@ impl EnhancedResolver {
                 interface.clone(),
             )
             .await;
-            Some(stats.count_upstreams(fallback))
+            stats.track(&fallback);
+            Some(fallback)
         } else {
             None
         };

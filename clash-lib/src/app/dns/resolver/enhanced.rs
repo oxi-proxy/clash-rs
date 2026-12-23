@@ -156,10 +156,27 @@ impl EnhancedResolver {
         self.publish_rate_limited("dns.fallback_used", severity, reason);
     }
 
-    #[instrument(skip(message), level = "trace")]
     pub async fn batch_exchange(
         clients: &Vec<ThreadSafeDNSClient>,
         message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        Self::race(clients, message, None).await
+    }
+
+    /// `batch_exchange` with the attempts counted for this resolver.
+    async fn counted_exchange(
+        &self,
+        clients: &Vec<ThreadSafeDNSClient>,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        Self::race(clients, message, Some(&self.stats)).await
+    }
+
+    #[instrument(skip(message, stats), level = "trace")]
+    async fn race(
+        clients: &Vec<ThreadSafeDNSClient>,
+        message: &op::Message,
+        stats: Option<&ResolverCounters>,
     ) -> anyhow::Result<op::Message> {
         if clients.is_empty() {
             return Err(Error::DNSError(
@@ -167,53 +184,63 @@ impl EnhancedResolver {
             )
             .into());
         }
+        // Attempts time out by themselves: one that is dropped lost to another
+        // nameserver, and is not counted.
+        let deadline = tokio::time::Instant::now() + BATCH_TIMEOUT;
         let mut queries: futures::stream::FuturesUnordered<_> = clients
             .iter()
-            .map(|c| async move { (c, c.exchange(message).await) })
+            .map(|c| async move {
+                let started = Instant::now();
+                let (res, expired) =
+                    match tokio::time::timeout_at(deadline, c.exchange(message))
+                        .await
+                    {
+                        Ok(res) => (res, false),
+                        Err(e) => (Err(e.into()), true),
+                    };
+                if let Some(stats) = stats {
+                    stats.note_attempt(c, &res, started.elapsed());
+                }
+                (c, res, expired)
+            })
             .collect();
 
         // The first usable answer wins. A server-failure reply (SERVFAIL,
         // REFUSED) counts as a failure so another upstream's answer can still
         // be used; if every upstream fails, the last such reply is returned
         // (so the client sees the real rcode), else the last transport error.
-        let race = async move {
-            let mut failed_reply = None;
-            let mut last_err = None;
-            while let Some((c, res)) = queries.next().await {
-                match res {
-                    Ok(msg) if is_server_failure(&msg) => {
-                        debug!(
-                            client = c.id(),
-                            rcode = ?msg.metadata.response_code,
-                            "upstream returned a server failure"
-                        );
-                        failed_reply = Some(msg);
-                    }
-                    Ok(msg) => return Ok(msg),
-                    Err(e) => {
-                        error!(client = c.id(), err = ?e, "resolve error");
-                        last_err = Some(e);
-                    }
+        let mut failed_reply = None;
+        let mut last_err = None;
+        let mut timed_out = false;
+        while let Some((c, res, expired)) = queries.next().await {
+            timed_out |= expired;
+            match res {
+                Ok(msg) if is_server_failure(&msg) => {
+                    debug!(
+                        client = c.id(),
+                        rcode = ?msg.metadata.response_code,
+                        "upstream returned a server failure"
+                    );
+                    failed_reply = Some(msg);
+                }
+                Ok(msg) => return Ok(msg),
+                Err(e) => {
+                    error!(client = c.id(), err = ?e, "resolve error");
+                    last_err = Some(e);
                 }
             }
-            match (failed_reply, last_err) {
-                (Some(msg), _) => Ok(msg),
-                (None, Some(e)) => Err(e),
-                (None, None) => {
-                    Err(Error::DNSError("no DNS response".into()).into())
-                }
-            }
-        };
-
-        let timeout = tokio::time::sleep(BATCH_TIMEOUT);
-
-        tokio::select! {
-            result = race => result,
-            _ = timeout => Err(std::io::Error::new(
+        }
+        if timed_out {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "DNS query timeout",
             )
-            .into())
+            .into());
+        }
+        match (failed_reply, last_err) {
+            (Some(msg), _) => Ok(msg),
+            (None, Some(e)) => Err(e),
+            (None, None) => Err(Error::DNSError("no DNS response".into()).into()),
         }
     }
 
@@ -389,10 +416,10 @@ impl EnhancedResolver {
             }
 
             if let Some(matched) = self.match_policy(message) {
-                return EnhancedResolver::batch_exchange(matched, message).await;
+                return self.counted_exchange(matched, message).await;
             }
 
-            EnhancedResolver::batch_exchange(&self.main, message).await
+            self.counted_exchange(&self.main, message).await
         };
 
         let rv = query.await;
@@ -513,10 +540,10 @@ impl EnhancedResolver {
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
         if let Some(matched) = self.match_policy(message) {
-            return EnhancedResolver::batch_exchange(matched, message).await;
+            return self.counted_exchange(matched, message).await;
         }
 
-        let main_query = EnhancedResolver::batch_exchange(&self.main, message);
+        let main_query = self.counted_exchange(&self.main, message);
 
         let Some(fallback) = &self.fallback else {
             return main_query.await;
@@ -531,7 +558,7 @@ impl EnhancedResolver {
                     crate::app::events::EventSeverity::Info,
                     "fallback_filter",
                 );
-                return EnhancedResolver::batch_exchange(fallback, message).await;
+                return self.counted_exchange(fallback, message).await;
             }
             Decision::NeedIp => {}
         }
@@ -542,7 +569,7 @@ impl EnhancedResolver {
         // first; it is dropped if main's answer is accepted.
         let mut main_query = std::pin::pin!(main_query);
         let mut fallback_query =
-            std::pin::pin!(EnhancedResolver::batch_exchange(fallback, message));
+            std::pin::pin!(self.counted_exchange(fallback, message));
         let mut fallback_result = None;
         let main_result = loop {
             tokio::select! {

@@ -39,6 +39,13 @@ pub use server::exchange_with_resolver;
 pub trait Client: Sync + Send + Debug {
     /// used to identify the client for logging
     fn id(&self) -> String;
+    /// Which nameserver configuration this client serves.
+    fn upstream(&self) -> Upstream {
+        Upstream {
+            id: self.id(),
+            ..Default::default()
+        }
+    }
     async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
 
     /// Drop any established upstream connection so the next exchange opens
@@ -81,51 +88,31 @@ pub struct QueryTypeCounts {
     pub other: u64,
 }
 
-/// Finished exchanges with one nameserver.
+/// Exchanges this resolver made with one nameserver, uncached checks included.
+/// One given up because another nameserver answered first is not counted.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamStats {
+    /// Unique, and never contains a DoH path: that can be a secret.
     pub name: String,
+    pub proxy: Option<String>,
+    pub interface: Option<String>,
     pub successes: u64,
     pub failures: u64,
     pub timeouts: u64,
-    #[serde(skip)]
-    pub duration_us_total: u64,
     pub success_rate: Option<f64>,
     pub duration_ms_average: Option<f64>,
 }
 
-impl UpstreamStats {
-    pub fn new(
-        name: String,
-        successes: u64,
-        failures: u64,
-        timeouts: u64,
-        duration_us_total: u64,
-    ) -> Self {
-        let exchanges = successes + failures;
-        Self {
-            name,
-            successes,
-            failures,
-            timeouts,
-            duration_us_total,
-            success_rate: (exchanges > 0)
-                .then(|| successes as f64 / exchanges as f64),
-            duration_ms_average: (exchanges > 0)
-                .then(|| duration_us_total as f64 / exchanges as f64 / 1_000.0),
-        }
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        *self = Self::new(
-            std::mem::take(&mut self.name),
-            self.successes + other.successes,
-            self.failures + other.failures,
-            self.timeouts + other.timeouts,
-            self.duration_us_total + other.duration_us_total,
-        );
-    }
+/// The configuration that tells nameservers apart. No `Debug`, as `path` can
+/// be a secret.
+#[derive(Default, PartialEq)]
+pub struct Upstream {
+    id: String,
+    path: Option<String>,
+    proxy: Option<String>,
+    interface: Option<String>,
+    respects_rules: bool,
 }
 
 impl ResolverStats {
