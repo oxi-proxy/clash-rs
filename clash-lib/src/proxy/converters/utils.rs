@@ -2,11 +2,13 @@ use std::{collections::HashMap, net::Ipv6Addr};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::uri::{Authority, InvalidUri};
-use tracing::warn;
 
 use crate::{
     Error,
-    config::proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
+    config::{
+        proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
+        utils::warn,
+    },
     proxy::transport::{
         self, GrpcClient, H2Client, TLSOptions, TransportLayer, WsClient,
         XhttpClient,
@@ -220,7 +222,9 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
         if let Some(mode) = x.mode.as_deref()
             && !matches!(mode, "" | "auto" | "stream-one")
         {
-            warn!("xhttp mode `{mode}` is not supported, using stream-one");
+            warn(&format!(
+                "xhttp mode `{mode}` is not supported, using stream-one"
+            ));
         }
         let headers = x.headers.clone().unwrap_or_default();
         let x_padding_bytes = x.x_padding_bytes.clone();

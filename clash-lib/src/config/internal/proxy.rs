@@ -1381,17 +1381,36 @@ mod anytls_tests {
 
     #[test]
     fn proxies_accept_unquoted_numeric_credentials() -> anyhow::Result<()> {
-        for yaml in [
-            "{name: a, type: trojan, server: a.test, port: 443, password: 123456}",
-            "{name: a, type: socks5, server: a.test, port: 1080, username: 1, \
-             password: 2}",
-            "{name: a, type: socks5, server: a.test, port: 1080}",
-            "{name: a, type: hysteria2, server: a.test, port: 443, password: 1, \
-             obfs-password: }",
-            "{name: a, type: vless, server: a.test, port: 443, uuid: u, \
-             reality-opts: {public-key: k, short-id: 12345678}}",
+        for (yaml, fields) in [
+            (
+                "{type: trojan, password: 123456}",
+                &[("/password", "123456")][..],
+            ),
+            (
+                "{type: socks5, username: 1, password: 2}",
+                &[("/username", "1"), ("/password", "2")],
+            ),
+            ("{type: socks5}", &[]),
+            (
+                "{type: hysteria2, password: 1, obfs-password: }",
+                &[("/password", "1")],
+            ),
+            (
+                "{type: vless, uuid: u, reality-opts: {public-key: k, short-id: \
+                 12345678}}",
+                &[("/reality-opts/short-id", "12345678")],
+            ),
         ] {
-            serde_yaml::from_str::<OutboundProxyProtocol>(yaml)?;
+            let mut config: serde_yaml::Mapping = serde_yaml::from_str(yaml)?;
+            config.insert("name".into(), "a".into());
+            config.insert("server".into(), "a.test".into());
+            config.insert("port".into(), 443.into());
+            let proxy: OutboundProxyProtocol =
+                serde_yaml::from_value(config.into())?;
+            let proxy = serde_json::to_value(proxy)?;
+            for (field, text) in fields {
+                assert_eq!(proxy.pointer(field), Some(&(*text).into()), "{yaml}");
+            }
         }
         Ok(())
     }

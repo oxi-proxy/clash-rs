@@ -1,5 +1,8 @@
 use crate::{
-    config::internal::proxy::{Hysteria2Obfs, OutboundHysteria2},
+    config::{
+        internal::proxy::{Hysteria2Obfs, OutboundHysteria2},
+        utils::warn,
+    },
     proxy::hysteria2::{self, Handler, HystOption, SalamanderObfs},
     session::SocksAddr,
 };
@@ -7,7 +10,6 @@ use std::{
     num::{NonZeroU16, ParseIntError},
     ops::RangeInclusive,
 };
-use tracing::warn;
 
 #[derive(Clone)]
 pub struct PortGenerator {
@@ -104,7 +106,10 @@ impl TryFrom<OutboundHysteria2> for Handler {
             ("cwnd", value.cwnd.is_some()),
         ] {
             if set {
-                warn!("hysteria2 {}: `{option}` is not supported", value.name);
+                warn(&format!(
+                    "hysteria2 {}: `{option}` is not supported",
+                    value.name
+                ));
             }
         }
         let obfs = match (value.obfs, value.obfs_password.as_ref()) {

@@ -55,7 +55,8 @@ where
     }
 }
 
-/// Reads text such as a password that YAML takes for a number if unquoted.
+/// Reads text such as a password that YAML takes for a number if unquoted. The
+/// text is the decimal form: `0x1f` needs quotes to stay as it is.
 pub fn deserialize_text<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
