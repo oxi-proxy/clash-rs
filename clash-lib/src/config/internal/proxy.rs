@@ -324,7 +324,9 @@ pub struct CommonConfigOptions {
 pub struct OutboundNaive {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub username: String,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     /// HTTP/2 by default; QUIC when true.
     #[serde(default)]
@@ -363,6 +365,7 @@ pub struct OutboundShadowsocks {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     pub cipher: String,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     #[serde(default = "default_bool_true")]
     pub udp: bool,
@@ -375,7 +378,9 @@ pub struct OutboundShadowsocks {
 pub struct OutboundSocks5 {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub username: Option<String>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub password: Option<String>,
     #[serde(default = "Default::default")]
     pub tls: bool,
@@ -421,6 +426,7 @@ pub struct XhttpOpt {
 #[serde(rename_all = "kebab-case")]
 pub struct RealityOpt {
     pub public_key: String,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub short_id: Option<String>,
 }
 
@@ -429,6 +435,7 @@ pub struct RealityOpt {
 pub struct OutboundAnytls {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
@@ -461,6 +468,7 @@ pub struct OutboundAnytls {
 pub struct OutboundTrojan {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
@@ -559,7 +567,12 @@ pub struct OutboundWireguard {
     pub remote_dns_resolve: Option<bool>,
     pub dns: Option<Vec<String>>,
     pub allowed_ips: Option<Vec<String>>,
-    pub reserved_bits: Option<Vec<u8>>,
+    #[serde(
+        default,
+        alias = "reserved",
+        deserialize_with = "utils::deserialize_reserved"
+    )]
+    pub reserved_bits: Option<[u8; 3]>,
 }
 
 #[cfg(feature = "onion")]
@@ -578,6 +591,7 @@ pub struct OutboundTuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     pub uuid: uuid::Uuid,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     /// override field 'server' dns record
     pub ip: Option<String>,
@@ -617,8 +631,10 @@ pub struct OutboundShadowQuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     /// jls password, must be the same as the server
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     /// jls username, must be the same as the server
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub username: String,
     /// server name, must be the same as the server jls_upstream
     /// domain name
@@ -656,9 +672,12 @@ pub struct OutboundShadowQuic {
 pub struct OutboundSsh {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub username: String,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub password: Option<String>,
     pub private_key: Option<String>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub private_key_passphrase: Option<String>,
     /// Public keys to accept from the server. Any is accepted if not set.
     pub host_key: Option<Vec<String>>,
@@ -735,8 +754,10 @@ pub struct OutboundHysteria2 {
     /// port hopping interval in seconds (defaults to 30s)
     #[serde(alias = "hop_interval")]
     pub hop_interval: Option<u64>,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     pub obfs: Option<Hysteria2Obfs>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub obfs_password: Option<String>,
     pub alpn: Option<Vec<String>>,
     /// set brutal congestion control, need compare with tx which is received by
