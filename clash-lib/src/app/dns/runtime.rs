@@ -12,13 +12,12 @@ use std::{
 
 use crate::{
     app::{
-        dispatcher::active_chain,
         dns::{RuleDispatch, ThreadSafeDNSResolver},
         net::{OutboundInterface, get_interface_by_name},
     },
     common::errors::new_io_error,
     proxy::{
-        AnyOutboundHandler, OutboundType,
+        AnyOutboundHandler,
         datagram::UdpPacket,
         utils::{OutboundHandlerRegistry, find_outbound},
     },
@@ -195,14 +194,6 @@ impl RuntimeProvider for DnsRuntimeProvider {
 
         Box::pin(async move {
             let outbound = provider.pick_outbound(&mut sess).await?;
-            // A local server is unreachable through a physical interface;
-            // a proxy still needs it to reach its server.
-            if server_addr.ip().is_loopback()
-                && let Some(leaf) = active_chain(&outbound).await.last()
-                && matches!(leaf.proto(), OutboundType::Direct)
-            {
-                sess.iface = None;
-            }
             outbound
                 .connect_datagram(&sess, dns)
                 .await
@@ -320,13 +311,14 @@ mod tests {
     use super::DnsRuntimeProvider;
     use crate::{
         app::{
-            dns::SystemResolver, net::OutboundInterface,
-            remote_content_manager::providers::ProviderVehicleType,
+            dns::SystemResolver,
+            net::OutboundInterface,
+            remote_content_manager::{ProxyHealth, providers::ProviderVehicleType},
         },
         config::proxy::PROXY_DIRECT,
         proxy::{
-            AnyOutboundHandler, OutboundType, direct,
-            group::{Group, selector},
+            AnyOutboundHandler, direct,
+            group::{Group, loadbalance},
             mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
         },
     };
@@ -365,7 +357,6 @@ mod tests {
     async fn udp_to_a_local_server_through_a_proxy_keeps_the_interface()
     -> anyhow::Result<()> {
         let mut proxy = MockDummyOutboundHandler::new();
-        proxy.expect_proto().return_const(OutboundType::Shadowsocks);
         proxy
             .expect_connect_datagram()
             .withf(|sess, _| sess.iface.is_some())
@@ -383,7 +374,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_to_a_local_server_through_a_group_on_direct_is_not_bound()
+    async fn udp_to_a_local_server_through_a_group_with_direct_is_not_bound()
     -> anyhow::Result<()> {
         let mut members = MockDummyProxyProvider::new();
         members.expect_touch().return_const(());
@@ -393,16 +384,16 @@ mod tests {
         members.expect_proxies().returning(|| {
             vec![std::sync::Arc::new(direct::Handler::new(PROXY_DIRECT))]
         });
-        let group = selector::Handler::new(
+        // Picks its member only when it connects.
+        let group = loadbalance::Handler::new(
             Group {
                 name: "proxy".to_owned(),
                 providers: vec![std::sync::Arc::new(members)],
                 ..Default::default()
             },
-            true,
-            None,
-        )
-        .await;
+            Default::default(),
+            ProxyHealth::for_test(std::sync::Arc::new(SystemResolver::new(false)?)),
+        );
         provider_through(std::sync::Arc::new(group))?
             .bind_udp("0.0.0.0:0".parse()?, "127.0.0.1:53".parse()?)
             .await?;
