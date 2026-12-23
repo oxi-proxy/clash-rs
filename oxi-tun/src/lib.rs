@@ -35,7 +35,6 @@ pub enum Error {
     #[error("invalid device id: {id}. {problem}")]
     InvalidDeviceId {
         id: String,
-        #[source]
         problem: DeviceIdProblem,
     },
     #[error("tun fd({0}) is only supported on Unix-like systems")]
@@ -49,7 +48,6 @@ pub enum Error {
     NotVisible {
         name: String,
         waited_ms: u128,
-        #[source]
         last_error: Option<network_interface::Error>,
     },
     #[error("tun stopped unexpectedly: {0} ended")]
@@ -64,14 +62,14 @@ pub enum DeviceIdProblem {
     #[error("missing fd or device name")]
     MissingDevice,
     #[error("bad tun fd: {0}")]
-    Fd(#[source] std::num::ParseIntError),
+    Fd(std::num::ParseIntError),
     #[error("unknown scheme")]
     Scheme,
     #[error("tun name must be utunX")]
     NotUtun,
     #[cfg(windows)]
     #[error("invalid guid: {0}")]
-    Guid(#[source] uuid::Error),
+    Guid(uuid::Error),
 }
 
 /// A host networking condition that fails a step. Crosses `io::Result`
