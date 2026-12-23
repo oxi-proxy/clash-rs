@@ -2040,6 +2040,47 @@ async fn test_dns_query_invalid_hostname() {
     );
 }
 
+#[tokio::test]
+async fn patching_the_same_port_again_retries_it() -> anyhow::Result<()> {
+    use http::StatusCode;
+
+    let wd = tempfile::tempdir()?;
+    let bind = || std::net::TcpListener::bind(("127.0.0.1", 0));
+    let (controller, mixed, taken) = (bind()?, bind()?, bind()?);
+    let port = controller.local_addr()?.port();
+    let mixed_port = mixed.local_addr()?.port();
+    let taken_port = taken.local_addr()?.port();
+    drop((controller, mixed));
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(format!(
+                "external-controller: 127.0.0.1:{port}\nmixed-port: {mixed_port}\n"
+            )),
+            cwd: Some(wd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port, mixed_port],
+    )?;
+    let patch = async || {
+        let url = format!("http://127.0.0.1:{port}/configs");
+        let request = hyper::Request::builder()
+            .uri(&url)
+            .method(http::Method::PATCH)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "mixed-port": taken_port }).to_string())?;
+        anyhow::Ok(send_http_request(url.parse()?, request).await?.status())
+    };
+    for _ in 0..2 {
+        assert_eq!(patch().await?, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    drop(taken);
+    assert_eq!(patch().await?, StatusCode::ACCEPTED);
+    std::net::TcpStream::connect(("127.0.0.1", taken_port))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // PATCH /configs – mode field is applied and visible in GET /configs
 // ---------------------------------------------------------------------------

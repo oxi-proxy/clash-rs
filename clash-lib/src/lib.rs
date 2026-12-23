@@ -575,7 +575,8 @@ pub async fn start(
                     failures.extend(api_failures);
                 } else {
                     // Without an API nothing could correct the config. A
-                    // secret that this config replaced stays invalid.
+                    // secret that this config replaced stays invalid, and
+                    // MCP that it disabled stays off.
                     warn!("restoring the previous controller settings");
                     if new_controller_cfg
                         .secret
@@ -584,6 +585,7 @@ pub async fn start(
                     {
                         current_controller_cfg.secret = new_controller_cfg.secret;
                     }
+                    current_controller_cfg.mcp &= new_controller_cfg.mcp;
                     failures.extend(api_failures);
                     api_runner.shutdown();
                     api_runner.join().await;

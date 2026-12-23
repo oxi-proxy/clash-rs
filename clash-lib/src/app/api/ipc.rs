@@ -32,6 +32,7 @@ fn claim_pipe(
         Err(e) => return Err(e),
     };
     let open = open.unwrap_or_default();
+    pipes.retain(|_, entry| entry.strong_count() > 0);
     pipes.insert(path.to_string(), Arc::downgrade(&open));
     Ok((first, open))
 }

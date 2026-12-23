@@ -311,7 +311,6 @@ async fn patch_configs(
         return Err(super::not_ready());
     }
     let inbound_manager = components.inbound_manager.clone();
-    let mut need_restart = false;
     let bind_address = if let Some(addr) = &payload.bind_address {
         let Ok(bind_address) = addr.parse::<BindAddress>() else {
             return Err(ApiError::new(
@@ -333,7 +332,6 @@ async fn patch_configs(
     }
     if let Some(bind_address) = bind_address {
         inbound_manager.set_bind_address(bind_address).await;
-        need_restart = true;
     }
 
     if payload.rebuild_listeners() {
@@ -344,8 +342,7 @@ async fn patch_configs(
             tproxy_port: payload.tproxy_port,
             mixed_port: payload.mixed_port,
         };
-        let changed = inbound_manager.change_ports(ports).await;
-        need_restart |= changed;
+        inbound_manager.change_ports(ports).await;
     }
 
     if let Some(allow_lan) = payload.allow_lan {
@@ -358,7 +355,8 @@ async fn patch_configs(
         components.dispatcher.set_mode(mode);
     }
 
-    let failures = if need_restart {
+    // Also retries listeners that failed to start before.
+    let failures = if payload.rebuild_listeners() {
         inbound_manager.start().await
     } else {
         Vec::new()

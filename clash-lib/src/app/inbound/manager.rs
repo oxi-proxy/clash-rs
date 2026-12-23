@@ -387,22 +387,17 @@ impl InboundManager {
     }
 
     /// Applies `f` to every static listener; ones it reports as changed are
-    /// stopped, and `start` starts them again. Returns whether any changed.
-    async fn update_static(
-        &self,
-        mut f: impl FnMut(&mut InboundOpts) -> bool,
-    ) -> bool {
+    /// stopped, and `start` starts them again.
+    async fn update_static(&self, mut f: impl FnMut(&mut InboundOpts) -> bool) {
         let mut guard = self.static_listeners.write().await;
         let mut stopping = self.stopping.lock().unwrap();
-        let mut changed = false;
         for (mut opts, mut entry) in std::mem::take(&mut *guard) {
             let before = opts.clone();
-            if f(&mut opts) {
-                changed = true;
-                if let Some(task) = entry.task.take() {
-                    task.stop();
-                    stopping.push((before, task));
-                }
+            if f(&mut opts)
+                && let Some(task) = entry.task.take()
+            {
+                task.stop();
+                stopping.push((before, task));
             }
             // A named listener may collide with a changed one; stop it too.
             if let Some(task) =
@@ -412,12 +407,9 @@ impl InboundManager {
                 stopping.push((opts, task));
             }
         }
-        changed
     }
 
-    // returns true if any listener ports were changed (i.e. a restart is
-    // needed)
-    pub async fn change_ports(&self, mut ports: Ports) -> bool {
+    pub async fn change_ports(&self, mut ports: Ports) {
         self.update_static(|opts| match shortcut_port(opts, &mut ports) {
             Some(port) if port != opts.common_opts().port => {
                 opts.common_opts_mut().port = port;
