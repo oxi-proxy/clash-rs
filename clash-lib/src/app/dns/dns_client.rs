@@ -146,6 +146,27 @@ mod tests {
         assert!(client.live_client().await.is_some());
     }
 
+    #[tokio::test]
+    async fn a_late_failure_keeps_the_next_connection() -> anyhow::Result<()> {
+        let mut client = client_with_ecs(None);
+        client.opts.host = url::Host::Domain("dns.test".to_owned());
+        let mut generations = Vec::new();
+        for _ in 0..2 {
+            let addr = "127.0.0.1:53".parse()?;
+            let (c, bg) =
+                dns_stream_builder(&client.opts, DNSNetMode::Udp, addr, None)
+                    .await?;
+            let generation = client.inner.read().await.generation;
+            let published = client.publish(generation, c, bg).await;
+            generations.extend(published.map(|(_, generation)| generation));
+        }
+        client.forget_address(generations[0]).await;
+        assert!(client.live_client().await.is_some());
+        client.forget_address(generations[1]).await;
+        assert!(client.live_client().await.is_none());
+        Ok(())
+    }
+
     fn build_message(record_type: RecordType) -> Message {
         let mut msg = Message::new(
             0,
@@ -706,8 +727,8 @@ impl DnsClient {
         loop {
             let generation = self.inner.read().await.generation;
             let (client, bg) = self.rebuild_with_retries().await?;
-            if let Some(client) = self.publish(generation, client, bg).await {
-                return Ok((client, generation));
+            if let Some(published) = self.publish(generation, client, bg).await {
+                return Ok(published);
             }
             info!(
                 "network changed while connecting, reconnecting: {}",
@@ -716,21 +737,23 @@ impl DnsClient {
         }
     }
 
-    /// Stores the client unless a reset happened since `generation`.
+    /// Stores the client under a new generation, which it returns, unless a
+    /// reset happened since `generation`.
     async fn publish(
         &self,
         generation: u64,
         client: client::Client<DnsRuntimeProvider>,
         bg: JoinHandle<()>,
-    ) -> Option<client::Client<DnsRuntimeProvider>> {
+    ) -> Option<(client::Client<DnsRuntimeProvider>, u64)> {
         let mut inner = self.inner.write().await;
         if inner.generation != generation {
             bg.abort();
             return None;
         }
+        inner.generation += 1;
         inner.c = Some(client.clone());
         inner.bg_handle = Some(bg);
-        Some(client)
+        Some((client, inner.generation))
     }
 
     /// Rebuild the DNS stream with retries, waiting between attempts.

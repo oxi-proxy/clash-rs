@@ -542,7 +542,14 @@ fn make_rules(
         },
         RuleSetBehavior::Ipcidr => make_ip_cidr_rules(rules),
         RuleSetBehavior::Classical => {
+            let is_empty = rules.is_empty();
             let rules = make_classical_rules(rules, mmdb, geodata);
+            // Fail, so that an update does not replace working rules.
+            if rules.raw_rules.is_empty() && !is_empty {
+                return Err(Error::InvalidConfig(
+                    "no usable rule in the rule set".to_owned(),
+                ));
+            }
             RuleSet {
                 rule_count: rules.raw_rules.len() as u64,
                 content: RuleContent::Classical(Box::new(rules)),
@@ -1160,6 +1167,12 @@ mod tests {
             None,
         );
         assert_eq!(rules.list_rules(10), [r"DomainRegex,^b{1,3}\.test$"]);
+
+        for (rules, usable) in [(vec!["DOMAIN".to_owned()], false), (vec![], true)] {
+            let set =
+                super::make_rules(RuleSetBehavior::Classical, rules, None, None);
+            assert_eq!(set.is_ok(), usable);
+        }
     }
 
     #[test]
