@@ -19,7 +19,7 @@ use crate::{
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 use async_trait::async_trait;
 use shadowsocks::{
@@ -30,7 +30,7 @@ use std::{fmt::Debug, io, net::SocketAddr, sync::Arc};
 use tracing::debug;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -103,8 +103,8 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
-        self.opts.name.as_str()
+    fn identity(&self) -> &ProxyName {
+        &self.opts.name
     }
 
     fn server_name(&self) -> Option<&str> {
@@ -198,7 +198,7 @@ impl OutboundHandler for Handler {
                     &Err(io::Error::new(err.kind(), err.to_string())),
                 );
             })?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -242,7 +242,7 @@ impl OutboundHandler for Handler {
             ShadowsocksUdpIo::new(socket),
         );
         let d = PacketDatagram::new(ShadowsocksPacketIo::new(socket, server_addr));
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -344,7 +344,7 @@ mod tests {
         let container = get_ss_runner(port).await?;
 
         let opts = HandlerOptions {
-            name: "test-ss".to_owned(),
+            name: "test-ss".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port,
@@ -414,7 +414,7 @@ mod tests {
         let client =
             Shadowtls::new("www.feishu.cn".to_owned(), "password".to_owned(), true);
         let opts = HandlerOptions {
-            name: "test-shadowtls".to_owned(),
+            name: "test-shadowtls".into(),
             common_opts: Default::default(),
             server: container2.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: shadow_tls_port,
@@ -486,7 +486,7 @@ mod tests {
             }
         };
         let opts = HandlerOptions {
-            name: "test-obfs".to_owned(),
+            name: "test-obfs".into(),
             common_opts: Default::default(),
             server: container2.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: obfs_port,
@@ -531,7 +531,7 @@ mod tests {
             false,
         )?;
         let opts = HandlerOptions {
-            name: "test-obfs".to_owned(),
+            name: "test-obfs".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: ss_port,

@@ -12,7 +12,7 @@ use crate::{
         transport::TransportLayer,
         utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
@@ -21,7 +21,7 @@ use tracing::{debug, trace};
 
 #[derive(Default)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -138,13 +138,13 @@ impl Handler {
             relay_ip,
             datagram.io,
         );
-        Ok(Connected::via(Box::new(d), self.name(), datagram.chain))
+        Ok(Connected::via(Box::new(d), self, datagram.chain))
     }
 }
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -238,7 +238,7 @@ impl OutboundHandler for Handler {
         );
         let s = handshake_result?;
 
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -390,7 +390,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(false, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-no-auth".to_owned(),
+            name: "test-socks5-no-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,
@@ -411,7 +411,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(true, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-auth".to_owned(),
+            name: "test-socks5-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,

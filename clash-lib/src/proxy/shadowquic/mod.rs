@@ -13,7 +13,7 @@ use crate::{
         datagram::{ChannelDatagram, UdpPacket},
         utils::{DialCache, must_bind_socket_on_interface},
     },
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 use bytes::Bytes;
 use shadowquic::{
@@ -74,7 +74,7 @@ struct CachedConnection {
 }
 
 pub struct Handler {
-    name: String,
+    name: ProxyName,
     opts: HandlerOptions,
     conn: DialCache<Arc<CachedConnection>, (io::ErrorKind, String)>,
 }
@@ -84,7 +84,7 @@ impl Debug for Handler {
     }
 }
 impl Handler {
-    pub fn new(name: String, opts: HandlerOptions) -> Self {
+    pub fn new(name: ProxyName, opts: HandlerOptions) -> Self {
         Self {
             name,
             opts,
@@ -196,7 +196,7 @@ impl DialWithConnector for Handler {}
 #[async_trait]
 impl OutboundHandler for Handler {
     /// The name of the outbound handler
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
@@ -230,7 +230,7 @@ impl OutboundHandler for Handler {
         .map_err(|x| {
             io::Error::other(format!("can't open shadowquic stream due to:{x}"))
         })?;
-        Ok(Connected::new(Box::new(conn), self.name()))
+        Ok(Connected::new(Box::new(conn), self))
     }
 
     /// connect to remote target via UDP
@@ -271,7 +271,7 @@ impl OutboundHandler for Handler {
                 Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
             },
         );
-        Ok(Connected::new(Box::new(datagram), self.name()))
+        Ok(Connected::new(Box::new(datagram), self))
     }
 
     /// relay related

@@ -19,7 +19,7 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::map_io_error,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 
 use super::{
@@ -83,7 +83,7 @@ fn is_tailnet_name(name: &str) -> bool {
 
 #[derive(Clone)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub state_dir: Option<String>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
@@ -251,7 +251,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -291,7 +291,7 @@ impl OutboundHandler for Handler {
                 ))
             })?;
 
-        Ok(Connected::new(Box::new(s), self.name()))
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -340,7 +340,7 @@ impl OutboundHandler for Handler {
             })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
-        Ok(Connected::new(Box::new(d), self.name()))
+        Ok(Connected::new(Box::new(d), self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -618,7 +618,7 @@ mod tests {
 
     fn handler() -> Handler {
         Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: None,
             hostname: None,
@@ -726,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_support_udp_is_enabled() {
         let h = Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: None,
             hostname: None,
@@ -740,7 +740,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_api_response_redacts_auth_key() {
         let h = Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: Some("tskey-auth-xxxx".to_owned()),
             hostname: None,
@@ -787,7 +787,7 @@ mod tests {
         let udp_addr: SocketAddr = "10.1.0.5:53".parse().unwrap();
 
         let h = Handler::new(HandlerOptions {
-            name: "ts-live-auth".to_owned(),
+            name: "ts-live-auth".into(),
             state_dir: None,
             auth_key: Some(auth_key),
             hostname: None,

@@ -1,7 +1,7 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::{ConnectedDatagram, ConnectedStream, OutboundHandler},
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
 use serde::Serialize;
@@ -11,7 +11,7 @@ use super::{ConnectorType, DialWithConnector, OutboundType, PlainProxyAPIRespons
 
 #[derive(Serialize)]
 pub struct Handler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 impl std::fmt::Debug for Handler {
@@ -21,10 +21,8 @@ impl std::fmt::Debug for Handler {
 }
 
 impl Handler {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-        }
+    pub fn new(name: impl Into<ProxyName>) -> Self {
+        Self { name: name.into() }
     }
 }
 
@@ -32,7 +30,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
