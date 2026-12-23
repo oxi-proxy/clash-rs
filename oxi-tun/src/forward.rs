@@ -11,10 +11,13 @@ use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use tun_rs::async_framed::{BytesCodec, DeviceFramed};
+use tun_rs::{
+    AsyncDevice,
+    async_framed::{BytesCodec, DeviceFramed},
+};
 use watfaq_netstack::{NetStack, Packet, TcpListener, TcpStream, UdpSocket};
 
-use crate::{AsyncDevice, Error};
+use crate::{Error, NetworkBindings, network_watch::NetworkWatch};
 
 /// The host decides synchronously whether the stream needs a separate
 /// forwarding task, a local session polled by the listener, or neither.
@@ -47,42 +50,26 @@ pub trait HandlerFactory: Send + Sync + 'static {
     fn handler(&self) -> impl Future<Output = Self::Handler> + Send;
 }
 
-/// Resolves after a replacement binding has been published.
-pub trait NetworkChanges: Send + 'static {
-    fn rebound(&mut self) -> impl Future<Output = ()> + Send;
-}
-
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
-pub async fn run(
+pub(crate) async fn run(
     device: Arc<AsyncDevice>,
     host: impl HandlerFactory,
-    network: impl NetworkChanges,
+    network: NetworkWatch<impl NetworkBindings>,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error> {
-    let res = forward(
+    forward(
         || DeviceFramed::new(device.clone(), BytesCodec::new()),
         host,
         network,
         cancellation_token,
     )
-    .await;
-
-    #[cfg(windows)]
-    if let Err(e) = crate::device::close_device(&device).await {
-        error!("failed to close TUN device: {e}");
-    }
-
-    match &res {
-        Ok(()) => info!("tun runner exited"),
-        Err(e) => error!("tun runner error: {}", e),
-    }
-    res
+    .await
 }
 
 async fn forward<D>(
     mut frame: impl FnMut() -> D,
     host: impl HandlerFactory,
-    mut network: impl NetworkChanges,
+    mut network: NetworkWatch<impl NetworkBindings>,
     cancellation_token: CancellationToken,
 ) -> Result<(), Error>
 where
@@ -92,7 +79,11 @@ where
     // changes, so sessions started afterwards bind to the new one. TCP
     // sessions accepted by the old stack end with it.
     loop {
-        let handler = host.handler().await;
+        let handler = tokio::select! {
+            biased;
+            () = cancellation_token.cancelled() => return Ok(()),
+            handler = host.handler() => handler,
+        };
         let generation = CancellationToken::new();
         let _close_streams = generation.clone().drop_guard();
         let (stack, tcp_listener, udp_socket) = NetStack::new();
