@@ -413,11 +413,14 @@ pub async fn start(
     };
     let mut api_runner = new_api_runner(controller_cfg.clone());
 
-    // Keep reloads queued until the initial activation finishes.
-    {
+    // Keep reloads queued until the initial activation finishes. If some API
+    // servers failed to start, the next reload tries again.
+    let mut controller_incomplete = {
         let components = shared_components.read().unwrap().clone();
-        start_controller_and_activate(&api_runner, &components).await?;
-    }
+        !start_controller_and_activate(&api_runner, &components)
+            .await?
+            .is_empty()
+    };
 
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
@@ -425,8 +428,6 @@ pub async fn start(
     let reload_token = stop_token.child_token();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
-        // Some of its servers failed to start: the next reload tries again.
-        let mut controller_incomplete = false;
         // Listen for config reload signal and reload config. A reload under
         // way is finished before shutting down, so that the components
         // left running are the ones stopped.
@@ -573,8 +574,16 @@ pub async fn start(
                     current_controller_cfg = new_controller_cfg;
                     failures.extend(api_failures);
                 } else {
-                    // Without an API nothing could correct the config.
+                    // Without an API nothing could correct the config. A
+                    // secret that this config replaced stays invalid.
                     warn!("restoring the previous controller settings");
+                    if new_controller_cfg
+                        .secret
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        current_controller_cfg.secret = new_controller_cfg.secret;
+                    }
                     failures.extend(api_failures);
                     api_runner.shutdown();
                     api_runner.join().await;
@@ -643,17 +652,17 @@ pub async fn start(
 async fn start_controller_and_activate(
     api: &app::api::ApiRunner,
     components: &RuntimeComponents,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Recreating a Wintun adapter can exceed the service manager's
     // deadline for opening the controller pipe.
     // Failures are logged. The core works without an API.
-    api.start().await;
+    let failures = api.start().await;
     if let Err(e) = components.activate().await {
         api.shutdown();
         api.join().await;
         return Err(e);
     }
-    Ok(())
+    Ok(failures)
 }
 
 /// How long shutting down may take before the process exits regardless. Only

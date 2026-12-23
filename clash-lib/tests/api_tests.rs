@@ -700,15 +700,18 @@ async fn test_config_reload_explicit_and_stored_paths() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_failed_ipc_server_does_not_bring_back_the_old_secret()
--> anyhow::Result<()> {
+async fn failed_api_servers_are_retried_without_the_old_secret() -> anyhow::Result<()>
+{
     use http::StatusCode;
 
     let wd = tempfile::tempdir()?;
     let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
         .local_addr()?
         .port();
-    let config = |secret: &str| {
+    // Nothing can be bound below a file.
+    let blocked = wd.path().join("dir");
+    std::fs::write(&blocked, "")?;
+    let config = |port: u16, secret: &str| {
         format!(
             "external-controller: 127.0.0.1:{port}\nsecret: \
              {secret}\nexternal-controller-ipc: {}\n",
@@ -717,7 +720,7 @@ async fn a_failed_ipc_server_does_not_bring_back_the_old_secret()
     };
     let _clash = ClashInstance::start(
         Options {
-            config: Config::Str(config("old")),
+            config: Config::Str(config(port, "old")),
             cwd: Some(wd.path().to_string_lossy().into_owned()),
             rt: None,
             log_file: None,
@@ -735,33 +738,40 @@ async fn a_failed_ipc_server_does_not_bring_back_the_old_secret()
             .body(body)?;
         anyhow::Ok(send_http_request(url.parse()?, request).await?.status())
     };
-    let reload = async |secret: &str| {
-        let body = serde_json::json!({ "payload": config("new") }).to_string();
+    let reload = async |secret: &str, config: String| {
+        let body = serde_json::json!({ "payload": config }).to_string();
         send(http::Method::PUT, "/configs", secret, body).await
     };
     let version = async |secret| {
         send(http::Method::GET, "/version", secret, String::new()).await
     };
 
-    // The TCP server starts first.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !wd.path().join("dir/api.sock").exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?;
+    // The IPC server failed at the start.
+    std::fs::remove_file(&blocked)?;
+    assert_eq!(
+        reload("old", config(port, "old")).await?,
+        StatusCode::NO_CONTENT
+    );
+    assert!(blocked.join("api.sock").exists());
 
-    // Nothing can be bound below a file.
-    std::fs::remove_dir_all(wd.path().join("dir"))?;
-    std::fs::write(wd.path().join("dir"), "")?;
-    assert!(!reload("old").await?.is_success());
+    std::fs::remove_dir_all(&blocked)?;
+    std::fs::write(&blocked, "")?;
+    assert!(!reload("old", config(port, "new")).await?.is_success());
     assert_eq!(version("old").await?, StatusCode::UNAUTHORIZED);
     assert_eq!(version("new").await?, StatusCode::OK);
 
+    // No server of this config can start: the previous address stays.
+    let used = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let unusable = config(used.local_addr()?.port(), "newer");
+    assert!(!reload("new", unusable).await?.is_success());
+    assert_eq!(version("new").await?, StatusCode::UNAUTHORIZED);
+    assert_eq!(version("newer").await?, StatusCode::OK);
+
     // The same config again retries what failed.
-    std::fs::remove_file(wd.path().join("dir"))?;
-    assert_eq!(reload("new").await?, StatusCode::NO_CONTENT);
-    assert!(wd.path().join("dir/api.sock").exists());
+    std::fs::remove_file(&blocked)?;
+    let config = config(port, "newer");
+    assert_eq!(reload("newer", config).await?, StatusCode::NO_CONTENT);
+    assert!(blocked.join("api.sock").exists());
     Ok(())
 }
 

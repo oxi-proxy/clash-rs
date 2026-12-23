@@ -4,6 +4,11 @@ use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
+/// Pipes this process has created.
+#[cfg(windows)]
+static SERVED_PIPES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Creates the pipe. The result serves it until `closing` or an error.
 #[cfg(windows)]
 pub async fn serve_ipc(
@@ -13,8 +18,9 @@ pub async fn serve_ipc(
     closing: CancellationToken,
 ) -> crate::Result<BoxFuture<'static, crate::Result<()>>> {
     use axum::ServiceExt;
+    use std::sync::PoisonError;
     use tower::{Layer, util::MapRequestLayer};
-    use tracing::info;
+    use tracing::{info, warn};
 
     use crate::app::api::middlewares::websocket_uri_rewrite::rewrite_websocket_uri;
     let sddl =
@@ -25,11 +31,26 @@ pub async fn serve_ipc(
     info!("Starting API server on NamedPipe {path}");
     // Later instances are retried, but the first one shows whether the pipe can
     // be created at all.
-    let next = create_named_pipe_with_security(path, true, &sddl)?;
+    let next = {
+        let mut served = SERVED_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
+        match create_named_pipe_with_security(path, true, &sddl) {
+            Ok(server) => {
+                served.insert(path.to_string());
+                Some(server)
+            }
+            // The client asking for this restart may still hold the pipe.
+            Err(crate::Error::Operation(e)) if served.contains(path) => {
+                warn!("{path} is still in use, retrying: {e}");
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let listener = NamedPipeListener {
         path: path.to_string(),
         sddl,
-        next: Some(next),
+        first_instance: next.is_none(),
+        next,
     };
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -193,17 +214,24 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 struct NamedPipeListener {
     path: String,
     sddl: std::ffi::CString,
+    first_instance: bool,
     /// Instance already listening for the next client.
     next: Option<NamedPipeServer>,
 }
 
 #[cfg(windows)]
 impl NamedPipeListener {
-    fn try_create(&self) -> crate::Result<NamedPipeServer> {
-        create_named_pipe_with_security(&self.path, false, &self.sddl)
+    fn try_create(&mut self) -> crate::Result<NamedPipeServer> {
+        let server = create_named_pipe_with_security(
+            &self.path,
+            self.first_instance,
+            &self.sddl,
+        )?;
+        self.first_instance = false;
+        Ok(server)
     }
 
-    async fn create(&self) -> NamedPipeServer {
+    async fn create(&mut self) -> NamedPipeServer {
         use tokio::time::{Duration, sleep};
         use tracing::{error, warn};
 
@@ -432,6 +460,32 @@ mod tests {
 
     #[tokio::test]
     #[cfg(windows)]
+    async fn restarts_while_a_client_holds_the_pipe() -> anyhow::Result<()> {
+        let path = test_pipe_path("clash_test_restart");
+        let foreign =
+            create_named_pipe_with_security(path, true, c"D:(A;;GA;;;WD)")?;
+        let serve = || async {
+            let closing = CancellationToken::new();
+            let server =
+                serve_ipc(test_router(), path, None, closing.clone()).await?;
+            anyhow::Ok((closing, tokio::spawn(server)))
+        };
+        assert!(serve().await.is_err(), "taken by someone else");
+        drop(foreign);
+
+        let (closing, first) = serve().await?;
+        let client = open_pipe(path).await?;
+        closing.cancel();
+        let (_closing, second) = serve().await?;
+        drop(client);
+        first.await??;
+        wait_for_pipe(path).await?;
+        second.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
     async fn test_serve_ipc_windows_rejects_invalid_sddl() {
         use tokio::time::{Duration, timeout};
 
@@ -461,6 +515,7 @@ mod tests {
         let sddl = std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?;
         let mut listener = NamedPipeListener {
             path: path.to_string(),
+            first_instance: false,
             next: Some(create_named_pipe_with_security(path, true, &sddl)?),
             sddl,
         };
