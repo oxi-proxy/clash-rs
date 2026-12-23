@@ -53,7 +53,9 @@ impl TryFrom<&OutboundTuic> for Handler {
             request_timeout: Duration::from_millis(
                 s.request_timeout.unwrap_or(4000),
             ),
-            idle_timeout: Duration::from_millis(s.request_timeout.unwrap_or(4000)),
+            // Heartbeats keep the connection alive, so only a server that is
+            // gone runs into this.
+            idle_timeout: Duration::from_secs(30),
             congestion_controller: s
                 .congestion_controller
                 .clone()

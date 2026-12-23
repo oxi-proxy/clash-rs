@@ -28,6 +28,15 @@ const MAIN_TABLE: u32 = 254;
 
 /// Sends `dest` through `via`, in the main table.
 pub fn add_route(via: &NetworkInterface, dest: &IpNet) -> io::Result<()> {
+    // The kernel adds the route of the interface's own subnet itself.
+    let own_subnet = via.addr.iter().any(|addr| {
+        addr.netmask()
+            .and_then(|mask| IpNet::with_netmask(addr.ip(), mask).ok())
+            .is_some_and(|subnet| subnet.trunc() == dest.trunc())
+    });
+    if own_subnet {
+        return Ok(());
+    }
     PolicyEntry::route(Some(dest.trunc()), via.index, MAIN_TABLE).add()
 }
 
@@ -417,6 +426,25 @@ fn our_own_dns_queries_bypass_the_interception() -> anyhow::Result<()> {
     maybe_routes_clean_up(&cfg)?;
     assert_eq!(ip(&["rule", "show"])?, before);
     ip(&["route", "del", "default", "dev", "lo", "table", "23459"])?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a disposable Linux network namespace with loopback up"]
+fn a_listed_route_may_equal_the_own_subnet() -> anyhow::Result<()> {
+    ip(&["link", "add", "tun-test", "type", "dummy"])?;
+    scopeguard::defer! {
+        let _ = ip(&["link", "del", "tun-test"]);
+    }
+    ip(&["addr", "add", "198.18.0.1/16", "dev", "tun-test"])?;
+    ip(&["link", "set", "tun-test", "up"])?;
+    let iface = super::tun_interface("tun-test")?;
+    for dest in ["198.18.0.0/16", "192.0.2.0/24"] {
+        add_route(&iface, &dest.parse()?)?;
+        let route = ip(&["route", "show", dest])?;
+        assert!(route.contains("dev tun-test"), "{dest}: {route}");
+    }
     Ok(())
 }
 
