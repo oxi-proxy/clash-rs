@@ -8,7 +8,7 @@ use arti_client::{StreamPrefs, TorClientConfig};
 use async_trait::async_trait;
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver, common::errors::new_io_error, session::Session,
+    app::dns::ThreadSafeDNSResolver, common::errors::ProxyError, session::Session,
 };
 
 use super::{
@@ -159,7 +159,7 @@ impl OutboundHandler for Handler {
                 StreamPrefs::new().any_exit_country(),
             )
             .await
-            .map_err(|x| new_io_error(x.to_string()))?;
+            .map_err(std::io::Error::other)?;
         Ok(Connected::new(Box::new(s), self.name()))
     }
 
@@ -168,7 +168,7 @@ impl OutboundHandler for Handler {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        Err(new_io_error("Tor outbound handler does not support UDP"))
+        Err(ProxyError::Unsupported("UDP over Tor").into())
     }
 
     async fn support_connector(&self) -> ConnectorType {

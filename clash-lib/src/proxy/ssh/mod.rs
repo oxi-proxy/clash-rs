@@ -26,7 +26,7 @@ use russh::{
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::new_io_error,
+    common::errors::ProxyError,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::Session,
@@ -272,12 +272,7 @@ impl OutboundHandler for Handler {
         let session =
             match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
                 Ok(session) => session?,
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "ssh handshake timed out",
-                    ));
-                }
+                Err(_) => return Err(ProxyError::Timeout("ssh handshake").into()),
             };
         // Authenticated: dropping the session handle now ends its task.
         close_guard.disarm();
@@ -293,9 +288,7 @@ impl OutboundHandler for Handler {
             ),
         )
         .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
-        })?
+        .map_err(|_| ProxyError::Timeout("ssh channel open"))?
         .map_err(io::Error::other)?;
         Ok(Connected::via(
             Box::new(channel.into_stream()),
@@ -310,7 +303,7 @@ impl OutboundHandler for Handler {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        Err(new_io_error("ssh udp is not implemented yet"))
+        Err(ProxyError::Unsupported("UDP over SSH").into())
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -342,15 +335,14 @@ async fn auth0(
     client: &mut Handle<Client>,
     opts: &HandlerOptions,
 ) -> io::Result<()> {
-    let res = auth::authenticate(client, opts).await;
-
-    match res {
-        Ok(_) => Ok(()),
-        Err(e) => {
+    // The russh error stays inside: it tells auth failures from I/O ones.
+    auth::authenticate(client, opts)
+        .await
+        .map(drop)
+        .map_err(|e| {
             tracing::error!("ssh auth failed: {:?}", e);
-            Err(new_io_error("ssh auth failed"))
-        }
-    }
+            io::Error::other(e)
+        })
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ mod proxy;
 
 use crate::{
     Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
+    common::{auth::ThreadSafeAuthenticator, errors::ProxyError},
     proxy::{
         inbound::InboundHandlerTrait,
         utils::{AllowLan, TcpAcceptor},
@@ -106,6 +106,6 @@ impl InboundHandlerTrait for HttpInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<()> {
-        Err(new_io_error("unsupported UDP protocol for HTTP inbound"))
+        Err(ProxyError::Unsupported("UDP for HTTP inbound").into())
     }
 }
