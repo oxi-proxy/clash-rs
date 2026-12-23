@@ -458,13 +458,12 @@ mod tests {
         };
 
         let path = test_pipe_path("test_named_pipe_listener_next");
+        let sddl = std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?;
         let mut listener = NamedPipeListener {
             path: path.to_string(),
-            sddl: std::ffi::CString::new("D:(A;;GRGW;;;BU)(A;;GRGW;;;SY)")?,
-            first_instance: true,
-            next: None,
+            next: Some(create_named_pipe_with_security(path, true, &sddl)?),
+            sddl,
         };
-        listener.next = Some(listener.try_create()?);
 
         let client1 = ClientOptions::new().open(path)?;
         let (server1, ()) =
