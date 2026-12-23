@@ -16,7 +16,11 @@ use crate::{
         net::{OutboundInterface, get_interface_by_name},
     },
     common::errors::new_io_error,
-    proxy::{AnyOutboundHandler, OutboundType, datagram::UdpPacket},
+    proxy::{
+        AnyOutboundHandler, OutboundType,
+        datagram::UdpPacket,
+        utils::{OutboundHandlerRegistry, find_outbound},
+    },
     session::{Network, Session, SocksAddr, Type},
 };
 use futures::{SinkExt, StreamExt};
@@ -30,7 +34,8 @@ use hickory_net::runtime::{
 #[derive(Clone)]
 pub struct DnsRuntimeProvider {
     handle: TokioHandle,
-    outbound: AnyOutboundHandler,
+    proxy: String,
+    outbounds: OutboundHandlerRegistry,
     dns_resolver: ThreadSafeDNSResolver,
     iface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
@@ -39,7 +44,8 @@ pub struct DnsRuntimeProvider {
 
 impl DnsRuntimeProvider {
     pub fn new(
-        outbound: AnyOutboundHandler,
+        proxy: String,
+        outbounds: OutboundHandlerRegistry,
         dns_resolver: ThreadSafeDNSResolver,
         iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
@@ -47,7 +53,8 @@ impl DnsRuntimeProvider {
     ) -> Self {
         Self {
             handle: TokioHandle::default(),
-            outbound,
+            proxy,
+            outbounds,
             dns_resolver,
             iface,
             so_mark,
@@ -60,13 +67,19 @@ impl DnsRuntimeProvider {
         iface: Option<OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> Self {
-        use crate::{app::dns, config::proxy::PROXY_DIRECT, proxy::direct};
+        use crate::{app::dns, config::proxy::PROXY_DIRECT};
         use std::sync::Arc;
 
-        let proxy = Arc::new(direct::Handler::new(PROXY_DIRECT));
         // SystemResolver::new us trivial,it always return Ok
         let dns_resolver = Arc::new(dns::SystemResolver::new(false).unwrap());
-        Self::new(proxy, dns_resolver, iface, so_mark, None)
+        Self::new(
+            PROXY_DIRECT.to_owned(),
+            Default::default(),
+            dns_resolver,
+            iface,
+            so_mark,
+            None,
+        )
     }
 
     /// Pick the outbound handler for an upstream DNS dial. When
@@ -74,16 +87,16 @@ impl DnsRuntimeProvider {
     /// asks the rule engine which outbound to use for `sess` (whose
     /// destination is always an IP — see `connect_tcp` / `bind_udp` — so
     /// `Router::match_route` never re-enters DNS). Otherwise, falls back to
-    /// the static `outbound` (DIRECT or `#proxy=...`).
+    /// the static `proxy` (DIRECT or `#proxy=...`).
     async fn pick_outbound(
         &self,
         sess: &mut Session,
     ) -> io::Result<AnyOutboundHandler> {
         let Some(rd) = &self.rule_dispatch else {
-            return Ok(self.outbound.clone());
+            return find_outbound(&self.outbounds, &self.proxy).await;
         };
         let Some((router, mgr)) = rd.get()? else {
-            return Ok(self.outbound.clone());
+            return find_outbound(&self.outbounds, &self.proxy).await;
         };
         let (name, rule) = router.match_route(sess).await;
         if let Some(interface) = rule.and_then(|rule| rule.interface())
@@ -91,10 +104,10 @@ impl DnsRuntimeProvider {
         {
             sess.iface = Some(iface);
         }
-        Ok(mgr
-            .get_outbound(name)
-            .await
-            .unwrap_or_else(|| self.outbound.clone()))
+        match mgr.get_outbound(name).await {
+            Some(outbound) => Ok(outbound),
+            None => find_outbound(&self.outbounds, &self.proxy).await,
+        }
     }
 }
 
@@ -303,12 +316,14 @@ mod tests {
     use hickory_net::runtime::RuntimeProvider;
 
     use super::DnsRuntimeProvider;
-    use crate::app::net::OutboundInterface;
+    use crate::{
+        app::{dns::SystemResolver, net::OutboundInterface},
+        proxy::{AnyOutboundHandler, OutboundType, mocks::MockDummyOutboundHandler},
+    };
 
-    #[tokio::test]
-    async fn udp_to_a_local_server_is_not_bound_to_the_interface() {
-        // Binding to this interface fails on every platform.
-        let missing = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
+    /// Binding to this interface fails on every platform.
+    fn missing_interface() -> OutboundInterface {
+        OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             name: "missing-clashrs-test-interface".into(),
             addr_v4: Some("192.0.2.1".parse().unwrap()),
             addr_v6: None,
@@ -318,8 +333,45 @@ mod tests {
             broadcast_v6: None,
             index: 9999,
             mac_addr: None,
-        });
-        let provider = DnsRuntimeProvider::new_direct(Some(missing), None);
+        })
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_local_server_through_a_proxy_keeps_the_interface()
+    -> anyhow::Result<()> {
+        let mut proxy = MockDummyOutboundHandler::new();
+        proxy.expect_proto().return_const(OutboundType::Shadowsocks);
+        proxy
+            .expect_connect_datagram()
+            .withf(|sess, _| sess.iface.is_some())
+            .times(1)
+            .returning(|_, _| Err(std::io::ErrorKind::Unsupported.into()));
+        let registry = std::collections::HashMap::from([(
+            "ss".to_owned(),
+            std::sync::Arc::new(proxy) as AnyOutboundHandler,
+        )]);
+        let provider = DnsRuntimeProvider::new(
+            "ss".to_owned(),
+            std::sync::Arc::new(tokio::sync::RwLock::new(registry)),
+            std::sync::Arc::new(SystemResolver::new(false)?),
+            Some(missing_interface()),
+            None,
+            None,
+        );
+        let result = provider
+            .bind_udp("0.0.0.0:0".parse()?, "127.0.0.1:53".parse()?)
+            .await;
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::Unsupported)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_local_server_is_not_bound_to_the_interface() {
+        let provider =
+            DnsRuntimeProvider::new_direct(Some(missing_interface()), None);
         let any = "0.0.0.0:0".parse().unwrap();
         assert!(
             provider
