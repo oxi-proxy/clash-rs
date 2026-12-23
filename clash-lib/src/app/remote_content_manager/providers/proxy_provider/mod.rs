@@ -1,8 +1,11 @@
 pub mod plain_provider;
 
+mod provider_proxy;
+
 pub mod proxy_set_provider;
 
 pub use plain_provider::PlainProvider;
+pub use provider_proxy::ProviderProxy;
 pub use proxy_set_provider::ProxySetProvider;
 
 use std::sync::Arc;

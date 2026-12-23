@@ -227,7 +227,7 @@ impl Dispatcher {
         );
 
         sess.quality_run = self.manager.proxy_quality().run();
-        sess.record_proxy_attempt(handler.as_ref(), None);
+        sess.record_proxy_attempt(handler.as_ref());
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -820,7 +820,7 @@ async fn connect_udp_association(
 ) {
     debug!("building {} outbound datagram connecting", sess);
     sess.quality_run = manager.proxy_quality().run();
-    sess.record_proxy_attempt(handler.as_ref(), None);
+    sess.record_proxy_attempt(handler.as_ref());
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(

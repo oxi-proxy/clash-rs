@@ -548,8 +548,8 @@ impl Session {
     pub(crate) fn record_proxy_attempt(
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
-        provider: Option<&str>,
     ) {
+        let provider = proxy.provider();
         let mut attempted = self
             .attempted_proxies
             .lock()

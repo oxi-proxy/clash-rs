@@ -492,10 +492,7 @@ impl Handler {
                     // proxy is guaranteed to be new.  Record it now so the
                     // next iteration skips it even if scoring changes.
                     tried.insert(name.clone());
-                    sess.record_proxy_attempt(
-                        proxy.as_ref(),
-                        self.group.provider_of(&proxy).await,
-                    );
+                    sess.record_proxy_attempt(proxy.as_ref());
 
                     let start = Instant::now();
                     match proxy.connect_stream(sess, resolver.clone()).await {
@@ -689,10 +686,7 @@ mod selection_tests {
 
     use super::*;
     use crate::{
-        app::{
-            profile::ThreadSafeCacheFile,
-            remote_content_manager::providers::ProviderVehicleType,
-        },
+        app::profile::ThreadSafeCacheFile,
         proxy::{
             mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
             utils::test_utils::noop::NoopResolver,
@@ -729,9 +723,6 @@ mod selection_tests {
     async fn group_of(site_stickiness: Option<f64>, slow_capable: bool) -> Handler {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
         let proxies = [member("slow", slow_capable), member("fast", true)];
         provider.expect_proxies().return_const(proxies.to_vec());
         let health = ProxyHealth::for_test(Arc::new(NoopResolver));
@@ -848,10 +839,7 @@ mod selection_tests {
 mod tests {
     use super::*;
     use crate::{
-        app::{
-            dns::SystemResolver, profile::ThreadSafeCacheFile,
-            remote_content_manager::providers::ProviderVehicleType,
-        },
+        app::{dns::SystemResolver, profile::ThreadSafeCacheFile},
         proxy::{
             mocks::MockDummyProxyProvider,
             utils::test_utils::{
@@ -909,9 +897,6 @@ mod tests {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
         provider.expect_healthcheck().returning(|| ());
-        provider
-            .expect_vehicle_type()
-            .return_const(ProviderVehicleType::Compatible);
         provider
             .expect_proxies()
             .returning(move || vec![ss_handler.clone()]);

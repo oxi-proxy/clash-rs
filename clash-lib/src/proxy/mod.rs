@@ -312,6 +312,11 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     /// The name of the outbound handler
     fn name(&self) -> &str;
 
+    /// The proxy provider that loaded it. Names are only unique per provider.
+    fn provider(&self) -> Option<&str> {
+        None
+    }
+
     /// The server name of the outbound handler, used for
     /// proxy-server-nameserver resolution
     fn server_name(&self) -> Option<&str> {

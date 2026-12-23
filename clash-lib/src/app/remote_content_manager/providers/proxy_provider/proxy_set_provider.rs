@@ -1,4 +1,4 @@
-use super::ProxyProvider;
+use super::{ProviderProxy, ProxyProvider};
 use crate::{
     Error,
     app::remote_content_manager::{
@@ -168,7 +168,7 @@ impl ProxySetProvider {
                             }
                             x.into_handler(cwd.as_deref(), &plugins)
                         };
-                        match build() {
+                        let handler = match build() {
                             Ok(handler) => {
                                 usable = true;
                                 handler
@@ -183,7 +183,8 @@ impl ProxySetProvider {
                                 error = Some(e);
                                 Arc::new(reject::Handler::new(&name))
                             }
-                        }
+                        };
+                        ProviderProxy::wrap(handler, &n)
                     })
                     .collect();
                 // Keep the previous proxies if none of the new ones work.
@@ -410,6 +411,7 @@ mod tests {
                 proxies
                     .iter()
                     .map(|p| {
+                        assert_eq!(p.provider(), Some("test"));
                         let rejects = matches!(p.proto(), OutboundType::Reject);
                         (p.name().to_owned(), rejects)
                     })

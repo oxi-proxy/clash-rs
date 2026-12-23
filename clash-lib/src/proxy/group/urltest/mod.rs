@@ -902,7 +902,6 @@ mod tests {
         ];
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider.expect_vehicle_type().return_const(crate::app::remote_content_manager::providers::ProviderVehicleType::Compatible);
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
             move || proxies.clone()
