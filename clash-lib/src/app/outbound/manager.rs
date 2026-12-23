@@ -317,6 +317,13 @@ impl OutboundManager {
         &self.proxy_health.unified_delay
     }
 
+    /// The mark for connections that no listener accepted.
+    pub(crate) fn routing_mark(
+        &self,
+    ) -> Option<crate::common::socket_mark::SocketMark> {
+        self.proxy_health.fw_mark
+    }
+
     pub fn get_proxy_providers(&self) -> HashMap<String, ArcProxyProvider> {
         self.proxy_providers.clone()
     }

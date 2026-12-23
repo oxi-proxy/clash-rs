@@ -213,7 +213,7 @@ pub struct ProxyHealth {
     proxy_state: Arc<RwLock<ProxyStates>>,
     dns_resolver: ThreadSafeDNSResolver,
     /// Firewall Mark for url test
-    fw_mark: Option<SocketMark>,
+    pub(crate) fw_mark: Option<SocketMark>,
     /// Monotonically increasing counter, incremented each time `check()` is
     /// called. The backoff itself is counted per proxy
     /// (`ProxyState::rounds_since_test`), so checks of other groups don't

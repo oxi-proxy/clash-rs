@@ -86,6 +86,7 @@ async fn network_diagnostic(
         ));
     };
     session.destination = destination;
+    session.so_mark = components.outbound_manager.routing_mark();
 
     let routing_started = Instant::now();
     let (target, rule) = route_session(
