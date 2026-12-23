@@ -3,6 +3,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use portable_atomic::AtomicU64;
 use serde::Serialize;
@@ -19,7 +20,7 @@ const SAMPLE_CAPACITY: usize = 16384;
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyQuality {
-    pub proxy_id: uuid::Uuid,
+    pub proxy_id: String,
     pub name: String,
     pub provider: Option<String>,
     #[serde(rename = "type")]
@@ -37,11 +38,22 @@ pub struct ProxyQuality {
     pub last_failure_at: Option<DateTime<Utc>>,
 }
 
-/// Identifies a proxy in the API. Stable across restarts and reloads.
-pub(super) fn proxy_id(proxy: &ProxyName) -> uuid::Uuid {
-    let provider = proxy.provider.as_deref().unwrap_or_default();
-    let key = format!("{provider}\0{}", proxy.name);
-    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes())
+/// Identifies a proxy in API paths: base64url of `provider\0name`, or of the
+/// name alone without a provider.
+fn proxy_id(proxy: &ProxyName) -> String {
+    URL_SAFE_NO_PAD.encode(match &proxy.provider {
+        Some(provider) => format!("{provider}\0{}", proxy.name),
+        None => proxy.name.clone(),
+    })
+}
+
+/// The proxy that [`proxy_id`] made `id` from.
+pub(crate) fn parse_proxy_id(id: &str) -> Option<ProxyName> {
+    let key = String::from_utf8(URL_SAFE_NO_PAD.decode(id).ok()?).ok()?;
+    Some(match key.split_once('\0') {
+        Some((provider, name)) => ProxyName::new(name, Some(provider)),
+        None => key.into(),
+    })
 }
 
 /// What is counted for one proxy.
@@ -290,12 +302,9 @@ impl ProxyQualityStats {
         }
     }
 
-    pub fn history(&self, id: uuid::Uuid) -> Option<ProxyQualityHistory> {
+    pub fn history(&self, proxy: &ProxyName) -> Option<ProxyQualityHistory> {
         let state = self.lock();
-        let (proxy, totals) = state
-            .proxies
-            .iter()
-            .find(|(proxy, _)| proxy_id(proxy) == id)?;
+        let totals = state.proxies.get(proxy)?;
         Some(ProxyQualityHistory {
             run_id: state.run_id.clone(),
             proxy: totals.summary(proxy),
@@ -318,6 +327,24 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_id_names_its_proxy_in_a_url() {
+        for proxy in [
+            ProxyName::new("香港 01/?>", Some("sub-a")),
+            ProxyName::new("香港 01/?>", Some("sub-b")),
+            ProxyName::from("香港 01/?>"),
+        ] {
+            let id = proxy_id(&proxy);
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            );
+            assert_eq!(parse_proxy_id(&id), Some(proxy));
+        }
+        assert_eq!(parse_proxy_id("not base64!"), None);
+        assert_eq!(parse_proxy_id("_w"), None, "not UTF-8");
+    }
+
+    #[test]
     fn same_name_in_two_providers_is_two_proxies() {
         let stats = ProxyQualityStats::default();
         stats.start_run("run");
@@ -328,8 +355,7 @@ mod tests {
         stats.record(run, std::slice::from_ref(&a), id, Some(10.0), true);
         stats.record(run, std::slice::from_ref(&b), id, None, false);
         assert_eq!(stats.report().proxies.len(), 2);
-        assert_ne!(proxy_id(&a.0), proxy_id(&b.0));
-        let history = stats.history(proxy_id(&a.0));
+        let history = stats.history(&a.0);
         assert_eq!(
             history.map(|h| (h.proxy.successes, h.samples.len())),
             Some((1, 1))
@@ -362,7 +388,7 @@ mod tests {
         assert_eq!(stats.run(), run);
         for (proxy, _) in &chain {
             let history = stats
-                .history(proxy_id(proxy))
+                .history(proxy)
                 .ok_or_else(|| anyhow::anyhow!("missing history for {proxy}"))?;
             assert_eq!(history.run_id, "current");
             let summary = history.proxy;
@@ -415,7 +441,7 @@ mod tests {
         record(old);
         assert_eq!(
             stats
-                .history(proxy_id(&p.0))
+                .history(&p.0)
                 .map(|h| (h.proxy.successes, h.samples.len())),
             Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
         );

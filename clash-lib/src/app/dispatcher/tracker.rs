@@ -132,10 +132,7 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        app::dispatcher::proxy_quality::proxy_id,
-        proxy::{Connected, OutboundType},
-    };
+    use crate::proxy::{Connected, OutboundType};
 
     /// The successes of each attempt, after one of them led to `chain`.
     fn successes(
@@ -155,7 +152,7 @@ mod tests {
         drop(Tracker::new(chain, manager.clone(), sess, None));
         attempts
             .iter()
-            .map(|p| manager.proxy_quality().history(proxy_id(p)))
+            .map(|p| manager.proxy_quality().history(p))
             .map(|h| h.map(|h| h.proxy.successes))
             .collect()
     }
