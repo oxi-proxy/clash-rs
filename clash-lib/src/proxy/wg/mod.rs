@@ -2,7 +2,7 @@ pub use self::keys::KeyBytes;
 use self::wireguard::Config;
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, utils::RemoteConnector,
+    OutboundType, PlainProxyAPIResponse, ProxyInfo, utils::RemoteConnector,
 };
 use crate::{
     Error,
@@ -16,15 +16,13 @@ use crate::{
     },
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use futures::TryFutureExt;
 use ipnet::IpNet;
 use rand::seq::IndexedRandom;
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -39,7 +37,7 @@ mod stack;
 mod wireguard;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -57,7 +55,7 @@ pub struct HandlerOptions {
 }
 
 struct Inner {
-    dialer_chain: Vec<String>,
+    dialer_chain: Vec<crate::session::ProxyName>,
     device_manager: Arc<device::DeviceManager>,
     wg_handle: tokio::task::JoinHandle<()>,
     device_manager_handle: tokio::task::JoinHandle<()>,
@@ -252,7 +250,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -320,7 +318,7 @@ impl OutboundHandler for Handler {
         let socket = inner.device_manager.new_tcp_socket(remote).await;
         let chain = inner.dialer_chain.clone();
         let socket = Guarded::new(socket, inner);
-        Ok(Connected::via(Box::new(socket), self.name(), chain))
+        Ok(Connected::via(Box::new(socket), self, chain))
     }
 
     /// connect to remote target via UDP
@@ -340,7 +338,7 @@ impl OutboundHandler for Handler {
             .new_udp_socket(resolver)
             .await
             .with_guard(inner);
-        Ok(Connected::via(Box::new(socket), self.name(), chain))
+        Ok(Connected::via(Box::new(socket), self, chain))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -352,17 +350,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert(
-            "public-key".to_owned(),
-            Box::new(self.opts.public_key.to_string()) as _,
-        );
-        m
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            public_key: Some(self.opts.public_key.to_string()),
+            ..Default::default()
+        }
     }
 }
 
@@ -424,7 +419,7 @@ mod tests {
         let runner = get_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "wg".to_owned(),
+            name: "wg".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or("127.0.0.1".to_owned()),
             port: 10002,

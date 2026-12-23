@@ -4,10 +4,8 @@ use crate::{
 };
 use anyhow::anyhow;
 use bytes::{Buf, BufMut};
-use erased_serde::Serialize as ESerialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fmt::{Debug, Display, Formatter},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -518,32 +516,72 @@ pub struct Session {
     pub(crate) quality_run: u64,
 }
 
-pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
+pub(crate) type AttemptedProxies =
+    Arc<Mutex<Vec<(ProxyName, crate::proxy::OutboundType)>>>;
 
-/// A proxy as told apart in statistics: names are only unique per provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProxyRef {
-    /// Stable across restarts and reloads.
-    pub id: uuid::Uuid,
+/// Names a proxy or group. Two proxy providers can each have a proxy named
+/// "hk", so a name alone can't tell them apart. A plain string in the config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ProxyName {
     pub name: String,
-    /// The proxy provider it came from; `None` for the config's own proxies.
+    /// `None` for the config's own proxies and groups.
     pub provider: Option<String>,
-    pub proto: crate::proxy::OutboundType,
 }
 
-impl ProxyRef {
-    pub fn new(
-        name: &str,
-        provider: Option<&str>,
-        proto: crate::proxy::OutboundType,
-    ) -> Self {
-        let key = format!("{}\0{name}", provider.unwrap_or_default());
+impl ProxyName {
+    pub fn new(name: &str, provider: Option<&str>) -> Self {
         Self {
-            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
             name: name.to_owned(),
             provider: provider.map(str::to_owned),
-            proto,
         }
+    }
+}
+
+impl std::ops::Deref for ProxyName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Display for ProxyName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl From<ProxyName> for String {
+    fn from(proxy: ProxyName) -> Self {
+        proxy.name
+    }
+}
+
+impl PartialEq<&str> for ProxyName {
+    fn eq(&self, name: &&str) -> bool {
+        **self == **name
+    }
+}
+
+impl From<&str> for ProxyName {
+    fn from(name: &str) -> Self {
+        Self::new(name, None)
+    }
+}
+
+impl From<String> for ProxyName {
+    fn from(name: String) -> Self {
+        Self {
+            name,
+            provider: None,
+        }
+    }
+}
+
+impl<T: crate::proxy::OutboundHandler + ?Sized> From<&T> for ProxyName {
+    fn from(proxy: &T) -> Self {
+        proxy.identity().clone()
     }
 }
 
@@ -551,36 +589,21 @@ impl Session {
     pub(crate) fn record_proxy_attempt(
         &self,
         proxy: &dyn crate::proxy::OutboundHandler,
-        provider: Option<&str>,
     ) {
         self.connect_diagnostics.start_attempt();
+        let attempt = (proxy.identity().clone(), proxy.proto());
         let mut attempted = self
             .attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !attempted
-            .iter()
-            .any(|p| p.name == proxy.name() && p.provider.as_deref() == provider)
-        {
-            attempted.push(ProxyRef::new(proxy.name(), provider, proxy.proto()));
+        if !attempted.contains(&attempt) {
+            attempted.push(attempt);
         }
     }
 
-    /// The attempts that make up `chain`. A name tried more than once, as
-    /// after a retry, is the last attempt with it, since that one connected.
-    pub(crate) fn proxies_in_chain(&self, chain: &[String]) -> Vec<ProxyRef> {
-        let attempted = self
-            .attempted_proxies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        chain
-            .iter()
-            .filter_map(|name| attempted.iter().rev().find(|p| &p.name == name))
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
+    pub(crate) fn attempted_proxies(
+        &self,
+    ) -> Vec<(ProxyName, crate::proxy::OutboundType)> {
         self.attempted_proxies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -851,42 +874,52 @@ impl ConnectDiagnostics {
     }
 }
 
-impl Session {
-    pub fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send + Sync>> {
-        let mut rv = HashMap::new();
-        rv.insert("network".to_string(), Box::new(self.network) as _);
-        rv.insert("type".to_string(), Box::new(self.typ) as _);
-        rv.insert("sourceIP".to_string(), Box::new(self.source.ip()) as _);
-        rv.insert("sourcePort".to_string(), Box::new(self.source.port()) as _);
-        rv.insert("destinationIP".to_string(), {
-            let ip = self.resolved_ip.or(self.destination.ip());
-            let asn = self.asn.clone();
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMetadata {
+    network: Network,
+    #[serde(rename = "type")]
+    typ: Type,
+    #[serde(rename = "sourceIP")]
+    source_ip: IpAddr,
+    source_port: u16,
+    /// Followed by the ASN in parentheses, if known.
+    #[serde(rename = "destinationIP")]
+    destination_ip: String,
+    destination_port: u16,
+    host: String,
+    asn: Option<String>,
+    country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inbound_user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_path: Option<String>,
+}
 
-            let rv = match (ip, asn) {
+impl Session {
+    /// Describes the session in API responses.
+    pub fn metadata(&self) -> SessionMetadata {
+        let ip = self.resolved_ip.or(self.destination.ip());
+        SessionMetadata {
+            network: self.network,
+            typ: self.typ,
+            source_ip: self.source.ip(),
+            source_port: self.source.port(),
+            destination_ip: match (ip, &self.asn) {
                 (Some(ip), Some(asn)) => format!("{ip}({asn})"),
                 (Some(ip), None) => ip.to_string(),
-                (None, _) => "".to_string(),
-            };
-            Box::new(rv) as _
-        });
-        rv.insert(
-            "destinationPort".to_string(),
-            Box::new(self.destination.port()) as _,
-        );
-        rv.insert("host".to_string(), Box::new(self.destination.host()) as _);
-        rv.insert("asn".to_string(), Box::new(self.asn.clone()) as _);
-        rv.insert("country".to_string(), Box::new(self.country.clone()) as _);
-        if let Some(ref user) = self.inbound_user {
-            rv.insert("inboundUser".to_string(), Box::new(user.clone()) as _);
+                (None, _) => String::new(),
+            },
+            destination_port: self.destination.port(),
+            host: self.destination.host(),
+            asn: self.asn.clone(),
+            country: self.country.clone(),
+            inbound_user: self.inbound_user.clone(),
+            process: self.process.as_ref().map(|x| x.name.clone()),
+            process_path: self.process.as_ref().map(|x| x.path.clone()),
         }
-        if let Some(process) = &self.process {
-            rv.insert("process".to_string(), Box::new(process.name.clone()) as _);
-            rv.insert(
-                "processPath".to_string(),
-                Box::new(process.path.clone()) as _,
-            );
-        }
-        rv
     }
 }
 
@@ -967,27 +1000,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_retried_name_counts_its_last_attempt() {
-        let attempt = |name: &str, provider: &str| {
-            ProxyRef::new(
-                name,
-                Some(provider),
-                crate::proxy::OutboundType::Shadowsocks,
-            )
-        };
-        let sess = Session::default();
-        sess.attempted_proxies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend([
-                attempt("hk", "a"),
-                attempt("other", "a"),
-                attempt("hk", "b"),
-            ]);
+    fn metadata_json_keeps_its_fields() -> anyhow::Result<()> {
+        let mut json = serde_json::to_value(Session::default().metadata())?;
+        let expected = serde_json::json!({
+            "network": "Tcp",
+            "type": "Http",
+            "sourceIP": "0.0.0.0",
+            "sourcePort": 0,
+            "destinationIP": "0.0.0.0",
+            "destinationPort": 0,
+            "host": "0.0.0.0",
+            "asn": null,
+            "country": null,
+        });
+        assert_eq!(json, expected);
+
+        json = serde_json::to_value(
+            Session {
+                network: Network::Udp,
+                destination: SocksAddr::Domain("a.test".into(), 53),
+                resolved_ip: Some("192.0.2.1".parse()?),
+                asn: Some("TEST".into()),
+                country: Some("ZZ".into()),
+                inbound_user: Some("user".into()),
+                process: Some(
+                    ProcessInfo {
+                        pid: 1,
+                        name: "curl".into(),
+                        path: "/usr/bin/curl".into(),
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+            .metadata(),
+        )?;
         assert_eq!(
-            sess.proxies_in_chain(&["hk".to_owned()]),
-            [attempt("hk", "b")]
+            json,
+            serde_json::json!({
+                "network": "Udp",
+                "type": "Http",
+                "sourceIP": "0.0.0.0",
+                "sourcePort": 0,
+                "destinationIP": "192.0.2.1(TEST)",
+                "destinationPort": 53,
+                "host": "a.test",
+                "asn": "TEST",
+                "country": "ZZ",
+                "inboundUser": "user",
+                "process": "curl",
+                "processPath": "/usr/bin/curl",
+            })
         );
+        Ok(())
     }
 
     #[test]

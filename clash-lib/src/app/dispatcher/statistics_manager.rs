@@ -17,12 +17,15 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
-use super::proxy_quality::ProxyQualityStats;
+use super::proxy_quality::{
+    LiveTraffic, ProxyQualityHistory, ProxyQualityReport, ProxyQualityStats,
+};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::FailureReason,
     session::{
-        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
+        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyName, Session,
+        SessionMetadata,
     },
 };
 
@@ -64,8 +67,8 @@ pub struct UserTraffic {
 pub struct TrackerInfo {
     #[serde(rename = "id")]
     pub uuid: uuid::Uuid,
-    #[serde(rename = "metadata")]
-    pub session: HashMap<String, Box<dyn erased_serde::Serialize + Send + Sync>>,
+    /// Filled in snapshots only.
+    pub metadata: Option<SessionMetadata>,
     #[serde(rename = "upload")]
     pub upload_total: AtomicU64,
     #[serde(rename = "download")]
@@ -96,7 +99,7 @@ pub struct TrackerInfo {
     pub(crate) last_activity: AtomicU64,
     /// The proxies of `proxy_chain`, as told apart in quality statistics.
     #[serde(skip)]
-    pub(crate) quality_proxies: Vec<ProxyRef>,
+    pub(crate) quality_proxies: Vec<(ProxyName, crate::proxy::OutboundType)>,
 }
 
 /// Key durations of a connection, so lists can be sorted without fetching
@@ -508,6 +511,57 @@ impl Manager {
         &self.proxy_quality
     }
 
+    /// Proxy quality with the traffic of open connections added.
+    pub(crate) fn proxy_quality_report(&self) -> ProxyQualityReport {
+        // Held while reading the totals, so a closing connection is counted
+        // once: either open here or already folded in by `untrack`.
+        let connections = self.lock_connections();
+        self.proxy_quality
+            .report(|run| Self::open_traffic(&connections, run, None))
+    }
+
+    pub(crate) fn proxy_quality_history(
+        &self,
+        proxy: &ProxyName,
+    ) -> Option<ProxyQualityHistory> {
+        let connections = self.lock_connections();
+        self.proxy_quality.history(proxy, |run| {
+            Self::open_traffic(&connections, run, Some(proxy))
+        })
+    }
+
+    fn lock_connections(&self) -> std::sync::MutexGuard<'_, ConnectionMap> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Traffic of open connections in `run`, for `only` if given.
+    fn open_traffic<'a>(
+        connections: &'a ConnectionMap,
+        run: u64,
+        only: Option<&ProxyName>,
+    ) -> LiveTraffic<'a> {
+        let mut live = LiveTraffic::new();
+        for (info, _) in connections.values() {
+            if info.session_holder.quality_run != run {
+                continue;
+            }
+            let upload = info.upload_total.load(Ordering::Acquire);
+            let download = info.download_total.load(Ordering::Acquire);
+            for (proxy, _) in &info.quality_proxies {
+                if only.is_some_and(|only| only != proxy) {
+                    continue;
+                }
+                let entry = live.entry(proxy).or_default();
+                entry.upload += upload;
+                entry.download += download;
+                entry.connections += 1;
+            }
+        }
+        live
+    }
+
     fn publish_event(
         &self,
         event_type: &'static str,
@@ -707,14 +761,17 @@ impl Manager {
             .closed_flows
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let removed = self
-            .connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        let Some((info, _)) = removed else {
+        let mut connections = self.lock_connections();
+        let Some((info, _)) = connections.remove(&id) else {
             return;
         };
+        self.proxy_quality.record_closed(
+            info.session_holder.quality_run,
+            &info.quality_proxies,
+            info.upload_total.load(Ordering::Acquire),
+            info.download_total.load(Ordering::Acquire),
+        );
+        drop(connections);
 
         let upload = info.user_upload.swap(0, Ordering::AcqRel);
         let download = info.user_download.swap(0, Ordering::AcqRel);
@@ -983,7 +1040,7 @@ impl Manager {
                 proxy_chain: t.proxy_chain.clone(),
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
-                session: t.session_holder.as_map(),
+                metadata: Some(t.session_holder.metadata()),
                 timings: t
                     .session_holder
                     .connect_diagnostics
@@ -1365,25 +1422,68 @@ mod tests {
             quality_run: mgr.proxy_quality().run(),
             ..Default::default()
         };
-        let proxy =
-            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        let proxy = ProxyName::from("p");
         sess.attempted_proxies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(proxy.clone());
+            .push((proxy.clone(), crate::proxy::OutboundType::Shadowsocks));
         mgr.proxy_quality().start_run("new");
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         mgr.record_failed_connection(&sess, &refused);
-        assert!(mgr.proxy_quality().history(proxy.id).is_none());
+        assert!(mgr.proxy_quality_history(&proxy).is_none());
 
         sess.quality_run = mgr.proxy_quality().run();
         mgr.record_failed_connection(&sess, &refused);
         assert_eq!(
-            mgr.proxy_quality()
-                .history(proxy.id)
-                .map(|h| h.proxy.failures),
+            mgr.proxy_quality_history(&proxy).map(|h| h.proxy.failures),
             Some(1)
         );
+    }
+
+    #[tokio::test]
+    async fn proxy_traffic_counts_open_and_closed_connections_once() {
+        let mgr = Manager::new();
+        mgr.proxy_quality().start_run("run");
+        let proxy = ProxyName::from("p");
+        let open = |upload, download| {
+            let info = Arc::new(TrackerInfo {
+                uuid: uuid::Uuid::new_v4(),
+                session_holder: Session {
+                    quality_run: mgr.proxy_quality().run(),
+                    ..Default::default()
+                },
+                quality_proxies: vec![(
+                    proxy.clone(),
+                    crate::proxy::OutboundType::Shadowsocks,
+                )],
+                ..Default::default()
+            });
+            info.upload_total.store(upload, Ordering::Release);
+            info.download_total.store(download, Ordering::Release);
+            let (close, _closed) = tokio::sync::oneshot::channel();
+            mgr.track(info.clone(), close);
+            info.uuid
+        };
+        let traffic = || {
+            mgr.proxy_quality_history(&proxy).map(|h| {
+                (
+                    h.proxy.upload_total,
+                    h.proxy.download_total,
+                    h.proxy.active_connections,
+                )
+            })
+        };
+
+        let first = open(10, 100);
+        open(1, 2);
+        assert_eq!(traffic(), Some((11, 102, 2)));
+        mgr.untrack(first);
+        assert_eq!(traffic(), Some((11, 102, 1)));
+
+        // The open connection from the earlier run is left out.
+        mgr.proxy_quality().start_run("next");
+        open(5, 5);
+        assert_eq!(traffic(), Some((5, 5, 1)));
     }
 
     #[test]
@@ -1417,12 +1517,12 @@ mod tests {
             )
         };
 
-        sess.record_proxy_attempt(&proxy, None);
+        sess.record_proxy_attempt(&proxy);
         fail(TcpConnect, std::io::ErrorKind::ConnectionRefused.into());
         fail(OutboundConnect, std::io::Error::other("failed"));
         assert_eq!(failure().failure_stage, Some(TcpConnect));
 
-        sess.record_proxy_attempt(&proxy, None);
+        sess.record_proxy_attempt(&proxy);
         fail(OutboundConnect, std::io::Error::other("all failed"));
         assert_eq!(failure().failure_stage, Some(OutboundConnect));
         assert_eq!(failure().failure_reason, FailureReason::Other);
