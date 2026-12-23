@@ -521,7 +521,8 @@ impl Manager {
         // Held while reading the totals, so a closing connection is counted
         // once: either open here or already folded in by `untrack`.
         let connections = self.lock_connections();
-        self.proxy_quality.report(&self.open_traffic(&connections))
+        self.proxy_quality
+            .report(|run| Self::open_traffic(&connections, run, None))
     }
 
     pub(crate) fn proxy_quality_history(
@@ -529,8 +530,9 @@ impl Manager {
         proxy_id: uuid::Uuid,
     ) -> Option<ProxyQualityHistory> {
         let connections = self.lock_connections();
-        self.proxy_quality
-            .history(proxy_id, &self.open_traffic(&connections))
+        self.proxy_quality.history(proxy_id, |run| {
+            Self::open_traffic(&connections, run, Some(proxy_id))
+        })
     }
 
     fn lock_connections(&self) -> std::sync::MutexGuard<'_, ConnectionMap> {
@@ -539,8 +541,12 @@ impl Manager {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open_traffic(&self, connections: &ConnectionMap) -> LiveTraffic {
-        let run = self.proxy_quality.run();
+    /// Traffic of open connections in `run`, for `only` if given.
+    fn open_traffic(
+        connections: &ConnectionMap,
+        run: u64,
+        only: Option<uuid::Uuid>,
+    ) -> LiveTraffic {
         let mut live = LiveTraffic::new();
         for (info, _) in connections.values() {
             if info.session_holder.quality_run != run {
@@ -549,6 +555,9 @@ impl Manager {
             let upload = info.upload_total.load(Ordering::Acquire);
             let download = info.download_total.load(Ordering::Acquire);
             for proxy in &info.quality_proxies {
+                if only.is_some_and(|id| id != proxy.id) {
+                    continue;
+                }
                 let entry = live.entry(proxy.id).or_default();
                 entry.upload += upload;
                 entry.download += download;
