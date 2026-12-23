@@ -21,11 +21,15 @@ use crate::{
     app::{
         api::{
             AppState,
-            handlers::{ApiError, Message, proxy::test_delay, utils::DelayRequest},
+            handlers::{
+                ApiError, Message, proxy::test_delay, rule::RulesResponse,
+                utils::DelayRequest,
+            },
         },
-        outbound::manager::ThreadSafeOutboundManager,
+        outbound::manager::{ProxyEntry, ThreadSafeOutboundManager},
         remote_content_manager::providers::{
-            proxy_provider::ArcProxyProvider, rule_provider::ThreadSafeRuleProvider,
+            ProviderInfo, proxy_provider::ArcProxyProvider,
+            rule_provider::ThreadSafeRuleProvider,
         },
         router::ArcRouter,
     },
@@ -74,24 +78,31 @@ pub fn routes(
         .with_state(state)
 }
 
+#[derive(Serialize)]
+struct ProvidersResponse<T> {
+    providers: HashMap<String, T>,
+}
+
+#[derive(Serialize)]
+struct ProxyProviderEntry {
+    #[serde(flatten)]
+    info: ProviderInfo,
+    proxies: Vec<ProxyEntry>,
+}
+
 async fn get_providers(State(state): State<ProviderState>) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
-    let mut res = HashMap::new();
-
     let mut providers = HashMap::new();
-
     for (name, p) in outbound_manager.get_proxy_providers() {
         let proxies = p.proxies().await;
         let proxies = futures::future::join_all(
             proxies.iter().map(|x| outbound_manager.get_proxy(x)),
-        );
-        let mut m = p.as_map().await;
-        m.insert("proxies".to_owned(), Box::new(proxies.await));
-        providers.insert(name, m);
+        )
+        .await;
+        let info = p.info().await;
+        providers.insert(name, ProxyProviderEntry { info, proxies });
     }
-
-    res.insert("providers".to_owned(), providers);
-    axum::response::Json(res)
+    Json(ProvidersResponse { providers })
 }
 
 #[derive(Deserialize)]
@@ -120,7 +131,7 @@ async fn find_proxy_provider_by_name(
 async fn get_provider(
     Extension(provider): Extension<ArcProxyProvider>,
 ) -> impl IntoResponse {
-    axum::response::Json(provider.as_map().await)
+    Json(provider.info().await)
 }
 
 async fn update_provider(
@@ -187,7 +198,7 @@ async fn get_proxy(
     State(state): State<ProviderState>,
 ) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
-    axum::response::Json(outbound_manager.get_proxy(&proxy).await)
+    Json(outbound_manager.get_proxy(&proxy).await)
 }
 
 async fn get_proxy_delay(
@@ -244,11 +255,9 @@ async fn get_rule_providers(
 ) -> impl IntoResponse {
     let mut providers = HashMap::new();
     for (name, p) in state.router().get_rule_providers() {
-        providers.insert(name.clone(), p.as_map().await);
+        providers.insert(name.clone(), p.info().await);
     }
-    let mut res = HashMap::new();
-    res.insert("providers", providers);
-    axum::response::Json(res)
+    Json(ProvidersResponse { providers })
 }
 
 #[derive(Deserialize)]
@@ -260,7 +269,7 @@ async fn get_rule_provider(
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(state.provider(&provider_name)?.as_map().await))
+    Ok(Json(state.provider(&provider_name)?.info().await))
 }
 
 async fn update_rule_provider(
@@ -288,7 +297,7 @@ async fn get_rule_provider_rules(
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> Result<impl IntoResponse, ApiError> {
     let rules = state.provider(&provider_name)?.list_rules(500).await;
-    Ok(Json(HashMap::from([("rules", rules)])))
+    Ok(Json(RulesResponse { rules }))
 }
 
 #[derive(Deserialize)]

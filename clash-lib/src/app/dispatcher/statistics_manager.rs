@@ -22,6 +22,7 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     session::{
         ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
+        SessionMetadata,
     },
 };
 
@@ -63,8 +64,8 @@ pub struct UserTraffic {
 pub struct TrackerInfo {
     #[serde(rename = "id")]
     pub uuid: uuid::Uuid,
-    #[serde(rename = "metadata")]
-    pub session: HashMap<String, Box<dyn erased_serde::Serialize + Send + Sync>>,
+    /// Filled in snapshots only.
+    pub metadata: Option<SessionMetadata>,
     #[serde(rename = "upload")]
     pub upload_total: AtomicU64,
     #[serde(rename = "download")]
@@ -993,7 +994,7 @@ impl Manager {
                 proxy_chain: t.proxy_chain.clone(),
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
-                session: t.session_holder.as_map(),
+                metadata: Some(t.session_holder.metadata()),
                 timings: t
                     .session_holder
                     .connect_diagnostics

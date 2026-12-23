@@ -15,8 +15,6 @@ use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
     PlainProxyAPIResponse,
 };
-use erased_serde::Serialize as ErasedSerialize;
-use std::collections::HashMap;
 
 use tor_rtcompat::RuntimeSubstExt as _;
 
@@ -180,9 +178,4 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
-impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        HashMap::new()
-    }
-}
+impl PlainProxyAPIResponse for Handler {}
