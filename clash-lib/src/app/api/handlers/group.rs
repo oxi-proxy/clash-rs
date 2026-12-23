@@ -21,7 +21,10 @@ use crate::{
     app::{
         api::{
             AppState,
-            handlers::utils::{DelayRequest, group_url_test},
+            handlers::{
+                ApiError,
+                utils::{DelayRequest, group_url_test},
+            },
         },
         outbound::manager::ThreadSafeOutboundManager,
     },
@@ -73,21 +76,22 @@ async fn find_group_by_name(
     Path(name): Path<String>,
     mut req: Request<axum::body::Body>,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     let outbound_manager = state.outbound_manager();
     match outbound_manager.get_outbound(&name).await {
         Some(proxy) if proxy.try_as_group_handler().is_some() => {
             req.extensions_mut().insert(outbound_manager);
             req.extensions_mut().insert(proxy);
-            next.run(req).await
+            Ok(next.run(req).await)
         }
-        Some(_) => (
+        Some(_) => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             format!("proxy {name} is not a group"),
-        )
-            .into_response(),
-        None => (StatusCode::NOT_FOUND, format!("group {name} not found"))
-            .into_response(),
+        )),
+        None => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("group {name} not found"),
+        )),
     }
 }
 
@@ -96,14 +100,12 @@ async fn get_group_delay(
     Extension(outbound_manager): Extension<ThreadSafeOutboundManager>,
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(q): Query<DelayRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<HashMap<String, u128>>, ApiError> {
     let timeout = Duration::from_millis(q.timeout.into());
     let name = proxy.name().to_owned();
 
-    match group_url_test(&outbound_manager, proxy, &q.url, timeout).await {
-        Ok((actual, _)) => {
-            Json(HashMap::from([(name, actual.as_millis())])).into_response()
-        }
-        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
-    }
+    let (actual, _) = group_url_test(&outbound_manager, proxy, &q.url, timeout)
+        .await
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+    Ok(Json(HashMap::from([(name, actual.as_millis())])))
 }
