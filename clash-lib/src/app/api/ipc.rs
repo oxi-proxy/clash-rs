@@ -20,8 +20,10 @@ fn claim_pipe(
 ) -> crate::Result<(Option<NamedPipeServer>, std::sync::Arc<()>)> {
     use std::sync::{Arc, PoisonError, Weak};
 
+    // Windows ignores the case of the name.
+    let name = path.to_lowercase();
     let mut pipes = OPEN_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
-    let open = pipes.get(path).and_then(Weak::upgrade);
+    let open = pipes.get(&name).and_then(Weak::upgrade);
     let first = match create_named_pipe_with_security(path, true, sddl) {
         Ok(server) => Some(server),
         // The client asking for this restart may still hold the pipe.
@@ -33,7 +35,7 @@ fn claim_pipe(
     };
     let open = open.unwrap_or_default();
     pipes.retain(|_, entry| entry.strong_count() > 0);
-    pipes.insert(path.to_string(), Arc::downgrade(&open));
+    pipes.insert(name, Arc::downgrade(&open));
     Ok((first, open))
 }
 
@@ -497,19 +499,20 @@ mod tests {
         let path = test_pipe_path("clash_test_restart");
         let foreign =
             create_named_pipe_with_security(path, true, c"D:(A;;GA;;;WD)")?;
-        let serve = || async {
+        let serve = async |path: &str| {
             let closing = CancellationToken::new();
             let server =
                 serve_ipc(test_router(), path, None, closing.clone()).await?;
             anyhow::Ok((closing, tokio::spawn(server)))
         };
-        assert!(serve().await.is_err(), "taken by someone else");
+        assert!(serve(path).await.is_err(), "taken by someone else");
         drop(foreign);
 
-        let (closing, first) = serve().await?;
+        let (closing, first) = serve(path).await?;
         let client = open_pipe(path).await?;
         closing.cancel();
-        let (_closing, second) = serve().await?;
+        // The case of the name does not matter.
+        let (_closing, second) = serve(&path.replace("clash", "CLASH")).await?;
         drop(client);
         first.await??;
         wait_for_pipe(path).await?;
@@ -527,7 +530,7 @@ mod tests {
             }
         })
         .await?;
-        assert!(serve().await.is_err(), "taken by someone else again");
+        assert!(serve(path).await.is_err(), "taken by someone else again");
         Ok(())
     }
 

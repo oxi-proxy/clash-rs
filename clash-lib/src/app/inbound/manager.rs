@@ -233,30 +233,29 @@ impl InboundManager {
         let _restart = self.restart_lock.lock().await;
         // Wait for the stopped tasks to exit so their sockets are closed
         // before rebinding; they stay listed until then.
-        loop {
-            {
-                let mut stopping = self.stopping.lock().unwrap();
-                stopping.retain(|(_, task)| task.is_running());
-                if stopping.is_empty() {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let bound = {
+        let bound = loop {
             let mut listeners = self.static_listeners.write().await;
             // Checked under the lock: they may have been joined already.
             if self.cancellation_token.is_cancelled() {
                 return Vec::new();
             }
-            listeners
+            let stopped = {
+                let mut stopping = self.stopping.lock().unwrap();
+                stopping.retain(|(_, task)| task.is_running());
+                stopping.is_empty()
+            };
+            if !stopped {
+                drop(listeners);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            break listeners
                 .iter_mut()
                 .filter(|(_, entry)| !entry.is_running())
                 .map(|(opts, entry)| {
                     entry.spawn(opts, &self.ctx, &self.cancellation_token)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
         };
         let failures = futures::future::join_all(bound).await;
         failures.into_iter().flatten().flatten().collect()

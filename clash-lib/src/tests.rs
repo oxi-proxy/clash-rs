@@ -716,12 +716,20 @@ async fn reload_reports_failures_and_ends_old_api_connections() -> anyhow::Resul
     let mut broken = config(taken, "old");
     broken["mixed-port"] = taken.port().into();
     broken["bind-address"] = "127.0.0.1".into();
+    broken["external-controller-cors"] =
+        serde_json::json!({"allow-origins": ["https://new.test"]});
     let (status, message) = reload(broken).await?;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     for part in ["MIXED-IN", "TCP API server"] {
         assert!(message.contains(part), "{message}");
     }
     assert_eq!(get("old").await?, StatusCode::OK);
+    let request = client.get(&configs).bearer_auth("old");
+    let response = request.header("origin", "https://new.test").send().await?;
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "https://new.test"
+    );
 
     let mut request = format!("ws://{api}/logs").into_client_request()?;
     request
