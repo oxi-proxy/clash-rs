@@ -574,22 +574,23 @@ pub async fn start(
                     current_controller_cfg = new_controller_cfg;
                     failures.extend(api_failures);
                 } else {
-                    // Without an API nothing could correct the config. A
-                    // secret or origins that this config replaced stay
-                    // invalid, and MCP that it disabled stays off.
-                    warn!("restoring the previous controller settings");
-                    if new_controller_cfg
-                        .secret
-                        .as_ref()
-                        .is_some_and(|s| !s.is_empty())
-                    {
-                        current_controller_cfg.secret = new_controller_cfg.secret;
-                    }
-                    if new_controller_cfg.cors_allow_origins.is_some() {
-                        current_controller_cfg.cors_allow_origins =
-                            new_controller_cfg.cors_allow_origins;
-                    }
-                    current_controller_cfg.mcp &= new_controller_cfg.mcp;
+                    // Without an API nothing could correct the config. Only
+                    // the addresses are restored: who has access follows the
+                    // new config, and is never wider than before if unset.
+                    warn!("restoring the previous controller addresses");
+                    let old = current_controller_cfg;
+                    current_controller_cfg = config::internal::config::Controller {
+                        external_controller: old.external_controller,
+                        external_controller_ipc: old.external_controller_ipc,
+                        secret: new_controller_cfg
+                            .secret
+                            .filter(|s| !s.is_empty())
+                            .or(old.secret),
+                        cors_allow_origins: new_controller_cfg
+                            .cors_allow_origins
+                            .or(old.cors_allow_origins.map(|_| Vec::new())),
+                        ..new_controller_cfg
+                    };
                     failures.extend(api_failures);
                     api_runner.shutdown();
                     api_runner.join().await;
