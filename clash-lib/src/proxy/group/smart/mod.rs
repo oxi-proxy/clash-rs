@@ -344,7 +344,7 @@ impl Handler {
                 score += delay * 0.1 * bandwidth_weight;
             }
 
-            let sticky = alive && last_used == Some(name);
+            let sticky = alive && stickiness > 0.0 && last_used == Some(name);
             if sticky {
                 score *= 1.0 - stickiness;
             }
@@ -381,7 +381,7 @@ impl Handler {
             .collect();
         let reason = match candidates.first() {
             None => "no_candidates",
-            Some(best) if !best.alive => "no_healthy_candidate",
+            Some(_) if candidates.iter().all(|c| !c.alive) => "no_healthy_candidate",
             Some(best) if best.sticky => "site_preference",
             Some(_) => "lowest_score",
         };
@@ -583,7 +583,9 @@ impl Handler {
     }
 
     /// At most one event of each type per group every few seconds, so a
-    /// failing member cannot flood the event stream.
+    /// failing member cannot flood the event stream. Events are dropped by
+    /// type, so a start may appear without its end, or an end without its
+    /// start.
     fn publish_retry(
         &self,
         event_type: &'static str,
@@ -928,6 +930,37 @@ mod selection_tests {
             .map(|c| c.name.as_str())
             .collect();
         assert_eq!(names, ["fast"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_reason_reflects_stickiness_and_health() -> anyhow::Result<()> {
+        let unsticky = group(Some(0.0)).await;
+        unsticky.record_success("fast", SITE, None, 50.0).await;
+        let decision = unsticky.decision(&session()).await;
+        assert_eq!(decision.selected.as_deref(), Some("fast"));
+        assert_eq!(decision.reason, "lowest_score");
+
+        // Penalties make the dead member win over the healthy one.
+        let group = group(None).await;
+        let members = group.get_proxies().await;
+        group
+            .proxy_health
+            .report_alive(&members[1], false, None)
+            .await;
+        for _ in 0..16 {
+            group.record_failure("slow", "other.test", None).await;
+        }
+        let decision = group.decision(&session()).await;
+        assert_eq!(decision.selected.as_deref(), Some("fast"));
+        assert_eq!(decision.reason, "lowest_score");
+
+        group
+            .proxy_health
+            .report_alive(&members[0], false, None)
+            .await;
+        let decision = group.decision(&session()).await;
+        assert_eq!(decision.reason, "no_healthy_candidate");
         Ok(())
     }
 

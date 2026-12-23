@@ -109,7 +109,9 @@ async fn get_group_delay(
     }
 }
 
-/// Why a smart group picks the proxy it picks for a destination.
+/// Why a smart group picks the proxy it picks for a destination, when a rule
+/// sends the connection to the group itself. Behind another hop of a relay,
+/// a group only considers members that can connect through that hop.
 async fn get_smart_decision(
     Extension(proxy): Extension<AnyOutboundHandler>,
     Query(target): Query<TargetQuery>,

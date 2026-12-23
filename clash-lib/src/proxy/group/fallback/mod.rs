@@ -53,26 +53,12 @@ impl Handler {
         for (index, proxy) in proxies.iter().enumerate() {
             if self.proxy_health.alive(proxy).await {
                 if publish_event {
-                    self.track_degradation(index, proxy.name());
-                }
-                if publish_event && index > 0 {
-                    self.proxy_health.publish_event_rate_limited(
-                        format!("proxy.fallback:{}", self.group.name),
-                        "proxy.fallback_selected",
-                        crate::app::events::EventSeverity::Warning,
-                        serde_json::json!({
-                            "group": self.group.name,
-                            "selected": proxy.name(),
-                            "skippedUnhealthy": index,
-                        }),
-                    );
+                    self.track_selection(index, proxy.name());
                 }
                 return Some(proxy.clone());
             }
         }
         if publish_event && let Some(proxy) = proxies.first() {
-            // Every member is down: still degraded, whichever gets the traffic.
-            self.track_degradation(usize::MAX, proxy.name());
             self.proxy_health.publish_event_rate_limited(
                 format!("proxy.fallback:{}", self.group.name),
                 "proxy.fallback_selected",
@@ -87,9 +73,10 @@ impl Handler {
         proxies.first().cloned()
     }
 
-    /// Publishes `proxy.fallback_recovered` when connections return to the
-    /// first member after going elsewhere.
-    fn track_degradation(&self, index: usize, selected: &str) {
+    /// Publishes `proxy.fallback_selected` for a healthy member other than the
+    /// first, and `proxy.fallback_recovered` when connections return to the
+    /// first. Both under the lock, so events keep the order of the changes.
+    fn track_selection(&self, index: usize, selected: &str) {
         let mut degraded =
             self.degraded.lock().unwrap_or_else(PoisonError::into_inner);
         if index > 0 {
@@ -102,12 +89,21 @@ impl Handler {
                     });
                 }
             }
+            self.proxy_health.publish_event_rate_limited(
+                format!("proxy.fallback:{}", self.group.name),
+                "proxy.fallback_selected",
+                crate::app::events::EventSeverity::Warning,
+                serde_json::json!({
+                    "group": self.group.name,
+                    "selected": selected,
+                    "skippedUnhealthy": index,
+                }),
+            );
             return;
         }
         let Some(recovered) = degraded.take() else {
             return;
         };
-        drop(degraded);
         self.proxy_health.publish_event_rate_limited(
             format!("proxy.fallback_recovered:{}", self.group.name),
             "proxy.fallback_recovered",
@@ -200,6 +196,15 @@ mod tests {
                 .filter(|e| e.event_type == "proxy.fallback_recovered")
                 .collect::<Vec<_>>()
         };
+
+        // With every member down, connections stay on the first one.
+        for alive in [false, true] {
+            for proxy in &proxies {
+                health.report_alive(proxy, alive, None).await;
+            }
+            group.pick(&Session::default(), false).await;
+        }
+        assert!(recovered().is_empty());
 
         health.report_alive(&proxies[0], false, None).await;
         group.pick(&Session::default(), false).await;
