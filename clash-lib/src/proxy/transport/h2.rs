@@ -12,10 +12,10 @@ use std::{
 use tracing::error;
 
 use super::{
-    Transport,
+    Transport, h2_io_error,
     message_io::{Duplex, MAX_WRITE, MessageIo},
 };
-use crate::{common::errors::map_io_error, proxy::AnyStream};
+use crate::proxy::AnyStream;
 
 pub struct Client {
     pub hosts: Vec<String>,
@@ -61,7 +61,9 @@ impl Client {
             }
         }
 
-        Ok(request.body(()).expect("build req"))
+        request
+            .body(())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 }
 
@@ -69,17 +71,17 @@ impl Client {
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
         let (mut client, h2) =
-            h2::client::handshake(stream).await.map_err(map_io_error)?;
+            h2::client::handshake(stream).await.map_err(h2_io_error)?;
         let req = self.req()?;
         let (resp, send_stream) =
-            client.send_request(req, false).map_err(map_io_error)?;
+            client.send_request(req, false).map_err(h2_io_error)?;
         tokio::spawn(async move {
             if let Err(e) = h2.await {
                 error!("h2 error: {}", e);
             }
         });
 
-        let recv_stream = resp.await.map_err(map_io_error)?.into_body();
+        let recv_stream = resp.await.map_err(h2_io_error)?.into_body();
 
         Ok(Box::new(Http2Stream::new(recv_stream, send_stream)))
     }
