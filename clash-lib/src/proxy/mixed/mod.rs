@@ -6,7 +6,7 @@ use crate::{
 };
 
 use super::{http, inbound::InboundHandlerTrait, socks};
-use crate::common::errors::new_io_error;
+use crate::common::errors::ProxyError;
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -151,6 +151,6 @@ impl InboundHandlerTrait for MixedInbound {
     }
 
     async fn listen_udp(&self) -> std::io::Result<()> {
-        Err(new_io_error("UDP is not supported"))
+        Err(ProxyError::Unsupported("UDP".into()).into())
     }
 }

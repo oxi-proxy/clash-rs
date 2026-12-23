@@ -150,6 +150,10 @@ pub enum ProxyError {
     /// ShadowTLS check.
     #[error("tls handshake failed: {0}")]
     Tls(String),
+    /// A malformed message reported by a library, e.g. a WebSocket or gRPC
+    /// decoding error.
+    #[error(transparent)]
+    MalformedData(Box<dyn Error + Send + Sync>),
     #[error("{0} timed out")]
     Timeout(&'static str),
     #[error("target resolution failed")]
@@ -164,6 +168,8 @@ pub enum ProxyError {
     Cancelled(&'static str),
     #[error("no outbound selected")]
     NoOutbound,
+    #[error("REJECT")]
+    Rejected,
 }
 
 impl ProxyError {
@@ -173,13 +179,16 @@ impl ProxyError {
             Self::Io(err) => Some(FailureReason::of(err)),
             Self::General(_)
             | Self::InvalidUrl(_)
+            | Self::NoOutbound
             | Self::Unsupported(_)
             | Self::InvalidConfig(_)
-            | Self::NoOutbound => None,
+            | Self::Rejected => None,
             Self::AuthenticationFailed(_) => {
                 Some(FailureReason::AuthenticationFailed)
             }
-            Self::Protocol(_) => Some(FailureReason::ProtocolError),
+            Self::Protocol(_) | Self::MalformedData(_) => {
+                Some(FailureReason::ProtocolError)
+            }
             Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
             Self::Cancelled(_) => Some(FailureReason::Cancelled),
@@ -188,22 +197,25 @@ impl ProxyError {
             }
         }
     }
+
+    fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Unsupported(_) => io::ErrorKind::Unsupported,
+            Self::InvalidConfig(_) | Self::InvalidUrl(_) => {
+                io::ErrorKind::InvalidInput
+            }
+            err => err
+                .reason()
+                .map_or(io::ErrorKind::Other, FailureReason::io_kind),
+        }
+    }
 }
 
 impl From<ProxyError> for io::Error {
     fn from(err: ProxyError) -> Self {
         match err {
             ProxyError::Io(err) => err,
-            err => {
-                let kind = match &err {
-                    ProxyError::Unsupported(_) => io::ErrorKind::Unsupported,
-                    ProxyError::InvalidConfig(_) => io::ErrorKind::InvalidInput,
-                    err => err
-                        .reason()
-                        .map_or(io::ErrorKind::Other, FailureReason::io_kind),
-                };
-                io::Error::new(kind, err)
-            }
+            err => io::Error::new(err.io_kind(), err),
         }
     }
 }
