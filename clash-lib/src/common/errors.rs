@@ -146,6 +146,10 @@ pub enum ProxyError {
     AuthenticationFailed(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// A TLS-layer failure that is not a `rustls::Error`, e.g. a REALITY or
+    /// ShadowTLS check.
+    #[error("tls handshake failed: {0}")]
+    Tls(String),
     #[error("{0} timed out")]
     Timeout(&'static str),
     #[error("target resolution failed")]
@@ -165,6 +169,7 @@ impl ProxyError {
                 Some(FailureReason::AuthenticationFailed)
             }
             Self::Protocol(_) => Some(FailureReason::ProtocolError),
+            Self::Tls(_) => Some(FailureReason::TlsFailed),
             Self::Timeout(_) => Some(FailureReason::Timeout),
             Self::TargetResolution => Some(FailureReason::DnsNoAnswer),
         }
@@ -196,7 +201,8 @@ pub fn map_io_error<T>(err: T) -> io::Error
 where
     T: Into<anyhow::Error> + Send,
 {
-    io::Error::other(format!("{:?}", anyhow::anyhow!(err)))
+    let err: Box<dyn Error + Send + Sync> = err.into().into();
+    io::Error::other(err)
 }
 
 #[macro_export]
@@ -263,6 +269,12 @@ mod tests {
 
         let context = anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut))
             .context("dialing");
+        assert_eq!(
+            reason(map_io_error(anyhow::Error::new(io::Error::from(
+                io::ErrorKind::TimedOut
+            )))),
+            FailureReason::Timeout
+        );
         assert_eq!(FailureReason::of(context.as_ref()), FailureReason::Timeout);
     }
 
