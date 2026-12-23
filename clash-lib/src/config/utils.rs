@@ -1,5 +1,4 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize, de::Error as _};
+use serde::{Deserialize, Serialize};
 
 use std::{fmt::Display, str::FromStr};
 
@@ -80,6 +79,9 @@ pub fn deserialize_reserved<'de, D>(d: D) -> Result<Option<[u8; 3]>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::de::Error as _;
+
     #[derive(Deserialize)]
     #[serde(untagged, expecting = "expected 3 bytes, as a list or in base64")]
     enum Reserved {
