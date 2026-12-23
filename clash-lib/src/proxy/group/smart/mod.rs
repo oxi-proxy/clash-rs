@@ -550,8 +550,10 @@ impl Handler {
             }
         }
 
-        if let (Some((from, _)), Some((to, reason))) =
-            (&first_failure, &last_failure)
+        // Only after a retry started: a lone failure is not a retry.
+        if tried.len() > 1
+            && let (Some((from, _)), Some((to, reason))) =
+                (&first_failure, &last_failure)
         {
             self.publish_retry(
                 "proxy.retry_exhausted",
