@@ -362,7 +362,7 @@ mod tests {
     async fn rejected_login_is_an_auth_failure() -> anyhow::Result<()> {
         let (mut client, _) = connect().await?;
         let opts = HandlerOptions {
-            name: "ssh".to_owned(),
+            name: "ssh".into(),
             common_opts: Default::default(),
             server: "127.0.0.1".to_owned(),
             port: 22,
