@@ -638,6 +638,9 @@ pub(crate) async fn route_session<'a>(
     }
     let outbound_name = outbound_name.to_string();
 
+    #[cfg(all(test, feature = "tun"))]
+    let _ = super::DISPATCHED.try_with(|seen| seen.borrow_mut().push(sess.clone()));
+
     debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
     (outbound_name, rule)
