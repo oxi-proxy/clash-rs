@@ -177,11 +177,12 @@ impl OutboundHandler for Handler {
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedStream> {
         let Connected { io: s, chain, .. } = connector
-            .connect_stream_for(
-                sess,
+            .connect_stream(
                 resolver,
-                &sess.destination.host(),
+                sess.destination.host().as_str(),
                 sess.destination.port(),
+                sess.iface.as_ref(),
+                sess.so_mark,
             )
             .await?;
         Ok(Connected::via(s, self, chain))

@@ -127,7 +127,13 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
             .await?;
 
         // On success the stream records the handshake once the address is

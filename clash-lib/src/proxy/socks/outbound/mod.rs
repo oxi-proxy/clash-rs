@@ -167,7 +167,13 @@ impl OutboundHandler for Handler {
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedStream> {
         let Connected { io: s, chain, .. } = connector
-            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
             .await?;
 
         let s = sess
@@ -188,11 +194,12 @@ impl OutboundHandler for Handler {
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedDatagram> {
         let s = connector
-            .connect_stream_for(
-                sess,
+            .connect_stream(
                 resolver.clone(),
-                &self.opts.server,
+                self.opts.server.as_str(),
                 self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
             )
             .await?;
 

@@ -106,7 +106,13 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
             .await?;
 
         let diagnostics = &sess.connect_diagnostics;
@@ -135,7 +141,13 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
             .await?;
 
         let stream = self.wrap_transport(stream).await?;

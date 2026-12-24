@@ -146,7 +146,13 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
             .await?;
 
         let s = self.inner_proxy_stream(stream, sess, false).await?;
@@ -162,7 +168,13 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
             .await?;
 
         let stream = self.inner_proxy_stream(stream, sess, true).await?;
