@@ -112,6 +112,8 @@ impl EnhancedResolver {
                 .iter()
                 .map(|ip| SocketAddr::new(*ip, 53))
                 .chain(cfg.listen.udp)
+                // A truncated reply is asked for again over TCP.
+                .chain(cfg.listen.tcp)
                 .collect(),
         };
         let main_uses_proxy = uses_proxy(&cfg);

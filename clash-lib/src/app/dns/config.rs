@@ -342,6 +342,11 @@ impl Config {
                     net = "DHCP";
                 }
                 "system" => {
+                    if url.host_str() != Some("system") {
+                        return Err(Error::InvalidConfig(format!(
+                            "DNS nameserver [{i}] system takes no address"
+                        )));
+                    }
                     port = 0;
                     net = "System";
                     if proxy.take().is_some() {
@@ -1324,6 +1329,7 @@ dns:
             assert_eq!(ns[0].net, DNSNetMode::System, "{server}");
             assert_eq!(ns[0].proxy, None, "{server}");
         }
+        assert!(Config::parse_nameserver(&["system://127.0.0.1".into()]).is_err());
         assert_eq!(
             parse_dns("dns: {nameserver-policy: {'+.lan': system}}")?
                 .nameserver_policy

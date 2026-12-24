@@ -213,6 +213,8 @@ fn is_usable(server: SocketAddr, own_dns: &[SocketAddr]) -> bool {
             own.port() == server.port()
                 && (own.ip() == ip
                     || own.ip().is_unspecified()
+                        // `[::]` also takes IPv4 queries.
+                        && (own.is_ipv6() || server.is_ipv4())
                         && (ip.is_loopback()
                             || Interface::IpAddr(ip).resolve().is_some()))
         })
@@ -231,6 +233,8 @@ mod tests {
             // Another local resolver, then our own listener.
             ("127.0.0.1:53", "0.0.0.0:1053", true),
             ("127.0.0.1:53", "0.0.0.0:53", false),
+            ("127.0.0.1:53", "[::]:53", false),
+            ("[::1]:53", "0.0.0.0:53", true),
             ("192.0.2.1:53", "0.0.0.0:53", true),
             ("0.0.0.0:53", "198.18.0.2:53", false),
             ("[2001:db8::1]:53", "198.18.0.2:53", true),
