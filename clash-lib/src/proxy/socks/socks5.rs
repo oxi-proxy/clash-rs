@@ -97,6 +97,7 @@ pub(crate) async fn client_handshake(
         buf.put_u8(auth_methods::NO_AUTH);
     }
     s.write_all(&buf).await?;
+    s.flush().await?;
 
     s.read_exact(&mut buf[..2]).await?;
     if buf[0] != SOCKS5_VERSION {
@@ -119,6 +120,7 @@ pub(crate) async fn client_handshake(
         buf.put_u8(password.len() as u8);
         buf.put_slice(password.as_bytes());
         s.write_all(&buf).await?;
+        s.flush().await?;
 
         s.read_exact(&mut buf[..2]).await?;
 
@@ -155,6 +157,7 @@ pub(crate) async fn client_handshake(
         addr.write_buf(&mut buf);
     }
     s.write_all(&buf).await?;
+    s.flush().await?;
 
     buf.resize(3, 0);
     s.read_exact(&mut buf).await?;
@@ -172,6 +175,8 @@ pub(crate) async fn client_handshake(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::BufWriter;
+
     use super::*;
     use crate::common::errors::FailureReason;
 
@@ -241,5 +246,45 @@ mod tests {
             ReplyError(0x05).to_string(),
             "SOCKS5 request failed with connection refused"
         );
+    }
+
+    #[tokio::test]
+    async fn client_handshake_flushes_every_message() -> anyhow::Result<()> {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut client: AnyStream = Box::new(BufWriter::new(client));
+        let serve = async {
+            let mut hello = [0; 3];
+            server.read_exact(&mut hello).await?;
+            server
+                .write_all(&[SOCKS5_VERSION, auth_methods::USER_PASS])
+                .await?;
+            let mut auth = [0; 5];
+            server.read_exact(&mut auth).await?;
+            server.write_all(&[1, response_code::SUCCEEDED]).await?;
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await?;
+            server
+                .write_all(&[SOCKS5_VERSION, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await?;
+            anyhow::Ok(auth)
+        };
+        let destination = SocksAddr::any_ipv4();
+        let connect = async {
+            let bound = client_handshake(
+                &mut client,
+                &destination,
+                socks_command::CONNECT,
+                Some("u".to_owned()),
+                Some("p".to_owned()),
+            );
+            anyhow::Ok(bound.await?)
+        };
+        let (auth, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(serve, connect)
+            })
+            .await??;
+        assert_eq!(&auth, b"\x01\x01u\x01p");
+        Ok(())
     }
 }
