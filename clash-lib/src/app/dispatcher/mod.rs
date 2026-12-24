@@ -17,3 +17,8 @@ pub use statistics_manager::ClosedFlowInfo;
 pub use statistics_manager::FailureClass;
 pub use statistics_manager::{Manager as StatisticsManager, UserTraffic};
 pub use tracker::Tracker;
+
+#[cfg(all(test, feature = "tun"))]
+tokio::task_local! {
+    pub(crate) static DISPATCHED: std::cell::RefCell<Vec<crate::session::Session>>;
+}

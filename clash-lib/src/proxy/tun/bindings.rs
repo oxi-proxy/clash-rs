@@ -135,7 +135,7 @@ impl<R> Bindings<R> {
         self.dispatch_active.store(true, Ordering::Release);
     }
 
-    async fn publish_binding(&self, next: OutboundInterface) {
+    pub(super) async fn publish_binding(&self, next: OutboundInterface) {
         let mut iface = self.iface.write().await;
         let dispatch = if self.dispatch_active.load(Ordering::Acquire) {
             Some(self.dispatch_iface.write().await)

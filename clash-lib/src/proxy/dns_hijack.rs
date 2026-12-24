@@ -7,7 +7,7 @@ use tokio::task::JoinSet;
 use tracing::{trace, warn};
 
 /// Most hijacked queries one inbound resolves at the same time.
-const MAX_IN_FLIGHT: usize = 256;
+pub(super) const MAX_IN_FLIGHT: usize = 256;
 
 /// Decodes a DNS query, resolves it with Clash DNS and encodes the reply
 /// under the client's transaction ID. When resolution fails the client gets a
