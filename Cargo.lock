@@ -1401,7 +1401,7 @@ dependencies = [
  "dirs 7.0.0",
  "educe 0.8.2",
  "env_logger",
- "etherparse 0.21.1",
+ "etherparse 0.21.2",
  "eyre",
  "flate2",
  "futures",
@@ -3036,27 +3036,27 @@ dependencies = [
 
 [[package]]
 name = "etherparse"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6675b9dd3d8cdc640df22790dd5a5154851cbab08bafac465a676cc71c164f77"
+checksum = "b8a93e5c0427d1be4e263faf231fb7e1355de5e8037c064a0192852bffbbff5d"
 dependencies = [
  "arrayvec",
 ]
 
 [[package]]
 name = "etherparse"
-version = "0.19.1"
+version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2340cbdfdf603f2dbf0ca8c9163c86e360f35e1db276a2d31e87ca30499e9543"
+checksum = "aaa5bb3b19d67c4152022ccb0c7f01a040b2ae23b5a1690eb95010a7c9e4e6b1"
 dependencies = [
  "arrayvec",
 ]
 
 [[package]]
 name = "etherparse"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
+checksum = "26244ada7c3f66bddb519091de2284702c65b0d7c847e52e56d36bdc272014ed"
 dependencies = [
  "arrayvec",
 ]
@@ -5494,7 +5494,7 @@ version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5abcddf2ae2d1642c492c1043041548200a176a3b5c3db6e5169ab1ed8d62b8"
 dependencies = [
- "etherparse 0.16.1",
+ "etherparse 0.16.2",
  "futures",
  "rand 0.8.6",
  "smoltcp",
@@ -6224,7 +6224,7 @@ version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
- "etherparse 0.21.1",
+ "etherparse 0.21.2",
  "futures",
  "ipnet",
  "libc",
@@ -11417,7 +11417,7 @@ checksum = "b6659e791fc463dbc2d956032da664ac89f4c52ace920e963b6c2b3147b004c5"
 dependencies = [
  "bitrs",
  "bytes",
- "etherparse 0.19.1",
+ "etherparse 0.19.2",
  "itertools 0.14.0",
  "tokio",
  "tracing",
@@ -12616,7 +12616,7 @@ version = "0.4.0"
 dependencies = [
  "bytes",
  "env_logger",
- "etherparse 0.21.1",
+ "etherparse 0.21.2",
  "futures",
  "ipnet",
  "libc",
