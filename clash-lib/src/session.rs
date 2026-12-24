@@ -1,5 +1,5 @@
 use crate::{
-    app::net::OutboundInterface,
+    app::{net::OutboundInterface, router::Router},
     common::{
         errors::{FailureReason, ProxyError},
         socket_mark::SocketMark,
@@ -13,7 +13,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -490,6 +490,10 @@ pub struct Session {
     pub destination: SocksAddr,
     /// The locally resolved IP address of the destination domain.
     pub resolved_ip: Option<IpAddr>,
+    /// The router and the index of the rule that matched, if the address of the
+    /// destination domain mattered.
+    #[serde(skip)]
+    pub(crate) route: Option<(Weak<Router>, Option<usize>)>,
     /// The packet mark SO_MARK
     pub so_mark: Option<SocketMark>,
     /// The bind interface
@@ -902,6 +906,18 @@ pub struct SessionMetadata {
 }
 
 impl Session {
+    /// Whether the rules would choose the same route if the destination domain
+    /// resolved to `ip`.
+    pub(crate) fn accepts_ip(&self, ip: IpAddr) -> bool {
+        let Some((router, matched)) = &self.route else {
+            return true;
+        };
+        self.resolved_ip == Some(ip)
+            || router
+                .upgrade()
+                .is_some_and(|router| router.accepts_ip(self, ip, *matched))
+    }
+
     /// Describes the session in API responses.
     pub fn metadata(&self) -> SessionMetadata {
         let ip = self.resolved_ip.or(self.destination.ip());
@@ -934,6 +950,7 @@ impl Default for Session {
             source: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0),
             destination: SocksAddr::any_ipv4(),
             resolved_ip: None,
+            route: None,
             so_mark: None,
             iface: None,
             country: None,

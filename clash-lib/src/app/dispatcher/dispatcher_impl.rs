@@ -617,7 +617,14 @@ pub(crate) async fn route_session<'a>(
     let (outbound_name, rule) = match (proxy, mode) {
         (Some(name), _) => (name, None),
         (None, RunMode::Global) => (PROXY_GLOBAL, None),
-        (None, RunMode::Rule) => router.match_route(sess).await,
+        (None, RunMode::Rule) => {
+            let (target, rule) = router.match_route(sess).await;
+            let matched = rule.and_then(|rule| router.rule_index(rule));
+            if router.needed_ip(matched) {
+                sess.route = Some((Arc::downgrade(router), matched));
+            }
+            (target, rule)
+        }
         (None, RunMode::Direct) => (PROXY_DIRECT, None),
     };
 
@@ -2243,6 +2250,130 @@ mod tests {
             assert_eq!(target, expected_target);
             assert_eq!(rule.is_some(), expected_rule);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_only_dials_addresses_the_rules_send_to_it() -> anyhow::Result<()>
+    {
+        use crate::{
+            app::{dns::MockClashResolver, router::Router},
+            proxy::direct,
+        };
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        // The rules look at ::1, where nothing listens.
+        let listener =
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .returning(|_, _| Ok(Some(Ipv6Addr::LOCALHOST.into())));
+        resolver.expect_ipv6().return_const(true);
+        resolver
+            .expect_resolve_v6()
+            .returning(|_, _| Ok(vec![Ipv6Addr::LOCALHOST]));
+        resolver
+            .expect_resolve_v4()
+            .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let router = Arc::new(Router::new(
+            vec![
+                "IP-CIDR,10.0.0.0/8,REJECT,no-resolve".parse()?,
+                "IP-CIDR,127.0.0.1/32,REJECT".parse()?,
+                "IP-CIDR,192.0.2.0/24,DIRECT".parse()?,
+                "IP-CIDR,10.0.0.0/8,DIRECT".parse()?,
+                "IP-CIDR,::1/128,DIRECT".parse()?,
+                "PROCESS-NAME,blocked,REJECT".parse()?,
+                "MATCH,DIRECT".parse()?,
+            ],
+            HashMap::new(),
+            resolver.clone(),
+            None,
+            None,
+            None,
+            String::new(),
+        )?);
+        let default_interface = SharedOutboundInterface::default();
+        let new_session = || Session {
+            destination: SocksAddr::Domain(
+                "mixed.test".into(),
+                listener.local_addr().map_or(0, |addr| addr.port()),
+            ),
+            ..Default::default()
+        };
+        let direct = direct::Handler::new(PROXY_DIRECT);
+
+        let mut sess = new_session();
+        let (target, _) = route_session(
+            &mut sess,
+            RunMode::Rule,
+            &router,
+            &default_interface,
+            None,
+        )
+        .await;
+        assert_eq!(target, "DIRECT");
+        for (ip, accepted) in [
+            ("::1", true),
+            ("192.0.2.1", true),
+            // A no-resolve rule before the lookup never sees an address.
+            ("10.0.0.1", true),
+            ("127.0.0.1", false),
+            // Routing stopped before it looked up the process.
+            ("198.51.100.1", false),
+        ] {
+            assert_eq!(sess.accepts_ip(ip.parse::<IpAddr>()?), accepted, "{ip}");
+        }
+        assert!(
+            direct
+                .connect_stream(&sess, resolver.clone())
+                .await
+                .is_err()
+        );
+
+        // A failed lookup skips the IP rules, but not for the addresses that
+        // DIRECT finds later.
+        let mut failing = MockClashResolver::new();
+        failing
+            .expect_resolve()
+            .returning(|_, _| anyhow::bail!("no answer"));
+        let router_without_dns = Arc::new(Router::new(
+            vec![
+                "IP-CIDR,127.0.0.1/32,REJECT".parse()?,
+                "MATCH,DIRECT".parse()?,
+            ],
+            HashMap::new(),
+            Arc::new(failing),
+            None,
+            None,
+            None,
+            String::new(),
+        )?);
+        let mut sess = new_session();
+        route_session(
+            &mut sess,
+            RunMode::Rule,
+            &router_without_dns,
+            &default_interface,
+            None,
+        )
+        .await;
+        assert_eq!(sess.resolved_ip, None);
+        assert!(sess.accepts_ip("192.0.2.1".parse()?));
+        assert!(!sess.accepts_ip("127.0.0.1".parse()?));
+
+        // Without rules, every address is dialed.
+        let mut sess = new_session();
+        route_session(
+            &mut sess,
+            RunMode::Direct,
+            &router,
+            &default_interface,
+            None,
+        )
+        .await;
+        direct.connect_stream(&sess, resolver).await?;
         Ok(())
     }
 

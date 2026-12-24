@@ -20,7 +20,9 @@ use crate::{
     session::Session,
 };
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc, time::Duration,
+};
 
 use hyper::Uri;
 use rules::domain_regex::DomainRegex;
@@ -212,6 +214,59 @@ impl Router {
         }
 
         None
+    }
+
+    /// The rules that were checked until `matched`, or all if none matched.
+    fn checked_rules(&self, matched: Option<usize>) -> &[RuleEntry] {
+        matched
+            .and_then(|index| self.rules.get(..=index))
+            .unwrap_or(&self.rules)
+    }
+
+    /// Whether routing needed the destination's address.
+    pub(crate) fn needed_ip(&self, matched: Option<usize>) -> bool {
+        self.checked_rules(matched)
+            .iter()
+            .any(|r| r.matcher.should_resolve_ip())
+    }
+
+    /// Whether `ip` gets the route of the rule at `matched`. Only for sessions
+    /// that [`Self::needed_ip`]: the rules before the first that needs an
+    /// address did not match.
+    pub(crate) fn accepts_ip(
+        &self,
+        sess: &Session,
+        ip: IpAddr,
+        matched: Option<usize>,
+    ) -> bool {
+        let mut sess = Session {
+            resolved_ip: Some(ip),
+            country: None,
+            asn: None,
+            asn_number: None,
+            ..sess.clone()
+        };
+        self.populate_geo(&mut sess);
+
+        let process_known = self
+            .checked_rules(matched)
+            .iter()
+            .any(|r| r.matcher.should_find_process());
+        // If routing did not look up the process, a rule on it could match.
+        let unknown =
+            |r: &RuleEntry| !process_known && r.matcher.should_find_process();
+        let rule = self
+            .rules
+            .iter()
+            .skip_while(|r| !r.matcher.should_resolve_ip())
+            .find(|r| unknown(r) || r.matcher.apply(&sess));
+
+        fn route(r: &RuleEntry) -> (&str, Option<&str>) {
+            (r.matcher.target(), r.interface())
+        }
+        !rule.is_some_and(unknown)
+            && rule.map(route)
+                == matched.and_then(|index| self.rule_at(index)).map(route)
     }
 
     /// Attach the country and ASN of the session's IP, if it has one.

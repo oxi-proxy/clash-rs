@@ -55,6 +55,14 @@ async fn first_addresses(
     Err(failure.map_or_else(|| ProxyError::TargetResolution.into(), map_io_error))
 }
 
+/// Drops the addresses that the rules would route elsewhere.
+fn accepted(sess: &Session, ips: Vec<impl Into<IpAddr>>) -> Vec<IpAddr> {
+    ips.into_iter()
+        .map(Into::into)
+        .filter(|ip| sess.accepts_ip(*ip))
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct Handler {
     pub name: ProxyName,
@@ -102,18 +110,23 @@ impl OutboundHandler for Handler {
                 lookups.push(
                     resolver
                         .resolve_v6(&host, false)
-                        .map_ok(|ips| ips.into_iter().map(IpAddr::from).collect())
+                        .map_ok(|ips| accepted(sess, ips))
                         .boxed(),
                 );
             }
             lookups.push(
                 resolver
                     .resolve_v4(&host, false)
-                    .map_ok(|ips| ips.into_iter().map(IpAddr::from).collect())
+                    .map_ok(|ips| accepted(sess, ips))
                     .boxed(),
             );
             let dns_started = std::time::Instant::now();
-            let first = first_addresses(&mut lookups).await;
+            // The rules accepted `resolved_ip`, even if this lookup misses it.
+            let first = match (first_addresses(&mut lookups).await, sess.resolved_ip)
+            {
+                (Err(_), Some(ip)) => Ok(vec![ip]),
+                (first, _) => first,
+            };
             sess.connect_diagnostics.record(
                 ConnectStageName::DestinationDns,
                 dns_started,
