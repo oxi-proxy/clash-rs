@@ -1,8 +1,7 @@
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
-    transport::TransportLayer,
-    utils::{DirectConnector, RemoteConnector},
+    transport::TransportLayer, utils::RemoteConnector,
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -12,7 +11,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::{io, sync::Arc};
-use tracing::debug;
 
 mod vmess_impl;
 
@@ -54,18 +52,11 @@ impl Handler {
         }
     }
 
-    async fn wrap_transport(&self, s: AnyStream) -> io::Result<AnyStream> {
-        let s = if let Some(tls) = self.opts.tls.as_ref() {
-            tls.wrap(s).await?
-        } else {
-            s
-        };
-
-        if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(s).await
-        } else {
-            Ok(s)
+    async fn wrap_transport(&self, mut s: AnyStream) -> io::Result<AnyStream> {
+        for layer in [&self.opts.tls, &self.opts.transport].into_iter().flatten() {
+            s = layer.wrap(s).await?;
         }
+        Ok(s)
     }
 
     fn builder(&self, sess: &Session) -> io::Result<vmess_impl::Builder> {
@@ -102,44 +93,6 @@ impl OutboundHandler for Handler {
         true
     }
 
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedDatagram> {
-        let dialer = self.connector.get().cloned();
-
-        if let Some(dialer) = dialer.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-        }
-
-        self.connect_datagram_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::All
     }
@@ -153,31 +106,23 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
+            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
             .await?;
 
-        let transport_started = std::time::Instant::now();
-        let transport_result = self.wrap_transport(stream).await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyTransport,
-            transport_started,
-            &transport_result,
-        );
-        let stream = transport_result?;
-        let handshake_started = std::time::Instant::now();
-        let handshake_result = self.builder(sess)?.proxy_stream(stream).await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyHandshake,
-            handshake_started,
-            &handshake_result,
-        );
-        let s = handshake_result?;
+        let diagnostics = &sess.connect_diagnostics;
+        let stream = diagnostics
+            .timed(
+                ConnectStageName::ProxyTransport,
+                self.wrap_transport(stream),
+            )
+            .await?;
+        let builder = self.builder(sess)?;
+        let s = diagnostics
+            .timed(
+                ConnectStageName::ProxyHandshake,
+                builder.proxy_stream(stream),
+            )
+            .await?;
         Ok(Connected::via(s, self, chain))
     }
 
@@ -190,13 +135,7 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
+            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
             .await?;
 
         let stream = self.wrap_transport(stream).await?;
@@ -233,14 +172,17 @@ mod tests {
                 GrpcClient, H2Client, TLSOptions, TlsClient, TransportLayer,
                 WsClient,
             },
-            utils::test_utils::{
-                Suite,
-                config_helper::test_config_base_dir,
-                consts::*,
-                docker_runner::{
-                    DockerTestRunner, DockerTestRunnerBuilder, alloc_docker_port,
+            utils::{
+                DirectConnector,
+                test_utils::{
+                    Suite,
+                    config_helper::test_config_base_dir,
+                    consts::*,
+                    docker_runner::{
+                        DockerTestRunner, DockerTestRunnerBuilder, alloc_docker_port,
+                    },
+                    run_test_suites_and_cleanup,
                 },
-                run_test_suites_and_cleanup,
             },
         },
         tests::initialize,

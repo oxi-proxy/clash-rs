@@ -33,8 +33,7 @@ use crate::{
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, ProxyInfo,
-    utils::{DirectConnector, RemoteConnector},
+    OutboundType, PlainProxyAPIResponse, ProxyInfo, utils::RemoteConnector,
 };
 
 impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
@@ -182,21 +181,6 @@ impl OutboundHandler for Handler {
         ConnectorType::Tcp
     }
 
-    async fn connect_stream(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<ConnectedStream> {
-        let dialer = self.connector.get().cloned();
-
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer.as_deref().unwrap_or(&DirectConnector),
-        )
-        .await
-    }
-
     async fn connect_stream_with_connector(
         &self,
         sess: &Session,
@@ -206,13 +190,7 @@ impl OutboundHandler for Handler {
         let Connected {
             io: stream, chain, ..
         } = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
+            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
             .await?;
 
         // key exchange algorithms

@@ -174,8 +174,9 @@ impl Handler {
                 }
             }
         }
-        let Connected { io, chain, .. } =
-            self.dial(sess, resolver, &DirectConnector).await?;
+        let Connected { io, chain, .. } = DirectConnector
+            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, put_back()).await?;
         Ok(Connected::via(stream, self, chain))
@@ -190,35 +191,12 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        let Connected { io, chain, .. } =
-            self.dial(sess, resolver, connector).await?;
+        let Connected { io, chain, .. } = connector
+            .connect_stream_for(sess, resolver, &self.opts.server, self.opts.port)
+            .await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, drop).await?;
         Ok(Connected::via(stream, self, chain))
-    }
-
-    async fn dial(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &dyn RemoteConnector,
-    ) -> io::Result<ConnectedStream> {
-        connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await
-    }
-
-    /// The dialer of this proxy, if it has a `dialer-proxy`.
-    fn dialer(&self) -> Option<&dyn RemoteConnector> {
-        let dialer = self.connector.get()?;
-        debug!("{:?} is connecting via {:?}", self, dialer);
-        Some(dialer.as_ref())
     }
 
     /// AnyTLS UDP follows udp-over-tcp v2:
@@ -289,15 +267,12 @@ impl OutboundHandler for Handler {
                     .await
             }
             None => {
-                let handshake_started = std::time::Instant::now();
-                let result =
-                    self.open_pooled(sess, &sess.destination, resolver).await;
-                sess.connect_diagnostics.record(
-                    ConnectStageName::ProxyHandshake,
-                    handshake_started,
-                    &result,
-                );
-                result
+                sess.connect_diagnostics
+                    .timed(
+                        ConnectStageName::ProxyHandshake,
+                        self.open_pooled(sess, &sess.destination, resolver),
+                    )
+                    .await
             }
         }
     }
@@ -328,16 +303,17 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        let handshake_started = std::time::Instant::now();
-        let handshake_result = self
-            .open_with_connector(sess, &sess.destination, resolver, connector)
-            .await;
-        sess.connect_diagnostics.record(
-            ConnectStageName::ProxyHandshake,
-            handshake_started,
-            &handshake_result,
-        );
-        handshake_result
+        sess.connect_diagnostics
+            .timed(
+                ConnectStageName::ProxyHandshake,
+                self.open_with_connector(
+                    sess,
+                    &sess.destination,
+                    resolver,
+                    connector,
+                ),
+            )
+            .await
     }
 
     async fn connect_datagram_with_connector(

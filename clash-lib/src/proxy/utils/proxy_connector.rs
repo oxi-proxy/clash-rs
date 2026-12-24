@@ -38,6 +38,24 @@ pub trait RemoteConnector: Send + Sync + Debug {
         packet_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream>;
 
+    /// Connects to `address` with the interface and mark of `sess`.
+    async fn connect_stream_for(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        address: &str,
+        port: u16,
+    ) -> std::io::Result<ConnectedStream> {
+        self.connect_stream(
+            resolver,
+            address,
+            port,
+            sess.iface.as_ref(),
+            sess.so_mark,
+        )
+        .await
+    }
+
     async fn connect_datagram(
         &self,
         resolver: ThreadSafeDNSResolver,
