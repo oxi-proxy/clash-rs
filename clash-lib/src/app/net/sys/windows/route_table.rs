@@ -107,7 +107,9 @@ mod tests {
         let index = 12001;
         let routes = [route(index, 0, 0), route(12002, 0, 10)];
         let best = || best_default_route(&routes, |_| Some(0));
+        let first = ReceivingTun::register(index);
         let receiving = ReceivingTun::register(index);
+        drop(first);
         assert_eq!(best(), Some(12002));
         drop(receiving);
         assert_eq!(best(), Some(index));

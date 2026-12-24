@@ -73,10 +73,100 @@ impl From<TunConfig> for TunOptions {
     }
 }
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod tests {
+    use super::*;
+    use crate::session::Network;
+
+    #[test]
+    fn routing_only_captures_intercepted_port_53_destinations() -> anyhow::Result<()>
+    {
+        let cfg = crate::Config::Str(
+            "dns: {enable: true, nameserver: [192.0.2.53]}\ntun: {gateway: \
+             198.18.0.1/24, dns-hijack: ['192.0.2.53:5353','192.0.2.54:53']}"
+                .into(),
+        )
+        .try_parse_strict()?
+        .tun;
+        for network in [Network::Tcp, Network::Udp] {
+            assert!(
+                cfg.dns_interception
+                    .matches("192.0.2.53:5353".parse()?, network)
+            );
+            assert!(
+                !cfg.dns_interception
+                    .matches("192.0.2.53:53".parse()?, network)
+            );
+        }
+        let opts = TunOptions::from(cfg);
+        assert_eq!(
+            opts.dns_routes,
+            DnsRoutes::Destinations(vec![
+                "192.0.2.54".parse()?,
+                "198.18.0.2".parse()?
+            ])
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strict_route_keeps_exclusions_without_an_ipv6_gateway() -> anyhow::Result<()>
+    {
+        let cfg = crate::Config::Str(
+            "tun: {enable: true, strict-route: true, route-exclude-address: \
+             ['192.0.2.0/24', '2001:db8::/32']}"
+                .into(),
+        )
+        .try_parse_strict()?;
+        let options = TunOptions::from(cfg.tun);
+        assert!(options.strict_route);
+        assert!(options.gateway_v6.is_none());
+        assert_eq!(
+            options.strict_route_ipv6_exclusions,
+            ["2001:db8::/32".parse::<ipnet::Ipv6Net>()?]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_explicit_zero_mark_survives_conversion() {
+        for mark in [None, Some(0u32), Some(1234)] {
+            let cfg = TunConfig {
+                so_mark: mark.map(Into::into),
+                ..Default::default()
+            };
+            assert_eq!(TunOptions::from(cfg).so_mark, mark);
+        }
+    }
+}
+
 #[cfg(all(windows, test))]
 mod windows_dns {
     use oxi_tun::{TunOptions, test_support::dns_server_v4};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn native_dns_passes_both_adapter_addresses() -> anyhow::Result<()> {
+        use crate::config::{config::TunConfig, def::TunDnsMode};
+        use std::net::IpAddr;
+
+        let options = TunOptions::from(TunConfig {
+            gateway: "198.18.0.1/30".parse()?,
+            gateway_v6: Some("fd00::1/126".parse()?),
+            dns_mode: Some(TunDnsMode::Native),
+            ..Default::default()
+        });
+        let Some(oxi_tun::AdapterDns::Servers(servers)) = options.dns_mode else {
+            anyhow::bail!("expected native DNS servers");
+        };
+        assert_eq!(
+            servers,
+            ["198.18.0.2".parse::<IpAddr>()?, "fd00::2".parse()?]
+        );
+        Ok(())
+    }
 
     #[test]
     fn adapter_dns_uses_an_intercepted_ipv4_server() -> anyhow::Result<()> {
