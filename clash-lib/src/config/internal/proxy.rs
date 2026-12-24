@@ -567,12 +567,8 @@ pub struct OutboundWireguard {
     pub remote_dns_resolve: Option<bool>,
     pub dns: Option<Vec<String>>,
     pub allowed_ips: Option<Vec<String>>,
-    #[serde(
-        default,
-        alias = "reserved",
-        deserialize_with = "utils::deserialize_reserved"
-    )]
-    pub reserved_bits: Option<[u8; 3]>,
+    #[serde(alias = "reserved")]
+    pub reserved_bits: Option<utils::Reserved>,
 }
 
 #[cfg(feature = "onion")]

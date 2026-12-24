@@ -75,31 +75,26 @@ where
 }
 
 /// WireGuard's reserved bytes, as a list or in base64.
-#[cfg(any(feature = "wireguard", test))]
-pub fn deserialize_reserved<'de, D>(d: D) -> Result<Option<[u8; 3]>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde::de::Error as _;
+#[cfg(feature = "wireguard")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected 3 bytes, as a list or in base64")]
+pub enum Reserved {
+    List(Vec<u8>),
+    Base64(String),
+}
 
-    #[derive(Deserialize)]
-    #[serde(untagged, expecting = "expected 3 bytes, as a list or in base64")]
-    enum Reserved {
-        List([u8; 3]),
-        Base64(String),
+#[cfg(feature = "wireguard")]
+impl Reserved {
+    /// `None` unless there are exactly 3. Not checked while parsing: a provider
+    /// drops an entry that does not parse, and a group would use another one.
+    pub fn bytes(&self) -> Option<[u8; 3]> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        match self {
+            Self::List(bytes) => bytes.as_slice().try_into().ok(),
+            Self::Base64(text) => STANDARD.decode(text).ok()?.try_into().ok(),
+        }
     }
-    Ok(match Option::deserialize(d)? {
-        None => None,
-        Some(Reserved::List(bytes)) => Some(bytes),
-        Some(Reserved::Base64(text)) => Some(
-            STANDARD
-                .decode(text)
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| D::Error::custom("reserved must be 3 bytes"))?,
-        ),
-    })
 }
 
 /// A value that may be written as a single string or as a list.
@@ -185,7 +180,7 @@ impl<'de> Deserialize<'de> for Bandwidth {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bandwidth, deserialize_reserved, deserialize_text};
+    use super::{Bandwidth, deserialize_text};
     use serde::Deserialize;
 
     #[test]
@@ -208,30 +203,6 @@ mod tests {
             assert_eq!(login.password.as_deref(), password, "{yaml}");
         }
         assert!(serde_yaml::from_str::<Login>("{user: [a]}").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn reserved_is_a_list_or_base64() -> anyhow::Result<()> {
-        #[derive(Deserialize)]
-        struct Peer {
-            #[serde(default, deserialize_with = "deserialize_reserved")]
-            reserved: Option<[u8; 3]>,
-        }
-        for (yaml, expected) in [
-            ("{reserved: [209, 98, 59]}", Some([209, 98, 59])),
-            ("{reserved: 0WI7}", Some([209, 98, 59])),
-            ("{}", None),
-        ] {
-            assert_eq!(serde_yaml::from_str::<Peer>(yaml)?.reserved, expected);
-        }
-        for yaml in [
-            "{reserved: [1, 2]}",
-            "{reserved: [1, 2, 300]}",
-            "{reserved: AA==}",
-        ] {
-            assert!(serde_yaml::from_str::<Peer>(yaml).is_err(), "{yaml}");
-        }
         Ok(())
     }
 
