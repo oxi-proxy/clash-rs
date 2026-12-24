@@ -79,8 +79,8 @@ impl FibState {
         std::fs::write(STATE_FILE, s)
     }
 
-    /// The saved state. One that lacks the TUN, the FIB or the gateway is
-    /// unusable: restoring from it could remove the wrong routes.
+    /// The saved state. One that lacks the TUN, the bypass FIB or the gateway
+    /// is unusable: restoring from it could remove the wrong routes.
     fn load() -> Option<FibState> {
         let s = std::fs::read_to_string(STATE_FILE).ok()?;
         let field = |key: &str| {
@@ -92,7 +92,7 @@ impl FibState {
         let state = (|| {
             Some(FibState {
                 tun_name: field("tun")?,
-                fib: field("fib")?.parse().ok()?,
+                fib: field("fib")?.parse().ok().filter(|&fib| fib != 0)?,
                 gw4: parse_hop(&field("gw4")?).filter(|(ip, _)| ip.is_ipv4())?,
                 gw6: field("gw6").and_then(|g| {
                     let hop = parse_hop(&g).filter(|(ip, _)| ip.is_ipv6());
