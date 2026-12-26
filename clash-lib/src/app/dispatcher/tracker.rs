@@ -21,6 +21,7 @@ pub struct Tracker {
     manager: Arc<Manager>,
     info: Arc<TrackerInfo>,
     terminal_recorded: AtomicBool,
+    first_upload_recorded: AtomicBool,
     first_response_recorded: AtomicBool,
 }
 
@@ -58,6 +59,7 @@ impl Tracker {
                 manager,
                 info,
                 terminal_recorded: AtomicBool::new(false),
+                first_upload_recorded: AtomicBool::new(false),
                 first_response_recorded: AtomicBool::new(false),
             },
             closed,
@@ -71,6 +73,22 @@ impl Tracker {
 
     /// Bytes the outbound accepted.
     pub fn upload(&self, n: usize) {
+        // An empty UDP datagram is a packet. A zero-length TCP write
+        // does not establish that the client sent anything.
+        if (n > 0
+            || self.info.session_holder.network == crate::session::Network::Udp)
+            && !self.first_upload_recorded.load(Ordering::Relaxed)
+            && !self.first_upload_recorded.swap(true, Ordering::AcqRel)
+        {
+            self.info
+                .session_holder
+                .connect_diagnostics
+                .record_event_once(
+                    ConnectStageName::FirstPacketSent,
+                    ConnectStageOutcome::Success,
+                    None,
+                );
+        }
         self.info.account_upload(&self.manager, n);
     }
 

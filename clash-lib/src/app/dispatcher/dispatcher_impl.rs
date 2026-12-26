@@ -878,7 +878,6 @@ async fn relay_udp_session<W, R>(
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
 {
-    let mut first_packet_sent = true;
     let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
@@ -924,14 +923,6 @@ async fn relay_udp_session<W, R>(
                     // Only a destination we reached counts.
                     Ok(_) => {
                         tracker.upload(len);
-                        if first_packet_sent {
-                            sess.connect_diagnostics.record_event_once(
-                                ConnectStageName::FirstPacketSent,
-                                ConnectStageOutcome::Success,
-                                None,
-                            );
-                            first_packet_sent = false;
-                        }
                         last_orig = Some(orig.clone());
                         if !many_origs {
                             match &sole_orig {
