@@ -110,10 +110,6 @@ pub struct SplitWrite {
 
 impl SplitWrite {
     pub async fn send(&mut self, packet: UdpPacket) -> Result<(), std::io::Error> {
-        if packet.data.data().is_empty() {
-            return Ok(());
-        }
-
         let builder = match (packet.local_addr, packet.remote_addr) {
             (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
                 PacketBuilder::ipv4(src.ip().octets(), dst.ip().octets(), 20)
