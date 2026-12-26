@@ -69,8 +69,9 @@ async fn main() -> anyhow::Result<()> {
     let (Some("--device"), Some(device_id), None) =
         (args.next().as_deref(), args.next(), args.next())
     else {
-        eprintln!("Usage: cargo run -p oxi-tun --example echo -- --device <name>");
-        return Ok(());
+        anyhow::bail!(
+            "Usage: cargo run -p oxi-tun --example echo -- --device <name>"
+        );
     };
     let options = TunOptions {
         enable: true,
