@@ -70,6 +70,10 @@ pub struct Dispatcher {
     /// For sessions that no rule binds to another interface. The dispatcher
     /// after a reload shares it.
     default_interface: SharedOutboundInterface,
+    #[cfg(all(test, feature = "tun"))]
+    inbound_observer: std::sync::OnceLock<
+        tokio::sync::mpsc::UnboundedSender<(Session, Option<UdpPacket>)>,
+    >,
 }
 
 pub(crate) struct DispatcherOptions {
@@ -95,6 +99,8 @@ impl Dispatcher {
 
     pub(crate) fn new(options: DispatcherOptions) -> Self {
         Self {
+            #[cfg(all(test, feature = "tun"))]
+            inbound_observer: Default::default(),
             default_interface: options.default_interface,
             outbound_manager: options.outbound_manager,
             router: options.router,
@@ -158,8 +164,24 @@ impl Dispatcher {
         handler.connect_stream(&sess, self.resolver.clone()).await
     }
 
+    #[cfg(all(test, feature = "tun"))]
+    pub(crate) fn observe_inbound(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<(Session, Option<UdpPacket>)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(
+            self.inbound_observer.set(tx).is_ok(),
+            "observer already installed"
+        );
+        rx
+    }
+
     #[instrument(skip(self, sess, lhs))]
     pub async fn dispatch_stream(self: Arc<Self>, sess: Session, lhs: AnyStream) {
+        #[cfg(all(test, feature = "tun"))]
+        if let Some(observer) = self.inbound_observer.get() {
+            let _ = observer.send((sess.clone(), None));
+        }
         self.dispatch_stream_to(sess, lhs, None).await;
     }
 
@@ -380,6 +402,8 @@ impl Dispatcher {
         let manager = self.manager.clone();
         let dial_failures = self.dial_failures.clone();
         let default_interface = self.default_interface.clone();
+        #[cfg(all(test, feature = "tun"))]
+        let observer = self.inbound_observer.get().cloned();
 
         #[rustfmt::skip]
         /*
@@ -475,6 +499,12 @@ impl Dispatcher {
                     packet = local_r.next() => packet,
                 };
                 let Some(mut packet) = packet else { break };
+                // Observe each datagram before address rewriting and route
+                // caching.
+                #[cfg(all(test, feature = "tun"))]
+                if let Some(observer) = &observer {
+                    let _ = observer.send((sess.clone(), Some(packet.clone())));
+                }
                 // Canonicalize IPv4-mapped IPv6 addresses (e.g. SS2022 on a
                 // dual-stack socket produces ::ffff:x.x.x.x); without this
                 // new_udp_socket picks AF_INET6 with bind_addr 0.0.0.0 →
@@ -2247,11 +2277,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessions_without_an_interface_get_the_default() -> anyhow::Result<()> {
-        use crate::app::{
-            dns::MockClashResolver,
-            net::{InterfaceInfo, OutboundInterface},
-            router::Router,
+    async fn tun_keeps_its_binding_when_the_dispatcher_default_changes()
+    -> anyhow::Result<()> {
+        use crate::{
+            app::{
+                dns::MockClashResolver,
+                net::{InterfaceInfo, OutboundInterface},
+                router::Router,
+            },
+            session::Type,
         };
 
         let iface = |index: u32| {
@@ -2278,18 +2312,22 @@ mod tests {
             ".".to_owned(),
         )?);
         let default = SharedOutboundInterface::default();
-        let route = async |iface| {
+        let route = async |typ, iface| {
             let mut sess = Session {
+                typ,
                 iface,
                 ..Default::default()
             };
             route_session(&mut sess, RunMode::Direct, &router, &default, None).await;
             sess.iface.map(|iface| iface.index)
         };
-        assert_eq!(route(None).await, None);
+        assert_eq!(route(Type::Http, None).await, None);
         *default.write().await = iface(1);
-        assert_eq!(route(None).await, Some(1));
-        assert_eq!(route(iface(2)).await, Some(2));
+        assert_eq!(route(Type::Http, None).await, Some(1));
+        assert_eq!(route(Type::Http, iface(2)).await, Some(2));
+        // During reload the shared default may still belong to the old runtime.
+        assert_eq!(route(Type::Tun, None).await, None);
+        assert_eq!(route(Type::Tun, iface(2)).await, Some(2));
         Ok(())
     }
 
