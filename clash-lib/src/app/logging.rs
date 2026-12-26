@@ -329,10 +329,7 @@ fn setup_logging_inner(
     // disabled per-packet span and tokio instrumentation event re-run the
     // whole filter chain.
     #[cfg(any(feature = "telemetry", target_os = "ios"))]
-    let exclude = filter_fn(|metadata| {
-        !metadata.target().contains("tokio")
-            && !metadata.target().contains("runtime")
-    });
+    let exclude = filter_fn(wants_output);
 
     let timer = LocalTime::new(time::macros::format_description!(
         "[year repr:last_two]-[month]-[day] [hour]:[minute]:[second]:[subsecond]"
@@ -429,22 +426,28 @@ fn runtime_log_filter(
     Ok(global_filter(filter.and(core_events)))
 }
 
+/// Drops targets that mention `tokio` or `runtime` (Tokio's own
+/// instrumentation, and core targets such as `clash_lib::app::dns::runtime`),
+/// except warnings and errors from Tailscale's `ts_runtime` crate.
+fn wants_output(meta: &tracing::Metadata<'_>) -> bool {
+    let target = meta.target();
+    let tailscale_warning = *meta.level() <= Level::WARN
+        && (target == "ts_runtime" || target.starts_with("ts_runtime::"));
+    !target.contains("tokio") && (!target.contains("runtime") || tailscale_warning)
+}
+
 /// Install `filter` as the global filter. Without telemetry (and outside
-/// iOS, where OsLogger keeps every event), no output wants events whose
-/// target mentions `tokio` or `runtime` (Tokio's own instrumentation, and
-/// core targets such as `clash_lib::app::dns::runtime`), so they are dropped
-/// here rather than by per-layer filters on each output.
+/// iOS, where OsLogger keeps every event), events rejected by `wants_output`
+/// are dropped here rather than by per-layer filters on each output.
 fn global_filter<F>(filter: F) -> LogFilter
 where
     F: Filter<Registry> + Send + Sync + 'static,
 {
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
     let filter = filter.and(
-        filter_fn(|meta| {
-            !meta.target().contains("tokio") && !meta.target().contains("runtime")
-        })
-        // Without a hint, `and` drops the EnvFilter's max level.
-        .with_max_level_hint(LevelFilter::TRACE),
+        filter_fn(wants_output)
+            // Without a hint, `and` drops the EnvFilter's max level.
+            .with_max_level_hint(LevelFilter::TRACE),
     );
     GlobalFilter(filter).boxed()
 }
@@ -689,6 +692,48 @@ mod tests {
                 Level::WARN
             ));
         });
+    }
+
+    /// Runs the global filter and the per-output filter together, so it covers
+    /// telemetry and iOS builds too.
+    #[test]
+    fn outputs_keep_only_tailscale_runtime_warnings() -> anyhow::Result<()> {
+        use tracing_subscriber::{Layer, filter::filter_fn};
+
+        let cases: [(&str, &[&str]); 4] = [
+            ("trace", &["ts error", "ts warn", "ts child warn"]),
+            ("warn", &["ts error", "ts warn", "ts child warn"]),
+            ("error", &["ts error"]),
+            ("warn,ts_runtime=off", &[]),
+        ];
+        for (directives, expected) in cases {
+            let (_, runtime_base) = parse_log_filters(directives)?;
+            let filter = runtime_log_filter(&runtime_base, LogLevel::Debug)?;
+            let (tx, mut rx) = broadcast::channel(16);
+            let collector = EventCollector::new(vec![tx])
+                .with_filter(filter_fn(super::wants_output));
+            let subscriber = registry().with(filter).with(collector);
+            tracing::subscriber::with_default(subscriber, || {
+                use tracing::{debug, error, info, trace, warn};
+                error!(target: "ts_runtime", "ts error");
+                warn!(target: "ts_runtime", "ts warn");
+                warn!(target: "ts_runtime::control", "ts child warn");
+                info!(target: "ts_runtime", "ts info");
+                debug!(target: "ts_runtime::control", "ts child debug");
+                trace!(target: "ts_runtime", "ts trace");
+                error!(target: "ts_runtime_extra", "similar crate");
+                error!(target: "other::ts_runtime", "nested module");
+                error!(target: "runtime::resource", "tokio resource");
+                error!(target: "tokio::task", "tokio task");
+                error!(target: "clash_lib::app::dns::runtime", "dns runtime");
+            });
+            let mut messages = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                messages.push(event.msg);
+            }
+            assert_eq!(messages, expected, "directives: {directives}");
+        }
+        Ok(())
     }
 
     /// Disabled callsites must get `Interest::never`, which tracing caches,
