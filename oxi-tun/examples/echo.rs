@@ -152,23 +152,26 @@ mod tests {
     -> anyhow::Result<()> {
         let (input, inbound) = mpsc::unbounded_channel();
         let (outbound, mut output) = mpsc::channel(1);
-        let mut wire = Vec::new();
-        PacketBuilder::ipv4(CLIENT, SERVER, 64)
-            .udp(40000, 7)
-            .write(&mut wire, b"hello")?;
-        input.send(Packet::new(wire))?;
         {
             let mut echo = std::pin::pin!(
                 Echo.handler()
                     .await
                     .run_udp(UdpSocket::new(inbound, outbound))
             );
-            assert!(futures::poll!(&mut echo).is_pending());
-            let mut expected = Vec::new();
-            PacketBuilder::ipv4(SERVER, CLIENT, 20)
-                .udp(7, 40000)
-                .write(&mut expected, b"hello")?;
-            assert_eq!(output.try_recv()?.data(), expected);
+            for payload in [b"hello".as_slice(), b""] {
+                let mut wire = Vec::new();
+                PacketBuilder::ipv4(CLIENT, SERVER, 64)
+                    .udp(40000, 7)
+                    .write(&mut wire, payload)?;
+                input.send(Packet::new(wire))?;
+                assert!(futures::poll!(&mut echo).is_pending());
+
+                let mut expected = Vec::new();
+                PacketBuilder::ipv4(SERVER, CLIENT, 20)
+                    .udp(7, 40000)
+                    .write(&mut expected, payload)?;
+                assert_eq!(output.try_recv()?.data(), expected);
+            }
         }
         assert!(input.is_closed());
         assert!(output.is_closed());
