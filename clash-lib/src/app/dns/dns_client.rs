@@ -241,6 +241,72 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn udp_queries_are_retried_until_answered_or_timed_out() {
+        use crate::proxy::{
+            Connected, datagram::ChannelDatagram, mocks::MockDummyOutboundHandler,
+        };
+        use tokio::sync::mpsc;
+
+        // Every attempt opens its own datagram. The test receives the reply to
+        // each query, and the channel that delivers it to that datagram only.
+        let (attempts, mut received) = mpsc::channel(8);
+        let mut proxy = MockDummyOutboundHandler::new();
+        proxy.expect_connect_datagram().returning(move |_, _| {
+            let (deliver, replies) = mpsc::channel(1);
+            let datagram = ChannelDatagram::with_codec(
+                attempts.clone(),
+                replies,
+                move |mut packet| {
+                    packet.data[2] |= 0x80; // The DNS response flag.
+                    std::mem::swap(&mut packet.src_addr, &mut packet.dst_addr);
+                    Ok((packet, deliver.clone()))
+                },
+                Some,
+            );
+            Ok(Connected::new(Box::new(datagram), "mock"))
+        });
+        let outbounds = Arc::new(RwLock::new(std::collections::HashMap::from([(
+            "mock".to_owned(),
+            Arc::new(proxy) as _,
+        )])));
+        let mut client = client_with_ecs(None);
+        client.opts.proxy = "mock".to_owned();
+        client.opts.outbounds = Arc::downgrade(&outbounds);
+        let query = build_message(RecordType::A);
+
+        // Which attempt is answered, when the exchange ends, and how many
+        // attempts were made by then.
+        for (answered, end_ms, expected_attempts) in [
+            (Some(0), 100, 1),
+            (Some(0), 1600, 4),
+            (Some(3), 1600, 4),
+            (None, 5000, 6),
+        ] {
+            let start = tokio::time::Instant::now();
+            let end = Duration::from_millis(end_ms);
+            let serve = async {
+                tokio::time::sleep(end).await;
+                let sent: Vec<_> =
+                    std::iter::from_fn(|| received.try_recv().ok()).collect();
+                if let Some(index) = answered {
+                    let (reply, deliver) = &sent[index];
+                    assert!(deliver.try_send(reply.clone()).is_ok());
+                }
+                sent
+            };
+            let (response, sent) = tokio::join!(client.exchange(&query), serve);
+            assert_eq!(response.is_ok(), answered.is_some());
+            assert_eq!(start.elapsed(), end);
+            assert_eq!(sent.len(), expected_attempts);
+
+            // The other attempts are cancelled, and no more follow.
+            assert!(sent.iter().all(|(_, deliver)| deliver.is_closed()));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(received.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn truncated_udp_replies_are_fetched_over_tcp() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -982,11 +1048,23 @@ impl Client for DnsClient {
             outbound.metadata.id = rand::random();
         }
         let req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        let response = client
-            .send(req.clone())
-            .first_answer()
-            .await?
-            .into_message();
+        // Hickory sends three UDP packets in the first ~670 ms, then
+        // waits until 5 s. Space another three across the silent window.
+        // Keep the first exchange alive for delayed replies and let its
+        // original timeout bound both batches, even if the retry fails.
+        let retry_udp = self.opts.net == DNSNetMode::Udp
+            && req.metadata.op_code == hickory_proto::op::OpCode::Query;
+        let response = tokio::select! {
+            biased;
+            result = client.send(req.clone()).first_answer() => result?,
+            Ok(response) = async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let mut retry = req.clone();
+                retry.options_mut().retry_interval = Duration::from_millis(1250);
+                client.send(retry).first_answer().await
+            }, if retry_udp => response,
+        }
+        .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
                 Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),
