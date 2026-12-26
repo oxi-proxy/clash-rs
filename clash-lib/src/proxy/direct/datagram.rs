@@ -8,7 +8,7 @@ use crate::{
     session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -50,6 +50,25 @@ impl Drop for DirectOutgoing {
     }
 }
 
+// Replies carry only an IP and port. Keep the last logical sender for
+// source restoration and remember other names sent to that server since
+// the previous reply. Usually there is only one, with no extra allocation.
+struct ReplyRoute {
+    logical: SocksAddr,
+    active: Instant,
+    pending: HashSet<SocksAddr>,
+}
+
+impl ReplyRoute {
+    fn new(logical: SocksAddr, active: Instant) -> Self {
+        Self {
+            logical,
+            active,
+            pending: HashSet::new(),
+        }
+    }
+}
+
 /// Plain UDP socket for the DIRECT outbound.
 pub(crate) struct DirectUdpIo {
     socket: UdpSocket,
@@ -60,7 +79,7 @@ pub(crate) struct DirectUdpIo {
     recv_buf: Vec<u8>,
     // real upstream IP → dst_addr of the most recent outgoing packet to that
     // IP; used in poll_recv to translate src_addr back to dst_addr.
-    ip_to_logical: HashMap<SocketAddr, (SocksAddr, Instant)>,
+    ip_to_logical: HashMap<SocketAddr, ReplyRoute>,
     last_sweep: Instant,
     /// Logical endpoint → (server, expiry). Traffic on one port must not
     /// extend the lifetime of an unrelated flow on another port.
@@ -90,6 +109,22 @@ impl DirectUdpIo {
         }
     }
 
+    fn sweep(&mut self, now: Instant) {
+        if now.duration_since(self.last_sweep) < UDP_DOMAIN_MAP_TTL {
+            return;
+        }
+        self.resolved.retain(|_, (_, until)| now < *until);
+        self.ip_to_logical.retain(|server, route| {
+            route.pending.retain(|name| {
+                self.resolved
+                    .get(name)
+                    .is_some_and(|(dst, _)| dst == server)
+            });
+            now.duration_since(route.active) < UDP_DOMAIN_MAP_TTL
+        });
+        self.last_sweep = now;
+    }
+
     fn spawn_resolve(
         &self,
         domain: String,
@@ -112,7 +147,7 @@ impl DirectUdpIo {
                         .map(IpAddr::V4)
                 };
                 match ip {
-                    Some(ip) => Ok(SocketAddr::from((ip, port))),
+                    Some(ip) => Ok(SocketAddr::from((ip, port)).to_canonical()),
                     None => Err(ProxyError::Resolve(domain.clone()).into()),
                 }
             }
@@ -127,8 +162,12 @@ impl PacketIo for DirectUdpIo {
     type Outgoing = DirectOutgoing;
 
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<DirectOutgoing> {
+        self.sweep(Instant::now());
         Ok(match &pkt.dst_addr {
-            SocksAddr::Ip(addr) => DirectOutgoing::Ready { dst: *addr, pkt },
+            SocksAddr::Ip(addr) => DirectOutgoing::Ready {
+                dst: addr.to_canonical(),
+                pkt,
+            },
             SocksAddr::Domain(domain, port) => {
                 match self.resolved.get(&pkt.dst_addr) {
                     Some((dst, expires)) if Instant::now() < *expires => {
@@ -178,14 +217,19 @@ impl PacketIo for DirectUdpIo {
         let n = ready!(self.socket.poll_send_to(cx, &pkt.data, send_dst))?;
 
         let now = Instant::now();
-        if now.duration_since(self.last_sweep) >= UDP_DOMAIN_MAP_TTL {
+        let logical = std::mem::take(&mut pkt.dst_addr);
+        if let Some(route) = self.ip_to_logical.get_mut(&dst) {
+            if now.duration_since(route.active) >= UDP_DOMAIN_MAP_TTL {
+                route.pending.clear();
+            } else if route.logical != logical && route.logical.is_domain() {
+                route.pending.insert(std::mem::take(&mut route.logical));
+            }
+            route.logical = logical;
+            route.active = now;
+        } else {
             self.ip_to_logical
-                .retain(|_, (_, ts)| now.duration_since(*ts) < UDP_DOMAIN_MAP_TTL);
-            self.resolved.retain(|_, (_, expires)| now < *expires);
-            self.last_sweep = now;
+                .insert(dst, ReplyRoute::new(logical, now));
         }
-        self.ip_to_logical
-            .insert(dst, (std::mem::take(&mut pkt.dst_addr), now));
         Poll::Ready(check_sent(n, pkt.data.len()))
     }
 
@@ -195,22 +239,28 @@ impl PacketIo for DirectUdpIo {
         // canonicalize so ip_to_logical lookups match.
         let src = ready!(self.socket.poll_recv_from(cx, &mut buf))?.to_canonical();
         let now = Instant::now();
-        let src_addr = self
+        let src_addr = if let Some(route) = self
             .ip_to_logical
-            .get(&src)
-            // Entries outlive the TTL until the next sweep.
-            .filter(|(_, at)| now.duration_since(*at) < UDP_DOMAIN_MAP_TTL)
-            .map(|(logical, _)| logical.clone())
-            .unwrap_or_else(|| src.into());
-        // A new lookup can pick a different backend for a live QUIC flow.
-        // Only a reply from the current server may postpone that lookup.
-        if src_addr.is_domain()
-            && let Some((server, expires)) = self.resolved.get_mut(&src_addr)
-            && *server == src
-            && now < *expires
+            .get_mut(&src)
+            .filter(|r| now.duration_since(r.active) < UDP_DOMAIN_MAP_TTL)
         {
-            *expires = (*expires).max(now + UDP_REPLY_GRACE);
-        }
+            route.active = now;
+            // A reply proves liveness for this socket address. Check the
+            // current mapping before renewing any name sent to it.
+            for name in route.pending.iter().chain(std::iter::once(&route.logical)) {
+                if name.is_domain()
+                    && let Some((server, expires)) = self.resolved.get_mut(name)
+                    && *server == src
+                    && now < *expires
+                {
+                    *expires = (*expires).max(now + UDP_REPLY_GRACE);
+                }
+            }
+            route.pending.clear();
+            route.logical.clone()
+        } else {
+            src.into()
+        };
         Poll::Ready(Ok(UdpPacket {
             data: buf.filled().to_vec(),
             src_addr,
@@ -410,6 +460,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replies_renew_active_names_sharing_a_server() -> anyhow::Result<()> {
+        let mut datagram = make_datagram().await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = peer.local_addr()?;
+        let target = datagram.io.socket.local_addr()?;
+        let names =
+            ["a.test", "b.test"].map(|s| SocksAddr::Domain(s.into(), addr.port()));
+        let now = Instant::now();
+        for name in &names {
+            datagram
+                .send(UdpPacket {
+                    dst_addr: name.clone(),
+                    data: vec![1],
+                    ..Default::default()
+                })
+                .await?;
+            datagram
+                .io
+                .resolved
+                .insert(name.clone(), (addr, now + Duration::from_secs(2)));
+        }
+        if let Some(then) =
+            now.checked_sub(UDP_DOMAIN_MAP_TTL - Duration::from_secs(1))
+        {
+            let route = datagram
+                .io
+                .ip_to_logical
+                .get_mut(&addr)
+                .ok_or_else(|| anyhow::anyhow!("missing route"))?;
+            route.active = then;
+        }
+        peer.send_to(b"reply", target).await?;
+        let reply = tokio::time::timeout(Duration::from_secs(1), datagram.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("datagram stream ended"))?;
+        assert_eq!(reply.src_addr, names[1]);
+        assert!(datagram.io.ip_to_logical.get(&addr).is_some_and(|route| route.pending.is_empty() && route.active >= now));
+        for name in &names {
+            assert!(
+                datagram
+                    .io
+                    .resolved
+                    .get(name)
+                    .is_some_and(|(_, until)| *until >= now + UDP_REPLY_GRACE)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_sweeps_without_a_successful_send() {
+        let mut datagram = make_datagram().await;
+        let now = Instant::now();
+        let Some(stale) = now.checked_sub(UDP_DOMAIN_MAP_TTL) else {
+            return;
+        };
+        datagram.io.last_sweep = stale;
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 53));
+        datagram
+            .io
+            .resolved
+            .insert(SocksAddr::Domain("old.test".into(), 53), (mapped, now));
+        let pkt = UdpPacket {
+            dst_addr: mapped.into(),
+            ..Default::default()
+        };
+        assert!(
+            matches!(datagram.io.prepare(pkt),Ok(DirectOutgoing::Ready {dst,..}) if dst.is_ipv4())
+        );
+        assert!(datagram.io.resolved.is_empty());
+    }
+
+    #[tokio::test]
     async fn late_reply_cannot_refresh_a_replacement_server() -> anyhow::Result<()> {
         let mut datagram = make_datagram().await;
         let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -420,7 +543,7 @@ mod tests {
         datagram
             .io
             .ip_to_logical
-            .insert(addr, (dst.clone(), Instant::now()));
+            .insert(addr, ReplyRoute::new(dst.clone(), Instant::now()));
         datagram
             .io
             .resolved
@@ -591,7 +714,7 @@ mod tests {
         };
         datagram.io.ip_to_logical.insert(
             peer_addr,
-            (SocksAddr::Domain("old.test".to_owned(), 53), stale),
+            ReplyRoute::new(SocksAddr::Domain("old.test".to_owned(), 53), stale),
         );
 
         peer.send_to(b"late", outbound).await.unwrap();
