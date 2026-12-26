@@ -241,41 +241,70 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn udp_retries_preserve_in_flight_queries() -> anyhow::Result<()> {
-        let mut query = build_message(RecordType::A);
-        query.queries[0].set_name(Name::from_ascii("example.org.")?);
-        // Wait beyond Hickory's initial three attempts. Both a delayed
-        // answer to the first and an answer to the fourth should work.
-        for answer_first in [false, true] {
-            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-            let mut client = client_with_ecs(None);
-            client.opts.port = socket.local_addr()?.port();
-            let receive = async || {
-                let mut buf = [0; 512];
-                let (len, peer) = socket.recv_from(&mut buf).await?;
-                let request = Message::from_vec(&buf[..len])?;
-                assert_eq!(request.queries, query.queries);
-                anyhow::Ok((request, peer))
-            };
+    #[tokio::test(start_paused = true)]
+    async fn udp_queries_are_retried_until_answered_or_timed_out() {
+        use crate::proxy::{
+            Connected, datagram::ChannelDatagram, mocks::MockDummyOutboundHandler,
+        };
+        use tokio::sync::mpsc;
+
+        // Every attempt opens its own datagram. The test receives the reply to
+        // each query, and the channel that delivers it to that datagram only.
+        let (attempts, mut received) = mpsc::channel(8);
+        let mut proxy = MockDummyOutboundHandler::new();
+        proxy.expect_connect_datagram().returning(move |_, _| {
+            let (deliver, replies) = mpsc::channel(1);
+            let datagram = ChannelDatagram::with_codec(
+                attempts.clone(),
+                replies,
+                move |mut packet| {
+                    packet.data[2] |= 0x80; // The DNS response flag.
+                    std::mem::swap(&mut packet.src_addr, &mut packet.dst_addr);
+                    Ok((packet, deliver.clone()))
+                },
+                Some,
+            );
+            Ok(Connected::new(Box::new(datagram), "mock"))
+        });
+        let outbounds = Arc::new(RwLock::new(std::collections::HashMap::from([(
+            "mock".to_owned(),
+            Arc::new(proxy) as _,
+        )])));
+        let mut client = client_with_ecs(None);
+        client.opts.proxy = "mock".to_owned();
+        client.opts.outbounds = Arc::downgrade(&outbounds);
+        let query = build_message(RecordType::A);
+
+        // Which attempt is answered, when the exchange ends, and how many
+        // attempts were made by then.
+        for (answered, end_ms, expected_attempts) in [
+            (Some(0), 100, 1),
+            (Some(0), 1600, 4),
+            (Some(3), 1600, 4),
+            (None, 5000, 6),
+        ] {
+            let start = tokio::time::Instant::now();
+            let end = Duration::from_millis(end_ms);
             let serve = async {
-                let first = receive().await?;
-                receive().await?;
-                receive().await?;
-                let fourth = receive().await?;
-                let (mut reply, peer) = if answer_first { first } else { fourth };
-                reply.metadata.message_type = op::MessageType::Response;
-                socket.send_to(&reply.to_vec()?, peer).await?;
-                anyhow::Ok(())
+                tokio::time::sleep(end).await;
+                let sent: Vec<_> =
+                    std::iter::from_fn(|| received.try_recv().ok()).collect();
+                if let Some(index) = answered {
+                    let (reply, deliver) = &sent[index];
+                    assert!(deliver.try_send(reply.clone()).is_ok());
+                }
+                sent
             };
-            let (reply, served) = timeout(Duration::from_secs(4), async {
-                tokio::join!(client.exchange(&query), serve)
-            })
-            .await?;
-            served?;
-            assert_eq!(reply?.queries, query.queries);
+            let (response, sent) = tokio::join!(client.exchange(&query), serve);
+            assert_eq!(response.is_ok(), answered.is_some());
+            assert_eq!(start.elapsed(), end);
+            assert_eq!(sent.len(), expected_attempts);
+
+            // The other attempts are cancelled, and no more follow.
+            assert!(sent.iter().all(|(_, deliver)| deliver.is_closed()));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert!(received.try_recv().is_err());
         }
-        Ok(())
     }
 
     #[tokio::test]
