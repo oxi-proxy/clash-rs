@@ -575,7 +575,9 @@ mod tests {
         );
 
         // Pretend the route's interface is our TUN.
+        let first = crate::app::net::ReceivingTun::register(index);
         let _tun = crate::app::net::ReceivingTun::register(index);
+        drop(first);
         assert_eq!(
             binding_for(Some(&detected), Some(dst), tcp, None).is_some(),
             !android
