@@ -7,8 +7,9 @@ use crate::{
     },
     session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
-use hashlink::LruCache;
+use hashlink::LinkedHashMap;
 use std::{
+    collections::HashMap,
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -18,11 +19,11 @@ use std::{
 };
 use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
 
-// Match the dispatcher's per-session destination budget.
-const MAX_DESTINATIONS: usize = 256;
+const MAX_NAMES_PER_SERVER: usize = 256;
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
-/// How long a reply keeps names that are past their TTL on the server.
-const REPLY_GRACE: Duration = Duration::from_secs(10);
+/// How long a reply keeps names that are past their TTL on the server: a 30 s
+/// keepalive interval plus some scheduling jitter.
+const REPLY_GRACE: Duration = Duration::from_secs(35);
 
 /// A packet accepted for sending.
 ///
@@ -64,9 +65,10 @@ pub(crate) struct DirectUdpIo {
     // IP; used in poll_recv to translate src_addr back to dst_addr.
     // Expires a TTL after a send, or a TTL + REPLY_GRACE after a reply, so more
     // than a TTL left means that the server replied within REPLY_GRACE.
-    ip_to_logical: LruCache<SocketAddr, (SocksAddr, Instant)>,
-    /// Domain endpoint → (server, resolution time).
-    resolved: LruCache<SocksAddr, (SocketAddr, Instant)>,
+    ip_to_logical: HashMap<SocketAddr, (SocksAddr, Instant)>,
+    /// Domain endpoint → (server, resolution time), least recently sent first.
+    resolved: LinkedHashMap<SocksAddr, (SocketAddr, Instant)>,
+    last_sweep: Instant,
 }
 
 impl DirectUdpIo {
@@ -86,15 +88,10 @@ impl DirectUdpIo {
             diagnostics,
             is_ipv6,
             recv_buf: vec![0u8; 65535],
-            ip_to_logical: LruCache::new(MAX_DESTINATIONS),
-            resolved: LruCache::new(MAX_DESTINATIONS),
+            ip_to_logical: HashMap::new(),
+            resolved: LinkedHashMap::new(),
+            last_sweep: Instant::now(),
         }
-    }
-
-    fn is_replying(&self, server: &SocketAddr) -> bool {
-        self.ip_to_logical.peek(server).is_some_and(|(_, expires)| {
-            *expires > Instant::now() + UDP_DOMAIN_MAP_TTL
-        })
     }
 
     fn spawn_resolve(
@@ -134,20 +131,32 @@ impl PacketIo for DirectUdpIo {
     type Outgoing = DirectOutgoing;
 
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<DirectOutgoing> {
+        let now = Instant::now();
+        let sweep = now.duration_since(self.last_sweep) >= UDP_DOMAIN_MAP_TTL;
+        if sweep {
+            self.last_sweep = now;
+            self.ip_to_logical.retain(|_, (_, expires)| *expires > now);
+        }
+        // A name stays on its server for a TTL, then while the server replies.
+        let usable = |(server, at): &(SocketAddr, Instant)| {
+            now.duration_since(*at) < UDP_DOMAIN_MAP_TTL
+                || self
+                    .ip_to_logical
+                    .get(server)
+                    .is_some_and(|(_, expires)| *expires > now + UDP_DOMAIN_MAP_TTL)
+        };
+        if sweep {
+            self.resolved.retain(|_, entry| usable(entry));
+        }
         Ok(match &pkt.dst_addr {
             SocksAddr::Ip(addr) => DirectOutgoing::Ready {
                 dst: addr.to_canonical(),
                 pkt,
             },
             SocksAddr::Domain(domain, port) => {
-                match self.resolved.get(&pkt.dst_addr).copied() {
-                    Some((dst, at))
-                        if at.elapsed() < UDP_DOMAIN_MAP_TTL
-                            || self.is_replying(&dst) =>
-                    {
-                        DirectOutgoing::Ready { dst, pkt }
-                    }
-                    _ => DirectOutgoing::Resolving {
+                match self.resolved.to_back(&pkt.dst_addr).copied().filter(usable) {
+                    Some((dst, _)) => DirectOutgoing::Ready { dst, pkt },
+                    None => DirectOutgoing::Resolving {
                         task: self.spawn_resolve(domain.clone(), *port),
                         pkt,
                     },
@@ -166,22 +175,21 @@ impl PacketIo for DirectUdpIo {
                 Ok(res) => res?,
                 Err(e) => return Poll::Ready(Err(io::Error::other(e))),
             };
-            if self.resolved.len() == MAX_DESTINATIONS
-                && !self.resolved.contains_key(&pkt.dst_addr)
-            {
-                // Replies don't refresh the LRU order, so make room with the
-                // oldest name whose server isn't replying, if any.
-                let idle = self
-                    .resolved
-                    .iter()
-                    .find(|(_, (server, _))| !self.is_replying(server))
-                    .map(|(name, _)| name.clone());
-                if let Some(idle) = idle {
-                    self.resolved.remove(&idle);
-                }
-            }
             self.resolved
                 .insert(pkt.dst_addr.clone(), (dst, Instant::now()));
+            // A server that keeps replying must not keep unlimited names.
+            if self.resolved.len() > MAX_NAMES_PER_SERVER {
+                let excess = self
+                    .resolved
+                    .iter()
+                    .rev()
+                    .filter(|(_, (server, _))| *server == dst)
+                    .nth(MAX_NAMES_PER_SERVER)
+                    .map(|(name, _)| name.clone());
+                if let Some(name) = excess {
+                    self.resolved.remove(&name);
+                }
+            }
             *out = DirectOutgoing::Ready {
                 pkt: std::mem::take(pkt),
                 dst,
@@ -202,13 +210,9 @@ impl PacketIo for DirectUdpIo {
             };
         let n = ready!(self.socket.poll_send_to(cx, &pkt.data, send_dst))?;
 
-        let now = Instant::now();
-        let mut expires = now + UDP_DOMAIN_MAP_TTL;
-        if let Some((_, current)) = self.ip_to_logical.peek(&dst) {
+        let mut expires = Instant::now() + UDP_DOMAIN_MAP_TTL;
+        if let Some((_, current)) = self.ip_to_logical.get(&dst) {
             expires = expires.max(*current);
-        } else if self.ip_to_logical.len() == MAX_DESTINATIONS {
-            // The LRU route may still be live while a newer one has expired.
-            self.ip_to_logical.retain(|_, (_, expires)| *expires > now);
         }
         self.ip_to_logical
             .insert(dst, (std::mem::take(&mut pkt.dst_addr), expires));
@@ -433,10 +437,11 @@ mod tests {
             ["a.test", "b.test"].map(|s| SocksAddr::Domain(s.into(), addr.port()));
         let renewed = start + UDP_DOMAIN_MAP_TTL + REPLY_GRACE;
 
-        // Continuing replies keep every name on the server past its TTL. Sends
-        // alone don't, and a reply after the grace revives nothing.
+        // A reply one keepalive ago keeps every name on the server past its
+        // TTL. Sends alone don't, and a reply after the grace revives nothing.
+        let keepalive = Duration::from_secs(30);
         for (route_ttl, server) in [
-            (UDP_DOMAIN_MAP_TTL + REPLY_GRACE / 2, Some(addr)),
+            (UDP_DOMAIN_MAP_TTL + REPLY_GRACE - keepalive, Some(addr)),
             (UDP_DOMAIN_MAP_TTL, None),
         ] {
             let route = (names[1].clone(), start + route_ttl);
@@ -452,7 +457,7 @@ mod tests {
             for name in &names {
                 assert!(cached_as(&mut datagram.io, name, server));
             }
-            let route = datagram.io.ip_to_logical.peek(&addr);
+            let route = datagram.io.ip_to_logical.get(&addr);
             assert!(route.is_some_and(|(_, expires)| *expires >= renewed));
         }
 
@@ -476,44 +481,91 @@ mod tests {
         // The names share a replying server with an IP destination.
         datagram.send(packet(&server.into())).await?;
         assert_eq!(reply(&peer, &mut datagram).await?, SocksAddr::Ip(server));
-        for i in 0..MAX_DESTINATIONS {
+        for i in 0..MAX_NAMES_PER_SERVER {
             datagram.io.resolved.insert(name(i), (server, now));
         }
-        let idle = SocketAddr::from(([192, 0, 2, 1], server.port()));
-        datagram.io.resolved.insert(name(3), (idle, now));
+        let other = SocketAddr::from(([192, 0, 2, 1], server.port()));
+        datagram.io.resolved.insert(name(3), (other, now));
         // Using the oldest name keeps it in the cache.
         assert!(cached_as(&mut datagram.io, &name(0), Some(server)));
-        // The name on the idle server goes first, then the least recently used.
-        for (added, evicted) in [(MAX_DESTINATIONS, 3), (MAX_DESTINATIONS + 1, 1)] {
+        // The first new name fits, as name 3 is now on the other server. The
+        // second one is over this server's limit.
+        for added in [MAX_NAMES_PER_SERVER, MAX_NAMES_PER_SERVER + 1] {
             datagram.send(packet(&name(added))).await?;
-            assert_eq!(datagram.io.resolved.len(), MAX_DESTINATIONS);
-            assert!(cached_as(&mut datagram.io, &name(evicted), None));
+            assert_eq!(datagram.io.resolved.len(), MAX_NAMES_PER_SERVER + 1);
         }
-        for kept in [0, 2] {
-            assert!(cached_as(&mut datagram.io, &name(kept), Some(server)));
+        // Only this server's least recently sent name is gone.
+        for (i, cached) in [
+            (0, Some(server)),
+            (1, None),
+            (2, Some(server)),
+            (3, Some(other)),
+        ] {
+            assert!(cached_as(&mut datagram.io, &name(i), cached));
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn expired_routes_make_room_before_live_ones() -> anyhow::Result<()> {
+    async fn new_server_does_not_displace_256_replying_ones() -> anyhow::Result<()> {
         let mut datagram = make_datagram().await;
-        let (old, old_addr) = bind_peer().await?;
+        let (oldest, oldest_addr) = bind_peer().await?;
         let (new, new_addr) = bind_peer().await?;
-        let old_name = SocksAddr::Domain("a.test".into(), old_addr.port());
+        let oldest_name = SocksAddr::Domain("a.test".into(), oldest_addr.port());
         let new_name = SocksAddr::Domain("a.test".into(), new_addr.port());
+        datagram.send(packet(&oldest_name)).await?;
+        assert_eq!(reply(&oldest, &mut datagram).await?, oldest_name);
 
-        // The live route is the least recently used; the rest have expired.
-        datagram.send(packet(&old_name)).await?;
+        // The state a send and a reply leave for 255 more servers.
         let now = Instant::now();
-        for port in (1..).take(MAX_DESTINATIONS - 1) {
-            let addr = SocketAddr::from(([192, 0, 2, 1], port));
-            datagram.io.ip_to_logical.insert(addr, (addr.into(), now));
+        for i in 1..=255u8 {
+            let server = SocketAddr::from(([192, 0, 2, i], 443));
+            let name = SocksAddr::Domain(format!("{i}.test"), 443);
+            let route = (name.clone(), now + UDP_DOMAIN_MAP_TTL + REPLY_GRACE);
+            datagram.io.resolved.insert(name, (server, now));
+            datagram.io.ip_to_logical.insert(server, route);
         }
+
         datagram.send(packet(&new_name)).await?;
-        for (peer, name) in [(old, old_name), (new, new_name)] {
+        assert!(cached_as(&mut datagram.io, &oldest_name, Some(oldest_addr)));
+        for (peer, name) in [(oldest, oldest_name), (new, new_name)] {
             assert_eq!(reply(&peer, &mut datagram).await?, name);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sweep_drops_expired_routes_and_names() -> anyhow::Result<()> {
+        // `Instant` can't go below boot time on some platforms (Windows).
+        let Some(expired) = Instant::now().checked_sub(UDP_DOMAIN_MAP_TTL) else {
+            return Ok(());
+        };
+        let mut datagram = make_datagram().await;
+        let (peer, addr) = bind_peer().await?;
+        let replying = SocksAddr::Domain("a.test".into(), addr.port());
+        datagram.send(packet(&replying)).await?;
+        assert_eq!(reply(&peer, &mut datagram).await?, replying);
+        // DNS succeeds, but the packet is too large to send.
+        let unsent = SocksAddr::Domain("b.test".into(), addr.port() ^ 1);
+        let oversized = UdpPacket {
+            data: vec![0; 65536],
+            ..packet(&unsent)
+        };
+        assert!(datagram.send(oversized).await.is_err());
+        assert!(datagram.io.resolved.contains_key(&unsent));
+
+        for (_, at) in datagram.io.resolved.values_mut() {
+            *at = expired;
+        }
+        let silent = SocketAddr::from(([192, 0, 2, 1], 443));
+        datagram
+            .io
+            .ip_to_logical
+            .insert(silent, (silent.into(), expired));
+        datagram.io.last_sweep = expired;
+        assert!(cached_as(&mut datagram.io, &replying, Some(addr)));
+        assert_eq!(datagram.io.resolved.len(), 1);
+        assert_eq!(datagram.io.ip_to_logical.len(), 1);
         Ok(())
     }
 
