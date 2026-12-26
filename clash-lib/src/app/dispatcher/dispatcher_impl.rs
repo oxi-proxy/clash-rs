@@ -638,9 +638,6 @@ pub(crate) async fn route_session<'a>(
     }
     let outbound_name = outbound_name.to_string();
 
-    #[cfg(all(test, feature = "tun"))]
-    let _ = super::DISPATCHED.try_with(|seen| seen.borrow_mut().push(sess.clone()));
-
     debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
     (outbound_name, rule)
@@ -2250,11 +2247,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessions_without_an_interface_get_the_default() -> anyhow::Result<()> {
-        use crate::app::{
-            dns::MockClashResolver,
-            net::{InterfaceInfo, OutboundInterface},
-            router::Router,
+    async fn tun_keeps_its_binding_when_the_dispatcher_default_changes()
+    -> anyhow::Result<()> {
+        use crate::{
+            app::{
+                dns::MockClashResolver,
+                net::{InterfaceInfo, OutboundInterface},
+                router::Router,
+            },
+            session::Type,
         };
 
         let iface = |index: u32| {
@@ -2281,18 +2282,22 @@ mod tests {
             ".".to_owned(),
         )?);
         let default = SharedOutboundInterface::default();
-        let route = async |iface| {
+        let route = async |typ, iface| {
             let mut sess = Session {
+                typ,
                 iface,
                 ..Default::default()
             };
             route_session(&mut sess, RunMode::Direct, &router, &default, None).await;
             sess.iface.map(|iface| iface.index)
         };
-        assert_eq!(route(None).await, None);
+        assert_eq!(route(Type::Http, None).await, None);
         *default.write().await = iface(1);
-        assert_eq!(route(None).await, Some(1));
-        assert_eq!(route(iface(2)).await, Some(2));
+        assert_eq!(route(Type::Http, None).await, Some(1));
+        assert_eq!(route(Type::Http, iface(2)).await, Some(2));
+        // During reload the shared default may still belong to the old runtime.
+        assert_eq!(route(Type::Tun, None).await, None);
+        assert_eq!(route(Type::Tun, iface(2)).await, Some(2));
         Ok(())
     }
 
