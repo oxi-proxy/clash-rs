@@ -1,16 +1,12 @@
 use crate::{
-    app::{
-        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
-    },
-    common::socket_mark::SocketMark,
+    app::dns::ThreadSafeDNSResolver,
     config::config::TunDnsHijack,
     proxy::{
         datagram::{ChannelDatagram, UdpPacket},
         dns_hijack::DnsHijacker,
     },
-    session::{Network, Session, Type},
+    session::Network,
 };
-use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
@@ -28,30 +24,15 @@ async fn enqueue(
     Some(())
 }
 
-pub(crate) async fn handle_inbound_datagram(
+pub(super) fn inbound_datagram(
     socket: oxi_tun::UdpSocket,
-    dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
-    interface: Option<OutboundInterface>,
-    so_mark: Option<SocketMark>,
     dns_hijack: TunDnsHijack,
     binding_changed: impl Fn() -> bool,
-) {
+) -> (ChannelDatagram, impl Future<Output = ()>) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
     let (udp_stream, requests, mut replies) = ChannelDatagram::channel(32);
-
-    let sess = Session {
-        network: Network::Udp,
-        typ: Type::Tun,
-        iface: interface.inspect(|x| {
-            debug!("selecting outbound interface: {:?} for tun UDP traffic", x);
-        }),
-        so_mark,
-        ..Default::default()
-    };
-
-    let session = dispatcher.datagram_session(sess, Box::new(udp_stream), None);
 
     // dispatcher -> tun
     let to_tun = async move {
@@ -120,11 +101,12 @@ pub(crate) async fn handle_inbound_datagram(
 
     debug!("tun UDP ready");
 
-    tokio::select! {
-        () = session => {}
-        () = to_tun => {}
-        () = from_tun => {}
-    }
+    (udp_stream, async move {
+        tokio::select! {
+            () = to_tun => {}
+            () = from_tun => {}
+        }
+    })
 }
 
 #[cfg(test)]
@@ -140,7 +122,7 @@ mod tests {
         op::{Message, Query},
         rr::{Name, RecordType},
     };
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
     use tokio::{sync::mpsc, time::timeout};
 
     #[tokio::test]
@@ -167,13 +149,6 @@ mod tests {
     -> anyhow::Result<()> {
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
-        let config = Config::Str("{}".into()).try_parse()?;
-        let components =
-            crate::create_components(cwd.path().into(), "cache.db", config, None)
-                .await?;
-
-        // A separate resolver lets us observe the last query reference going
-        // away independently of the dispatcher's own resolver.
         let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let config = Config::Str(format!(
             "dns: {{enable: true, nameserver: ['{}']}}",
@@ -199,15 +174,9 @@ mod tests {
         let worker = Arc::downgrade(&resolver);
         let (stack, _tcp, udp) = oxi_tun::NetStack::new();
         let (mut input, mut output) = stack.split();
-        let mut handler = Box::pin(handle_inbound_datagram(
-            udp,
-            components.dispatcher,
-            resolver,
-            None,
-            None,
-            TunDnsHijack::Udp53,
-            || false,
-        ));
+        let (_requests, handler) =
+            inbound_datagram(udp, resolver, TunDnsHijack::Udp53, || false);
+        let mut handler = Box::pin(handler);
         let (out, mut sent) = mpsc::channel(1);
         let (_, mut client) =
             oxi_tun::UdpSocket::new(mpsc::unbounded_channel().1, out).split();

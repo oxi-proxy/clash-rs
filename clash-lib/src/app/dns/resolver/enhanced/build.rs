@@ -42,7 +42,7 @@ fn direct(servers: Vec<NameServer>) -> Vec<NameServer> {
 
 impl EnhancedResolver {
     /// Only asks `main`: no policies, cache or fake IPs.
-    pub(super) fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
+    pub(crate) fn with_main(main: Vec<ThreadSafeDNSClient>) -> Self {
         let mut stats = ResolverCounters::default();
         stats.track(&main);
         Self {

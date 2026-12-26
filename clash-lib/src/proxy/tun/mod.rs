@@ -8,7 +8,6 @@ mod options;
 pub(crate) use oxi_tun::validate_device_id;
 pub mod runner;
 pub(crate) use runner::{TunReload, TunRunner};
-mod stream;
 
 #[cfg(test)]
 mod tests {

@@ -1,9 +1,8 @@
 use super::{
     bindings::{BindingSnapshot, Bindings},
-    datagram::handle_inbound_datagram,
+    datagram::inbound_datagram,
     dns,
     runner::TunRunner,
-    stream::handle_inbound_stream,
 };
 use crate::{
     app::{
@@ -13,7 +12,8 @@ use crate::{
     },
     common::socket_mark::SocketMark,
     config::config::{TunConfig, TunDnsHijack},
-    session::Network,
+    proxy::datagram::ChannelDatagram,
+    session::{Network, Session, Type},
 };
 use oxi_tun::{
     HandlerFactory, TcpAction, TcpStream, TunHandler, TunHost, UdpSocket,
@@ -105,6 +105,44 @@ struct GenerationState {
     tcp_dns: Arc<Semaphore>,
 }
 
+impl Generation {
+    fn session(&self, network: Network) -> Session {
+        Session {
+            network,
+            typ: Type::Tun,
+            iface: self.state.binding.interface.clone().inspect(|iface| {
+                debug!(
+                    "selecting outbound interface: {iface:?} for tun {network} \
+                     traffic"
+                );
+            }),
+            so_mark: self.state.mark,
+            ..Default::default()
+        }
+    }
+
+    fn tcp_session(&self, stream: &TcpStream) -> Session {
+        Session {
+            source: stream.local_addr(),
+            destination: stream.remote_addr().into(),
+            ..self.session(Network::Tcp)
+        }
+    }
+
+    fn udp_session(
+        &self,
+        socket: UdpSocket,
+    ) -> (Session, ChannelDatagram, impl Future<Output = ()>) {
+        let (packets, pump) = inbound_datagram(
+            socket,
+            self.state.resolver.clone(),
+            self.state.hijack.clone(),
+            || self.binding_changed(),
+        );
+        (self.session(Network::Udp), packets, pump)
+    }
+}
+
 impl TunHandler for Generation {
     fn binding_changed(&self) -> bool {
         self.state.binding.changed()
@@ -132,32 +170,39 @@ impl TunHandler for Generation {
                 }
             });
         }
-        TcpAction::Forward(handle_inbound_stream(
-            stream,
-            self.state.dispatcher.clone(),
-            self.state.binding.interface.clone(),
-            self.state.mark,
-        ))
+        TcpAction::Forward(async move {
+            let sess = self.tcp_session(&stream);
+            debug!("new tun TCP session assigned: {}", sess);
+            let dispatcher = self.state.dispatcher.clone();
+            drop(self);
+            dispatcher.dispatch_stream(sess, Box::new(stream)).await;
+        })
     }
 
     async fn run_udp(self, socket: UdpSocket) {
-        handle_inbound_datagram(
-            socket,
-            self.state.dispatcher.clone(),
-            self.state.resolver.clone(),
-            self.state.binding.interface.clone(),
-            self.state.mark,
-            self.state.hijack.clone(),
-            || self.binding_changed(),
-        )
-        .await;
+        let (sess, packets, pump) = self.udp_session(socket);
+        let session =
+            self.state
+                .dispatcher
+                .datagram_session(sess, Box::new(packets), None);
+        tokio::select! {
+            () = session => {}
+            () = pump => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app::net::OutboundInterface, proxy::dns_hijack::MAX_IN_FLIGHT};
+    use crate::{
+        app::{
+            dns::{Client, DnsError, EnhancedResolver},
+            net::OutboundInterface,
+        },
+        proxy::dns_hijack::MAX_IN_FLIGHT,
+        session::SocksAddr,
+    };
     use anyhow::Context;
     use futures::{SinkExt, StreamExt};
     use hickory_proto::{
@@ -165,7 +210,9 @@ mod tests {
         rr::{Name, RecordType},
     };
     use oxi_tun::{NetStack, Packet};
-    use std::time::Duration;
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     async fn components(hijack: &str) -> anyhow::Result<crate::RuntimeComponents> {
         crate::setup_default_crypto_provider();
@@ -241,16 +288,84 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn only_unclaimed_traffic_reaches_dispatcher_with_generation_binding()
-    -> anyhow::Result<()> {
-        use crate::{
-            app::dispatcher::DISPATCHED,
-            session::{SocksAddr, Type},
-        };
-        use std::net::SocketAddr;
-        use tokio::sync::mpsc;
+    #[derive(Debug)]
+    struct PausedDns {
+        started: Semaphore,
+        release: CancellationToken,
+    }
 
+    #[async_trait::async_trait]
+    impl Client for PausedDns {
+        fn id(&self) -> String {
+            "paused".into()
+        }
+
+        async fn exchange(&self, query: &Message) -> Result<Message, DnsError> {
+            self.started.add_permits(1);
+            self.release.cancelled().await;
+            let mut reply =
+                Message::response(query.metadata.id, query.metadata.op_code);
+            reply.add_queries(query.queries.iter().cloned());
+            Ok(reply)
+        }
+    }
+
+    fn assert_binding(sess: &Session, network: Network) {
+        assert_eq!(sess.typ, Type::Tun);
+        assert_eq!(sess.network, network);
+        assert!(
+            matches!(&sess.iface, Some(OutboundInterface::Explicit(i)) if i.index == 42)
+        );
+        assert_eq!(sess.so_mark, Some(0.into()));
+    }
+
+    async fn dns_reply_ports(
+        replies: &mut mpsc::Receiver<Packet>,
+    ) -> anyhow::Result<Vec<u16>> {
+        let mut ports = Vec::new();
+        while ports.len() < MAX_IN_FLIGHT {
+            let packet = replies.recv().await.context("UDP replies closed")?;
+            let Some(etherparse::TransportSlice::Udp(reply)) =
+                etherparse::SlicedPacket::from_ip(packet.data())?.transport
+            else {
+                anyhow::bail!("expected UDP reply")
+            };
+            ports.push(reply.destination_port());
+        }
+        ports.sort_unstable();
+        Ok(ports)
+    }
+
+    async fn check_tcp_dispatch(generation: Generation) -> anyhow::Result<()> {
+        let tcp = stream(443).await?;
+        let sess = generation.tcp_session(&tcp);
+        assert_binding(&sess, Network::Tcp);
+        assert_eq!(sess.source, SocketAddr::from(([192, 0, 2, 1], 40000)));
+        assert_eq!(
+            sess.destination,
+            SocksAddr::Ip(([192, 0, 2, 53], 443).into())
+        );
+        let stats = generation.state.dispatcher.statistics_manager();
+        let TcpAction::Forward(forward) = generation.on_tcp(tcp) else {
+            anyhow::bail!("ordinary TCP was not forwarded")
+        };
+        forward.await;
+        let failures = stats.recent_failures_snapshot();
+        let [failure] = failures.as_slice() else {
+            anyhow::bail!(
+                "expected one rejected TCP connection, got {}",
+                failures.len()
+            )
+        };
+        assert_eq!(failure.network, "tcp");
+        assert_eq!(failure.source, sess.source.to_string());
+        assert_eq!(failure.host, sess.destination.host());
+        Ok(())
+    }
+
+    async fn dispatch_generation(
+        upstream: Arc<PausedDns>,
+    ) -> anyhow::Result<Generation> {
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
         let cfg = crate::Config::Str(
@@ -258,94 +373,92 @@ mod tests {
                 .into(),
         )
         .try_parse()?;
-        let runtime =
+        let mut runtime =
             crate::create_components(cwd.path().into(), "cache.db", cfg, None)
                 .await?;
-        let host = &runtime.tun_runner.host;
+        let host = &mut runtime.tun_runner.host;
+        host.bindings.resolver =
+            Arc::new(EnhancedResolver::with_main(vec![upstream]));
         host.bindings.publish_binding(snapshot()).await;
         let generation = host.handler().await;
-        // The dispatcher default may belong to a different runtime during
-        // reload.
         *host.dispatcher.default_interface().write().await = None;
-        let TcpAction::Forward(forward) =
-            generation.clone().on_tcp(stream(443).await?)
-        else {
-            anyhow::bail!("ordinary TCP was not forwarded")
-        };
+        Ok(generation)
+    }
 
+    #[tokio::test]
+    async fn ordinary_traffic_progresses_while_udp_dns_is_saturated()
+    -> anyhow::Result<()> {
+        let upstream = Arc::new(PausedDns {
+            started: Semaphore::new(0),
+            release: CancellationToken::new(),
+        });
+        let generation = dispatch_generation(upstream.clone()).await?;
         let (input, incoming) = mpsc::unbounded_channel();
-        let limit = u16::try_from(MAX_IN_FLIGHT)?;
         let (out, mut replies) = mpsc::channel(MAX_IN_FLIGHT + 1);
-        let udp = UdpSocket::new(incoming, out);
+        let (sess, mut packets, pump) =
+            generation.udp_session(UdpSocket::new(incoming, out));
+        assert_binding(&sess, Network::Udp);
+
         let mut query = Message::query();
         query.add_query(Query::query(
             Name::from_ascii("local.example.")?,
             RecordType::A,
         ));
         let wire = query.to_vec()?;
-        let enqueue = |dst, src_port, port| -> anyhow::Result<()> {
-            let mut packet = Vec::new();
-            etherparse::PacketBuilder::ipv4([192, 0, 2, 1], dst, 64)
-                .udp(src_port, port)
-                .write(&mut packet, &wire)?;
-            input
-                .send(Packet::new(packet))
-                .map_err(|_| anyhow::anyhow!("UDP closed"))?;
-            Ok(())
-        };
-        enqueue([224, 0, 0, 251], 40000, 5353)?;
-        enqueue([239, 1, 2, 3], 40000, 1234)?;
-        for port in 1..=limit + 1 {
-            enqueue([192, 0, 2, 53], port, 5353)?;
-        }
-        enqueue([192, 0, 2, 53], 40000, 1234)?;
-
-        let exercise = DISPATCHED.scope(Default::default(), async {
-            forward.await;
-            // Admit the burst in one poll before any DNS worker can finish.
-            let handler = tokio::task::unconstrained(generation.run_udp(udp));
-            tokio::pin!(handler);
-            assert!(futures::poll!(&mut handler).is_pending());
-            let mut ports = Vec::new();
-            while ports.len() < MAX_IN_FLIGHT {
-                let packet = tokio::select! {
-                    biased;
-                    () = &mut handler => anyhow::bail!("UDP handler exited"),
-                    reply = replies.recv() => reply.context("UDP replies closed")?,
-                };
-                let Some(etherparse::TransportSlice::Udp(reply)) =
-                    etherparse::SlicedPacket::from_ip(packet.data())?.transport
-                else {
-                    anyhow::bail!("expected UDP reply")
-                };
-                ports.push(reply.destination_port());
+        let limit = u16::try_from(MAX_IN_FLIGHT)?;
+        let exercise = async {
+            let enqueue = |dst, src_port, port| -> anyhow::Result<()> {
+                let mut packet = Vec::new();
+                etherparse::PacketBuilder::ipv4([192, 0, 2, 1], dst, 64)
+                    .udp(src_port, port)
+                    .write(&mut packet, &wire)?;
+                input
+                    .send(Packet::new(packet))
+                    .map_err(|_| anyhow::anyhow!("UDP closed"))?;
+                Ok(())
+            };
+            enqueue([224, 0, 0, 251], 40000, 5353)?;
+            enqueue([239, 1, 2, 3], 40000, 1234)?;
+            for port in 1..=limit {
+                enqueue([192, 0, 2, 53], port, 5353)?;
             }
-            ports.sort_unstable();
-            assert_eq!(ports, (1..=limit).collect::<Vec<_>>());
-            drop(input);
-            handler.await;
-            assert!(replies.recv().await.is_none());
-            anyhow::Ok(DISPATCHED.with(std::cell::RefCell::take))
-        });
-        let sessions =
-            tokio::time::timeout(Duration::from_secs(3), exercise).await??;
-        assert_eq!(sessions.len(), 2);
-        for (sess, (network, port)) in sessions
-            .iter()
-            .zip([(Network::Tcp, 443), (Network::Udp, 1234)])
-        {
-            assert_eq!(sess.typ, Type::Tun);
-            assert_eq!(sess.network, network);
-            assert_eq!(sess.source, SocketAddr::from(([192, 0, 2, 1], 40000)));
+            upstream.started.acquire_many(limit.into()).await?.forget();
+            enqueue([192, 0, 2, 53], limit + 1, 5353)?;
+            enqueue([192, 0, 2, 53], 40000, 1234)?;
+
+            let src = SocketAddr::from(([192, 0, 2, 1], 40000));
+            // Count actual deliveries before the dispatcher's per-flow route
+            // cache.
+            let packet = packets.next().await.context("missing ordinary UDP")?;
+            assert_eq!(packet.src_addr, SocksAddr::Ip(src));
             assert_eq!(
-                sess.destination,
-                SocksAddr::Ip(([192, 0, 2, 53], port).into())
+                packet.dst_addr,
+                SocksAddr::Ip(([192, 0, 2, 53], 1234).into())
             );
+            assert_eq!(packet.data, wire);
+
+            check_tcp_dispatch(generation.clone()).await?;
+            assert!(replies.is_empty());
+
+            upstream.release.cancel();
+            assert_eq!(
+                dns_reply_ports(&mut replies).await?,
+                (1..=limit).collect::<Vec<_>>()
+            );
+            drop(input);
             assert!(
-                matches!(&sess.iface, Some(OutboundInterface::Explicit(i)) if i.index == 42)
+                packets.next().await.is_none(),
+                "unexpected extra UDP dispatch"
             );
-            assert_eq!(sess.so_mark, Some(0.into()));
-        }
+            assert!(replies.recv().await.is_none());
+            assert_eq!(upstream.started.available_permits(), 0, "extra DNS lookup");
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let ((), result) = tokio::join!(pump, exercise);
+            result
+        })
+        .await??;
         Ok(())
     }
 
@@ -405,8 +518,8 @@ mod tests {
         assert!(Arc::ptr_eq(resolver, &runtime.dns_resolver));
         let (stack, _tcp, udp) = NetStack::new();
         let (mut input, mut output) = stack.split();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let (out, mut sent) = tokio::sync::mpsc::channel(1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (out, mut sent) = mpsc::channel(1);
         let (mut read, mut write) = UdpSocket::new(rx, out).split();
         let mut query = Message::query();
         query.metadata.id = 714;
@@ -432,17 +545,13 @@ mod tests {
         assert_eq!((reply.local_addr, reply.remote_addr), (dst, src));
         let answer = Message::from_vec(reply.data())?;
         assert_eq!(answer.metadata.id, 714);
-        let ip = crate::app::dns::EnhancedResolver::ip_list_of_message(&answer)
+        let ip = EnhancedResolver::ip_list_of_message(&answer)
             .into_iter()
             .next()
             .context("missing fake IP")?;
         assert!(resolver.is_fake_ip_range(ip).await);
         assert_eq!(
             runtime.dns_resolver.reverse_lookup(ip).await.as_deref(),
-            Some("local.example")
-        );
-        assert_eq!(
-            resolver.reverse_lookup(ip).await.as_deref(),
             Some("local.example")
         );
         Ok(())
