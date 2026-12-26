@@ -7,8 +7,8 @@ use crate::{
     },
     session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
+use hashlink::LruCache;
 use std::{
-    collections::HashMap,
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -19,6 +19,9 @@ use std::{
 };
 use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
 
+// Match the dispatcher's per-session destination budget. A busy server
+// must not keep an unlimited number of historical names alive.
+const MAX_DESTINATIONS: usize = 256;
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
 /// A recent reply can extend a busy flow just past the refresh boundary.
 const UDP_REPLY_GRACE: Duration = Duration::from_secs(10);
@@ -80,13 +83,13 @@ impl ReplyRoute {
 
 // A reply after a gap cannot bring an expired mapping back to life.
 fn is_current(
-    routes: &HashMap<SocketAddr, ReplyRoute>,
+    routes: &LruCache<SocketAddr, ReplyRoute>,
     (server, expires): &(SocketAddr, Instant),
     now: Instant,
 ) -> bool {
     now < *expires
         || routes
-            .get(server)
+            .peek(server)
             .and_then(|route| route.replies.as_ref())
             .is_some_and(|window| window.start < *expires && now < window.end)
 }
@@ -101,11 +104,11 @@ pub(crate) struct DirectUdpIo {
     recv_buf: Vec<u8>,
     // real upstream IP → dst_addr of the most recent outgoing packet to that
     // IP; used in poll_recv to translate src_addr back to dst_addr.
-    ip_to_logical: HashMap<SocketAddr, ReplyRoute>,
+    ip_to_logical: LruCache<SocketAddr, ReplyRoute>,
     last_sweep: Instant,
     /// Logical endpoint → (server, expiry). Traffic on one port must not
     /// extend the lifetime of an unrelated flow on another port.
-    resolved: HashMap<SocksAddr, (SocketAddr, Instant)>,
+    resolved: LruCache<SocksAddr, (SocketAddr, Instant)>,
 }
 
 impl DirectUdpIo {
@@ -125,9 +128,9 @@ impl DirectUdpIo {
             diagnostics,
             is_ipv6,
             recv_buf: vec![0u8; 65535],
-            ip_to_logical: HashMap::new(),
+            ip_to_logical: LruCache::new(MAX_DESTINATIONS),
             last_sweep: Instant::now(),
-            resolved: HashMap::new(),
+            resolved: LruCache::new(MAX_DESTINATIONS),
         }
     }
 
@@ -437,7 +440,7 @@ mod tests {
 
         // More sends alone must not keep an unreachable server pinned.
         datagram.send(packet()).await?;
-        assert_eq!(datagram.io.resolved.get(&dst), Some(&(addr, original)));
+        assert_eq!(datagram.io.resolved.peek(&dst), Some(&(addr, original)));
 
         peer.send_to(b"reply", target).await?;
         let reply = tokio::time::timeout(Duration::from_secs(1), datagram.next())
@@ -448,7 +451,7 @@ mod tests {
             datagram
                 .io
                 .resolved
-                .get(&dst)
+                .peek(&dst)
                 .is_some_and(|mapping| is_current(
                     &datagram.io.ip_to_logical,
                     mapping,
@@ -523,7 +526,7 @@ mod tests {
             let mapping = datagram
                 .io
                 .resolved
-                .get(name)
+                .peek(name)
                 .ok_or_else(|| anyhow::anyhow!("lost mapping for {name}"))?;
             assert!(is_current(&datagram.io.ip_to_logical, mapping, later));
             assert!(!is_current(
@@ -540,9 +543,44 @@ mod tests {
             .get_mut(&addr)
             .ok_or_else(|| anyhow::anyhow!("missing route"))?;
         route.received(late);
-        for mapping in datagram.io.resolved.values() {
+        for (_, mapping) in datagram.io.resolved.iter() {
             assert!(!is_current(&datagram.io.ip_to_logical, mapping, late));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_replies_cannot_retain_unlimited_names() -> anyhow::Result<()> {
+        let mut datagram = make_datagram().await;
+        let io = &mut datagram.io;
+        let now = Instant::now();
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let name = |i| SocksAddr::Domain(format!("{i}.test"), server.port());
+        let mut route = ReplyRoute::new(name(0), now);
+        route.received(now);
+        io.ip_to_logical.insert(server, route);
+        let mapping = (server, now + Duration::from_secs(1));
+        for i in 0..MAX_DESTINATIONS {
+            io.resolved.insert(name(i), mapping);
+        }
+        // Using one of the oldest aliases keeps it in the cache.
+        let active = UdpPacket {
+            dst_addr: name(0),
+            ..Default::default()
+        };
+        assert!(matches!(io.prepare(active)?, DirectOutgoing::Ready { .. }));
+        io.resolved.insert(name(MAX_DESTINATIONS), mapping);
+        assert_eq!(io.resolved.len(), MAX_DESTINATIONS);
+        assert!(!io.resolved.contains_key(&name(1)));
+        let retained = io
+            .resolved
+            .peek(&name(0))
+            .ok_or_else(|| anyhow::anyhow!("lost active alias"))?;
+        assert!(is_current(
+            &io.ip_to_logical,
+            retained,
+            now + Duration::from_secs(2)
+        ));
         Ok(())
     }
 
@@ -590,7 +628,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), datagram.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("datagram stream ended"))?;
-        assert_eq!(datagram.io.resolved.get(&dst), Some(&(replacement, until)));
+        assert_eq!(datagram.io.resolved.peek(&dst), Some(&(replacement, until)));
         assert!(!is_current(
             &datagram.io.ip_to_logical,
             &(replacement, until),
