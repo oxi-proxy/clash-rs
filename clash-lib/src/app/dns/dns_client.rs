@@ -242,6 +242,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_retries_preserve_in_flight_queries() -> anyhow::Result<()> {
+        let mut query = build_message(RecordType::A);
+        query.queries[0].set_name(Name::from_ascii("example.org.")?);
+        // Wait beyond Hickory's initial three attempts. Both a delayed
+        // answer to the first and an answer to the fourth should work.
+        for answer_first in [false, true] {
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let mut client = client_with_ecs(None);
+            client.opts.port = socket.local_addr()?.port();
+            let receive = async || {
+                let mut buf = [0; 512];
+                let (len, peer) = socket.recv_from(&mut buf).await?;
+                let request = Message::from_vec(&buf[..len])?;
+                assert_eq!(request.queries, query.queries);
+                anyhow::Ok((request, peer))
+            };
+            let serve = async {
+                let first = receive().await?;
+                receive().await?;
+                receive().await?;
+                let fourth = receive().await?;
+                let (mut reply, peer) = if answer_first { first } else { fourth };
+                reply.metadata.message_type = op::MessageType::Response;
+                socket.send_to(&reply.to_vec()?, peer).await?;
+                anyhow::Ok(())
+            };
+            let (reply, served) = timeout(Duration::from_secs(4), async {
+                tokio::join!(client.exchange(&query), serve)
+            })
+            .await?;
+            served?;
+            assert_eq!(reply?.queries, query.queries);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn truncated_udp_replies_are_fetched_over_tcp() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -982,11 +1019,23 @@ impl Client for DnsClient {
             outbound.metadata.id = rand::random();
         }
         let req = DnsRequest::new(outbound, DnsRequestOptions::default());
-        let response = client
-            .send(req.clone())
-            .first_answer()
-            .await?
-            .into_message();
+        // Hickory sends three UDP packets in the first ~670 ms, then
+        // waits until 5 s. Space another three across the silent window.
+        // Keep the first exchange alive for delayed replies and let its
+        // original timeout bound both batches, even if the retry fails.
+        let retry_udp = self.opts.net == DNSNetMode::Udp
+            && req.metadata.op_code == hickory_proto::op::OpCode::Query;
+        let response = tokio::select! {
+            biased;
+            result = client.send(req.clone()).first_answer() => result?,
+            Ok(response) = async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let mut retry = req.clone();
+                retry.options_mut().retry_interval = Duration::from_millis(1250);
+                client.send(retry).first_answer().await
+            }, if retry_udp => response,
+        }
+        .into_message();
         if response.metadata.truncation && self.opts.net == DNSNetMode::Udp {
             match timeout(TCP_RETRY_TIMEOUT, self.exchange_over_tcp(req)).await {
                 Ok(Ok(full)) if !is_server_failure(&full) => return Ok(full),
