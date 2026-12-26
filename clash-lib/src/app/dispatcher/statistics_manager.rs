@@ -90,6 +90,9 @@ pub struct ConnectionTimings {
     /// Outbound connect, or UDP association.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outbound_connect_ms: Option<f64>,
+    /// Time from acceptance to the first successful outbound write or datagram.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_upload_ms: Option<f64>,
     /// Since the connection was accepted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_response_ms: Option<f64>,
@@ -108,6 +111,8 @@ impl ConnectionTimings {
                 ConnectStageName::UdpAssociation,
             ])
             .map(|s| s.duration_ms),
+            first_upload_ms: stage(&[ConnectStageName::FirstPacketSent])
+                .map(|s| s.offset_ms),
             first_response_ms: stage(&[ConnectStageName::FirstResponseReceived])
                 .map(|s| s.offset_ms),
         }
@@ -1222,6 +1227,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn first_upload_survives_close_and_does_not_require_a_response()
+    -> anyhow::Result<()> {
+        use crate::{app::dispatcher::tracker::Tracker, session::Network};
+        for network in [Network::Tcp, Network::Udp] {
+            let manager = Manager::new();
+            let session = Session {
+                network,
+                ..Default::default()
+            };
+            let (tracker, _closed) =
+                Tracker::new(vec![], manager.clone(), session, None);
+            let snapshot = || serde_json::to_value(manager.snapshot());
+            assert!(snapshot()?["connections"][0].get("firstUploadMs").is_none());
+            tracker.upload(0);
+            assert_eq!(
+                snapshot()?["connections"][0]["firstUploadMs"].is_number(),
+                network == Network::Udp
+            );
+            tracker.upload(10);
+            let active = snapshot()?;
+            let first = &active["connections"][0]["firstUploadMs"];
+            assert!(first.is_number());
+            assert!(active["connections"][0].get("firstResponseMs").is_none());
+            tracker.upload(20);
+            tracker.download(4);
+            drop(tracker);
+            let closed = snapshot()?;
+            assert_eq!(&closed["recentClosed"][0]["firstUploadMs"], first);
+            assert!(closed["recentClosed"][0]["firstResponseMs"].is_number());
+        }
+        Ok(())
+    }
+
     #[test]
     fn timings_come_from_the_stages() {
         let mut first = stage(
@@ -1229,6 +1268,11 @@ mod tests {
             ConnectStageOutcome::Success,
         );
         first.offset_ms = 40.0;
+        let mut sent = stage(
+            ConnectStageName::FirstPacketSent,
+            ConnectStageOutcome::Success,
+        );
+        sent.offset_ms = 10.0;
         let timings = ConnectionTimings::from_stages(&[
             stage(
                 ConnectStageName::RouteSelection,
@@ -1238,10 +1282,12 @@ mod tests {
                 ConnectStageName::UdpAssociation,
                 ConnectStageOutcome::Success,
             ),
+            sent,
             first,
         ]);
         assert_eq!(timings.route_duration_ms, Some(2.0));
         assert_eq!(timings.outbound_connect_ms, Some(2.0));
+        assert_eq!(timings.first_upload_ms, Some(10.0));
         assert_eq!(timings.first_response_ms, Some(40.0));
     }
 
