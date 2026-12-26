@@ -8,10 +8,11 @@ use crate::{
     session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
+    ops::Range,
     pin::Pin,
     task::{Context, Poll, ready},
     time::{Duration, Instant},
@@ -50,13 +51,12 @@ impl Drop for DirectOutgoing {
     }
 }
 
-// Replies carry only an IP and port. Keep the last logical sender for
-// source restoration and remember other names sent to that server since
-// the previous reply. Usually there is only one, with no extra allocation.
+// A socket address may serve several domains. The last sender determines
+// the logical source, but replies are evidence for all live mappings to it.
 struct ReplyRoute {
     logical: SocksAddr,
     active: Instant,
-    pending: HashSet<SocksAddr>,
+    replies: Option<Range<Instant>>,
 }
 
 impl ReplyRoute {
@@ -64,9 +64,31 @@ impl ReplyRoute {
         Self {
             logical,
             active,
-            pending: HashSet::new(),
+            replies: None,
         }
     }
+
+    fn received(&mut self, now: Instant) {
+        self.active = now;
+        let until = now + UDP_REPLY_GRACE;
+        match &mut self.replies {
+            Some(window) if now < window.end => window.end = until,
+            _ => self.replies = Some(now..until),
+        }
+    }
+}
+
+// A reply after a gap cannot bring an expired mapping back to life.
+fn is_current(
+    routes: &HashMap<SocketAddr, ReplyRoute>,
+    (server, expires): &(SocketAddr, Instant),
+    now: Instant,
+) -> bool {
+    now < *expires
+        || routes
+            .get(server)
+            .and_then(|route| route.replies.as_ref())
+            .is_some_and(|window| window.start < *expires && now < window.end)
 }
 
 /// Plain UDP socket for the DIRECT outbound.
@@ -113,13 +135,9 @@ impl DirectUdpIo {
         if now.duration_since(self.last_sweep) < UDP_DOMAIN_MAP_TTL {
             return;
         }
-        self.resolved.retain(|_, (_, until)| now < *until);
-        self.ip_to_logical.retain(|server, route| {
-            route.pending.retain(|name| {
-                self.resolved
-                    .get(name)
-                    .is_some_and(|(dst, _)| dst == server)
-            });
+        self.resolved
+            .retain(|_, mapping| is_current(&self.ip_to_logical, mapping, now));
+        self.ip_to_logical.retain(|_, route| {
             now.duration_since(route.active) < UDP_DOMAIN_MAP_TTL
         });
         self.last_sweep = now;
@@ -162,7 +180,8 @@ impl PacketIo for DirectUdpIo {
     type Outgoing = DirectOutgoing;
 
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<DirectOutgoing> {
-        self.sweep(Instant::now());
+        let now = Instant::now();
+        self.sweep(now);
         Ok(match &pkt.dst_addr {
             SocksAddr::Ip(addr) => DirectOutgoing::Ready {
                 dst: addr.to_canonical(),
@@ -170,7 +189,9 @@ impl PacketIo for DirectUdpIo {
             },
             SocksAddr::Domain(domain, port) => {
                 match self.resolved.get(&pkt.dst_addr) {
-                    Some((dst, expires)) if Instant::now() < *expires => {
+                    Some(mapping @ (dst, _))
+                        if is_current(&self.ip_to_logical, mapping, now) =>
+                    {
                         DirectOutgoing::Ready { dst: *dst, pkt }
                     }
                     _ => DirectOutgoing::Resolving {
@@ -219,11 +240,6 @@ impl PacketIo for DirectUdpIo {
         let now = Instant::now();
         let logical = std::mem::take(&mut pkt.dst_addr);
         if let Some(route) = self.ip_to_logical.get_mut(&dst) {
-            if now.duration_since(route.active) >= UDP_DOMAIN_MAP_TTL {
-                route.pending.clear();
-            } else if route.logical != logical && route.logical.is_domain() {
-                route.pending.insert(std::mem::take(&mut route.logical));
-            }
             route.logical = logical;
             route.active = now;
         } else {
@@ -244,19 +260,7 @@ impl PacketIo for DirectUdpIo {
             .get_mut(&src)
             .filter(|r| now.duration_since(r.active) < UDP_DOMAIN_MAP_TTL)
         {
-            route.active = now;
-            // A reply proves liveness for this socket address. Check the
-            // current mapping before renewing any name sent to it.
-            for name in route.pending.iter().chain(std::iter::once(&route.logical)) {
-                if name.is_domain()
-                    && let Some((server, expires)) = self.resolved.get_mut(name)
-                    && *server == src
-                    && now < *expires
-                {
-                    *expires = (*expires).max(now + UDP_REPLY_GRACE);
-                }
-            }
-            route.pending.clear();
+            route.received(now);
             route.logical.clone()
         } else {
             src.into()
@@ -440,18 +444,23 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("datagram stream ended"))?;
         assert_eq!(reply.src_addr, dst);
-        assert!(datagram.io.resolved.get(&dst).is_some_and(
-            |(a, until)| *a == addr && *until >= before + UDP_REPLY_GRACE
-        ));
+        assert!(
+            datagram
+                .io
+                .resolved
+                .get(&dst)
+                .is_some_and(|mapping| is_current(
+                    &datagram.io.ip_to_logical,
+                    mapping,
+                    original
+                ))
+        );
         assert!(
             matches!(datagram.io.prepare(packet())?, DirectOutgoing::Ready {dst, ..} if dst == addr)
         );
 
         // Once idle, the next send does a normal lookup.
-        datagram
-            .io
-            .resolved
-            .insert(dst.clone(), (addr, Instant::now()));
+        datagram.io.sweep(before + UDP_DOMAIN_MAP_TTL);
         assert!(matches!(
             datagram.io.prepare(packet())?,
             DirectOutgoing::Resolving { .. }
@@ -496,15 +505,43 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("datagram stream ended"))?;
         assert_eq!(reply.src_addr, names[1]);
-        assert!(datagram.io.ip_to_logical.get(&addr).is_some_and(|route| route.pending.is_empty() && route.active >= now));
+        let route = datagram
+            .io
+            .ip_to_logical
+            .get_mut(&addr)
+            .ok_or_else(|| anyhow::anyhow!("missing route"))?;
+        assert!(route.active >= now);
+        // No more sends. Both names survive the sweep and repeated replies
+        // past the initial expiry, even if only one is used as the source.
+        let start = route.active;
+        for i in 1..=13 {
+            route.received(start + Duration::from_secs(5 * i));
+        }
+        let later = start + Duration::from_secs(66);
+        datagram.io.sweep(later);
         for name in &names {
-            assert!(
-                datagram
-                    .io
-                    .resolved
-                    .get(name)
-                    .is_some_and(|(_, until)| *until >= now + UDP_REPLY_GRACE)
-            );
+            let mapping = datagram
+                .io
+                .resolved
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("lost mapping for {name}"))?;
+            assert!(is_current(&datagram.io.ip_to_logical, mapping, later));
+            assert!(!is_current(
+                &datagram.io.ip_to_logical,
+                mapping,
+                later + UDP_REPLY_GRACE
+            ));
+        }
+        // A new burst after a gap cannot resurrect either name.
+        let late = later + UDP_REPLY_GRACE;
+        let route = datagram
+            .io
+            .ip_to_logical
+            .get_mut(&addr)
+            .ok_or_else(|| anyhow::anyhow!("missing route"))?;
+        route.received(late);
+        for mapping in datagram.io.resolved.values() {
+            assert!(!is_current(&datagram.io.ip_to_logical, mapping, late));
         }
         Ok(())
     }
@@ -554,6 +591,11 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("datagram stream ended"))?;
         assert_eq!(datagram.io.resolved.get(&dst), Some(&(replacement, until)));
+        assert!(!is_current(
+            &datagram.io.ip_to_logical,
+            &(replacement, until),
+            until
+        ));
         Ok(())
     }
 
