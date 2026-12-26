@@ -200,7 +200,7 @@ mod tests {
             dns::{Client, DnsError, EnhancedResolver},
             net::OutboundInterface,
         },
-        proxy::dns_hijack::MAX_IN_FLIGHT,
+        proxy::{datagram::UdpPacket, dns_hijack::MAX_IN_FLIGHT},
         session::SocksAddr,
     };
     use anyhow::Context;
@@ -336,30 +336,53 @@ mod tests {
         Ok(ports)
     }
 
-    async fn check_tcp_dispatch(generation: Generation) -> anyhow::Result<()> {
-        let tcp = stream(443).await?;
-        let sess = generation.tcp_session(&tcp);
-        assert_binding(&sess, Network::Tcp);
-        assert_eq!(sess.source, SocketAddr::from(([192, 0, 2, 1], 40000)));
+    async fn check_dispatch(
+        generation: Generation,
+        observed: &mut mpsc::UnboundedReceiver<(Session, Option<UdpPacket>)>,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
+        let src = SocketAddr::from(([192, 0, 2, 1], 40000));
+        let (udp, packet) = observed.recv().await.context("dispatcher closed")?;
+        assert_binding(&udp, Network::Udp);
+        let packet = packet.context("missing ordinary UDP")?;
+        assert_eq!(packet.src_addr, SocksAddr::Ip(src));
         assert_eq!(
-            sess.destination,
-            SocksAddr::Ip(([192, 0, 2, 53], 443).into())
+            packet.dst_addr,
+            SocksAddr::Ip(([192, 0, 2, 53], 1234).into())
         );
-        let stats = generation.state.dispatcher.statistics_manager();
-        let TcpAction::Forward(forward) = generation.on_tcp(tcp) else {
+        assert_eq!(packet.data, payload);
+
+        let dispatcher = generation.state.dispatcher.clone();
+        let TcpAction::Forward(forward) = generation.on_tcp(stream(443).await?)
+        else {
             anyhow::bail!("ordinary TCP was not forwarded")
         };
         forward.await;
-        let failures = stats.recent_failures_snapshot();
-        let [failure] = failures.as_slice() else {
-            anyhow::bail!(
-                "expected one rejected TCP connection, got {}",
-                failures.len()
-            )
-        };
-        assert_eq!(failure.network, "tcp");
-        assert_eq!(failure.source, sess.source.to_string());
-        assert_eq!(failure.host, sess.destination.host());
+        let (tcp, packet) = observed.try_recv()?;
+        assert!(packet.is_none(), "unexpected extra UDP dispatch");
+        assert_binding(&tcp, Network::Tcp);
+        assert_eq!(tcp.source, src);
+        assert_eq!(
+            tcp.destination,
+            SocksAddr::Ip(([192, 0, 2, 53], 443).into())
+        );
+
+        // UDP connects in a separate task. Both sessions must reach REJECT
+        // before the DNS upstream is released.
+        let mut failures = dispatcher.dial_failures();
+        while failures.len() < 2 {
+            tokio::task::yield_now().await;
+            failures = dispatcher.dial_failures();
+        }
+        failures.sort_by_key(|f| f.port);
+        assert_eq!(failures.len(), 2);
+        for (failure, (network, port)) in
+            failures.iter().zip([("TCP", 443), ("UDP", 1234)])
+        {
+            assert_eq!(failure.network, network);
+            assert_eq!(failure.port, port);
+            assert_eq!(failure.outbound, "REJECT");
+        }
         Ok(())
     }
 
@@ -395,9 +418,8 @@ mod tests {
         let generation = dispatch_generation(upstream.clone()).await?;
         let (input, incoming) = mpsc::unbounded_channel();
         let (out, mut replies) = mpsc::channel(MAX_IN_FLIGHT + 1);
-        let (sess, mut packets, pump) =
-            generation.udp_session(UdpSocket::new(incoming, out));
-        assert_binding(&sess, Network::Udp);
+        let mut observed = generation.state.dispatcher.observe_inbound();
+        let udp = generation.clone().run_udp(UdpSocket::new(incoming, out));
 
         let mut query = Message::query();
         query.add_query(Query::query(
@@ -426,18 +448,7 @@ mod tests {
             enqueue([192, 0, 2, 53], limit + 1, 5353)?;
             enqueue([192, 0, 2, 53], 40000, 1234)?;
 
-            let src = SocketAddr::from(([192, 0, 2, 1], 40000));
-            // Count actual deliveries before the dispatcher's per-flow route
-            // cache.
-            let packet = packets.next().await.context("missing ordinary UDP")?;
-            assert_eq!(packet.src_addr, SocksAddr::Ip(src));
-            assert_eq!(
-                packet.dst_addr,
-                SocksAddr::Ip(([192, 0, 2, 53], 1234).into())
-            );
-            assert_eq!(packet.data, wire);
-
-            check_tcp_dispatch(generation.clone()).await?;
+            check_dispatch(generation, &mut observed, &wire).await?;
             assert!(replies.is_empty());
 
             upstream.release.cancel();
@@ -446,19 +457,17 @@ mod tests {
                 (1..=limit).collect::<Vec<_>>()
             );
             drop(input);
-            assert!(
-                packets.next().await.is_none(),
-                "unexpected extra UDP dispatch"
-            );
             assert!(replies.recv().await.is_none());
             assert_eq!(upstream.started.available_permits(), 0, "extra DNS lookup");
             anyhow::Ok(())
         };
         tokio::time::timeout(Duration::from_secs(3), async {
-            let ((), result) = tokio::join!(pump, exercise);
+            let ((), result) = tokio::join!(udp, exercise);
             result
         })
-        .await??;
+        .await
+        .context("TUN dispatch stalled during the DNS saturation test")??;
+        assert!(observed.try_recv().is_err(), "unexpected extra dispatch");
         Ok(())
     }
 
