@@ -166,6 +166,20 @@ impl PacketIo for DirectUdpIo {
                 Ok(res) => res?,
                 Err(e) => return Poll::Ready(Err(io::Error::other(e))),
             };
+            if self.resolved.len() == MAX_DESTINATIONS
+                && !self.resolved.contains_key(&pkt.dst_addr)
+            {
+                // Replies don't refresh the LRU order, so make room with the
+                // oldest name whose server isn't replying, if any.
+                let idle = self
+                    .resolved
+                    .iter()
+                    .find(|(_, (server, _))| !self.is_replying(server))
+                    .map(|(name, _)| name.clone());
+                if let Some(idle) = idle {
+                    self.resolved.remove(&idle);
+                }
+            }
             self.resolved
                 .insert(pkt.dst_addr.clone(), (dst, Instant::now()));
             *out = DirectOutgoing::Ready {
@@ -188,9 +202,13 @@ impl PacketIo for DirectUdpIo {
             };
         let n = ready!(self.socket.poll_send_to(cx, &pkt.data, send_dst))?;
 
-        let mut expires = Instant::now() + UDP_DOMAIN_MAP_TTL;
+        let now = Instant::now();
+        let mut expires = now + UDP_DOMAIN_MAP_TTL;
         if let Some((_, current)) = self.ip_to_logical.peek(&dst) {
             expires = expires.max(*current);
+        } else if self.ip_to_logical.len() == MAX_DESTINATIONS {
+            // The LRU route may still be live while a newer one has expired.
+            self.ip_to_logical.retain(|_, (_, expires)| *expires > now);
         }
         self.ip_to_logical
             .insert(dst, (std::mem::take(&mut pkt.dst_addr), expires));
@@ -230,6 +248,7 @@ impl PacketIo for DirectUdpIo {
 mod tests {
     use super::*;
     use crate::{app::dns::MockClashResolver, proxy::datagram::PacketDatagram};
+    use anyhow::Context as _;
     use futures::{SinkExt, StreamExt};
     use std::{collections::HashSet, net::Ipv4Addr, sync::Arc, time::Duration};
     use tokio::net::UdpSocket;
@@ -369,14 +388,22 @@ mod tests {
         }
     }
 
-    /// The server used for `dst` without a DNS lookup, if any.
-    fn cached(
+    async fn bind_peer() -> io::Result<(UdpSocket, SocketAddr)> {
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = peer.local_addr()?;
+        Ok((peer, addr))
+    }
+
+    /// Whether `dst` uses cached `server`, or needs DNS if `None`. Errors are
+    /// false.
+    fn cached_as(
         io: &mut DirectUdpIo,
         dst: &SocksAddr,
-    ) -> io::Result<Option<SocketAddr>> {
-        Ok(match io.prepare(packet(dst))? {
-            DirectOutgoing::Ready { dst, .. } => Some(dst),
-            DirectOutgoing::Resolving { .. } => None,
+        server: Option<SocketAddr>,
+    ) -> bool {
+        io.prepare(packet(dst)).is_ok_and(|out| match out {
+            DirectOutgoing::Ready { dst, .. } => server == Some(dst),
+            DirectOutgoing::Resolving { .. } => server.is_none(),
         })
     }
 
@@ -389,7 +416,7 @@ mod tests {
             .await?;
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("datagram stream ended"))?;
+            .context("datagram stream ended")?;
         Ok(pkt.src_addr)
     }
 
@@ -401,66 +428,41 @@ mod tests {
             return Ok(());
         };
         let mut datagram = make_datagram().await;
-        let peer = UdpSocket::bind("127.0.0.1:0").await?;
-        let addr = peer.local_addr()?;
+        let (peer, addr) = bind_peer().await?;
         let names =
             ["a.test", "b.test"].map(|s| SocksAddr::Domain(s.into(), addr.port()));
+        let renewed = start + UDP_DOMAIN_MAP_TTL + REPLY_GRACE;
 
-        // Sends alone don't pin a server, and a late reply revives nothing.
-        for name in &names {
-            datagram.send(packet(name)).await?;
-            datagram.io.resolved.insert(name.clone(), (addr, expired));
-        }
-        for name in &names {
-            assert_eq!(cached(&mut datagram.io, name)?, None);
-        }
-        assert_eq!(reply(&peer, &mut datagram).await?, names[1]);
-        for name in &names {
-            assert_eq!(cached(&mut datagram.io, name)?, None);
-        }
-
-        // Continuing replies keep every name on the server past its TTL, and
-        // keep restoring the source when nothing more is sent.
-        for name in &names {
-            datagram.io.resolved.insert(name.clone(), (addr, expired));
-        }
-        let ttl_left = start + UDP_DOMAIN_MAP_TTL;
-        datagram
-            .io
-            .ip_to_logical
-            .insert(addr, (names[1].clone(), ttl_left + REPLY_GRACE / 2));
-        assert_eq!(reply(&peer, &mut datagram).await?, names[1]);
-        assert!(
-            datagram
-                .io
-                .ip_to_logical
-                .peek(&addr)
-                .is_some_and(|(_, expires)| *expires >= ttl_left + REPLY_GRACE)
-        );
-        // A send in between doesn't cut the grace short.
-        datagram.send(packet(&names[1])).await?;
-        for name in &names {
-            assert_eq!(cached(&mut datagram.io, name)?, Some(addr));
+        // Continuing replies keep every name on the server past its TTL. Sends
+        // alone don't, and a reply after the grace revives nothing.
+        for (route_ttl, server) in [
+            (UDP_DOMAIN_MAP_TTL + REPLY_GRACE / 2, Some(addr)),
+            (UDP_DOMAIN_MAP_TTL, None),
+        ] {
+            let route = (names[1].clone(), start + route_ttl);
+            datagram.io.ip_to_logical.insert(addr, route);
+            for name in &names {
+                datagram.send(packet(name)).await?;
+                datagram.io.resolved.insert(name.clone(), (addr, expired));
+            }
+            for name in &names {
+                assert!(cached_as(&mut datagram.io, name, server));
+            }
+            assert_eq!(reply(&peer, &mut datagram).await?, names[1]);
+            for name in &names {
+                assert!(cached_as(&mut datagram.io, name, server));
+            }
+            let route = datagram.io.ip_to_logical.peek(&addr);
+            assert!(route.is_some_and(|(_, expires)| *expires >= renewed));
         }
 
-        // They don't cover another port or a replacement server.
+        // Replies don't cover another port or a replacement server.
         let other_port = SocketAddr::new(addr.ip(), addr.port() ^ 1);
         let replacement = SocketAddr::from(([192, 0, 2, 1], addr.port()));
         for server in [other_port, replacement] {
             let name = SocksAddr::Domain("a.test".into(), server.port());
             datagram.io.resolved.insert(name.clone(), (server, expired));
-            assert_eq!(cached(&mut datagram.io, &name)?, None);
-        }
-
-        // Once the grace is over, a new reply doesn't revive the names.
-        datagram
-            .io
-            .ip_to_logical
-            .insert(addr, (names[1].clone(), ttl_left));
-        assert_eq!(cached(&mut datagram.io, &names[1])?, None);
-        assert_eq!(reply(&peer, &mut datagram).await?, names[1]);
-        for name in &names {
-            assert_eq!(cached(&mut datagram.io, name)?, None);
+            assert!(cached_as(&mut datagram.io, &name, None));
         }
         Ok(())
     }
@@ -468,31 +470,59 @@ mod tests {
     #[tokio::test]
     async fn resolved_names_are_bounded() -> anyhow::Result<()> {
         let mut datagram = make_datagram().await;
-        let io = &mut datagram.io;
-        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let (peer, server) = bind_peer().await?;
         let name = |i| SocksAddr::Domain(format!("{i}.test"), server.port());
+        let now = Instant::now();
+        // The names share a replying server with an IP destination.
+        datagram.send(packet(&server.into())).await?;
+        assert_eq!(reply(&peer, &mut datagram).await?, SocksAddr::Ip(server));
         for i in 0..MAX_DESTINATIONS {
-            io.resolved.insert(name(i), (server, Instant::now()));
+            datagram.io.resolved.insert(name(i), (server, now));
         }
+        let idle = SocketAddr::from(([192, 0, 2, 1], server.port()));
+        datagram.io.resolved.insert(name(3), (idle, now));
         // Using the oldest name keeps it in the cache.
-        assert_eq!(cached(io, &name(0))?, Some(server));
-        io.resolved
-            .insert(name(MAX_DESTINATIONS), (server, Instant::now()));
-        assert_eq!(io.resolved.len(), MAX_DESTINATIONS);
-        assert_eq!(cached(io, &name(0))?, Some(server));
-        assert_eq!(cached(io, &name(1))?, None);
+        assert!(cached_as(&mut datagram.io, &name(0), Some(server)));
+        // The name on the idle server goes first, then the least recently used.
+        for (added, evicted) in [(MAX_DESTINATIONS, 3), (MAX_DESTINATIONS + 1, 1)] {
+            datagram.send(packet(&name(added))).await?;
+            assert_eq!(datagram.io.resolved.len(), MAX_DESTINATIONS);
+            assert!(cached_as(&mut datagram.io, &name(evicted), None));
+        }
+        for kept in [0, 2] {
+            assert!(cached_as(&mut datagram.io, &name(kept), Some(server)));
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn mapped_ip_destination_is_canonicalized() -> anyhow::Result<()> {
+    async fn expired_routes_make_room_before_live_ones() -> anyhow::Result<()> {
+        let mut datagram = make_datagram().await;
+        let (old, old_addr) = bind_peer().await?;
+        let (new, new_addr) = bind_peer().await?;
+        let old_name = SocksAddr::Domain("a.test".into(), old_addr.port());
+        let new_name = SocksAddr::Domain("a.test".into(), new_addr.port());
+
+        // The live route is the least recently used; the rest have expired.
+        datagram.send(packet(&old_name)).await?;
+        let now = Instant::now();
+        for port in (1..).take(MAX_DESTINATIONS - 1) {
+            let addr = SocketAddr::from(([192, 0, 2, 1], port));
+            datagram.io.ip_to_logical.insert(addr, (addr.into(), now));
+        }
+        datagram.send(packet(&new_name)).await?;
+        for (peer, name) in [(old, old_name), (new, new_name)] {
+            assert_eq!(reply(&peer, &mut datagram).await?, name);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mapped_ip_destination_is_canonicalized() {
         let mut datagram = make_datagram().await;
         let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 53));
-        assert_eq!(
-            cached(&mut datagram.io, &mapped.into())?,
-            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 53)))
-        );
-        Ok(())
+        let canonical = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
+        assert!(cached_as(&mut datagram.io, &mapped.into(), Some(canonical)));
     }
 
     /// A packet whose domain never resolves must be dropped, not retried on
