@@ -134,6 +134,15 @@ impl From<Message> for DnsQueryResponse {
     }
 }
 
+fn parse_record_type(typ: &str) -> Result<RecordType, ApiError> {
+    if typ.is_empty() {
+        return Ok(RecordType::A);
+    }
+    typ.to_ascii_uppercase()
+        .parse()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid query type"))
+}
+
 async fn query_dns(
     State(state): State<Arc<AppState>>,
     q: Query<DnsQuery>,
@@ -145,7 +154,7 @@ async fn query_dns(
             "Clash resolver is not enabled.",
         ));
     }
-    let typ: RecordType = q.typ.parse().unwrap_or(RecordType::A);
+    let typ = parse_record_type(&q.typ)?;
     let name = Name::from_str_relaxed(&q.name)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid name"))?;
     let mut m = Message::new(0, MessageType::Query, OpCode::Query);
@@ -161,6 +170,25 @@ async fn query_dns(
 mod tests {
     use super::*;
     use hickory_proto::rr::{RData, rdata::A};
+
+    #[test]
+    fn record_type_ignores_case_and_rejects_unknown_names() {
+        for (typ, expected) in [
+            ("AAAA", Some(RecordType::AAAA)),
+            ("aaaa", Some(RecordType::AAAA)),
+            ("Mx", Some(RecordType::MX)),
+            ("", Some(RecordType::A)),
+            ("AAAAA", None),
+        ] {
+            match parse_record_type(typ) {
+                Ok(actual) => assert_eq!(Some(actual), expected, "{typ}"),
+                Err(e) => {
+                    assert_eq!(expected, None, "{typ}");
+                    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+                }
+            }
+        }
+    }
 
     #[test]
     fn dns_response_uses_doh_json_names() -> anyhow::Result<()> {
