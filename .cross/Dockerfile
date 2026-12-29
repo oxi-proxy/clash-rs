@@ -10,7 +10,7 @@ ENV CXX=clang++
 ENV AR=llvm-ar
 
 # sccache: distributed compilation cache via host TCP server
-ARG SCCACHE_VERSION=0.15.0
+ARG SCCACHE_VERSION=0.23.0
 # A cached GitHub redirect can point to an expired release asset (HTTP 618).
 RUN package="sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl" && \
     url="https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${package}.tar.gz" && \
