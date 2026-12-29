@@ -24,7 +24,7 @@ pub struct DummyTlsVerifier(Arc<WebPkiServerVerifier>);
 impl DummyTlsVerifier {
     pub fn new() -> Self {
         Self(
-            WebPkiServerVerifier::builder(global_root_store().clone())
+            WebPkiServerVerifier::builder(global_root_store())
                 .build()
                 .unwrap(),
         )

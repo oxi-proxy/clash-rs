@@ -78,7 +78,6 @@ pub struct HystOption {
     pub udp_mtu: Option<u32>,
     pub disable_mtu_discovery: bool,
     #[allow(dead_code)]
-    #[allow(dead_code)]
     /// File path or inline PEM client certificate for mTLS.
     pub tls_cert: Option<String>,
     /// File path or inline PEM client private key for mTLS.

@@ -476,7 +476,7 @@ mod tests {
         send_query(&mut client).await?;
 
         let mut tls_config = ClientConfig::builder()
-            .with_root_certificates(global_root_store().clone())
+            .with_root_certificates(global_root_store())
             .with_no_client_auth();
         tls_config.alpn_protocols = vec!["dot".into()];
         tls_config
@@ -504,7 +504,7 @@ mod tests {
         send_query(&mut client).await?;
 
         let mut tls_config = ClientConfig::builder()
-            .with_root_certificates(global_root_store().clone())
+            .with_root_certificates(global_root_store())
             .with_no_client_auth();
         tls_config.alpn_protocols = vec!["h2".into()];
 
@@ -525,7 +525,7 @@ mod tests {
         send_query(&mut client).await?;
 
         let mut tls_config = ClientConfig::builder()
-            .with_root_certificates(global_root_store().clone())
+            .with_root_certificates(global_root_store())
             .with_no_client_auth();
         tls_config.alpn_protocols = vec!["h3".into()];
 

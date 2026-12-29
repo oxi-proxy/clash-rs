@@ -129,11 +129,11 @@ impl ResolverStats {
     }
 
     pub fn upstream_duration_ms_average(&self) -> Option<f64> {
-        (self.upstream_queries > 0).then(|| {
+        (self.upstream_queries > 0).then_some(
             self.upstream_duration_us_total as f64
                 / self.upstream_queries as f64
-                / 1_000.0
-        })
+                / 1_000.0,
+        )
     }
 }
 

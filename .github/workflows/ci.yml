@@ -19,7 +19,7 @@ defaults:
 
 env:
   RUST_LOG: "clash_lib=TRACE"
-  RUST_TOOLCHAIN: "1.99.1"
+  RUST_TOOLCHAIN: "1.101.0"
   RUSTC_BOOTSTRAP: "1"
   SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
 
@@ -35,7 +35,7 @@ jobs:
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
-      rust-toolchain: "1.99.1"
+      rust-toolchain: "1.101.0"
       packages: "clash-rs"
       target-config-file: >-
         ${{ github.event_name == 'merge_group' && '.github/target-queue.toml'

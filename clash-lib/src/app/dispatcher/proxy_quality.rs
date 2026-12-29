@@ -96,7 +96,7 @@ impl Totals {
     fn summary(&self, proxy: &ProxyName, live: &LiveTraffic) -> ProxyQuality {
         let live = live.get(proxy).copied().unwrap_or_default();
         let average =
-            |total: f64, count: u64| (count > 0).then(|| total / count as f64);
+            |total: f64, count: u64| (count > 0).then_some(total / count as f64);
         let sample_count = self.successes + self.failures;
         ProxyQuality {
             proxy_id: proxy_id(proxy),

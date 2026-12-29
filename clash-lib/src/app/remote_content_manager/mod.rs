@@ -270,7 +270,7 @@ fn rtt(history: &VecDeque<DelayHistory>) -> Option<f64> {
         .fold((0.0, 0usize), |(sum, n), x| {
             (sum + x.delay.as_millis_f64(), n + 1)
         });
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 fn into_io_result(r: UrlTestResult) -> std::io::Result<(Duration, Duration)> {

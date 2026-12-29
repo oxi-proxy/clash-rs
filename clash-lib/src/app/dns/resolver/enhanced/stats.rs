@@ -208,7 +208,7 @@ impl UpstreamCounters {
         let failures = self.failures.load(Relaxed);
         let exchanges = successes + failures;
         let per_exchange =
-            |total: f64| (exchanges > 0).then(|| total / exchanges as f64);
+            |total: f64| (exchanges > 0).then_some(total / exchanges as f64);
         UpstreamStats {
             name: self.name.clone(),
             proxy: self.upstream.proxy.clone(),
