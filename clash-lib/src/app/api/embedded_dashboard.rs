@@ -6,11 +6,11 @@ use axum::{
 };
 use rust_embed::RustEmbed;
 
-/// Embedded build output from `clash-dashboard/dist/`.
-/// The dist/ folder is produced by `npm run build` in build.rs when the
-/// `dashboard` feature is enabled.
+/// Embedded dashboard build output resolved by `build.rs` into
+/// `CLASH_DASHBOARD_DIST` (either a prebuilt directory passed via the
+/// environment or `clash-dashboard/dist/` built by `npm run build`).
 #[derive(RustEmbed)]
-#[folder = "../clash-dashboard/dist/"]
+#[folder = "$CLASH_DASHBOARD_DIST"]
 struct Assets;
 
 /// Serves the built-in dashboard at `/ui/` (index).
@@ -72,5 +72,35 @@ fn content_type(path: &str) -> &'static str {
         Some("ttf") => "font/ttf",
         Some("txt") => "text/plain",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn serves_index_and_spa_fallback() -> anyhow::Result<()> {
+        let index_resp = serve_index().await.into_response();
+        anyhow::ensure!(index_resp.status() == StatusCode::OK);
+        anyhow::ensure!(
+            index_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                == Some("text/html; charset=utf-8")
+        );
+        let index_body = to_bytes(index_resp.into_body(), usize::MAX).await?;
+        anyhow::ensure!(!index_body.is_empty());
+
+        let fallback_resp = serve_asset(Path("settings/general".to_owned()))
+            .await
+            .into_response();
+        anyhow::ensure!(fallback_resp.status() == StatusCode::OK);
+        let fallback_body = to_bytes(fallback_resp.into_body(), usize::MAX).await?;
+        anyhow::ensure!(fallback_body == index_body);
+
+        Ok(())
     }
 }

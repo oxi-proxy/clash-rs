@@ -83,9 +83,35 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn build_dashboard() -> anyhow::Result<()> {
+    println!("cargo:rerun-if-env-changed=CLASH_DASHBOARD_DIST");
+
     // Only run when the `dashboard` feature is enabled.
     if std::env::var("CARGO_FEATURE_DASHBOARD").is_err() {
         return Ok(());
+    }
+
+    // Allow packagers and offline builds to supply a prebuilt dashboard `dist/`
+    // directory and skip invoking Node.js / npm during `cargo build`.
+    if let Some(dist_dir) =
+        std::env::var_os("CLASH_DASHBOARD_DIST").filter(|v| !v.is_empty())
+    {
+        let raw_dist_dir = std::path::PathBuf::from(dist_dir);
+        let dist_dir = raw_dist_dir.canonicalize().map_err(|e| {
+            anyhow::anyhow!(
+                "CLASH_DASHBOARD_DIST directory not found at {}: {e}",
+                raw_dist_dir.display()
+            )
+        })?;
+        anyhow::ensure!(
+            dist_dir.is_dir(),
+            "CLASH_DASHBOARD_DIST is not a directory: {}",
+            dist_dir.display()
+        );
+        if raw_dist_dir != dist_dir {
+            println!("cargo:rerun-if-changed={}", raw_dist_dir.display());
+        }
+        emit_rerun_if_changed(&dist_dir);
+        return emit_dashboard_dist(&dist_dir);
     }
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")?;
@@ -119,10 +145,14 @@ fn build_dashboard() -> anyhow::Result<()> {
     // On Windows npm is a .cmd script, not a binary.
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
 
-    // Use /tmp for the npm cache so that non-root users inside cross containers
-    // (which run as UID 1001) are not blocked by a root-owned /.npm directory
-    // that the nodesource pre-build step may have created.
-    let npm_cache = std::env::temp_dir().join("npm-cache");
+    // Respect `npm_config_cache` when provided; otherwise fall back to /tmp so
+    // non-root users inside cross containers (UID 1001) are not blocked by a
+    // root-owned /.npm directory from pre-build setup.
+    println!("cargo:rerun-if-env-changed=npm_config_cache");
+    let npm_cache = std::env::var_os("npm_config_cache")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("npm-cache"));
 
     // Run `npm ci` to install dependencies (no-op if already up to date).
     let status = match std::process::Command::new(npm)
@@ -156,14 +186,32 @@ fn build_dashboard() -> anyhow::Result<()> {
         "`npm run build` exited with status {status}"
     );
 
+    emit_dashboard_dist(&dashboard_dir.join("dist"))
+}
+
+fn emit_dashboard_dist(dist_dir: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        dist_dir.join("index.html").is_file(),
+        "dashboard dist directory must contain index.html: {}",
+        dist_dir.display()
+    );
+    let dist_str = dist_dir.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "dashboard dist path is not valid UTF-8: {}",
+            dist_dir.display()
+        )
+    })?;
+    println!("cargo:rustc-env=CLASH_DASHBOARD_DIST={dist_str}");
     Ok(())
 }
 
-/// Recursively emits `cargo:rerun-if-changed` for every file under `dir`.
+/// Recursively emits `cargo:rerun-if-changed` for `dir` and every entry under
+/// it.
 fn emit_rerun_if_changed(dir: &std::path::Path) {
     if !dir.exists() {
         return;
     }
+    println!("cargo:rerun-if-changed={}", dir.display());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

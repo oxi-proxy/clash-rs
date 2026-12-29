@@ -46,6 +46,12 @@ Output goes to `dist/`. This is a static SPA — no server-side rendering.
 
 ## Embedding in the Binary
 
-The dashboard is served by clash-rs when the `builtin-dashboard` feature flag is enabled. The built `dist/` folder is embedded into the binary at compile time and served under `/ui/`.
+The dashboard is served by clash-rs when the `dashboard` feature flag is enabled (on by default). During `cargo build`, `clash-lib/build.rs` builds `clash-dashboard/dist/` and embeds it into the binary under `/ui/`.
+
+To skip invoking Node.js/npm during `cargo build` (for example in offline or packaged builds), prebuild the dashboard and point `CLASH_DASHBOARD_DIST` to the directory containing `index.html`:
+
+```bash
+CLASH_DASHBOARD_DIST=/path/to/dist cargo build --release
+```
 
 The app uses `base: './'` in Vite config to support being served from any path prefix.

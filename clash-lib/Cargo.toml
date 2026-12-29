@@ -125,7 +125,7 @@ flate2 = "1"
 tar = "0.4"
 
 # Builtin dashboard
-rust-embed = { version = "8", optional = true }
+rust-embed = { version = "8", features = ["interpolate-folder-path"], optional = true }
 
 # TUN
 oxi-tun = { path = "../oxi-tun", optional = true }
