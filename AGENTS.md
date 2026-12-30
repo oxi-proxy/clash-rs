@@ -161,4 +161,5 @@ Main configuration sections:
 
 ## Git Workflow
 
-**Never commit or push directly to `master`** — always create a PR branch and open a pull request.
+- **Never commit or push directly to `master`** — always create a PR branch and open a pull request.
+- For AI-assisted contributions, follow [CONTRIBUTING.md](CONTRIBUTING.md#using-ai-tools): when disclosure is required (omit it for exempt changes such as minor typo or formatting fixes), add an `Assisted-by: <harness>:<model-version>` trailer at the end of each AI-assisted commit message (after `Signed-off-by:`, if present) and start the PR body with `AI-disclosure: <harness>/<model-version>` using a specific model variant/version (never bare family names like `Gemini`, `Claude`, or `GPT`). **Never** check the "I have read every changed line" box in the PR checklist (leave it unchecked for the human contributor to review and check).

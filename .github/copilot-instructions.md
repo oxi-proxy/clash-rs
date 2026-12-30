@@ -8,6 +8,7 @@ Six crates: `clash-bin` (binary), `clash-lib` (core), `clash-doc`, `clash-dns`, 
 
 ## Workflow Rules
 - **Never commit directly to master** — always use a PR branch
+- For AI-assisted contributions, follow `CONTRIBUTING.md#using-ai-tools`: when disclosure is required (omit it for exempt changes such as minor typo or formatting fixes), include an `Assisted-by: <harness>:<model-version>` trailer at the end of each AI-assisted commit message (after `Signed-off-by:`, if present) and start the PR body with `AI-disclosure: <harness>/<model-version>` using the exact model variant/version (not bare family names like `Gemini`, `Claude`, or `GPT`); never check the "I have read every changed line" checkbox in the PR body (leave it unchecked for the human contributor)
 - CI on PRs builds all target binaries as artifacts (downloadable without merging), even with `only-clippy-tests-on-pr: true`
 - CI uses **nightly rustfmt** — import order is case-sensitive ASCII (uppercase before lowercase). Do not trust local stable rustfmt; check CI fmt output
 - A push to master creates/updates the `latest` **pre-release** tag. To fetch it via API use `/releases/tags/latest`, NOT `/releases/latest` (which skips pre-releases)
