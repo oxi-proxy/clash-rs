@@ -22,8 +22,6 @@ jobs:
     permissions:
       contents: read
       id-token: write # OIDC authentication with CodSpeed
-    env:
-      RUSTFLAGS: "--cfg tokio_unstable"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,7 +33,7 @@ jobs:
           tool: cargo-codspeed
 
       - name: Build the benchmarks
-        run: cargo codspeed build -m simulation -p clash-lib --bench clash_lib --no-default-features --features bench
+        run: cargo codspeed build -m simulation -p clash-lib --bench clash_lib --no-default-features --features bench --locked
 
       - name: Run the benchmarks
         uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5.8.3

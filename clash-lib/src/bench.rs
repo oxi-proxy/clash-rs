@@ -8,10 +8,22 @@ use std::{
 
 use async_trait::async_trait;
 use hickory_proto::op;
+use prost::Message;
+use uuid::Uuid;
 
 use crate::{
-    app::dns::{ClashResolver, DnsError, ResolverKind},
+    app::{
+        dispatcher::proxy_quality::ProxyQualityStats,
+        dns::{ClashResolver, DnsError, ResolverKind},
+        geodata::{
+            GeoData,
+            geodata_proto::{Domain, GeoSite, GeoSiteList, domain::Type},
+        },
+        router::rules::geodata::DomainGroupMatcher,
+    },
     config::internal::rule::RuleType,
+    proxy::OutboundType,
+    session::ProxyName,
 };
 pub use crate::{
     common::{
@@ -120,5 +132,147 @@ impl ClashResolver for HostsResolver {
 
     fn kind(&self) -> ResolverKind {
         ResolverKind::System
+    }
+}
+
+/// Synthetic `geosite.dat` bytes with suffix, exact, plain, and regex entries.
+pub fn synthetic_geosite(
+    categories: usize,
+    suffix_domains_per_category: usize,
+) -> Vec<u8> {
+    let mut entries = Vec::with_capacity(categories);
+    for category in 0..categories {
+        let mut domains =
+            Vec::with_capacity(suffix_domains_per_category.saturating_add(3));
+        for index in 0..suffix_domains_per_category {
+            domains.push(Domain {
+                r#type: Type::Domain.into(),
+                value: format!("host{index}.cat{category}.example"),
+                attribute: Vec::new(),
+            });
+        }
+        domains.push(Domain {
+            r#type: Type::Full.into(),
+            value: format!("exact.cat{category}.example"),
+            attribute: Vec::new(),
+        });
+        domains.push(Domain {
+            r#type: Type::Plain.into(),
+            value: format!("keyword{category}"),
+            attribute: Vec::new(),
+        });
+        domains.push(Domain {
+            r#type: Type::Regex.into(),
+            value: format!(r"^regex{category}-[0-9]+\.example$"),
+            attribute: Vec::new(),
+        });
+        entries.push(GeoSite {
+            country_code: format!("C{category:02}"),
+            domain: domains,
+        });
+    }
+    GeoSiteList { entry: entries }.encode_to_vec()
+}
+
+pub struct GeositeData(GeoData);
+
+impl GeositeData {
+    pub fn decode_and_validate(bytes: &[u8]) -> crate::Result<Self> {
+        let data = GeoData::decode(bytes)?;
+        data.validate()?;
+        Ok(Self(data))
+    }
+
+    pub fn build_matcher(&self, code: &str) -> crate::Result<GeositeMatcher> {
+        let matcher = self.0.compile(code)?;
+        Ok(GeositeMatcher(Box::new(matcher)))
+    }
+}
+
+pub struct GeositeMatcher(Box<dyn DomainGroupMatcher>);
+
+impl GeositeMatcher {
+    pub fn apply(&self, domain: &str) -> bool {
+        self.0.apply(domain)
+    }
+}
+
+pub struct ProxyQualityBench {
+    stats: ProxyQualityStats,
+    proxies: Vec<(ProxyName, OutboundType)>,
+    run: u64,
+    oldest_id: Uuid,
+    sample_capacity: usize,
+}
+
+impl ProxyQualityBench {
+    pub fn full() -> Self {
+        let stats = ProxyQualityStats::default();
+        stats.start_run("codspeed-bench");
+        let run = stats.run();
+        let proxies = vec![(
+            ProxyName::new("bench-proxy", None),
+            OutboundType::Shadowsocks,
+        )];
+        let sample_capacity = stats.report(|_| HashMap::new()).sample_capacity;
+        let oldest_id = Uuid::from_u128(1);
+        for index in 0..sample_capacity {
+            stats.record(
+                run,
+                &proxies,
+                Uuid::from_u128(index as u128 + 1),
+                Some(1.0),
+                true,
+            );
+        }
+        Self {
+            stats,
+            proxies,
+            run,
+            oldest_id,
+            sample_capacity,
+        }
+    }
+
+    pub fn sample_capacity(&self) -> usize {
+        self.sample_capacity
+    }
+
+    pub fn record_first_response_oldest(&self) {
+        self.stats.record_first_response(
+            self.run,
+            &self.proxies,
+            self.oldest_id,
+            2.0,
+        );
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.proxies
+            .first()
+            .and_then(|(proxy, _)| self.stats.history(proxy, |_| HashMap::new()))
+            .map_or(0, |history| history.samples.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geosite_and_proxy_quality_fixtures_hit_intended_paths() -> crate::Result<()> {
+        let bytes = synthetic_geosite(16, 512);
+        let data = GeositeData::decode_and_validate(&bytes)?;
+        let matcher = data.build_matcher("C15")?;
+        assert!(matcher.apply("sub.host511.cat15.example"));
+        assert!(matcher.apply("exact.cat15.example"));
+        assert!(matcher.apply("my-keyword15-domain"));
+        assert!(matcher.apply("regex15-42.example"));
+        assert!(!matcher.apply("unmatched.invalid"));
+
+        let quality = ProxyQualityBench::full();
+        quality.record_first_response_oldest();
+        assert_eq!(quality.history_len(), quality.sample_capacity());
+        Ok(())
     }
 }

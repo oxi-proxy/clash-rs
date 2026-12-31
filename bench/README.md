@@ -311,3 +311,23 @@ cargo clippy --manifest-path crates/oxi-bench/Cargo.toml --all-targets -- -D war
 - `bench/proxy-throughput.yaml` - Proxy E2E listener/outbound template
 - `bench/throughput-servers.yaml` - Docker server fixtures for proxy throughput
 - `bench/tun-benchmark.yaml` - CI TUN benchmark configuration
+
+## CodSpeed CPU Benchmarks
+
+Deterministic CPU micro-benchmarks live in `clash-lib/benches/clash_lib/` (using `divan` via `codspeed-divan-compat`) and run on every PR, `master` push, and manual `workflow_dispatch` via `.github/workflows/codspeed.yml` in CodSpeed simulation mode, independently of the E2E proxy/TUN throughput workflows above.
+
+Covered paths:
+
+- `config`: YAML parsing (`parse_yaml`) and internal runtime conversion (`convert`) on a subscription-shaped config.
+- `router`: `Router::match_route` across domain-suffix hits, DNS-resolved IP-CIDR matches, and direct IP matches.
+- `vmess`: `VmessCodec` AEAD chunk round-trip (`Aes128Gcm` and `ChaCha20Poly1305` at 1 KiB and ~16 KiB).
+- `geosite`: in-memory `GeoData` decode/validation, category matcher compilation, and suffix/exact/plain/regex hit and miss lookups.
+- `proxy_quality`: `ProxyQualityStats` first-response lookup for the oldest entry and sample history snapshots at ring capacity.
+
+Run locally:
+
+```bash
+cargo install cargo-codspeed --locked
+cargo codspeed build -p clash-lib --bench clash_lib --no-default-features --features bench --locked
+cargo codspeed run -p clash-lib --bench clash_lib
+```
