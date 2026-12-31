@@ -32,13 +32,16 @@ fn rules() -> Vec<String> {
     rules
 }
 
-static ROUTER: LazyLock<Router> = LazyLock::new(|| {
+fn build_router() -> anyhow::Result<Router> {
     let hosts = HashMap::from([(
         "unlisted.example".to_owned(),
-        "203.0.113.7".parse::<IpAddr>().expect("valid IP"),
+        "203.0.113.7".parse::<IpAddr>()?,
     )]);
-    Router::new(&rules(), hosts).expect("rules are valid")
-});
+    Ok(Router::new(&rules(), hosts)?)
+}
+
+static ROUTER: LazyLock<Router> =
+    LazyLock::new(|| crate::ok_or_fail(build_router(), "build router fixture"));
 
 /// The case names say which rule matches.
 const CASES: &[(&str, &str, &str)] = &[
@@ -48,15 +51,19 @@ const CASES: &[(&str, &str, &str)] = &[
     ("ip_match", "198.51.100.1:443", "PROXY"),
 ];
 
+fn lookup_case(case: &str) -> anyhow::Result<(SocksAddr, &'static str)> {
+    let &(_, destination, target) = CASES
+        .iter()
+        .find(|(name, ..)| *name == case)
+        .ok_or_else(|| anyhow::anyhow!("unknown case {case}"))?;
+    Ok((destination.parse()?, target))
+}
+
 #[divan::bench(args = ["domain_suffix_middle", "domain_suffix_last", "resolved_ip_cidr", "ip_match"])]
 fn match_route(bencher: Bencher, case: &str) {
     let router = &*ROUTER;
-    let Some(&(_, destination, target)) =
-        CASES.iter().find(|(name, ..)| *name == case)
-    else {
-        panic!("unknown case {case}");
-    };
-    let destination: SocksAddr = destination.parse().expect("valid address");
+    let (destination, target) =
+        crate::ok_or_fail(lookup_case(case), "resolve router benchmark case");
     let session = || {
         let mut sess = Session::default();
         sess.destination = destination.clone();

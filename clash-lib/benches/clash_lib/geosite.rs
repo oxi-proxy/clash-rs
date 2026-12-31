@@ -7,35 +7,45 @@ use divan::{Bencher, black_box};
 
 const CATEGORY: &str = "C15";
 
-static GEOSITE_BYTES: LazyLock<Vec<u8>> =
-    LazyLock::new(|| synthetic_geosite(16, 512));
+struct GeositeFixture {
+    bytes: Vec<u8>,
+    data: GeositeData,
+    matcher: GeositeMatcher,
+}
 
-static GEOSITE_DATA: LazyLock<GeositeData> = LazyLock::new(|| {
-    GeositeData::decode_and_validate(&GEOSITE_BYTES)
-        .expect("synthetic geosite bytes are valid")
-});
+fn build_fixture() -> clash_lib::Result<GeositeFixture> {
+    let bytes = synthetic_geosite(16, 512);
+    let data = GeositeData::decode_and_validate(&bytes)?;
+    let matcher = data.build_matcher(CATEGORY)?;
+    Ok(GeositeFixture {
+        bytes,
+        data,
+        matcher,
+    })
+}
 
-static MATCHER: LazyLock<GeositeMatcher> = LazyLock::new(|| {
-    GEOSITE_DATA
-        .build_matcher(CATEGORY)
-        .expect("synthetic geosite category exists")
-});
+static FIXTURE: LazyLock<GeositeFixture> =
+    LazyLock::new(|| crate::ok_or_fail(build_fixture(), "build geosite fixture"));
 
 #[divan::bench]
 fn decode_and_validate(bencher: Bencher) {
-    let bytes = GEOSITE_BYTES.as_slice();
+    let bytes = FIXTURE.bytes.as_slice();
     bencher.bench(|| {
-        GeositeData::decode_and_validate(black_box(bytes))
-            .expect("synthetic geosite bytes are valid")
+        crate::ok_or_fail(
+            GeositeData::decode_and_validate(black_box(bytes)),
+            "decode synthetic geosite",
+        )
     });
 }
 
 #[divan::bench]
 fn build_matcher(bencher: Bencher) {
-    let data = &*GEOSITE_DATA;
+    let data = &FIXTURE.data;
     bencher.bench(|| {
-        data.build_matcher(black_box(CATEGORY))
-            .expect("synthetic geosite category exists")
+        crate::ok_or_fail(
+            data.build_matcher(black_box(CATEGORY)),
+            "compile synthetic geosite category",
+        )
     });
 }
 
@@ -47,13 +57,19 @@ const CASES: &[(&str, &str, bool)] = &[
     ("miss", "unmatched.invalid", false),
 ];
 
+fn lookup_case(case: &str) -> anyhow::Result<(&'static str, bool)> {
+    let &(_, domain, expected) = CASES
+        .iter()
+        .find(|(name, ..)| *name == case)
+        .ok_or_else(|| anyhow::anyhow!("unknown case {case}"))?;
+    Ok((domain, expected))
+}
+
 #[divan::bench(args = ["suffix", "exact", "plain", "regex", "miss"])]
 fn match_domain(bencher: Bencher, case: &str) {
-    let matcher = &*MATCHER;
-    let Some(&(_, domain, expected)) = CASES.iter().find(|(name, ..)| *name == case)
-    else {
-        panic!("unknown case {case}");
-    };
+    let matcher = &FIXTURE.matcher;
+    let (domain, expected) =
+        crate::ok_or_fail(lookup_case(case), "resolve geosite benchmark case");
     assert_eq!(matcher.apply(domain), expected);
 
     bencher.bench(|| black_box(matcher.apply(black_box(domain))));

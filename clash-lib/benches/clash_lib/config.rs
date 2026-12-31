@@ -68,19 +68,30 @@ static SUBSCRIPTION: LazyLock<String> = LazyLock::new(|| {
     s
 });
 
+fn parse_config(yaml: &str) -> clash_lib::Result<ClashConfigDef> {
+    ClashConfigDef::from_str(yaml)
+}
+
+fn convert_config(def: ClashConfigDef) -> clash_lib::Result<ClashRuntimeConfig> {
+    ClashRuntimeConfig::try_from(def)
+}
+
 #[divan::bench]
 fn parse_yaml(bencher: Bencher) {
     let yaml = SUBSCRIPTION.as_str();
-    bencher
-        .bench(|| ClashConfigDef::from_str(black_box(yaml)).expect("valid config"));
+    bencher.bench(|| {
+        crate::ok_or_fail(parse_config(black_box(yaml)), "parse subscription config")
+    });
 }
 
 #[divan::bench]
 fn convert(bencher: Bencher) {
     let yaml = SUBSCRIPTION.as_str();
     bencher
-        .with_inputs(|| ClashConfigDef::from_str(yaml).expect("valid config"))
+        .with_inputs(|| {
+            crate::ok_or_fail(parse_config(yaml), "parse subscription config")
+        })
         .bench_values(|def| {
-            ClashRuntimeConfig::try_from(def).expect("valid config")
+            crate::ok_or_fail(convert_config(def), "convert subscription config")
         });
 }
