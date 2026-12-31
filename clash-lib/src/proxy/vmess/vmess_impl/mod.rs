@@ -30,6 +30,8 @@ use std::net::SocketAddr;
 
 use bytes::BufMut;
 pub use client::{Builder, VmessOption};
+#[cfg(feature = "bench")]
+pub use stream::VmessCodec;
 
 use crate::session::SocksAddr;
 

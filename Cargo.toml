@@ -26,6 +26,14 @@ strip = "symbols"
 debug = 0
 panic = "abort"
 
+# Release code generation, with symbols for profiles. Thin LTO keeps benchmark
+# builds fast.
+[profile.bench]
+lto = "thin"
+codegen-units = 16
+strip = "none"
+debug = "line-tables-only"
+
 [profile.detailed-release]
 inherits = "release"
 opt-level = 1
