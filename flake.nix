@@ -33,11 +33,24 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          coderabbitCli = llm-agents.packages.${system}.coderabbit-cli;
           itsusinnPkgs = itsusinn-nix.packages.${system};
         in
         {
           default = self.packages.${system}.coderabbit;
-          coderabbit = llm-agents.packages.${system}.coderabbit-cli;
+          coderabbit = pkgs.symlinkJoin {
+            pname = "coderabbit";
+            inherit (coderabbitCli) version meta;
+            paths = [ coderabbitCli ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              rm "$out/bin/coderabbit" "$out/bin/cr"
+              makeWrapper "${coderabbitCli}/bin/coderabbit" "$out/bin/coderabbit" \
+                --inherit-argv0 \
+                --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.git ]}"
+              ln -s coderabbit "$out/bin/cr"
+            '';
+          };
           cargo-codspeed = pkgs.cargo-codspeed;
           codspeed = itsusinnPkgs.codspeed;
         }
