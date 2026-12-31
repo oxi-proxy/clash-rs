@@ -1,71 +1,117 @@
 //! Config loading, which runs at startup and on every reload or
 //! subscription update.
 
-use std::{fmt::Write, str::FromStr, sync::LazyLock};
+use std::{str::FromStr, sync::LazyLock};
 
 use clash_lib::{ClashConfigDef, ClashRuntimeConfig};
 use divan::{Bencher, black_box};
+use serde_json::json;
 
 const PROXIES_PER_TYPE: usize = 50;
 const RULES: usize = 2000;
 
-/// A config shaped like a subscription: many proxies, a few groups and a
+/// Builds a subscription-shaped YAML config: many proxies, a few groups, and a
 /// long rule list.
-static SUBSCRIPTION: LazyLock<String> = LazyLock::new(|| {
-    let mut names = Vec::new();
-    let mut s = String::from(
-        "mixed-port: 7890\nmode: rule\nlog-level: warning\ndns:\n  enable: true\n  \
-         nameserver:\n    - 223.5.5.5\n    - https://dns.google/dns-query\nproxies:\n",
-    );
+fn build_subscription_yaml() -> anyhow::Result<String> {
+    let mut proxies = Vec::with_capacity(PROXIES_PER_TYPE * 3);
+    let mut members = Vec::with_capacity(PROXIES_PER_TYPE * 3);
+
     for i in 0..PROXIES_PER_TYPE {
         let uuid = format!("b831381d-6324-4d53-ad4f-{i:012}");
-        names.push(format!("vmess-{i}"));
-        let _ = writeln!(
-            s,
-            "  - {{ name: vmess-{i}, type: vmess, server: vmess{i}.example.com, \
-             port: 443, uuid: {uuid}, alterId: 0, cipher: auto, tls: true, \
-             network: ws, ws-opts: {{ path: /ws, headers: {{ Host: \
-             vmess{i}.example.com }} }} }}"
-        );
-        names.push(format!("vless-{i}"));
-        let _ = writeln!(
-            s,
-            "  - {{ name: vless-{i}, type: vless, server: vless{i}.example.com, \
-             port: 443, uuid: {uuid}, tls: true, network: grpc, udp: true, \
-             grpc-opts: {{ grpc-service-name: GunService }} }}"
-        );
-        names.push(format!("trojan-{i}"));
-        let _ = writeln!(
-            s,
-            "  - {{ name: trojan-{i}, type: trojan, server: trojan{i}.example.com, \
-             port: 443, password: password-{i}, sni: trojan{i}.example.com, udp: \
-             true, alpn: [h2, http/1.1] }}"
-        );
+        let vmess = format!("vmess-{i}");
+        let vless = format!("vless-{i}");
+        let trojan = format!("trojan-{i}");
+
+        proxies.push(json!({
+            "name": vmess,
+            "type": "vmess",
+            "server": format!("vmess{i}.example.com"),
+            "port": 443,
+            "uuid": uuid,
+            "alterId": 0,
+            "cipher": "auto",
+            "tls": true,
+            "network": "ws",
+            "ws-opts": {
+                "path": "/ws",
+                "headers": { "Host": format!("vmess{i}.example.com") },
+            },
+        }));
+        proxies.push(json!({
+            "name": vless,
+            "type": "vless",
+            "server": format!("vless{i}.example.com"),
+            "port": 443,
+            "uuid": uuid,
+            "tls": true,
+            "network": "grpc",
+            "udp": true,
+            "grpc-opts": { "grpc-service-name": "GunService" },
+        }));
+        proxies.push(json!({
+            "name": trojan,
+            "type": "trojan",
+            "server": format!("trojan{i}.example.com"),
+            "port": 443,
+            "password": format!("password-{i}"),
+            "sni": format!("trojan{i}.example.com"),
+            "udp": true,
+            "alpn": ["h2", "http/1.1"],
+        }));
+        members.extend([vmess, vless, trojan]);
     }
-    let members = names.join(", ");
-    let _ = write!(
-        s,
-        "proxy-groups:\n  - {{ name: Proxy, type: select, proxies: [Auto, Fallback, \
-         DIRECT, {members}] }}\n  - {{ name: Auto, type: url-test, proxies: \
-         [{members}], url: 'http://www.gstatic.com/generate_204', interval: 300 }}\n  \
-         - {{ name: Fallback, type: fallback, proxies: [{members}], url: \
-         'http://www.gstatic.com/generate_204', interval: 300 }}\nrules:\n"
-    );
-    for i in 0..RULES {
-        let _ = match i % 4 {
-            0 => writeln!(s, "  - DOMAIN-SUFFIX,site{i}.com,Proxy"),
-            1 => writeln!(s, "  - DOMAIN,www.site{i}.net,DIRECT"),
-            2 => writeln!(s, "  - DOMAIN-KEYWORD,keyword{i},Auto"),
-            _ => writeln!(
-                s,
-                "  - IP-CIDR,10.{}.{}.0/24,DIRECT,no-resolve",
-                i / 256,
-                i % 256
-            ),
-        };
-    }
-    s.push_str("  - MATCH,Proxy\n");
-    s
+
+    let select_proxies: Vec<&str> = ["Auto", "Fallback", "DIRECT"]
+        .into_iter()
+        .chain(members.iter().map(String::as_str))
+        .collect();
+
+    let mut rules: Vec<String> = (0..RULES)
+        .map(|i| match i % 4 {
+            0 => format!("DOMAIN-SUFFIX,site{i}.com,Proxy"),
+            1 => format!("DOMAIN,www.site{i}.net,DIRECT"),
+            2 => format!("DOMAIN-KEYWORD,keyword{i},Auto"),
+            _ => {
+                format!("IP-CIDR,10.{}.{}.0/24,DIRECT,no-resolve", i / 256, i % 256)
+            }
+        })
+        .collect();
+    rules.push("MATCH,Proxy".to_owned());
+
+    let doc = json!({
+        "mixed-port": 7890,
+        "mode": "rule",
+        "log-level": "warning",
+        "dns": {
+            "enable": true,
+            "nameserver": ["223.5.5.5", "https://dns.google/dns-query"],
+        },
+        "proxies": proxies,
+        "proxy-groups": [
+            { "name": "Proxy", "type": "select", "proxies": select_proxies },
+            {
+                "name": "Auto",
+                "type": "url-test",
+                "proxies": members,
+                "url": "http://www.gstatic.com/generate_204",
+                "interval": 300,
+            },
+            {
+                "name": "Fallback",
+                "type": "fallback",
+                "proxies": members,
+                "url": "http://www.gstatic.com/generate_204",
+                "interval": 300,
+            },
+        ],
+        "rules": rules,
+    });
+
+    Ok(serde_yaml::to_string(&doc)?)
+}
+
+static SUBSCRIPTION: LazyLock<String> = LazyLock::new(|| {
+    crate::ok_or_fail(build_subscription_yaml(), "serialize subscription config")
 });
 
 fn parse_config(yaml: &str) -> clash_lib::Result<ClashConfigDef> {
