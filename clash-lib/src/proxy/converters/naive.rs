@@ -113,7 +113,7 @@ impl TryFrom<&OutboundNaive> for Handler {
         if timeout == 0 {
             return Err(invalid("request-timeout must be positive"));
         }
-        let congestion = wind_core::parse_congestion_control(
+        let congestion = wind_quic::parse_congestion_control(
             config.congestion_controller.as_deref().unwrap_or("default"),
         )
         .map_err(|_| {

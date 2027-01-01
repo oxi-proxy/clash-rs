@@ -13,7 +13,7 @@ use tokio::{
     sync::oneshot,
 };
 use tokio_util::task::AbortOnDropHandle;
-use wind_core::{FlowContext, Outbound};
+use wind_core::{FlowContext, Outbound, RoutedFlow};
 
 use crate::proxy::ProxyStream;
 
@@ -97,7 +97,7 @@ impl Stream {
 }
 
 pub(super) async fn connect(
-    outbound: Arc<dyn Outbound>,
+    outbound: Arc<impl Outbound>,
     flow: FlowContext,
 ) -> io::Result<Stream> {
     let (io, remote) = tokio::io::duplex(64 * 1024);
@@ -110,7 +110,7 @@ pub(super) async fn connect(
     };
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
         outbound
-            .handle_tcp(flow, Box::new(remote))
+            .handle_tcp(RoutedFlow::direct(flow), remote)
             .await
             .map_err(|error| super::EngineError::io("Naive CONNECT", error))
     }));
@@ -207,7 +207,10 @@ impl ProxyStream for Stream {}
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use wind_core::{tcp::AbstractTcpStream, udp::UdpStream};
+    use wind_core::{
+        tcp::AbstractTcpStream,
+        udp::{DatagramReceiver, UdpStream},
+    };
 
     enum TestOutbound {
         Reject,
@@ -226,12 +229,11 @@ mod tests {
             received: tokio::sync::mpsc::Sender<Vec<u8>>,
         },
     }
-    #[async_trait::async_trait]
     impl Outbound for TestOutbound {
-        async fn handle_tcp(
+        async fn handle_tcp<S: AbstractTcpStream + 'static>(
             &self,
-            _: FlowContext,
-            mut stream: Box<dyn AbstractTcpStream>,
+            _: RoutedFlow,
+            mut stream: S,
         ) -> eyre::Result<()> {
             match self {
                 Self::Reject => Err(eyre::eyre!("authentication rejected")),
@@ -281,10 +283,10 @@ mod tests {
             }
         }
 
-        async fn handle_udp(
+        async fn handle_udp<R: DatagramReceiver>(
             &self,
-            _: FlowContext,
-            _: UdpStream,
+            _: RoutedFlow,
+            _: UdpStream<R>,
         ) -> eyre::Result<()> {
             unreachable!()
         }

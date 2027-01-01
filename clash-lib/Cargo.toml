@@ -9,8 +9,8 @@ default = ["zero_copy", "dashboard"]
 
 # Protos
 shadowsocks = ["dep:shadowsocks", "dep:blake3"]
-tuic = ["dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto"]
-naive = ["dep:wind-naive", "dep:wind-core"]
+tuic = ["dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto", "dep:wind-rustls"]
+naive = ["dep:wind-naive", "dep:wind-core", "dep:wind-quic"]
 naive-dynamic = ["naive", "wind-naive/dynamic"]
 naive-static = ["naive", "wind-naive/static-link"]
 naive-download = ["naive", "wind-naive/download-static"]
@@ -161,7 +161,7 @@ tracing = "0.1"
 # macOS-only SCDynamicStoreCopyProxies. clash dials and resolves for
 # shadowsocks itself, so shadowsocks' own resolver is never used.
 shadowsocks = { version = "1.25", optional = true, default-features = false, features = ["aead-cipher", "aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
-maxminddb = "0.34"
+maxminddb = "0.35"
 public-suffix = "0.2"
 murmur3 = "0.6"
 
@@ -170,16 +170,17 @@ tor-rtcompat = { version = "0.49", optional = true, default-features = false, fe
 
 
 # Keep all Wind crates on the same exact release.
-wind-tuic = { version = "=0.2.2", optional = true, default-features = false, features = ["client", "quinn"] }
-wind-core = { version = "=0.2.2", optional = true, default-features = false }
+wind-tuic = { version = "=0.5.0", optional = true, default-features = false, features = ["client", "quinn"] }
+wind-core = { version = "=0.5.0", optional = true, default-features = false }
 # Cronet loads at runtime wherever the target supports it. Apple targets link the
 # static archive by default and only load a shared library with naive-dynamic;
 # Android links statically only when the naive-static feature is enabled.
-wind-naive = { version = "=0.2.2", optional = true, default-features = false }
-wind-quic = { version = "=0.2.2", optional = true, default-features = false, features = ["quinn"] }
-# Explicit aliases distinguish the fork's quinn and quinn_proto libraries from Hysteria2's Quinn.
-wind-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false, features = ["runtime-tokio"] }
-wind-quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false }
+wind-naive = { version = "=0.5.0", optional = true, default-features = false }
+wind-quic = { version = "=0.5.0", optional = true, default-features = false, features = ["quinn"] }
+# Explicit aliases distinguish the forks' quinn, quinn_proto and rustls libraries from ours.
+wind-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.2", optional = true, default-features = false, features = ["runtime-tokio"] }
+wind-quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.2", optional = true, default-features = false }
+wind-rustls = { package = "wind-rustls", version = "=0.23.48-1", optional = true, default-features = false, features = ["aws-lc-rs", "brotli", "std"] }
 
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-aws-lc-rs"] }
 
@@ -209,7 +210,7 @@ dirs = { version = "7.0", optional = true }
 totp-rs = { version = "6", features = ["serde"], optional = true }
 
 # shadowquic
-shadowquic = { version = "0.4.13", optional = true, default-features = false, features = ["aws-lc-rs"] }
+shadowquic = { version = "0.5.1", optional = true, default-features = false, features = ["aws-lc-rs"] }
 rustls-jls = { version = "1.3", optional = true, default-features = false }
 
 # experimental
@@ -252,8 +253,8 @@ moka = { version = "0.12", features = ["future"] }
 # quinn/tls.rs imports `quinn::outbound`, which only exists with `client`.
 # Without it, a build without the `tuic` feature (e.g. `cargo test -p
 # clash-lib`) fails to compile wind-tuic.
-wind-tuic = { version = "=0.2.2", default-features = false, features = ["server", "client", "quinn"] }
-wind-base = { version = "=0.2.2" }
+wind-tuic = { version = "=0.5.0", default-features = false, features = ["server", "client", "quinn"] }
+wind-base = { version = "=0.5.0" }
 eyre = "0.6"
 divan = { version = "6.2.0", package = "codspeed-divan-compat" }
 

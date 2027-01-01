@@ -1,7 +1,10 @@
 use std::{collections::HashMap, net::Ipv6Addr};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use http::uri::{Authority, InvalidUri};
+use http::{
+    HeaderName,
+    uri::{Authority, InvalidUri},
+};
 
 use crate::{
     Error,
@@ -10,8 +13,8 @@ use crate::{
         utils::warn,
     },
     proxy::transport::{
-        self, GrpcClient, H2Client, TLSOptions, TransportLayer, WsClient,
-        XhttpClient,
+        self, GrpcClient, H2Client, PaddingMethod, PaddingObfs, PaddingPlacement,
+        TLSOptions, TransportLayer, WsClient, XhttpClient, XhttpPadding,
     },
 };
 
@@ -111,9 +114,7 @@ pub fn build_transport(
                 .map_err(invalid)?,
         ),
         "xhttp" | "splithttp" => TransportLayer::Xhttp(
-            (network.xhttp.unwrap_or(&Default::default()), common)
-                .try_into()
-                .map_err(invalid)?,
+            (network.xhttp.unwrap_or(&Default::default()), common).try_into()?,
         ),
         _ => {
             return Err(Error::InvalidConfig(format!(
@@ -188,8 +189,74 @@ impl TryFrom<(&H2Opt, &CommonConfigOptions)> for H2Client {
     }
 }
 
+/// Same defaults and accepted values as Xray.
+fn xhttp_padding(x: &XhttpOpt) -> Result<XhttpPadding, Error> {
+    if !x.x_padding_obfs_mode.unwrap_or_default() {
+        return Ok(XhttpPadding::Referer(x.x_padding_bytes.clone()));
+    }
+    fn or_default<'a>(value: &'a Option<String>, default: &'a str) -> &'a str {
+        value
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or(default)
+    }
+    let invalid = |option: &str, value: &str, expected: &str| {
+        Error::InvalidConfig(format!(
+            "invalid xhttp {option} `{value}`, expected {expected}"
+        ))
+    };
+
+    let bytes = or_default(&x.x_padding_bytes, "100-1000");
+    let (min, max) = bytes.split_once('-').unwrap_or((bytes, bytes));
+    // `u16` keeps a config from asking for more than memory can hold.
+    let length = match (min.trim().parse::<u16>(), max.trim().parse::<u16>()) {
+        (Ok(min), Ok(max)) if 0 < min && min <= max => min.into()..=max.into(),
+        _ => {
+            return Err(invalid(
+                "x-padding-bytes",
+                bytes,
+                "a length from 1 to 65535 or a range such as 100-1000",
+            ));
+        }
+    };
+
+    let key = or_default(&x.x_padding_key, "x_padding").to_owned();
+    let name = or_default(&x.x_padding_header, "X-Padding");
+    let header = HeaderName::try_from(name)
+        .map_err(|_| invalid("x-padding-header", name, "a header name"))?;
+    let placement = match or_default(&x.x_padding_placement, "queryInHeader") {
+        "queryInHeader" => PaddingPlacement::QueryInHeader { header, key },
+        "header" => PaddingPlacement::Header(header),
+        // Cookie names allow the same characters as header names.
+        "cookie" if HeaderName::try_from(&key).is_err() => {
+            return Err(invalid("x-padding-key", &key, "a cookie name"));
+        }
+        "cookie" => PaddingPlacement::Cookie(key),
+        "query" => PaddingPlacement::Query(key),
+        other => {
+            return Err(invalid(
+                "x-padding-placement",
+                other,
+                "queryInHeader, header, cookie or query",
+            ));
+        }
+    };
+    let method = match or_default(&x.x_padding_method, "repeat-x") {
+        "repeat-x" => PaddingMethod::RepeatX,
+        "tokenish" => PaddingMethod::Tokenish,
+        other => {
+            return Err(invalid("x-padding-method", other, "repeat-x or tokenish"));
+        }
+    };
+    Ok(XhttpPadding::Obfs(PaddingObfs {
+        length,
+        placement,
+        method,
+    }))
+}
+
 impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
-    type Error = InvalidUri;
+    type Error = Error;
 
     fn try_from(
         pair: (&XhttpOpt, &CommonConfigOptions),
@@ -227,13 +294,14 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
             ));
         }
         let headers = x.headers.clone().unwrap_or_default();
-        let x_padding_bytes = x.x_padding_bytes.clone();
 
         Ok(transport::XhttpClient::new(
             host,
-            path.try_into()?,
+            path.try_into().map_err(|e: InvalidUri| {
+                Error::InvalidConfig(format!("invalid xhttp options: {e}"))
+            })?,
             headers,
-            x_padding_bytes,
+            xhttp_padding(x)?,
         ))
     }
 }
@@ -401,8 +469,7 @@ mod tests {
             path: Some("/xhttp".into()),
             host: Some("example.org".into()),
             mode: Some("auto".into()),
-            headers: None,
-            x_padding_bytes: None,
+            ..Default::default()
         };
         let common = CommonConfigOptions {
             server: "fallback.org".into(),
@@ -420,5 +487,90 @@ mod tests {
         let client_query = XhttpClient::try_from((&opt_with_query, &common))
             .expect("valid xhttp client");
         assert_eq!(client_query.path.as_str(), "/xhttp/?k=v");
+    }
+
+    fn xhttp_client(options: &str) -> anyhow::Result<XhttpClient> {
+        let opt: XhttpOpt = serde_yaml::from_str(options)?;
+        let common = CommonConfigOptions {
+            server: "server".into(),
+            ..Default::default()
+        };
+        Ok(XhttpClient::try_from((&opt, &common))?)
+    }
+
+    #[test]
+    fn xhttp_padding_options_have_the_defaults_of_xray() -> anyhow::Result<()> {
+        for options in [
+            "x-padding-obfs-mode: true",
+            "{x-padding-obfs-mode: true, x-padding-bytes: '', x-padding-key: '', \
+             x-padding-header: '', x-padding-placement: '', x-padding-method: ''}",
+        ] {
+            let XhttpPadding::Obfs(obfs) = xhttp_client(options)?.padding else {
+                anyhow::bail!("obfs mode is off: {options}");
+            };
+            assert_eq!(obfs.length, 100..=1000);
+            assert!(matches!(obfs.method, PaddingMethod::RepeatX));
+            assert!(matches!(
+                obfs.placement,
+                PaddingPlacement::QueryInHeader { header, key }
+                    if header == "x-padding" && key == "x_padding"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xhttp_padding_key_may_look_like_a_number() -> anyhow::Result<()> {
+        let client = xhttp_client(
+            "{x-padding-obfs-mode: true, x-padding-placement: query, \
+             x-padding-key: 123456}",
+        )?;
+        assert!(matches!(
+            client.padding,
+            XhttpPadding::Obfs(PaddingObfs {
+                placement: PaddingPlacement::Query(key),
+                ..
+            }) if key == "123456"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bad_xhttp_padding_options_are_errors() -> anyhow::Result<()> {
+        for (option, value) in [
+            ("x-padding-placement", "path"),
+            ("x-padding-method", "random"),
+            ("x-padding-header", "a b"),
+            ("x-padding-bytes", "0-0"),
+            ("x-padding-bytes", "200-100"),
+            ("x-padding-bytes", "abc"),
+            ("x-padding-bytes", "9223372036854775808"),
+        ] {
+            let error = xhttp_client(&format!(
+                "{{x-padding-obfs-mode: true, {option}: {value}}}"
+            ))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(
+                error.contains(&format!("{option} `{value}`")),
+                "{option}: {value}: {error}"
+            );
+            // They have no effect without obfs mode.
+            xhttp_client(&format!("{option}: {value}"))?;
+        }
+        for option in [
+            r#"x-padding-key: "a\nb""#,
+            "x-padding-key: a=b",
+            "x-padding-key: a;b",
+            "x-padding-header: a b",
+        ] {
+            let options = format!(
+                "{{x-padding-obfs-mode: true, x-padding-placement: cookie, \
+                 {option}}}"
+            );
+            assert!(xhttp_client(&options).is_err(), "{option}");
+        }
+        Ok(())
     }
 }

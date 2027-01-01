@@ -420,6 +420,18 @@ pub struct XhttpOpt {
     pub mode: Option<String>,
     pub headers: Option<HashMap<String, String>>,
     pub x_padding_bytes: Option<String>,
+    /// Sends the padding as the four options below say, not in `Referer`.
+    pub x_padding_obfs_mode: Option<bool>,
+    /// `x_padding` by default.
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
+    pub x_padding_key: Option<String>,
+    /// `X-Padding` by default.
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
+    pub x_padding_header: Option<String>,
+    /// `queryInHeader` (default), `header`, `cookie` or `query`.
+    pub x_padding_placement: Option<String>,
+    /// `repeat-x` (default) or `tokenish`.
+    pub x_padding_method: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]

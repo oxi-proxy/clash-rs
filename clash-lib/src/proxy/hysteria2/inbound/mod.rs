@@ -166,14 +166,18 @@ impl Hysteria2Inbound {
 #[async_trait::async_trait]
 impl InboundHandlerTrait for Hysteria2Inbound {
     fn handle_tcp(&self) -> bool {
-        true // QUIC is our "TCP" listener socket
+        false // TCP is carried in QUIC streams
     }
 
     fn handle_udp(&self) -> bool {
-        false // UDP is multiplexed over QUIC datagrams; no separate UDP socket
+        true // QUIC listens on a UDP socket
     }
 
     async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
+        Err(ProxyError::Unsupported("TCP for Hysteria2 inbound".into()).into())
+    }
+
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         let runtime = Arc::new(TokioRuntime);
         let socket =
             runtime.wrap_udp_socket(std::net::UdpSocket::bind(self.addr)?)?;
@@ -191,13 +195,11 @@ impl InboundHandlerTrait for Hysteria2Inbound {
         let mut user_map =
             build_user_map(&users_rx.borrow_and_update(), &self.password);
 
-        info!("Hysteria2 QUIC listening at: {}", local_addr);
-
         // Side by side, so a stalled client does not hold up the others. They
         // end with the listener and release its port.
         let mut handshakes = FuturesUnordered::new();
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(local_addr, async move {
             loop {
                 tokio::select! {
                     incoming = endpoint.0.accept() => {
@@ -255,11 +257,6 @@ impl InboundHandlerTrait for Hysteria2Inbound {
             }
             Ok(())
         }))
-    }
-
-    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
-        // UDP is carried inside QUIC datagrams; no separate UDP socket.
-        Ok(Box::pin(std::future::ready(Ok(()))))
     }
 
     /// Clients share the listening socket, which stays open until they are told

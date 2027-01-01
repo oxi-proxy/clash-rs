@@ -140,7 +140,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
         let mut user_manager =
             build_user_manager(&users_rx.borrow_and_update(), self.addr);
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(acceptor.local_addr()?, async move {
             let stopped = CancellationToken::new();
             let _stop = stopped.clone().drop_guard();
             loop {
@@ -241,13 +241,20 @@ impl InboundHandlerTrait for ShadowsocksInbound {
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         let mut users_rx = self.users_rx.clone();
         let users = users_rx.borrow_and_update().clone();
-        let session = self.bind_udp(users).await?;
-        Ok(Box::pin(supervise_udp(
-            users_rx,
-            self.addr,
-            session,
-            |users| self.bind_udp(users),
-        )))
+        let (local_addr, session) = self.bind_udp(users).await?;
+        let rebind = async |users| {
+            // Port 0 gets another port each time.
+            let (local_addr, session) = self.bind_udp(users).await?;
+            info!(
+                "shadowsocks inbound {}: UDP rebound at {local_addr}",
+                self.addr
+            );
+            Ok(session)
+        };
+        Ok(Serving::new(
+            local_addr,
+            supervise_udp(users_rx, self.addr, session, rebind),
+        ))
     }
 }
 
@@ -256,7 +263,7 @@ impl ShadowsocksInbound {
     async fn bind_udp(
         &self,
         users: Vec<InboundUser>,
-    ) -> std::io::Result<BoxFuture<'static, ()>> {
+    ) -> std::io::Result<(SocketAddr, BoxFuture<'static, ()>)> {
         let context = Context::new_shared(shadowsocks::config::ServerType::Server);
         let mut config = self.build_server_config()?;
         if let Some(mgr) = build_user_manager(&users, self.addr) {
@@ -267,10 +274,7 @@ impl ShadowsocksInbound {
 
         let socket =
             new_udp_socket(Some(self.addr), None, self.fw_mark, None).await?;
-        info!(
-            "Shadowsocks UDP listening at: {}",
-            socket.local_addr().unwrap_or(self.addr)
-        );
+        let local_addr = socket.local_addr()?;
 
         let proxy_socket: ProxySocket<shadowsocks::net::UdpSocket> =
             ProxySocket::from_socket(
@@ -292,11 +296,8 @@ impl ShadowsocksInbound {
             iface: None,
             ..Default::default()
         };
-        Ok(Box::pin(self.dispatcher.datagram_session(
-            sess,
-            wrapped_socket,
-            None,
-        )))
+        let session = self.dispatcher.datagram_session(sess, wrapped_socket, None);
+        Ok((local_addr, Box::pin(session)))
     }
 }
 

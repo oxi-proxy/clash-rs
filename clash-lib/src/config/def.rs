@@ -922,7 +922,9 @@ pub struct DNS {
     pub proxy_server_nameserver: Vec<String>,
     /// Lookup domains via specific nameservers. A key may list several domains
     /// separated by commas, or rule providers as `rule-set:a,b`. The first
-    /// matching entry applies.
+    /// matching entry applies. `rcode://<code>` answers with a fixed response
+    /// code and no records: `success`, `format_error`, `server_failure`,
+    /// `name_error`, `not_implemented` or `refused`.
     pub nameserver_policy: IndexMap<String, OneOrMany>,
     /// Configure EDNS Client Subnet information to send with upstream queries
     pub edns_client_subnet: Option<EdnsClientSubnet>,

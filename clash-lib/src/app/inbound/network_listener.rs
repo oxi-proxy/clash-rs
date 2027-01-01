@@ -26,7 +26,7 @@ use crate::{
         hysteria2::inbound::{
             Hysteria2Inbound, InboundOptions as Hysteria2InboundOptions,
         },
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
         mixed::MixedInbound,
         socks::inbound::SocksInbound,
         tunnel::TunnelInbound,
@@ -113,14 +113,20 @@ async fn serve(
     for handler in &handlers {
         if handler.handle_tcp() {
             match handler.listen_tcp().await {
-                Ok(listener) => serving.push(listener),
+                Ok(Serving { local_addr, task }) => {
+                    info!("{name} TCP listening at: {local_addr}");
+                    serving.push(task);
+                }
                 Err(e) => failed("TCP listen failed", &e),
             }
         }
         if handler.handle_udp() {
             let span = info_span!("udp_listener", inbound = %name);
             match handler.listen_udp().instrument(span.clone()).await {
-                Ok(listener) => serving.push(Box::pin(listener.instrument(span))),
+                Ok(Serving { local_addr, task }) => {
+                    info!("{name} UDP listening at: {local_addr}");
+                    serving.push(Box::pin(task.instrument(span)));
+                }
                 Err(e) => failed("UDP listen failed", &e),
             }
         }
@@ -371,9 +377,80 @@ fn build_handler(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::{
+        cell::Cell,
+        net::{Ipv6Addr, SocketAddr},
+    };
 
-    use super::{ipv4_bind_addrs, is_ipv4_wildcard};
+    use anyhow::Context as _;
+
+    use super::*;
+    use crate::common::auth::PlainAuthenticator;
+
+    /// Port 0 tells the bound address from the configured one.
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn readiness_is_logged_with_the_bound_address() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let config = crate::Config::Str(
+            "listeners:
+  - {name: both, type: tunnel, listen: 127.0.0.1, port: 0,
+     network: [tcp, udp], target: '127.0.0.1:53'}
+  - {name: hy2, type: hysteria2, listen: 127.0.0.1, port: 0, password: p}"
+                .into(),
+        )
+        .try_parse()?;
+        let listeners = config.listeners.clone();
+        let cwd = tempfile::tempdir()?;
+        let components =
+            crate::create_components(cwd.path().into(), "cache.db", config, None)
+                .await?;
+        let ctx = ListenerContext {
+            dispatcher: components.dispatcher.clone(),
+            authenticator: Arc::new(PlainAuthenticator::new(Vec::new())),
+            dns_resolver: None,
+            allow_lan: false.into(),
+        };
+
+        // Not spawned, as only logs within the span of the test are captured.
+        let mut serving = Vec::new();
+        for opts in &listeners {
+            let (bound_tx, bound_rx) = oneshot::channel();
+            let mut listener = Box::pin(serve(
+                opts.common_opts().name.clone(),
+                build_handlers(opts, &ctx, None),
+                CancellationToken::new(),
+                bound_tx,
+            ));
+            tokio::select! {
+                () = &mut listener => anyhow::bail!("the listener has exited"),
+                failures = bound_rx => assert_eq!(failures?, [""; 0]),
+            }
+            serving.push(listener);
+        }
+
+        let logged = |prefix: &str| -> anyhow::Result<SocketAddr> {
+            let addrs = Cell::new(Vec::new());
+            logs_assert(|lines| {
+                let found = lines.iter().filter_map(|line| line.split_once(prefix));
+                addrs.set(found.map(|(_, addr)| addr.to_owned()).collect());
+                Ok(())
+            });
+            let addrs = addrs.take();
+            anyhow::ensure!(addrs.len() == 1, "{prefix}{addrs:?}");
+            Ok(addrs[0].parse()?)
+        };
+        tokio::net::TcpStream::connect(logged("both TCP listening at: ")?).await?;
+        for name in ["both", "hy2"] {
+            let addr = logged(&format!("{name} UDP listening at: "))?;
+            let taken = std::net::UdpSocket::bind(addr)
+                .err()
+                .with_context(|| format!("{name} is not bound to {addr}"))?;
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        }
+        assert!(!logs_contain("hy2 TCP listening"));
+        Ok(())
+    }
 
     fn collect(ifaces: Vec<Vec<Ipv4Addr>>) -> Vec<Ipv4Addr> {
         ipv4_bind_addrs(ifaces.into_iter().flatten()).collect()

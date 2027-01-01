@@ -2610,3 +2610,94 @@ async fn proxied_nameservers_find_the_proxy_with_the_proxy_nameserver()
     };
     Ok(())
 }
+
+#[tokio::test]
+async fn rcode_policies_answer_without_a_nameserver() -> anyhow::Result<()> {
+    use op::ResponseCode::{FormErr, NXDomain, NoError, NotImp, Refused, ServFail};
+    use std::sync::atomic::Ordering;
+
+    let temp_dir = tempfile::tempdir()?;
+    let config: crate::config::def::Config = r#"
+ipv6: true
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-filter: ['+.test']
+  nameserver: [192.0.2.1]
+  fallback: [192.0.2.2]
+  nameserver-policy:
+    success.test: rcode://success
+    success.fake: rcode://success
+    format.test: rcode://format_error
+    servfail.test: rcode://server_failure
+    nx.test: rcode://name_error
+    notimp.test: rcode://not_implemented
+    refused.test: [192.0.2.3, rcode://refused]
+"#
+    .parse()?;
+    let mut resolver = EnhancedResolver::new(
+        Config::try_from(&config)?,
+        ThreadSafeCacheFile::new(
+            &temp_dir.path().join("cache.db").to_string_lossy(),
+            false,
+        ),
+        None,
+        &Default::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let upstream = FakeUpstream::answer(Ipv4Addr::LOCALHOST, 0);
+    resolver.main = vec![upstream.clone()];
+    resolver.fallback = Some(vec![upstream.clone()]);
+    let resolver = Arc::new(resolver);
+    let server: crate::app::dns::ThreadSafeDNSResolver = resolver.clone();
+
+    for (host, code) in [
+        ("success.test", NoError),
+        ("format.test", FormErr),
+        ("servfail.test", ServFail),
+        ("nx.test", NXDomain),
+        ("notimp.test", NotImp),
+        ("refused.test", Refused),
+    ] {
+        for kind in [
+            rr::RecordType::A,
+            rr::RecordType::AAAA,
+            rr::RecordType::HTTPS,
+        ] {
+            let request = query(&format!("{host}."), kind);
+            // The second answer must not come from the cache with another code.
+            for _ in 0..2 {
+                let reply = crate::app::dns::server::exchange_with_resolver(
+                    &server, &request,
+                )
+                .await?;
+                assert_eq!(reply.metadata.response_code, code, "{host} {kind}");
+                assert_eq!(reply.metadata.id, request.metadata.id);
+                assert_eq!(reply.queries, request.queries);
+                assert!(reply.answers.is_empty(), "{host} {kind}");
+            }
+        }
+        let found = resolver.resolve(host, true).await;
+        assert!(
+            matches!(&found, Err(DnsError::NoRecord { code: c, .. }) if *c == code),
+            "{host}: {found:?}"
+        );
+        if code == NoError {
+            let stats = resolver
+                .statistics()
+                .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+            assert_eq!(stats.failures + stats.upstream_attempt_failures, 0);
+        }
+    }
+
+    // As in mihomo, the fake IP comes before the policy.
+    let fake = resolver.resolve("success.fake", true).await?;
+    assert!(fake.is_some());
+    assert!(resolver.resolve("success.fake", false).await.is_err());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}

@@ -97,7 +97,7 @@ impl InboundHandlerTrait for TproxyInbound {
 
         let acceptor = TcpAcceptor::new(listener, self.sources.clone(), "tproxy");
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(listen_addr, async move {
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
@@ -161,17 +161,19 @@ impl InboundHandlerTrait for TproxyInbound {
                 .then(|| new_reply_socket(socket2::Domain::IPV6))
                 .transpose()?,
         };
-        info!("TPROXY UDP listening at: {}", listener.local_addr);
 
-        Ok(Box::pin(handle_inbound_datagram(
-            self.sources.clone(),
-            Arc::new(replies),
-            self.fw_mark,
-            listener,
-            self.dispatcher.clone(),
-            self.dns_resolver.clone(),
-            self.dns_hijack,
-        )))
+        Ok(Serving::new(
+            listener.local_addr,
+            handle_inbound_datagram(
+                self.sources.clone(),
+                Arc::new(replies),
+                self.fw_mark,
+                listener,
+                self.dispatcher.clone(),
+                self.dns_resolver.clone(),
+                self.dns_hijack,
+            ),
+        ))
     }
 }
 

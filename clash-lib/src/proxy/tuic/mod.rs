@@ -1,17 +1,15 @@
 mod datagram;
+mod tls;
 pub(crate) mod types;
 
 use crate::{
-    common::{
-        io::Guarded,
-        tls::{DefaultTlsVerifier, build_tls_client_config},
-    },
+    common::io::Guarded,
     proxy::{self, ConnectedDatagram, ConnectedStream, ProxyError},
 };
 use async_trait::async_trait;
 
 use std::{io, sync::Arc, time::Duration};
-use wind_core::AppContext;
+use wind_core::{AppContext, AppHandle};
 use wind_quinn::VarInt;
 use wind_tuic::quinn::outbound::{
     CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound,
@@ -82,13 +80,20 @@ pub struct Handler {
     outbound: DialCache<Connected, Arc<io::Error>>,
 }
 
-/// An outbound, its context, and a shared guard that cancels `ctx.token` once
-/// both the handler cache and every active stream/datagram have been dropped.
+/// An outbound and its Wind app, which is cancelled once both the handler cache
+/// and every active stream/datagram have been dropped.
 #[derive(Clone)]
 struct Connected {
     outbound: Arc<TuicOutbound>,
-    ctx: Arc<AppContext>,
-    shutdown: Arc<tokio_util::sync::DropGuard>,
+    app: Arc<CancelOnDrop>,
+}
+
+struct CancelOnDrop(AppHandle);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 impl std::fmt::Debug for Handler {
@@ -196,13 +201,10 @@ impl Handler {
             )
             .into());
         }
-        let verifier =
-            Arc::new(DefaultTlsVerifier::new(None, opts.skip_cert_verify));
-        let mut crypto = build_tls_client_config(
-            verifier,
+        let mut crypto = tls::client_config(
+            opts.skip_cert_verify,
             opts.tls_cert.as_deref(),
             opts.tls_key.as_deref(),
-            None,
         )?;
         // TODO(error-handling) if alpn not match the following error will be
         // throw: aborted by peer: the cryptographic handshake failed: error
@@ -325,23 +327,18 @@ impl Handler {
                 sess.iface.as_ref(),
                 // Wind reconnects by itself.
                 |_| true,
-                |retired| retired.ctx.token.cancel(),
+                |retired| retired.app.0.cancel(),
                 || async {
-                    let ctx = Arc::new(AppContext::default());
-                    let shutdown = Arc::new(ctx.token.clone().drop_guard());
+                    let app = Arc::new(CancelOnDrop(AppHandle::new()));
                     let outbound = Self::init_outbound(
                         self.opts.clone(),
-                        ctx.clone(),
+                        app.0.context(),
                         resolver.clone(),
                         sess,
                     )
                     .await
                     .map_err(Arc::new)?;
-                    Ok(Connected {
-                        outbound,
-                        ctx,
-                        shutdown,
-                    })
+                    Ok(Connected { outbound, app })
                 },
             )
             .await
@@ -353,9 +350,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        let Connected {
-            outbound, shutdown, ..
-        } = self.get_outbound(sess, &resolver).await?;
+        let Connected { outbound, app } = self.get_outbound(sess, &resolver).await?;
         let dest = sess.destination.clone().into();
         let io = tokio::time::timeout(
             self.opts.request_timeout,
@@ -364,10 +359,7 @@ impl Handler {
         .await
         .map_err(|_| ProxyError::Timeout("TUIC stream connect"))?
         .map_err(|e| WindError("TUIC stream connect", e))?;
-        Ok(proxy::Connected::new(
-            Box::new(Guarded::new(io, shutdown)),
-            self,
-        ))
+        Ok(proxy::Connected::new(Box::new(Guarded::new(io, app)), self))
     }
 
     async fn do_connect_datagram(
@@ -375,13 +367,9 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        let Connected {
-            outbound,
-            ctx,
-            shutdown,
-        } = self.get_outbound(sess, &resolver).await?;
+        let Connected { outbound, app } = self.get_outbound(sess, &resolver).await?;
         let quic_udp =
-            datagram::new_datagram(outbound, ctx, sess).with_guard(shutdown);
+            datagram::new_datagram(outbound, &app.0.context(), sess).with_guard(app);
         Ok(proxy::Connected::new(Box::new(quic_udp), self))
     }
 }
@@ -543,6 +531,26 @@ mod tests {
         }
 
         drop(echo);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        qemu_emulated,
+        ignore = "QUIC under qemu-user (cross test) is unreliable"
+    )]
+    async fn untrusted_server_certificate_is_rejected() -> anyhow::Result<()> {
+        use crate::common::errors::FailureReason;
+        use anyhow::Context;
+        crate::tests::initialize();
+        let server = TuicServerProcess::start().await?;
+        let mut opts = gen_options(server.port())?;
+        opts.skip_cert_verify = false;
+        let result = Handler::new(opts)
+            .connect_stream(&Session::default(), Arc::new(NoopResolver))
+            .await;
+        let err = result.err().context("self-signed certificate accepted")?;
+        assert_eq!(FailureReason::of(&err), FailureReason::TlsFailed);
         Ok(())
     }
 
@@ -1082,11 +1090,13 @@ mod tests {
             .outbound
             .get(None)
             .context("TUIC outbound must be initialized")?
-            .ctx;
+            .app
+            .0
+            .context();
 
         drop(handler);
         assert!(
-            !ctx.token.is_cancelled(),
+            !ctx.is_cancelled(),
             "TUIC context cancelled while TCP and UDP sessions remain open"
         );
 
@@ -1110,7 +1120,7 @@ mod tests {
 
         drop(stream);
         assert!(
-            !ctx.token.is_cancelled(),
+            !ctx.is_cancelled(),
             "TUIC context cancelled while UDP session remains open"
         );
 
@@ -1128,7 +1138,7 @@ mod tests {
 
         drop(datagram);
         assert!(
-            ctx.token.is_cancelled(),
+            ctx.is_cancelled(),
             "TUIC context must cancel once the handler and all sessions drop"
         );
         drop(tcp_echo);

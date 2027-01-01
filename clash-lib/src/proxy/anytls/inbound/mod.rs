@@ -12,6 +12,7 @@ use crate::{
     Dispatcher,
     config::internal::listener::InboundUser,
     proxy::{
+        ProxyError,
         inbound::{InboundHandlerTrait, Serving},
         utils::{AllowLan, TcpAcceptor},
     },
@@ -107,7 +108,7 @@ impl InboundHandlerTrait for AnytlsInbound {
             fallback: self.fallback.clone(),
         };
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(acceptor.local_addr()?, async move {
             loop {
                 tokio::select! {
                     (stream, src_addr) = acceptor.accept() => {
@@ -132,6 +133,6 @@ impl InboundHandlerTrait for AnytlsInbound {
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         // UDP is handled inside TCP connections via UoT v2; no UDP socket.
-        Ok(Box::pin(std::future::ready(Ok(()))))
+        Err(ProxyError::Unsupported("UDP for AnyTLS inbound".into()).into())
     }
 }

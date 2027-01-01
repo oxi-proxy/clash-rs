@@ -12,7 +12,7 @@ use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::{net::SocketAddr, sync::Arc};
 use tracing::{debug, warn};
 
-use super::{config::NameServer, system::SystemClient};
+use super::{config::NameServer, rcode::RcodeClient, system::SystemClient};
 
 /// What the nameservers of one DNS config share.
 #[derive(Clone, Default)]
@@ -31,6 +31,14 @@ pub async fn make_clients(
     rule_dispatch: Option<Arc<RuleDispatch>>,
     options: &ClientOptions,
 ) -> Vec<ThreadSafeDNSClient> {
+    // As in mihomo, a fixed answer wins over the other servers of its list.
+    if let Some(code) = servers.iter().find_map(|s| match s.net {
+        DNSNetMode::Rcode(code) => Some(code),
+        _ => None,
+    }) {
+        return vec![Arc::new(RcodeClient(code))];
+    }
+
     let mut rv: Vec<ThreadSafeDNSClient> = Vec::new();
 
     for s in servers {

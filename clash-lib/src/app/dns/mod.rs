@@ -15,6 +15,7 @@ mod error;
 mod fakeip;
 mod filters;
 mod helper;
+mod rcode;
 pub mod resolver;
 mod rule_dispatch;
 mod rule_sets;

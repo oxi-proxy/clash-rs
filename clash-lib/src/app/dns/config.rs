@@ -13,6 +13,7 @@ use crate::{
         utils::OneOrMany,
     },
 };
+use hickory_proto::op::ResponseCode;
 use indexmap::IndexMap;
 use ipnet::{Ipv4Net, Ipv6Net};
 use std::{
@@ -22,7 +23,7 @@ use std::{
     sync::Arc,
 };
 use tracing::warn;
-use url::Url;
+use url::{Position, Url};
 pub use watfaq_dns::{DNSListenAddr, DoH3Config, DoHConfig, DoTConfig};
 
 #[derive(Clone, Debug)]
@@ -57,6 +58,22 @@ pub enum PolicyMatcher {
 pub struct NameServerPolicy {
     pub matcher: PolicyMatcher,
     pub nameservers: Vec<NameServer>,
+}
+
+/// The code named by a `rcode://` URL, with the same names as mihomo.
+fn parse_rcode(url: &Url) -> Result<ResponseCode, Error> {
+    // Includes the port, so that `success:53` is rejected.
+    match &url[Position::BeforeHost..Position::AfterPort] {
+        "success" => Ok(ResponseCode::NoError),
+        "format_error" => Ok(ResponseCode::FormErr),
+        "server_failure" => Ok(ResponseCode::ServFail),
+        "name_error" => Ok(ResponseCode::NXDomain),
+        "not_implemented" => Ok(ResponseCode::NotImp),
+        "refused" => Ok(ResponseCode::Refused),
+        code => Err(Error::InvalidConfig(format!(
+            "unsupported DNS response code: {code}"
+        ))),
+    }
 }
 
 /// The rule providers named by a `rule-set:a,b` entry.
@@ -310,26 +327,26 @@ impl Config {
 
             let iface = Self::parse_outbound_interface(&url);
             let mut proxy = Self::parse_outbound_proxy(&url);
-            let net: &str;
+            let net;
             let port: u16;
             let mut path = None;
 
             match url.scheme() {
                 "udp" => {
                     port = url.port().unwrap_or(53);
-                    net = "UDP";
+                    net = DNSNetMode::Udp;
                 }
                 "tcp" => {
                     port = url.port().unwrap_or(53);
-                    net = "TCP";
+                    net = DNSNetMode::Tcp;
                 }
                 "tls" => {
                     port = url.port().unwrap_or(853);
-                    net = "DoT";
+                    net = DNSNetMode::DoT;
                 }
                 "https" => {
                     port = url.port().unwrap_or(443);
-                    net = "DoH";
+                    net = DNSNetMode::DoH;
                     let p = url.path();
                     path = match url.query().filter(|q| !q.is_empty()) {
                         Some(q) => Some(format!("{p}?{q}")),
@@ -339,7 +356,7 @@ impl Config {
                 }
                 "dhcp" => {
                     port = url.port().unwrap_or(0);
-                    net = "DHCP";
+                    net = DNSNetMode::Dhcp;
                 }
                 "system" => {
                     if url.host_str() != Some("system") {
@@ -348,9 +365,16 @@ impl Config {
                         )));
                     }
                     port = 0;
-                    net = "System";
+                    net = DNSNetMode::System;
                     if proxy.take().is_some() {
                         warn!("dns nameserver 'system' ignores its proxy");
+                    }
+                }
+                "rcode" => {
+                    port = 0;
+                    net = DNSNetMode::Rcode(parse_rcode(&url)?);
+                    if proxy.take().is_some() {
+                        warn!("dns nameserver '{server}' ignores its proxy");
                     }
                 }
 
@@ -363,7 +387,6 @@ impl Config {
                 }
             }
 
-            let net = net.parse()?;
             nameservers.push(NameServer {
                 host: host.to_owned(),
                 port,
@@ -393,7 +416,12 @@ impl Config {
         let mut policy = Vec::with_capacity(policy_map.len());
 
         for (key, servers) in policy_map {
-            let nameservers = Config::parse_nameserver(servers.as_slice())?;
+            let nameservers =
+                Config::parse_nameserver(servers.as_slice()).map_err(|e| {
+                    Error::InvalidConfig(format!(
+                        "dns.nameserver-policy `{key}`: {e}"
+                    ))
+                })?;
             if nameservers.is_empty() {
                 return Err(Error::InvalidConfig(format!(
                     "dns.nameserver-policy: no usable nameserver for {key}"
@@ -1335,6 +1363,38 @@ dns:
                 .nameserver_policy
                 .len(),
             1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rcode_nameservers_take_the_mihomo_names() -> anyhow::Result<()> {
+        for (name, code) in [
+            ("success", ResponseCode::NoError),
+            ("format_error", ResponseCode::FormErr),
+            ("server_failure", ResponseCode::ServFail),
+            ("name_error", ResponseCode::NXDomain),
+            ("not_implemented", ResponseCode::NotImp),
+            ("refused", ResponseCode::Refused),
+        ] {
+            let ns = Config::parse_nameserver(&[format!("rcode://{name}#PROXY")])?;
+            assert_eq!(ns.len(), 1, "{name}");
+            assert_eq!(ns[0].net, DNSNetMode::Rcode(code), "{name}");
+            assert_eq!(ns[0].proxy, None, "{name}");
+        }
+        for name in ["nxdomain", "Success", "success:53", ""] {
+            let yaml = format!(
+                "dns: {{nameserver-policy: {{ads.test: 'rcode://{name}'}}}}"
+            );
+            let Err(err) = parse_dns(&yaml) else {
+                anyhow::bail!("`{name}` was accepted");
+            };
+            let err = err.to_string();
+            assert!(err.contains("ads.test") && err.contains(name), "{err}");
+        }
+        // It cannot resolve the names of other nameservers.
+        assert!(
+            parse_dns("dns: {default-nameserver: ['rcode://success']}").is_err()
         );
         Ok(())
     }

@@ -27,7 +27,10 @@ pub use tls::{Client as TlsClient, TLSOptions};
 #[cfg(feature = "shadowsocks")]
 pub use v2ray::{V2RayOBFSOption, V2rayWsClient};
 pub use ws::Client as WsClient;
-pub use xhttp::Client as XhttpClient;
+pub use xhttp::{
+    Client as XhttpClient, Padding as XhttpPadding, PaddingMethod, PaddingObfs,
+    PaddingPlacement,
+};
 
 use std::time::Duration;
 

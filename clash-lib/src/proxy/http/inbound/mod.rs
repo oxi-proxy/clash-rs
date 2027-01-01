@@ -67,7 +67,7 @@ impl InboundHandlerTrait for HttpInbound {
     async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let acceptor = TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "http")?;
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(acceptor.local_addr()?, async move {
             let stopped = CancellationToken::new();
             let _stop = stopped.clone().drop_guard();
             loop {
