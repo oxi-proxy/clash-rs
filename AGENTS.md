@@ -2,6 +2,14 @@
 
 ## Verification
 
+On Linux ARM64 with GNU ld 2.42, use CI’s bundled LLD for all `plus` commands because GNU ld cannot read Cronet’s `SHT_CREL` relocations.
+
+```bash
+export RUSTFLAGS="-Z unstable-options -C linker-features=+lld --cfg tokio_unstable"
+```
+
+On 32-bit Windows MSVC and soft-float ARMv7 Linux (`gnueabi`), use `-F standard,onion,plugin` instead of `-F plus` for builds, Clippy and tests. Skip Naive on these targets because no compatible Cronet archive is available.
+
 ```bash
 cargo +nightly fmt --all -- --check
 cargo clippy --workspace --all-targets -F plus
