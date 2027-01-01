@@ -106,7 +106,10 @@ impl Deferral {
         }
         let mut prefix = [0; MAX_SHORT_HEADER];
         prefix[..header_len].copy_from_slice(&buf[..header_len]);
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if jobs.len() >= MAX_PENDING {
             // quinn finished packets it never handed to the socket; their
             // jobs would otherwise pile up forever.
@@ -137,7 +140,10 @@ impl Deferral {
     ) -> bool {
         // Search from the newest: connections sharing an endpoint encrypt
         // concurrently, so another one's job may have been queued since.
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match jobs.iter_mut().rev().find(|job| {
             job.header.is_none()
                 && job.ptr == packet.as_ptr() as usize
@@ -164,7 +170,10 @@ impl Deferral {
         contents: &[u8],
         segment_size: Option<usize>,
     ) -> Option<Vec<(usize, Job)>> {
-        let mut jobs = self.jobs.lock().unwrap();
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let segment = segment_size.unwrap_or(contents.len()).max(1);
         let mut claimed = Vec::new();
         for (index, datagram) in contents.chunks(segment).enumerate() {

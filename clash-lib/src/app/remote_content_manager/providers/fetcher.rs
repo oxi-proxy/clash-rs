@@ -306,9 +306,7 @@ where
             }
         };
 
-        let hash = utils::md5(&content)[..16]
-            .try_into()
-            .expect("md5 must be 16 bytes");
+        let hash = utils::md5(&content);
 
         if downloaded {
             // Fresh content: record when we got it and skip the immediate
@@ -387,9 +385,7 @@ where
         let proxies = parser(&content).map_err(|e| FetchError::Parse(e.into()))?;
 
         let now = SystemTime::now();
-        let hash = utils::md5(&content)[..16]
-            .try_into()
-            .expect("md5 must be 16 bytes");
+        let hash = utils::md5(&content);
 
         let mut this = state.inner.write().await;
         if this.hash == Some(hash) {

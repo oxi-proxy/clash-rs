@@ -64,7 +64,9 @@ const FLUSH: usize = 2;
 
 impl Parked {
     fn park(&self, side: usize, waker: &Waker) {
-        let mut slot = self.0[side].lock().unwrap();
+        let mut slot = self.0[side]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*slot {
             Some(w) if w.will_wake(waker) => {}
             _ => *slot = Some(waker.clone()),
@@ -75,7 +77,10 @@ impl Parked {
         for slot in &self.0 {
             // Release the lock before waking: a waker that polls inline
             // would otherwise re-enter `park` on the same slot.
-            let w = slot.lock().unwrap().take();
+            let w = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             if let Some(w) = w {
                 w.wake();
             }

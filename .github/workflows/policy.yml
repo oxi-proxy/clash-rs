@@ -192,6 +192,9 @@ jobs:
         if: steps.rust-changes.outputs.changed == 'true'
         run: |
           set -euo pipefail
+          # Include tests in the diff check despite the workspace exceptions.
+          export CLIPPY_CONF_DIR="$(mktemp -d)"
+          sed -E 's/^(allow-(unwrap|expect)-in-tests) = true$/\1 = false/' clippy.toml > "$CLIPPY_CONF_DIR/clippy.toml"
           cargo clippy --workspace --all-targets --no-deps --message-format=short -F plus -- \
             --cap-lints=warn -A clippy::all -W clippy::unwrap_used -W clippy::expect_used 2>&1 \
             | reviewdog \

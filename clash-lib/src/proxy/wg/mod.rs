@@ -266,16 +266,12 @@ impl OutboundHandler for Handler {
 
         let ip = if self.opts.remote_dns_resolve
             && sess.destination.is_domain()
-            && self.opts.dns.as_ref().is_some_and(|x| !x.is_empty())
-        {
-            let server = self
+            && let Some(server) = self
                 .opts
                 .dns
                 .as_ref()
-                .unwrap()
-                .choose(&mut rand::rng())
-                .unwrap();
-
+                .and_then(|servers| servers.choose(&mut rand::rng()))
+        {
             inner
                 .device_manager
                 .look_up_dns(
@@ -344,7 +340,8 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-#[cfg(all(test, docker_test))]
+#[cfg(test)]
+#[cfg(docker_test)]
 mod tests {
 
     use crate::proxy::utils::{

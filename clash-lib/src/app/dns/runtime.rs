@@ -129,9 +129,9 @@ impl RuntimeProvider for DnsRuntimeProvider {
     ) -> std::pin::Pin<Box<dyn Send + Future<Output = std::io::Result<Self::Tcp>>>>
     {
         let src: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
+            SocketAddr::from(([0; 4], 0))
         } else {
-            "[::]:0".parse().unwrap()
+            SocketAddr::from(([0; 8], 0))
         };
 
         let provider = self.clone();
@@ -174,9 +174,9 @@ impl RuntimeProvider for DnsRuntimeProvider {
     ) -> std::pin::Pin<Box<dyn Send + Future<Output = std::io::Result<Self::Udp>>>>
     {
         let src: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
+            SocketAddr::from(([0; 4], 0))
         } else {
-            "[::]:0".parse().unwrap()
+            SocketAddr::from(([0; 8], 0))
         };
 
         let provider = self.clone();

@@ -182,28 +182,40 @@ impl Controller for Brutal {
 pub struct DynController(Arc<RwLock<Box<dyn Controller>>>);
 impl DynController {
     pub fn set_controller(&self, controller: Box<dyn Controller>) {
-        *self.0.write().unwrap() = controller;
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
     }
 }
 
 impl Controller for DynController {
     fn initial_window(&self) -> u64 {
-        self.0.read().unwrap().initial_window()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .initial_window()
     }
 
     fn window(&self) -> u64 {
-        self.0.read().unwrap().window()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window()
     }
 
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.0
             .write()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .on_sent(now, bytes, last_packet_number)
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.0.write().unwrap().on_mtu_update(new_mtu)
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_mtu_update(new_mtu)
     }
 
     fn on_end_acks(
@@ -213,12 +225,10 @@ impl Controller for DynController {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
-        self.0.write().unwrap().on_end_acks(
-            now,
-            in_flight,
-            app_limited,
-            largest_packet_num_acked,
-        )
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked)
     }
 
     fn on_congestion_event(
@@ -228,12 +238,10 @@ impl Controller for DynController {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        self.0.write().unwrap().on_congestion_event(
-            now,
-            sent,
-            is_persistent_congestion,
-            lost_bytes,
-        )
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes)
     }
 
     fn on_ack(
@@ -246,7 +254,7 @@ impl Controller for DynController {
     ) {
         self.0
             .write()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .on_ack(now, sent, bytes, app_limited, rtt)
     }
 

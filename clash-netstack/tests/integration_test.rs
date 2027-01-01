@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use futures::{Sink, SinkExt, StreamExt};
 use watfaq_netstack::{NetStack, NetStackOptions, Packet};
 

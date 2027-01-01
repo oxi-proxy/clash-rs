@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use bytes::{BufMut, Bytes, BytesMut};
 
 pub fn init() {

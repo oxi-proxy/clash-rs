@@ -173,7 +173,8 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-#[cfg(all(test, docker_test))]
+#[cfg(test)]
+#[cfg(docker_test)]
 mod tests {
     use std::{collections::HashMap, io::Write};
 

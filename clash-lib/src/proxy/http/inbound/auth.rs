@@ -33,20 +33,20 @@ pub fn authenticate_req(
     req: &Request<hyper::body::Incoming>,
     authenticator: ThreadSafeAuthenticator,
 ) -> Option<Response<BoxBody<Bytes, std::io::Error>>> {
-    let auth_resp = Response::builder()
-        .status(hyper::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-        .header(hyper::header::PROXY_AUTHENTICATE, "Basic")
-        .body(
-            Full::new("Proxy Auth Required".into())
-                .map_err(|never| match never {})
-                .boxed(),
-        )
-        .unwrap();
-    let cred = parse_basic_proxy_authorization(req);
-    if cred.is_none() {
+    let mut auth_resp = Response::new(
+        Full::new("Proxy Auth Required".into())
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *auth_resp.status_mut() = hyper::StatusCode::PROXY_AUTHENTICATION_REQUIRED;
+    auth_resp.headers_mut().insert(
+        hyper::header::PROXY_AUTHENTICATE,
+        hyper::header::HeaderValue::from_static("Basic"),
+    );
+    let Some(cred) = parse_basic_proxy_authorization(req) else {
         return Some(auth_resp);
-    }
-    let cred = decode_basic_proxy_authorization(cred.unwrap());
+    };
+    let cred = decode_basic_proxy_authorization(cred);
 
     match cred {
         None => {

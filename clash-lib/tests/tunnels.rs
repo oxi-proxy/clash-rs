@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 mod common;
 
 use clash_lib::{ClashConfigDef, Config, InboundOpts, Options};

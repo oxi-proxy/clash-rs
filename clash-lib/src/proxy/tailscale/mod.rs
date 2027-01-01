@@ -158,7 +158,11 @@ impl Handler {
                         Ok(device)
                     }
                     Err(e) => {
-                        *self.status.last_error.lock().unwrap() =
+                        *self
+                            .status
+                            .last_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             Some(redact_urls(&e.to_string()));
                         Err(e)
                     }
@@ -248,7 +252,13 @@ async fn bind_udp(
 
 impl Drop for Handler {
     fn drop(&mut self) {
-        if let Some(probe) = self.status.probe.lock().unwrap().take() {
+        if let Some(probe) = self
+            .status
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             probe.abort();
         }
     }
@@ -375,7 +385,13 @@ impl Handler {
             if starting {
                 return serde_json::json!({ "state": "starting" });
             }
-            if let Some(error) = self.status.last_error.lock().unwrap().clone() {
+            if let Some(error) = self
+                .status
+                .last_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
                 return serde_json::json!({ "state": "error", "error": error });
             }
             return serde_json::json!({ "state": "idle" });
@@ -385,7 +401,7 @@ impl Handler {
         self.status
             .cached
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .unwrap_or_else(|| serde_json::json!({ "state": "connecting" }))
     }
@@ -421,7 +437,11 @@ impl Handler {
             return;
         };
         {
-            let mut last = self.status.last_refresh.lock().unwrap();
+            let mut last = self
+                .status
+                .last_refresh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if last.is_some_and(|t| t.elapsed() < REFRESH_INTERVAL) {
                 return;
             }
@@ -434,7 +454,11 @@ impl Handler {
         let task = runtime.spawn(async move {
             // Cleared however the task ends, including when it is aborted.
             let _refreshing = ClearOnDropArc(Arc::clone(&state));
-            let previous = state.cached.lock().unwrap().clone();
+            let previous = state
+                .cached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let status = probe(&device, previous.as_ref()).await;
             // Log a failure once when it starts, not on every refresh.
             if status["state"] == "error"
@@ -442,9 +466,17 @@ impl Handler {
             {
                 tracing::warn!("tailscale status: control server error");
             }
-            *state.cached.lock().unwrap() = Some(status);
+            *state
+                .cached
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
         });
-        *self.status.probe.lock().unwrap() = Some(task.abort_handle());
+        *self
+            .status
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(task.abort_handle());
     }
 }
 
@@ -460,6 +492,7 @@ impl Drop for ClearOnDropArc {
 /// Replaces URLs in an error message: tailscale-rs errors can carry the
 /// interactive login URL, which must not reach the API.
 fn redact_urls(message: &str) -> String {
+    #[expect(clippy::unwrap_used, reason = "The URL pattern is a fixed valid regex")]
     static URL: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"https?://\S+").unwrap());
     URL.replace_all(message, "<url>").into_owned()

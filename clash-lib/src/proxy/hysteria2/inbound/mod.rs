@@ -80,7 +80,9 @@ pub(super) fn build_quic_server_config(
     // Allow datagrams for UDP proxying
     if let Some(t) = Arc::get_mut(&mut server_config.transport) {
         t.max_idle_timeout(Some(
-            std::time::Duration::from_secs(300).try_into().unwrap(),
+            std::time::Duration::from_secs(300)
+                .try_into()
+                .map_err(std::io::Error::other)?,
         ));
         t.datagram_receive_buffer_size(Some(16 * 1024 * 1024));
         t.datagram_send_buffer_size(16 * 1024 * 1024);

@@ -26,7 +26,7 @@ pub(crate) fn messages(mut buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
         if buf.len() < HEADER_LEN {
             return None;
         }
-        let len = u32::from_ne_bytes(buf[..4].try_into().unwrap()) as usize;
+        let len = u32_at(buf, 0)? as usize;
         if len < HEADER_LEN || len > buf.len() {
             return None;
         }

@@ -51,7 +51,10 @@ pub(crate) struct ReceivingTun(u32);
 #[cfg(feature = "tun")]
 impl ReceivingTun {
     pub(crate) fn register(index: u32) -> Self {
-        RECEIVING_TUNS.lock().unwrap().push(index);
+        RECEIVING_TUNS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(index);
         Self(index)
     }
 }
@@ -59,7 +62,9 @@ impl ReceivingTun {
 #[cfg(feature = "tun")]
 impl Drop for ReceivingTun {
     fn drop(&mut self) {
-        let mut indices = RECEIVING_TUNS.lock().unwrap();
+        let mut indices = RECEIVING_TUNS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pos) = indices.iter().position(|&index| index == self.0) {
             indices.swap_remove(pos);
         }
@@ -67,7 +72,10 @@ impl Drop for ReceivingTun {
 }
 
 pub(crate) fn is_receiving_tun(index: u32) -> bool {
-    RECEIVING_TUNS.lock().unwrap().contains(&index)
+    RECEIVING_TUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&index)
 }
 
 /// Whether a socket with `mark` sending `protocol` to `dst` would enter one of

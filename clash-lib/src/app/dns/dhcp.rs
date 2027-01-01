@@ -377,8 +377,11 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
         }
     });
 
-    s.send_to(&msg.to_vec().expect("must encode"), "255.255.255.255:67")
-        .await?;
+    s.send_to(
+        &msg.to_vec().map_err(std::io::Error::other)?,
+        "255.255.255.255:67",
+    )
+    .await?;
 
     tokio::select! {
         result = &mut rx => {

@@ -274,7 +274,7 @@ fn setup_logging_inner(
         .with_http()
         .with_protocol(Protocol::HttpBinary)
         .build()
-        .unwrap();
+        .map_err(std::io::Error::other)?;
 
     #[cfg(feature = "telemetry")]
     let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()

@@ -6,7 +6,9 @@ pub struct ScopeCall<F: FnOnce()> {
 
 impl<F: FnOnce()> Drop for ScopeCall<F> {
     fn drop(&mut self) {
-        self.c.take().unwrap()()
+        if let Some(c) = self.c.take() {
+            c()
+        }
     }
 }
 

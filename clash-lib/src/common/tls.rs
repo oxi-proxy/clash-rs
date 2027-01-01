@@ -15,6 +15,10 @@ use super::tls_fingerprint::ClientFingerprint;
 pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> =
     LazyLock::new(global_root_store);
 
+#[expect(
+    clippy::expect_used,
+    reason = "The bundled WebPKI roots are nonempty and no CRLs are configured"
+)]
 static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
     LazyLock::new(|| {
         WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())

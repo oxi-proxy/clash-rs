@@ -1099,7 +1099,8 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProviderDef {
     }
 }
 
-#[cfg(all(test, feature = "tailscale"))]
+#[cfg(test)]
+#[cfg(feature = "tailscale")]
 mod tailscale_tests {
     use super::{OutboundProxyProtocol, OutboundTailscale};
     use serde_yaml::Value;

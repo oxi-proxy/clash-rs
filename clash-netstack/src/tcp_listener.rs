@@ -146,10 +146,20 @@ impl TcpListener {
             ));
         });
 
+        #[expect(
+            clippy::expect_used,
+            reason = "The fresh smoltcp routing table has space for both default \
+                      routes"
+        )]
         iface
             .routes_mut()
             .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(10, 0, 0, 1))
             .expect("Failed to add default IPv4 route");
+        #[expect(
+            clippy::expect_used,
+            reason = "The fresh smoltcp routing table has space for both default \
+                      routes"
+        )]
         iface
             .routes_mut()
             .add_default_ipv6_route(smoltcp::wire::Ipv6Address::new(
@@ -460,10 +470,11 @@ impl TcpListener {
                                 "Re-pairing TCP socket {h:?} with stream for \
                                  {actual}"
                             );
-                            let mine = socket_maps.remove(h).expect("present");
-                            let theirs =
-                                socket_maps.insert(owner, mine).expect("present");
-                            socket_maps.insert(*h, theirs);
+                            if let [Some(mine), Some(theirs)] =
+                                socket_maps.get_disjoint_mut([h, &owner])
+                            {
+                                std::mem::swap(mine, theirs);
+                            }
                         } else if orphans_pass {
                             // No stream expects this client any more (its app
                             // stream was dropped while the SYN was queued).
@@ -480,7 +491,9 @@ impl TcpListener {
                             sockets.get_mut::<tcp::Socket>(*h).abort();
                             aborted.insert(*h, std::time::Instant::now());
                             added_at.remove(h);
-                            let stream = socket_maps.remove(h).expect("present");
+                            let Some(stream) = socket_maps.remove(h) else {
+                                continue;
+                            };
                             let mut relisten = new_tcp_socket(buffer_size);
                             match relisten.listen(stream.dst) {
                                 Ok(()) => {

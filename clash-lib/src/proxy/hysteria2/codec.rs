@@ -520,12 +520,12 @@ impl Defragger {
             if self.cnt as usize == self.frags.len() {
                 // now we have all fragments
                 let frags = std::mem::take(&mut self.frags);
-                let mut iters = frags.into_iter().map(|x| x.unwrap());
-                let mut pkt0 = iters.next().unwrap();
+                let mut iters = frags.into_iter();
+                let mut pkt0 = iters.next()??;
                 pkt0.frag_count = 1;
                 pkt0.frag_id = 0;
                 for pkt in iters {
-                    pkt0.data.extend_from_slice(&pkt.data);
+                    pkt0.data.extend_from_slice(&pkt?.data);
                 }
                 return Some(pkt0);
             }

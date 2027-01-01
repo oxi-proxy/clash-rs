@@ -411,7 +411,10 @@ impl ClashMcp {
     }
 
     fn comps(&self) -> Arc<RuntimeComponents> {
-        self.components.read().unwrap().clone()
+        self.components
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[tool(
@@ -517,7 +520,9 @@ impl ClashMcp {
             .await
             .into_iter()
             .next()
-            .expect("one result per proxy");
+            .ok_or_else(|| {
+                ErrorData::internal_error("missing delay result", None)
+            })?;
         match res {
             Ok((delay, overall)) => ok(json!({
                 "name": args.name,
@@ -1333,11 +1338,17 @@ fn egress_of_handler(
 ) -> futures::future::BoxFuture<'static, audit::Egress> {
     Box::pin(async move {
         let name = h.name().to_owned();
-        if let Some(e) = memo.lock().unwrap().get(&name) {
+        if let Some(e) = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&name)
+        {
             return *e;
         }
         let e = egress_uncached(h, depth, memo.clone()).await;
-        memo.lock().unwrap().insert(name, e);
+        memo.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name, e);
         e
     })
 }

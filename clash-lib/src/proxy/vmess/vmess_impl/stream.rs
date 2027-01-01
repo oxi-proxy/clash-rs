@@ -242,7 +242,10 @@ where
             utils::sha256(req_body_iv)[0..16].to_vec(),
         )
     } else {
-        (utils::md5(req_body_key), utils::md5(req_body_iv))
+        (
+            utils::md5(req_body_key).to_vec(),
+            utils::md5(req_body_iv).to_vec(),
+        )
     };
 
     let (read_cipher, write_cipher) = match *security {
@@ -329,15 +332,15 @@ async fn send_handshake_request<S: AsyncWrite + Unpin>(
 
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .expect("check your system clock")
+        .map_err(io::Error::other)?
         .as_secs();
 
     let mut mbuf = BytesMut::new();
 
     if !is_aead {
         use hmac::KeyInit;
-        let mut mac = HmacMd5::new_from_slice(id.uuid.as_bytes())
-            .expect("key len expected to be 16");
+        let mut mac =
+            HmacMd5::new_from_slice(id.uuid.as_bytes()).map_err(io::Error::other)?;
         mac.update(now.to_be_bytes().as_slice());
         mbuf.put_slice(&mac.finalize().into_bytes());
     }

@@ -26,14 +26,15 @@ fn create_auth_id(cmd_key: [u8; 16], timestamp: u64) -> [u8; 16] {
         &cmd_key[..],
         KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY,
     );
-    let pk: [u8; 16] = pk[..16].try_into().unwrap(); // That's wired
-    let cipher = aes::Aes128::new_from_slice(&pk).expect("valid 16-byte key");
+    let mut key = aes::cipher::Key::<aes::Aes128>::default();
+    key.copy_from_slice(&pk[..16]);
+    let cipher = aes::Aes128::new(&key);
     let mut block = [0u8; 16];
     buf.copy_to_slice(&mut block);
     let mut block_arr = aes::cipher::Block::<aes::Aes128>::default();
     block_arr.copy_from_slice(&block);
     cipher.encrypt_block(&mut block_arr);
-    block_arr.as_slice()[..16].try_into().unwrap()
+    block_arr.into()
 }
 
 pub(crate) fn seal_vmess_aead_header(

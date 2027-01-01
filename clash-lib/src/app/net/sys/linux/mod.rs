@@ -72,9 +72,9 @@ mod imp {
 
     /// The error an `NLMSG_ERROR` payload carries.
     fn nlmsg_error(payload: &[u8]) -> io::Error {
-        match payload.get(..4) {
+        match payload.first_chunk() {
             Some(code) => io::Error::from_raw_os_error(
-                i32::from_ne_bytes(code.try_into().unwrap()).wrapping_neg(),
+                i32::from_ne_bytes(*code).wrapping_neg(),
             ),
             None => io::ErrorKind::InvalidData.into(),
         }

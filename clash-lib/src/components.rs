@@ -266,7 +266,9 @@ pub(crate) async fn create_components(
 
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::with_persistence(
-        cwd.join(cache_name).as_path().to_str().unwrap(),
+        cwd.join(cache_name)
+            .to_str()
+            .ok_or_else(|| Error::InvalidConfig("invalid cache path".into()))?,
         profile::Persistence {
             selected: config.profile.store_selected,
             fake_ip: config.dns.store_fake_ip,
@@ -366,7 +368,7 @@ pub(crate) async fn create_components(
         Some(default_interface.clone()),
         events.clone(),
     )
-    .await;
+    .await?;
 
     debug!("initializing outbound manager");
     let groups = config

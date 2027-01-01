@@ -33,18 +33,6 @@ impl<T> Node<T> {
         self.children.get(s)
     }
 
-    pub fn get_child_mut(&mut self, s: &str) -> Option<&mut Self> {
-        self.children.get_mut(s)
-    }
-
-    pub fn has_child(&self, s: &str) -> bool {
-        self.get_child(s).is_some()
-    }
-
-    pub fn add_child(&mut self, s: &str, child: Node<T>) {
-        self.children.insert(s.to_string(), child);
-    }
-
     pub fn get_children(&self) -> &HashMap<String, Node<T>> {
         &self.children
     }
@@ -66,12 +54,9 @@ impl<T> StringTrie<T> {
     }
 
     pub fn insert(&mut self, domain: &str, data: Arc<T>) -> bool {
-        let (parts, valid) = valid_and_split_domain(domain);
-        if !valid {
+        let (Some(mut parts), true) = valid_and_split_domain(domain) else {
             return false;
-        }
-
-        let mut parts = parts.unwrap();
+        };
 
         match parts[0] {
             p if p == COMPLEX_WILDCARD => {
@@ -179,11 +164,7 @@ impl<T> StringTrie<T> {
 
         for i in (0..parts.len()).rev() {
             let part = parts[i];
-            if !node.has_child(part) {
-                node.add_child(part, Node::new())
-            }
-
-            node = node.get_child_mut(part).unwrap();
+            node = node.children.entry(part.to_owned()).or_default();
         }
 
         node.data = Some(data);

@@ -139,7 +139,11 @@ impl UdpHop {
     }
 
     pub fn current_conn(&self) -> Arc<dyn AsyncUdpSocket> {
-        self.state.lock().unwrap().cur_conn.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cur_conn
+            .clone()
     }
 
     #[cfg(test)]
@@ -167,7 +171,10 @@ impl UdpHop {
     /// port. One caller creates the new socket, without holding the lock.
     pub fn check_hop(&self) -> (Arc<dyn AsyncUdpSocket>, u16) {
         let new_port = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.hopping || Instant::now() < state.next_hop_at {
                 return (state.cur_conn.clone(), state.cur_port);
             }
@@ -187,7 +194,10 @@ impl UdpHop {
         let hop_guard = HopGuard(&self.state);
         let created = self.create_socket(new_port);
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Cleared here, under the lock, instead.
         std::mem::forget(hop_guard);
         state.hopping = false;
@@ -280,7 +290,10 @@ impl AsyncUdpSocket for UdpHop {
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let (prev_conn, cur_conn) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             if state.prev_conn.is_some() && now >= state.prev_retire_at {
                 state.prev_conn = None;
@@ -303,7 +316,10 @@ impl AsyncUdpSocket for UdpHop {
                 }
                 Poll::Ready(Err(e)) => {
                     tracing::trace!("hysteria2 prev socket poll_recv err: {}", e);
-                    let mut state = self.state.lock().unwrap();
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.prev_conn = None;
                 }
                 Poll::Ready(Ok(_)) | Poll::Pending => {}

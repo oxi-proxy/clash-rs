@@ -1,4 +1,5 @@
 //! audit_config and check_leaks against a running core.
+#![cfg(test)]
 #![cfg(feature = "mcp")]
 
 use crate::common::{ClashInstance, alloc_ports, send_http_request};

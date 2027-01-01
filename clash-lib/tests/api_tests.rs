@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use crate::common::{
     ClashInstance, alloc_ports, make_client_config_str, send_http_request,
     wait_port_ready,

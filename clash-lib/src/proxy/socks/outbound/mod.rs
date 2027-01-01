@@ -224,7 +224,8 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-#[cfg(all(test, docker_test))]
+#[cfg(test)]
+#[cfg(docker_test)]
 mod tests {
 
     use std::{io::Write, sync::Arc};

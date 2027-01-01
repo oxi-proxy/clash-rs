@@ -217,6 +217,10 @@ impl DeviceManager {
         config.random_seed = rand::random();
 
         let mut iface = Interface::new(config, &mut device, Instant::now());
+        #[expect(
+            clippy::unwrap_used,
+            reason = "A fresh smoltcp interface has space for both local addresses"
+        )]
         iface.update_ip_addrs(|addrs| {
             addrs.push(IpCidr::new(self.addr.into(), 32)).unwrap();
 

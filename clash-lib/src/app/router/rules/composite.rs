@@ -184,22 +184,15 @@ impl CompositeRule {
                 Some(reason) => ParsedExpression::Disabled(reason),
                 None => ParsedExpression::Active(RuleExpression::Or(active_exprs)),
             }),
-            "NOT" => {
-                let total =
-                    active_exprs.len() + usize::from(disabled_reason.is_some());
-                if total != 1 {
-                    return Err(crate::Error::InvalidConfig(
-                        "NOT operator requires exactly one sub-expression"
-                            .to_string(),
-                    ));
-                }
-                Ok(match disabled_reason {
-                    Some(reason) => ParsedExpression::Disabled(reason),
-                    None => ParsedExpression::Active(RuleExpression::Not(Box::new(
-                        active_exprs.into_iter().next().unwrap(),
-                    ))),
-                })
-            }
+            "NOT" => match (disabled_reason, active_exprs.pop()) {
+                (Some(reason), None) => Ok(ParsedExpression::Disabled(reason)),
+                (None, Some(expr)) if active_exprs.is_empty() => Ok(
+                    ParsedExpression::Active(RuleExpression::Not(Box::new(expr))),
+                ),
+                _ => Err(crate::Error::InvalidConfig(
+                    "NOT operator requires exactly one sub-expression".to_string(),
+                )),
+            },
             _ => Err(crate::Error::InvalidConfig(format!(
                 "unknown composite operator: {}",
                 operator

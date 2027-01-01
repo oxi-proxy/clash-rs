@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use futures::TryFutureExt;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;

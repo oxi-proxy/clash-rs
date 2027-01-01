@@ -601,7 +601,10 @@ impl Manager {
         diagnostic_retention_secs: Option<u64>,
     ) {
         *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
-        let mut closed_flows = self.closed_flows.lock().unwrap();
+        let mut closed_flows = self
+            .closed_flows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
         let retention_secs = diagnostic_retention_secs.unwrap_or(300);
         self.diagnostic_retention_secs
@@ -649,7 +652,10 @@ impl Manager {
             connect_ms,
             true,
         );
-        let mut connections = self.connections.lock().unwrap();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         info.touch(self);
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
@@ -702,7 +708,10 @@ impl Manager {
     /// Unlike `snapshot()`, this preserves the full `session_holder` so
     /// callers can access destination, source, and network fields directly.
     pub fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
-        let conns = self.connections.lock().unwrap();
+        let conns = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conns.values().map(|(info, _)| info.clone()).collect()
     }
 
@@ -849,14 +858,20 @@ impl Manager {
     pub fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
         // Drain the closed-connection accumulator.
         let mut result: HashMap<String, UserTraffic> = {
-            let mut stats = self.user_period_stats.lock().unwrap();
+            let mut stats = self
+                .user_period_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *stats)
         };
 
         // Include bytes from still-active connections by atomically swapping
         // their user counters to 0. upload_total/download_total are untouched
         // so /connections keeps seeing the correct cumulative values.
-        let connections = self.connections.lock().unwrap();
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (info, _) in connections.values() {
             if let Some(ref user) = info.session_holder.inbound_user {
                 let upload = info.user_upload.swap(0, Ordering::AcqRel);
@@ -877,7 +892,7 @@ impl Manager {
         let close_notify = self
             .connections
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(&id)
             .and_then(|(_, close_notify)| close_notify.take());
         if let Some(close_notify) = close_notify {
@@ -889,7 +904,7 @@ impl Manager {
         let close_notifies: Vec<_> = self
             .connections
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values_mut()
             .filter_map(|(_, close_notify)| close_notify.take())
             .collect();
@@ -930,7 +945,10 @@ impl Manager {
         recent_closed.drain(..keep_from);
         let mut connections = vec![];
         let infos: Vec<_> = {
-            let conns = self.connections.lock().unwrap();
+            let conns = self
+                .connections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             conns.values().map(|(info, _)| info.clone()).collect()
         };
         for t in infos {

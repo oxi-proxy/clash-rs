@@ -151,7 +151,11 @@ impl Handler {
             transport.mtu_discovery_config(None);
         }
         transport.congestion_controller_factory(Arc::new(DynCongestion));
-        transport.max_idle_timeout(Some(Self::MAX_IDLE_TIMEOUT.try_into().unwrap()));
+        transport.max_idle_timeout(Some(
+            Self::MAX_IDLE_TIMEOUT
+                .try_into()
+                .map_err(std::io::Error::other)?,
+        ));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
         // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
         // at 50 ms RTT; match quic-go's larger windows.
@@ -160,7 +164,7 @@ impl Handler {
         transport.send_window(20 * 1024 * 1024);
 
         let quic_config: Arc<QuicClientConfig> =
-            Arc::new(tls_config.try_into().unwrap());
+            Arc::new(tls_config.try_into().map_err(std::io::Error::other)?);
         let transport = Arc::new(transport);
         let ep_config = quinn::EndpointConfig::default();
 
@@ -756,7 +760,8 @@ impl Drop for HysteriaConnection {
     }
 }
 
-#[cfg(all(test, docker_test))]
+#[cfg(test)]
+#[cfg(docker_test)]
 mod tests {
 
     use std::{

@@ -16,7 +16,7 @@ impl std::fmt::Debug for Hmac {
 impl Hmac {
     #[inline]
     pub(crate) fn new(password: &str, init_data: (&[u8], &[u8])) -> Self {
-        // Note: infact new_from_slice never returns Err.
+        #[expect(clippy::expect_used, reason = "HMAC accepts keys of any length")]
         let mut hmac: hmac::Hmac<sha1::Sha1> =
             hmac::Hmac::new_from_slice(password.as_bytes())
                 .expect("unable to build hmac instance");

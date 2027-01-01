@@ -366,7 +366,8 @@ mod algorithm_tests {
     }
 }
 
-#[cfg(all(test, docker_test))]
+#[cfg(test)]
+#[cfg(docker_test)]
 mod tests {
     use std::{future::Future, path::PathBuf, pin::Pin};
 

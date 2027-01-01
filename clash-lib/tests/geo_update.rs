@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use bytes::Bytes;
 use clash_lib::{Config, Options};
 use http::{Method, StatusCode};

@@ -45,7 +45,7 @@ impl PortGenerator {
             idx if idx <= self.ports.len() => self.ports[idx - 1],
             idx => {
                 let mut x = self.range.iter().cloned().flatten();
-                x.nth(idx - 1 - self.ports.len()).unwrap()
+                x.nth(idx - 1 - self.ports.len()).unwrap_or(self.default)
             }
         }
     }

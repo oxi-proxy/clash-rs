@@ -5,7 +5,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{
-        Arc, LazyLock, Once,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -66,12 +66,12 @@ use bindings::{
     oxi_proxy::plugin::{host, types::TlsOptions},
 };
 
-static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+static ENGINE: LazyLock<wasmtime::Result<Engine>> = LazyLock::new(|| {
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
     config.epoch_interruption(true);
-    Engine::new(&config).expect("valid wasmtime config")
+    Engine::new(&config)
 });
 
 /// Linear memory one plugin instance may use.
@@ -159,32 +159,39 @@ impl Drop for OpenConn {
     }
 }
 
-fn start_epoch_ticker() {
-    static TICKER: Once = Once::new();
-    TICKER.call_once(|| {
-        std::thread::Builder::new()
-            .name("plugin-epoch".into())
-            .spawn(|| {
-                loop {
-                    std::thread::sleep(EPOCH_TICK);
-                    ENGINE.increment_epoch();
-                }
-            })
-            .expect("spawn plugin epoch thread");
-    });
+fn start_epoch_ticker(engine: &'static Engine) -> Result<(), String> {
+    static TICKER: OnceLock<Result<(), String>> = OnceLock::new();
+    TICKER
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name("plugin-epoch".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(EPOCH_TICK);
+                        engine.increment_epoch();
+                    }
+                })
+                .map(|_| ())
+                .map_err(|e| format!("spawn plugin epoch thread: {e}"))
+        })
+        .clone()
 }
 
 /// A compiled plugin component, shared by every proxy that uses it.
 pub struct LoadedPlugin {
     name: String,
+    engine: &'static Engine,
     pre: PluginPre<State>,
 }
 
 impl LoadedPlugin {
     pub fn load(name: &str, path: &Path) -> wasmtime::Result<Self> {
-        let component = Component::from_file(&ENGINE, path)
+        let engine = ENGINE
+            .as_ref()
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let component = Component::from_file(engine, path)
             .with_context(|| path.display().to_string())?;
-        let mut linker = Linker::new(&ENGINE);
+        let mut linker = Linker::new(engine);
         // Rust std targets WASI 0.2, componentize-py 0.3.
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         wasmtime_wasi::p3::add_to_linker(&mut linker)?;
@@ -196,6 +203,7 @@ impl LoadedPlugin {
             .context("not an oxi-proxy:plugin component")?;
         Ok(Self {
             name: name.to_owned(),
+            engine,
             pre,
         })
     }
@@ -605,12 +613,12 @@ impl Instance {
         plugin: &LoadedPlugin,
         options: String,
     ) -> Result<Self, String> {
-        start_epoch_ticker();
+        start_epoch_ticker(plugin.engine)?;
         let usage = Arc::new(Usage::default());
         let mut table = ResourceTable::new();
         table.set_max_capacity(TABLE_LIMIT);
         let mut store = Store::new(
-            &ENGINE,
+            plugin.engine,
             State {
                 table,
                 wasi: WasiCtx::builder().build(),

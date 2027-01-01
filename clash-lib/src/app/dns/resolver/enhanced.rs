@@ -394,7 +394,7 @@ impl EnhancedResolver {
         message: &op::Message,
         cache_generation: Option<u64>,
     ) -> Result<op::Message, DnsError> {
-        let q = message.queries.first().unwrap();
+        let q = message.queries.first().ok_or(DnsError::NoQuery)?;
 
         let query = async move {
             if EnhancedResolver::is_ip_request(q) {
@@ -794,7 +794,7 @@ impl ClashResolver for EnhancedResolver {
         let hostname = message
             .queries
             .first()
-            .unwrap()
+            .ok_or(DnsError::NoQuery)?
             .name()
             .to_utf8()
             .trim_end_matches('.')

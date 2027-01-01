@@ -122,7 +122,7 @@ async fn proxy(
                         .map_err(|never| match never {})
                         .boxed(),
                 )
-                .unwrap()),
+                .map_err(std::io::Error::other)?),
         }
     } else {
         // The proxy credentials are for us, not the target.
@@ -145,7 +145,7 @@ async fn proxy(
                 Ok(Response::builder()
                     .status(hyper::StatusCode::BAD_GATEWAY)
                     .body(Empty::new().map_err(|never| match never {}).boxed())
-                    .unwrap())
+                    .map_err(std::io::Error::other)?)
             }
         }
     }

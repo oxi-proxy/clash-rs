@@ -15,9 +15,9 @@ pub use system::SystemResolver;
 
 use super::{Config, ThreadSafeDNSResolver};
 use crate::{
+    Error,
     app::{net::SharedOutboundInterface, profile::ThreadSafeCacheFile},
     dns::{RuleDispatch, filters::PendingMmdb},
-    print_and_exit,
     proxy::utils::OutboundHandlerRegistry,
 };
 
@@ -29,8 +29,8 @@ pub(crate) async fn new(
     rule_dispatch: Option<Arc<RuleDispatch>>,
     interface: Option<SharedOutboundInterface>,
     events: crate::app::events::EventPublisher,
-) -> ThreadSafeDNSResolver {
-    if cfg.enable {
+) -> Result<ThreadSafeDNSResolver, Error> {
+    Ok(if cfg.enable {
         match store {
             Some(store) => Arc::new(
                 EnhancedResolver::new(
@@ -44,11 +44,13 @@ pub(crate) async fn new(
                 )
                 .await,
             ),
-            _ => print_and_exit!("enhanced resolver requires cache store"),
+            _ => {
+                return Err(Error::InvalidConfig(
+                    "enhanced resolver requires cache store".into(),
+                ));
+            }
         }
     } else {
-        Arc::new(
-            SystemResolver::new(cfg.ipv6).expect("failed to create system resolver"),
-        )
-    }
+        Arc::new(SystemResolver::new(cfg.ipv6)?)
+    })
 }

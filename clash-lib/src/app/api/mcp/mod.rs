@@ -64,7 +64,9 @@ impl McpShared {
 fn shared_store(path: &Path) -> std::io::Result<Arc<store::Store>> {
     static STORES: LazyLock<Mutex<HashMap<PathBuf, Weak<store::Store>>>> =
         LazyLock::new(Default::default);
-    let mut stores = STORES.lock().unwrap();
+    let mut stores = STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     stores.retain(|_, w| w.strong_count() > 0);
     if let Some(store) = stores.get(path).and_then(Weak::upgrade) {
         return Ok(store);

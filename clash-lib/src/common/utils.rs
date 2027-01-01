@@ -1,7 +1,6 @@
 use rand::distr::uniform::{SampleRange, SampleUniform};
 use sha2::Digest;
 use std::{
-    fmt::Write,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,11 +18,7 @@ pub fn rand_fill(buf: &mut [u8]) {
 }
 
 pub fn encode_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        write!(&mut s, "{b:02x}").unwrap();
-    }
-    s
+    hex::encode(bytes)
 }
 
 pub fn sha256(bytes: &[u8]) -> Vec<u8> {
@@ -32,10 +27,10 @@ pub fn sha256(bytes: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-pub fn md5(bytes: &[u8]) -> Vec<u8> {
+pub fn md5(bytes: &[u8]) -> [u8; 16] {
     let mut hasher = md5::Md5::new();
     hasher.update(bytes);
-    hasher.finalize().to_vec()
+    hasher.finalize().into()
 }
 
 pub fn md5_str(bytes: &[u8]) -> String {

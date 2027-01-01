@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(all(any(windows, target_os = "macos"), feature = "tun"))]
 
 use std::{

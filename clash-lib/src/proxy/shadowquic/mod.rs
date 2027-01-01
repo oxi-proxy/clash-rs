@@ -278,13 +278,13 @@ impl OutboundHandler for Handler {
         // clash-rs didn't expose udp associate address, so set to unspecified
         // address
         let addr = if sess.source.is_ipv4() {
-            "0.0.0.0:0"
+            SocketAddr::from(([0; 4], 0))
         } else {
-            "[::]:0"
+            SocketAddr::from(([0; 8], 0))
         };
         let socket = shadowquic::squic::outbound::associate_udp(
             &conn.connection,
-            addr.parse::<SocketAddr>().unwrap().into(),
+            addr.into(),
             self.opts.over_stream,
         )
         .await
@@ -378,7 +378,8 @@ async fn android_socket_factory_respects_mark_policy() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, docker_test))]
+#[cfg(test)]
+#[cfg(docker_test)]
 mod tests {
 
     use std::{io::Write, sync::Arc};

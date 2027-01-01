@@ -120,7 +120,10 @@ impl Store {
 
     /// Applies `f` to a copy and publishes it only once it is on disk.
     fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> std::io::Result<R> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut next = st.clone();
         let r = f(&mut next);
         self.save(&next)?;
@@ -129,11 +132,20 @@ impl Store {
     }
 
     pub fn grants(&self) -> HashMap<String, Grant> {
-        self.state.lock().unwrap().grants.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grants
+            .clone()
     }
 
     pub fn grant(&self, gid: &str) -> Option<Grant> {
-        self.state.lock().unwrap().grants.get(gid).cloned()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grants
+            .get(gid)
+            .cloned()
     }
 
     pub fn insert_grant(&self, grant: Grant) -> std::io::Result<String> {
@@ -148,7 +160,11 @@ impl Store {
     pub fn revoke(&self, gid: &str) -> std::io::Result<bool> {
         let res = self.update(|st| st.grants.remove(gid).is_some());
         if res.is_err() {
-            self.state.lock().unwrap().grants.remove(gid);
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .grants
+                .remove(gid);
         }
         res
     }
@@ -178,22 +194,37 @@ impl Store {
         });
         // Fail closed when the state cannot be saved.
         if res.is_err() {
-            self.state.lock().unwrap().grants.remove(gid);
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .grants
+                .remove(gid);
         }
         res
     }
 
     pub fn touch(&self, gid: &str) {
-        if let Some(g) = self.state.lock().unwrap().grants.get_mut(gid) {
+        if let Some(g) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grants
+            .get_mut(gid)
+        {
             g.last_used = Some(now());
         }
     }
 
+    #[expect(clippy::expect_used, reason = "HMAC accepts keys of any length")]
     fn mac(&self) -> Hmac<Sha256> {
         Hmac::<Sha256>::new_from_slice(&self.key).expect("hmac takes any key")
     }
 
     pub fn sign(&self, claims: &Claims) -> String {
+        #[expect(
+            clippy::expect_used,
+            reason = "Claims contains only strings, integers and a unit enum"
+        )]
         let payload =
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("claims"));
         let mut mac = self.mac();

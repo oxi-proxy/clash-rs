@@ -125,10 +125,8 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
             .clone()
             .into_iter()
             .map(|u| {
-                let mut parts = u.splitn(2, ':');
-                let username = parts.next().unwrap().to_string();
-                let password = parts.next().unwrap_or("").to_string();
-                auth::User::new(username, password)
+                let (username, password) = u.split_once(':').unwrap_or((&u, ""));
+                auth::User::new(username.to_owned(), password.to_owned())
             })
             .collect(),
         proxies: c.proxy.take().unwrap_or_default().into_iter().try_fold(

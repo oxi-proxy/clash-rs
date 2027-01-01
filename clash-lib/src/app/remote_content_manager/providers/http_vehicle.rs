@@ -10,11 +10,11 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use hyper::Uri;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub struct Vehicle {
     pub url: Uri,
-    pub path: PathBuf,
+    pub path: String,
     headers: HttpHeaders,
     http_client: HttpClient,
     proxy: Option<String>,
@@ -28,20 +28,27 @@ impl Vehicle {
         headers: HttpHeaders,
         dns_resolver: ThreadSafeDNSResolver,
         via: Option<(String, OutboundHandlerRegistry)>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (proxy, outbounds) = via.unzip();
-        let client = HttpClient::new(dns_resolver, outbounds, None)
-            .expect("failed to create http client");
-        Self {
+        let client = HttpClient::new(dns_resolver, outbounds, None)?;
+        Ok(Self {
             url: url.into(),
             path: match cwd {
                 Some(cwd) => cwd.as_ref().join(path),
                 None => path.as_ref().to_path_buf(),
-            },
+            }
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid provider path",
+                )
+            })?,
             headers,
             http_client: client,
             proxy,
-        }
+        })
     }
 }
 
@@ -60,7 +67,7 @@ impl ProviderVehicle for Vehicle {
     }
 
     fn path(&self) -> &str {
-        self.path.to_str().unwrap()
+        &self.path
     }
 
     fn typ(&self) -> ProviderVehicleType {
@@ -87,7 +94,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_http_vehicle() {
+    async fn test_http_vehicle() -> anyhow::Result<()> {
         initialize();
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
@@ -106,15 +113,16 @@ mod tests {
             Default::default(),
             r.clone() as ThreadSafeDNSResolver,
             None,
-        );
+        )?;
 
         let data = v.read().await.unwrap();
         mock.assert();
         assert_eq!(str::from_utf8(&data).unwrap(), "HTTPBIN is awesome");
+        Ok(())
     }
 
     #[tokio::test]
-    async fn error_status_is_rejected() {
+    async fn error_status_is_rejected() -> anyhow::Result<()> {
         initialize();
         let server = MockServer::start();
         server.mock(|when, then| {
@@ -128,12 +136,13 @@ mod tests {
             Default::default(),
             Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
             None,
-        );
+        )?;
         let err = v.read().await.unwrap_err();
         assert!(
             matches!(http_error(&err), Some(HttpError::Status(s)) if s.as_u16() == 404),
             "{err}"
         );
+        Ok(())
     }
 
     #[tokio::test]
@@ -156,7 +165,7 @@ mod tests {
             Default::default(),
             Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
             None,
-        );
+        )?;
         let err = v.read().await.err().map(|err| err.to_string());
         server.await??;
         assert!(
@@ -167,7 +176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_body_times_out() {
+    async fn stalled_body_times_out() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         initialize();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -190,7 +199,7 @@ mod tests {
             Default::default(),
             r.clone(),
             None,
-        );
+        )?;
         v.http_client = crate::app::http_client::HttpClient::new(
             r,
             None,
@@ -202,10 +211,11 @@ mod tests {
             .expect("body read must not hang")
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_http_vehicle_default_user_agent() {
+    async fn test_http_vehicle_default_user_agent() -> anyhow::Result<()> {
         initialize();
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
@@ -224,14 +234,15 @@ mod tests {
             Default::default(),
             r as ThreadSafeDNSResolver,
             None,
-        );
+        )?;
 
         assert_eq!(v.read().await.unwrap(), b"ok");
         mock.assert();
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_http_vehicle_custom_headers() {
+    async fn test_http_vehicle_custom_headers() -> anyhow::Result<()> {
         initialize();
         let server = MockServer::start();
         let mock = server.mock(|when, then| {
@@ -255,10 +266,11 @@ mod tests {
             headers,
             r as ThreadSafeDNSResolver,
             None,
-        );
+        )?;
 
         assert_eq!(v.read().await.unwrap(), b"ok");
         mock.assert();
+        Ok(())
     }
 
     async fn vehicle(
@@ -280,7 +292,7 @@ mod tests {
             headers,
             Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
             via,
-        ))
+        )?)
     }
 
     #[tokio::test]

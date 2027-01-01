@@ -56,7 +56,10 @@ impl LogBuffer {
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
-                let mut q = buf.0.lock().unwrap();
+                let mut q = buf
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if q.len() >= CAP {
                     q.pop_front();
                 }
@@ -71,7 +74,12 @@ impl LogBuffer {
     }
 
     pub fn snapshot(&self) -> Vec<LogLine> {
-        self.0.lock().unwrap().iter().cloned().collect()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 

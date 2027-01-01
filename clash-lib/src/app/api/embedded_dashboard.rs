@@ -36,21 +36,24 @@ fn serve_path(path: &str) -> Response {
             } else {
                 "public, max-age=31536000, immutable"
             };
-            Response::builder()
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::CACHE_CONTROL, cache)
-                .body(Body::from(asset.data.into_owned()))
-                .unwrap()
+            (
+                [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache)],
+                Body::from(asset.data.into_owned()),
+            )
+                .into_response()
         }
         None => {
             // SPA fallback: any route the React Router doesn't match gets
             // index.html so the client can render the correct page.
             match Assets::get("index.html") {
-                Some(asset) => Response::builder()
-                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .header(header::CACHE_CONTROL, "no-cache")
-                    .body(Body::from(asset.data.into_owned()))
-                    .unwrap(),
+                Some(asset) => (
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    Body::from(asset.data.into_owned()),
+                )
+                    .into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             }
         }

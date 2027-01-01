@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use clash_lib::{
     Config, EventCollector, LogEvent, LogLevel, Options, setup_logging,
 };

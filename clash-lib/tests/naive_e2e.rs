@@ -7,6 +7,7 @@
 //! ```
 //! For dynamic builds, set `CLASH_NAIVE_CRONET_LIB` to the absolute path of the
 //! shared library.
+#![cfg(test)]
 #![cfg(all(feature = "naive", docker_test))]
 
 mod common;

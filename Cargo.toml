@@ -42,6 +42,8 @@ warnings = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docker_test)', 'cfg(tokio_unstable)'] }
 
 [workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
 redundant_clone = "deny"
 needless_collect = "deny"
 dbg_macro = "deny"

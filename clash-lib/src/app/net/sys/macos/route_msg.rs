@@ -52,8 +52,8 @@ pub(crate) fn default_route(msg: &[u8]) -> Option<DefaultRoute> {
     if msg.len() < HEADER_LEN || msg[2] != RTM_VERSION {
         return None;
     }
-    let int = |at: usize| i32::from_ne_bytes(msg[at..at + 4].try_into().unwrap());
-    let (flags, addrs) = (int(8), int(12));
+    let flags = i32::from_ne_bytes(*msg[8..].first_chunk()?);
+    let addrs = i32::from_ne_bytes(*msg[12..].first_chunk()?);
     if flags & RTF_HOST != 0
         || !sockaddr(msg, addrs, RTA_DST).is_some_and(is_unspecified)
     {

@@ -730,7 +730,7 @@ impl ProxyHealth {
         if let Some((at, _, result)) = self
             .finished_url_tests
             .lock()
-            .expect("finished_url_tests poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
             && (*at > queued || at.elapsed() < max_age)
         {
@@ -751,7 +751,7 @@ impl ProxyHealth {
                 let mut finished = self
                     .finished_url_tests
                     .lock()
-                    .expect("finished_url_tests poisoned");
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 finished.retain(|_, (at, proxy, _)| {
                     proxy.strong_count() > 0 && at.elapsed() < URL_TEST_RETENTION
                 });
