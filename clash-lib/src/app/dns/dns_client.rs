@@ -6,7 +6,6 @@ use crate::common::socket_mark::SocketMark;
 use std::{
     fmt::{Debug, Display, Formatter},
     net::{self, IpAddr},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -38,7 +37,6 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, instrument, warn};
 
 use crate::{
-    Error,
     app::{
         dns::{self, RuleDispatch, helper::is_server_failure},
         net::{OutboundInterface, SharedOutboundInterface},
@@ -57,6 +55,8 @@ pub enum DNSNetMode {
     DoH,
     Dhcp,
     System,
+    /// Sends nothing: every answer has this code.
+    Rcode(ResponseCode),
 }
 
 impl Display for DNSNetMode {
@@ -68,24 +68,7 @@ impl Display for DNSNetMode {
             Self::DoH => write!(f, "DoH"),
             Self::Dhcp => write!(f, "DHCP"),
             Self::System => write!(f, "System"),
-        }
-    }
-}
-
-impl FromStr for DNSNetMode {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "UDP" => Ok(Self::Udp),
-            "TCP" => Ok(Self::Tcp),
-            "DoH" => Ok(Self::DoH),
-            "DoT" => Ok(Self::DoT),
-            "DHCP" => Ok(Self::Dhcp),
-            "System" => Ok(Self::System),
-            _ => Err(Error::InvalidConfig(format!(
-                "unsupported DNS protocol: {s}"
-            ))),
+            Self::Rcode(_) => write!(f, "RCode"),
         }
     }
 }
@@ -583,7 +566,7 @@ async fn dns_stream_builder(
         DNSNetMode::DoH => {
             build_doh_client(opts, addr, runtime, GLOBAL_ROOT_STORE.clone()).await
         }
-        net @ (DNSNetMode::Dhcp | DNSNetMode::System) => {
+        net @ (DNSNetMode::Dhcp | DNSNetMode::System | DNSNetMode::Rcode(_)) => {
             Err(DnsError::OwnClient(net))
         }
     }

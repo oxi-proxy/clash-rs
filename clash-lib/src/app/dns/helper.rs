@@ -12,7 +12,7 @@ use hickory_proto::rr::rdata::opt::EdnsCode;
 use std::{net::SocketAddr, sync::Arc};
 use tracing::{debug, warn};
 
-use super::{config::NameServer, system::SystemClient};
+use super::{config::NameServer, rcode::RcodeClient, system::SystemClient};
 
 /// What the nameservers of one DNS config share.
 #[derive(Clone, Default)]
@@ -46,6 +46,11 @@ pub async fn make_clients(
                     ..options.clone()
                 },
             )));
+            continue;
+        }
+
+        if let DNSNetMode::Rcode(code) = s.net {
+            rv.push(Arc::new(RcodeClient(code)));
             continue;
         }
 
