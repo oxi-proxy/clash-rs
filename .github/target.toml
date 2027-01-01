@@ -146,7 +146,7 @@ target = "i686-pc-windows-msvc"
 release-name = "i686-pc-windows-msvc"
 postfix = ".exe"
 # Cronet has no 32-bit Windows archive.
-extra-args = "-F plus"
+extra-args = "-F standard,onion,plugin"
 nasm = true
 
 [[target]]
@@ -173,7 +173,7 @@ target = "i686-pc-windows-msvc"
 release-name = "i686-pc-windows-msvc-static-crt"
 postfix = ".exe"
 # Cronet has no 32-bit Windows archive.
-extra-args = "-F plus"
+extra-args = "-F standard,onion,plugin"
 rustflags = "-Ctarget-feature=+crt-static --cfg tokio_unstable"
 
 [[target]]
