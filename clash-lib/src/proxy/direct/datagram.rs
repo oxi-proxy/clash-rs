@@ -1,16 +1,19 @@
 use crate::{
-    app::dns::{ThreadSafeDNSResolver, parse_ip_literal},
-    common::errors::ProxyError,
+    app::{
+        dns::{ThreadSafeDNSResolver, parse_ip_literal},
+        net::OutboundInterface,
+    },
+    common::{errors::ProxyError, socket_mark::SocketMark},
     proxy::{
         datagram::{PacketIo, UdpPacket, check_sent},
-        utils::ToCanonical,
+        utils::{ToCanonical, new_udp_socket_blocking},
     },
-    session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
+    session::{ConnectDiagnostics, ConnectStageName, Session, SocksAddr},
 };
 use futures::{StreamExt, stream::FuturesUnordered, task::AtomicWaker};
 use hashlink::LinkedHashMap;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -33,6 +36,11 @@ const OTHER_FAMILY_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Packets that may wait for DNS, in total and for one name. More are dropped.
 const MAX_WAITING: usize = 256;
 const MAX_WAITING_PER_NAME: usize = 32;
+
+/// Sockets one client may have for names that share a server.
+const MAX_SOCKETS: usize = 16;
+/// STUN requests to a shared server that may await a response.
+const MAX_STUN_REQUESTS: usize = 64;
 
 /// A spawned lookup of a name. `Sync`, as the datagram has to be.
 type Lookup =
@@ -59,22 +67,70 @@ struct Waiting {
     failed: Option<io::Error>,
 }
 
-/// Plain UDP socket for the DIRECT outbound.
-///
-/// Packets that wait for DNS are sent while receiving, so the stream has to be
-/// polled.
-pub(crate) struct DirectUdpIo {
+struct MappedSocket {
     socket: UdpSocket,
-    resolver: ThreadSafeDNSResolver,
-    diagnostics: ConnectDiagnostics,
-    /// The socket is AF_INET6 (dual-stack): IPv4 destinations need mapping.
-    is_ipv6: bool,
-    recv_buf: Vec<u8>,
     // real upstream IP → dst_addr of the most recent outgoing packet to that
     // IP; used in poll_recv to translate src_addr back to dst_addr.
     // Expires a TTL after a send, or a TTL + REPLY_GRACE after a reply, so more
     // than a TTL left means that the server replied within REPLY_GRACE.
     ip_to_logical: HashMap<SocketAddr, (SocksAddr, Instant)>,
+}
+
+impl MappedSocket {
+    fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            ip_to_logical: HashMap::new(),
+        }
+    }
+
+    /// Where the packets to `server` are from, as the client knows it.
+    fn logical(&self, server: &SocketAddr, now: Instant) -> Option<&SocksAddr> {
+        self.ip_to_logical
+            .get(server)
+            .filter(|(_, expires)| *expires > now)
+            .map(|(logical, _)| logical)
+    }
+
+    /// Whether `server` replied within REPLY_GRACE.
+    fn replies(&self, server: &SocketAddr, now: Instant) -> bool {
+        self.ip_to_logical
+            .get(server)
+            .is_some_and(|(_, expires)| *expires > now + UDP_DOMAIN_MAP_TTL)
+    }
+}
+
+/// How to open one more socket like the first one.
+struct SocketOptions {
+    iface: Option<OutboundInterface>,
+    so_mark: Option<SocketMark>,
+}
+
+/// Plain UDP for the DIRECT outbound.
+///
+/// Every destination shares the first socket, so that peers see one source
+/// port. A reply only has the address of its server, so two fake IPs whose
+/// names are on one server can't share it: the later name gets another socket.
+/// STUN has to see the port of the first one, and is told apart by transaction.
+///
+/// Packets that wait for DNS are sent while receiving, so the stream has to be
+/// polled.
+pub(crate) struct DirectUdpIo {
+    sockets: Vec<MappedSocket>,
+    /// `None` if there is only the first socket.
+    options: Option<SocketOptions>,
+    /// The socket to receive from first, so that none starves.
+    next_recv: usize,
+    /// Transactions with a server that another name uses.
+    stun_requests: LinkedHashMap<[u8; 12], SocksAddr>,
+    /// Names that got STUN. All their packets stay on the first socket, as TURN
+    /// needs.
+    stun_names: HashSet<SocksAddr>,
+    resolver: ThreadSafeDNSResolver,
+    diagnostics: ConnectDiagnostics,
+    /// The socket is AF_INET6 (dual-stack): IPv4 destinations need mapping.
+    is_ipv6: bool,
+    recv_buf: Vec<u8>,
     /// Domain endpoint → (server, resolution time), least recently sent first.
     resolved: LinkedHashMap<SocksAddr, (SocketAddr, Instant)>,
     last_sweep: Instant,
@@ -88,22 +144,41 @@ pub(crate) struct DirectUdpIo {
 
 impl DirectUdpIo {
     pub fn new(socket: UdpSocket, resolver: ThreadSafeDNSResolver) -> Self {
-        Self::with_diagnostics(socket, resolver, ConnectDiagnostics::default())
+        Self::with_options(socket, resolver, ConnectDiagnostics::default(), None)
     }
 
-    pub fn with_diagnostics(
+    /// For a client's packets. `iface` is the one that `socket` is bound to.
+    pub fn for_session(
+        socket: UdpSocket,
+        resolver: ThreadSafeDNSResolver,
+        sess: &Session,
+        iface: Option<&OutboundInterface>,
+    ) -> Self {
+        let options = SocketOptions {
+            iface: iface.cloned(),
+            so_mark: sess.so_mark,
+        };
+        let diagnostics = sess.connect_diagnostics.clone();
+        Self::with_options(socket, resolver, diagnostics, Some(options))
+    }
+
+    fn with_options(
         socket: UdpSocket,
         resolver: ThreadSafeDNSResolver,
         diagnostics: ConnectDiagnostics,
+        options: Option<SocketOptions>,
     ) -> Self {
         let is_ipv6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
         Self {
-            socket,
+            sockets: vec![MappedSocket::new(socket)],
+            options,
+            next_recv: 0,
+            stun_requests: LinkedHashMap::new(),
+            stun_names: HashSet::new(),
             resolver,
             diagnostics,
             is_ipv6,
             recv_buf: vec![0u8; 65535],
-            ip_to_logical: HashMap::new(),
             resolved: LinkedHashMap::new(),
             last_sweep: Instant::now(),
             waiting: HashMap::new(),
@@ -204,9 +279,9 @@ impl DirectUdpIo {
             )
             && parse_ip_literal(&name.host()).is_none()
             && self
-                .ip_to_logical
-                .get(&dst)
-                .is_none_or(|(_, expires)| *expires <= Instant::now())
+                .sockets
+                .iter()
+                .all(|s| s.logical(&dst, Instant::now()).is_none())
     }
 
     /// Queues `pkt` until its name is looked up.
@@ -303,6 +378,69 @@ impl DirectUdpIo {
         self.look_up(name.clone(), Some(server));
     }
 
+    /// The socket for `pkt`, and whether replies from `dst` are from its name.
+    fn socket_for(&mut self, pkt: &UdpPacket, dst: &SocketAddr) -> (usize, bool) {
+        let name = &pkt.dst_addr;
+        if !name.is_domain() {
+            return (0, true);
+        }
+        let now = Instant::now();
+        let is_free = |socket: &MappedSocket| {
+            socket
+                .logical(dst, now)
+                .is_none_or(|other| other == name || !other.is_domain())
+        };
+        if let Some(transaction) = stun_transaction(&pkt.data) {
+            if self.stun_names.len() < MAX_NAMES_PER_SERVER {
+                self.stun_names.insert(name.clone());
+            }
+            let is_free = is_free(&self.sockets[0]);
+            if !is_free {
+                self.stun_requests.insert(transaction, name.clone());
+                if self.stun_requests.len() > MAX_STUN_REQUESTS {
+                    self.stun_requests.pop_front();
+                }
+            }
+            return (0, is_free);
+        }
+        if self.sockets.len() == 1 && is_free(&self.sockets[0])
+            || self.stun_names.contains(name)
+        {
+            return (0, true);
+        }
+        let known = self
+            .sockets
+            .iter()
+            .position(|socket| socket.logical(dst, now) == Some(name));
+        if let Some(index) = known.or_else(|| self.sockets.iter().position(is_free))
+        {
+            return (index, true);
+        }
+        // Without fake IPs, two names may just be what the reverse cache has
+        // for one IP of the client.
+        if self.sockets.len() < MAX_SOCKETS
+            && let Some(options) = &self.options
+            && self.resolver.fake_ip_enabled()
+        {
+            let socket = new_udp_socket_blocking(
+                None,
+                options.iface.as_ref(),
+                options.so_mark,
+                None,
+            )
+            .and_then(UdpSocket::from_std);
+            match socket {
+                Ok(socket) => {
+                    self.sockets.push(MappedSocket::new(socket));
+                    self.receiver.wake();
+                    return (self.sockets.len() - 1, true);
+                }
+                Err(e) => debug!("no udp socket of its own for {name}: {e}"),
+            }
+        }
+        (0, true)
+    }
+
     /// Takes the address of `pkt` once it is sent.
     fn poll_send_to(
         &mut self,
@@ -319,7 +457,9 @@ impl DirectUdpIo {
                 ),
                 _ => dst,
             };
-        let n = ready!(self.socket.poll_send_to(cx, &pkt.data, send_dst))?;
+        let (index, attribute) = self.socket_for(pkt, &dst);
+        let socket = &self.sockets[index].socket;
+        let n = ready!(socket.poll_send_to(cx, &pkt.data, send_dst))?;
 
         // The other family replaces the first server only once it works. If
         // both fail, the name recovers together with its first server.
@@ -330,12 +470,14 @@ impl DirectUdpIo {
         {
             self.cache_server(pkt.dst_addr.clone(), dst);
         }
-        let mut expires = Instant::now() + UDP_DOMAIN_MAP_TTL;
-        if let Some((_, current)) = self.ip_to_logical.get(&dst) {
-            expires = expires.max(*current);
+        if attribute {
+            let routes = &mut self.sockets[index].ip_to_logical;
+            let mut expires = Instant::now() + UDP_DOMAIN_MAP_TTL;
+            if let Some((_, current)) = routes.get(&dst) {
+                expires = expires.max(*current);
+            }
+            routes.insert(dst, (std::mem::take(&mut pkt.dst_addr), expires));
         }
-        self.ip_to_logical
-            .insert(dst, (std::mem::take(&mut pkt.dst_addr), expires));
         Poll::Ready(check_sent(n, pkt.data.len()))
     }
 }
@@ -349,15 +491,20 @@ impl PacketIo for DirectUdpIo {
         let sweep = now.duration_since(self.last_sweep) >= UDP_DOMAIN_MAP_TTL;
         if sweep {
             self.last_sweep = now;
-            self.ip_to_logical.retain(|_, (_, expires)| *expires > now);
+            for socket in &mut self.sockets {
+                socket
+                    .ip_to_logical
+                    .retain(|_, (_, expires)| *expires > now);
+            }
+            let mut first = true;
+            self.sockets.retain(|socket| {
+                std::mem::take(&mut first) || !socket.ip_to_logical.is_empty()
+            });
         }
         // A name stays on its server for a TTL, then while the server replies.
         let usable = |(server, at): &(SocketAddr, Instant)| {
             now.duration_since(*at) < UDP_DOMAIN_MAP_TTL
-                || self
-                    .ip_to_logical
-                    .get(server)
-                    .is_some_and(|(_, expires)| *expires > now + UDP_DOMAIN_MAP_TTL)
+                || self.sockets.iter().any(|s| s.replies(server, now))
         };
         if sweep {
             self.resolved.retain(|_, entry| usable(entry));
@@ -395,14 +542,31 @@ impl PacketIo for DirectUdpIo {
 
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
         self.poll_waiting(cx);
-        let mut buf = ReadBuf::new(&mut self.recv_buf);
+        let count = self.sockets.len();
+        let received = (0..count).find_map(|i| {
+            let index = (self.next_recv + i) % count;
+            let mut buf = ReadBuf::new(&mut self.recv_buf);
+            match self.sockets[index].socket.poll_recv_from(cx, &mut buf) {
+                Poll::Ready(result) => {
+                    Some((index, result.map(|src| (src, buf.filled().len()))))
+                }
+                Poll::Pending => None,
+            }
+        });
+        let Some((index, result)) = received else {
+            return Poll::Pending;
+        };
+        self.next_recv = index + 1;
+        let (src, len) = result?;
+        let data = &self.recv_buf[..len];
         // Dual-stack sockets report IPv4 senders as ::ffff:x.x.x.x;
         // canonicalize so ip_to_logical lookups match.
-        let src = ready!(self.socket.poll_recv_from(cx, &mut buf))?.to_canonical();
+        let src = src.to_canonical();
         let now = Instant::now();
-        let src_addr = match self.ip_to_logical.get_mut(&src) {
+        let replies = self.sockets.iter().any(|s| s.replies(&src, now));
+        let src_addr = match self.sockets[index].ip_to_logical.get_mut(&src) {
             Some((logical, expires)) if *expires > now => {
-                if *expires <= now + UDP_DOMAIN_MAP_TTL {
+                if !replies {
                     // The first reply after a gap must not revive names that
                     // have already expired.
                     self.resolved.retain(|_, (server, at)| {
@@ -410,17 +574,32 @@ impl PacketIo for DirectUdpIo {
                     });
                 }
                 *expires = now + UDP_DOMAIN_MAP_TTL + REPLY_GRACE;
-                logical.clone()
+                let requests = Some(&self.stun_requests).filter(|r| !r.is_empty());
+                requests
+                    .filter(|_| index == 0)
+                    .and_then(|requests| requests.get(&stun_transaction(data)?))
+                    .unwrap_or(logical)
+                    .clone()
             }
             _ => src.into(),
         };
         Poll::Ready(Ok(UdpPacket {
-            data: buf.filled().to_vec(),
+            data: data.to_vec(),
             src_addr,
             dst_addr: SocksAddr::any_ipv4(),
             ..Default::default()
         }))
     }
+}
+
+/// The transaction of a STUN message (RFC 8489 section 5).
+fn stun_transaction(data: &[u8]) -> Option<[u8; 12]> {
+    let [kind, _, high, low, 0x21, 0x12, 0xa4, 0x42, rest @ ..] = data else {
+        return None;
+    };
+    let (transaction, attributes) = rest.split_first_chunk()?;
+    let len = usize::from(u16::from_be_bytes([*high, *low]));
+    (*kind < 0x40 && len % 4 == 0 && attributes.len() == len).then_some(*transaction)
 }
 
 #[cfg(test)]
@@ -433,7 +612,6 @@ mod tests {
     use anyhow::Context as _;
     use futures::{SinkExt, StreamExt};
     use std::{
-        collections::HashSet,
         net::{Ipv4Addr, Ipv6Addr},
         sync::Arc,
         time::Duration,
@@ -598,7 +776,7 @@ mod tests {
         peer: &UdpSocket,
         datagram: &mut PacketDatagram<DirectUdpIo>,
     ) -> anyhow::Result<SocksAddr> {
-        peer.send_to(b"reply", datagram.io.socket.local_addr()?)
+        peer.send_to(b"reply", datagram.io.sockets[0].socket.local_addr()?)
             .await?;
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await?
@@ -627,7 +805,7 @@ mod tests {
             (UDP_DOMAIN_MAP_TTL, None),
         ] {
             let route = (names[1].clone(), start + route_ttl);
-            datagram.io.ip_to_logical.insert(addr, route);
+            datagram.io.sockets[0].ip_to_logical.insert(addr, route);
             for name in &names {
                 send_now(&mut datagram, packet(name)).await?;
                 datagram.io.resolved.insert(name.clone(), (addr, expired));
@@ -639,7 +817,7 @@ mod tests {
             for name in &names {
                 assert!(cached_as(&mut datagram.io, name, server));
             }
-            let route = datagram.io.ip_to_logical.get(&addr);
+            let route = datagram.io.sockets[0].ip_to_logical.get(&addr);
             assert!(route.is_some_and(|(_, expires)| *expires >= renewed));
         }
 
@@ -889,7 +1067,7 @@ mod tests {
             let name = SocksAddr::Domain(format!("{i}.test"), 443);
             let route = (name.clone(), now + UDP_DOMAIN_MAP_TTL + REPLY_GRACE);
             datagram.io.resolved.insert(name, (server, now));
-            datagram.io.ip_to_logical.insert(server, route);
+            datagram.io.sockets[0].ip_to_logical.insert(server, route);
         }
 
         send_now(&mut datagram, packet(&new_name)).await?;
@@ -924,14 +1102,13 @@ mod tests {
             *at = expired;
         }
         let silent = SocketAddr::from(([192, 0, 2, 1], 443));
-        datagram
-            .io
+        datagram.io.sockets[0]
             .ip_to_logical
             .insert(silent, (silent.into(), expired));
         datagram.io.last_sweep = expired;
         assert!(cached_as(&mut datagram.io, &replying, Some(addr)));
         assert_eq!(datagram.io.resolved.len(), 1);
-        assert_eq!(datagram.io.ip_to_logical.len(), 1);
+        assert_eq!(datagram.io.sockets[0].ip_to_logical.len(), 1);
         Ok(())
     }
 
@@ -1057,8 +1234,7 @@ mod tests {
 
         // Read the outbound port before moving `datagram` into the stream.
         let outbound_port = {
-            let addr = datagram
-                .io
+            let addr = datagram.io.sockets[0]
                 .socket
                 .local_addr()
                 .expect("local_addr must be available");
@@ -1107,7 +1283,7 @@ mod tests {
     #[tokio::test]
     async fn expired_mapping_is_not_used_before_sweep() {
         let mut datagram = make_datagram().await;
-        let outbound = datagram.io.socket.local_addr().unwrap();
+        let outbound = datagram.io.sockets[0].socket.local_addr().unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer.local_addr().unwrap();
         // `Instant` can't go below boot time on some platforms (Windows).
@@ -1116,7 +1292,7 @@ mod tests {
         else {
             return;
         };
-        datagram.io.ip_to_logical.insert(
+        datagram.io.sockets[0].ip_to_logical.insert(
             peer_addr,
             (SocksAddr::Domain("old.test".to_owned(), 53), stale),
         );

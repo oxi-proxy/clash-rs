@@ -156,12 +156,9 @@ impl OutboundHandler for Handler {
             && sess.destination.ip().is_some_and(|ip| ip.is_loopback());
         let iface = sess.iface.as_ref().filter(|_| !to_loopback);
         let udp = new_udp_socket(None, iface, sess.so_mark, None).await?;
-        let io: AnyDatagram =
-            Box::new(PacketDatagram::new(DirectUdpIo::with_diagnostics(
-                udp,
-                resolver,
-                sess.connect_diagnostics.clone(),
-            )));
+        let io: AnyDatagram = Box::new(PacketDatagram::new(
+            DirectUdpIo::for_session(udp, resolver, sess, iface),
+        ));
         Ok(Connected::new(io, self).with_real_sources())
     }
 

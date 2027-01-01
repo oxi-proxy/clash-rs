@@ -2369,6 +2369,63 @@ mod tests {
         Ok(())
     }
 
+    /// The servers see one source port, except where two names share a server.
+    #[tokio::test]
+    async fn fake_ips_on_one_server_keep_their_replies() -> anyhow::Result<()> {
+        let mut client = DirectClient::new(DNSMode::FakeIp).await?;
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let a = client.address("a.test", port).await?;
+        let b = client.address("b.test", port).await?;
+        let first = client.source_seen(&server, b"q", &a).await?;
+        let second = client.source_seen(&server, b"q", &b).await?;
+        assert_ne!(first, second);
+        for _ in 0..2 {
+            for (mapped, name) in [(first, &a), (second, &b)] {
+                assert_eq!(client.source_seen(&server, b"q", name).await?, mapped);
+                assert_eq!(client.reply_source(&server, mapped).await?, *name);
+            }
+        }
+        // Strangers reach the client on either port.
+        let stranger = SocksAddr::from(other.local_addr()?);
+        for mapped in [first, second] {
+            assert_eq!(client.reply_source(&other, mapped).await?, stranger);
+        }
+        // Another server is not affected, whatever the name.
+        let b = client.address("b.test", other.local_addr()?.port()).await?;
+        assert_eq!(client.source_seen(&other, b"q", &b).await?, first);
+        Ok(())
+    }
+
+    /// STUN asks for the source port, so it can't get one of its own.
+    #[tokio::test]
+    async fn stun_names_on_one_server_share_the_port() -> anyhow::Result<()> {
+        let request =
+            |id: u8| [&b"\x00\x01\x00\x00\x21\x12\xa4\x42"[..], &[id; 12]].concat();
+        let mut client = DirectClient::new(DNSMode::FakeIp).await?;
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let a = client.address("a.test", port).await?;
+        let b = client.address("b.test", port).await?;
+        let mapped = client.source_seen(&server, &request(1), &a).await?;
+        let seen = client.source_seen(&server, &request(2), &b).await?;
+        assert_eq!(seen, mapped);
+        for (id, name) in [(1, &a), (2, &b), (1, &a)] {
+            server.send_to(&request(id), mapped).await?;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(2), client.replies.recv())
+                    .await?
+                    .context("the session ended")?;
+            assert_eq!(reply.src_addr, *name);
+        }
+        // What follows on it, such as TURN data, stays there too.
+        for name in [&b, &a] {
+            assert_eq!(client.source_seen(&server, b"q", name).await?, mapped);
+        }
+        Ok(())
+    }
+
     /// Rules that wait for DNS hold up the packets of their own flow only.
     #[tokio::test]
     async fn a_slow_dns_lookup_does_not_block_other_flows() -> anyhow::Result<()> {
