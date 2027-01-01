@@ -206,14 +206,16 @@ impl PlainProxyAPIResponse for Handler {
 #[cfg(all(test, docker_test))]
 mod tests {
     use crate::common::tls_fingerprint::ClientFingerprint;
+    use anyhow::Context;
     use std::{collections::HashMap, io::Write};
 
     use super::*;
     use crate::{
+        config::internal::proxy::OutboundVless,
         proxy::{
             transport::{
                 RealityClient, TLSOptions, TlsClient, Transport, TransportLayer,
-                WsClient, XhttpClient,
+                WsClient, XhttpClient, XhttpPadding,
             },
             utils::test_utils::{
                 Suite,
@@ -458,7 +460,7 @@ mod tests {
             "example.org".to_owned(),
             "/xhttp/".try_into()?,
             HashMap::new(),
-            None,
+            XhttpPadding::Referer(None),
         );
         let runner = get_xray_runner(VLESS_XHTTP_SERVER_CONFIG, host_port).await?;
         let opts = HandlerOptions {
@@ -475,6 +477,74 @@ mod tests {
         let handler = Arc::new(Handler::new(opts));
 
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
+    }
+
+    /// The node from issue #2016, apart from where the padding goes.
+    async fn run_xhttp_padding_test(
+        placement: &str,
+        method: &str,
+        suites: &'static [Suite],
+    ) -> anyhow::Result<()> {
+        initialize();
+        let server_config = VLESS_XHTTP_SERVER_CONFIG.replace(
+            r#""mode": "auto""#,
+            &format!(
+                r#""mode": "stream-one",
+                    "xPaddingObfsMode": true,
+                    "xPaddingKey": "_9c8899",
+                    "xPaddingHeader": "ecf1a0",
+                    "xPaddingPlacement": "{placement}",
+                    "xPaddingMethod": "{method}""#
+            ),
+        );
+        let runner = get_xray_runner(&server_config, alloc_docker_port()).await?;
+        let server = runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
+        let config: OutboundVless = serde_yaml::from_str(&format!(
+            "
+name: test-vless-xhttp-padding
+server: {server}
+port: 10002
+tls: true
+udp: true
+skip-cert-verify: true
+client-fingerprint: chrome
+network: xhttp
+uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+servername: example.org
+xhttp-opts:
+  path: /xhttp
+  host: example.org
+  mode: stream-one
+  x-padding-header: ecf1a0
+  x-padding-key: _9c8899
+  x-padding-method: {method}
+  x-padding-obfs-mode: true
+  x-padding-placement: {placement}
+"
+        ))?;
+        let handler = Arc::new(Handler::try_from(config)?);
+
+        run_test_suites_and_cleanup(handler, runner, suites).await
+    }
+
+    #[tokio::test]
+    async fn test_vless_xhttp_padding_obfs() -> anyhow::Result<()> {
+        run_xhttp_padding_test("queryInHeader", "tokenish", Suite::all()).await
+    }
+
+    #[tokio::test]
+    async fn test_vless_xhttp_padding_placements() -> anyhow::Result<()> {
+        for (placement, method) in [
+            ("queryInHeader", "repeat-x"),
+            ("header", "tokenish"),
+            ("cookie", "tokenish"),
+            ("query", "repeat-x"),
+        ] {
+            run_xhttp_padding_test(placement, method, &[Suite::PingPongTcp])
+                .await
+                .with_context(|| format!("{placement}, {method}"))?;
+        }
+        Ok(())
     }
 
     /// The second inbound is the site that the server borrows its handshake

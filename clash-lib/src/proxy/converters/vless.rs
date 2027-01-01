@@ -220,6 +220,7 @@ mod tests {
                 mode: Some("auto".to_string()),
                 headers: None,
                 x_padding_bytes: Some("100-200".to_string()),
+                ..Default::default()
             }),
             ..Default::default()
         };
