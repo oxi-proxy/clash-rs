@@ -84,6 +84,10 @@ impl ServerCertVerifier for RejectNonRealityCert {
     }
 }
 
+/// Sent in the handshake, where servers with `minClientVer` check it. Same
+/// value as mihomo.
+const CLIENT_VERSION: [u8; 3] = [1, 8, 2];
+
 #[derive(Clone)]
 pub struct Client(Arc<ClientInner>);
 
@@ -114,7 +118,8 @@ impl Deref for Client {
 impl Client {
     pub(crate) fn tls_config(&self) -> io::Result<ClientConfig> {
         let reality = RealityConfig::new(self.public_key, self.short_id.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .with_client_version(CLIENT_VERSION);
 
         let mut config = client_config_builder(
             RejectNonRealityCert::new(),
