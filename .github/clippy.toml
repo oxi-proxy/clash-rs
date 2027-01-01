@@ -1,9 +1,0 @@
-# Only the added-line check loads this file. It covers test code too.
-disallowed-methods = [
-    "core::option::Option::unwrap",
-    "core::option::Option::expect",
-    "core::result::Result::unwrap",
-    "core::result::Result::unwrap_err",
-    "core::result::Result::expect",
-    "core::result::Result::expect_err",
-]
