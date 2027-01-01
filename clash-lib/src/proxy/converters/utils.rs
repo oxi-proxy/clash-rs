@@ -208,29 +208,29 @@ fn xhttp_padding(x: &XhttpOpt) -> Result<XhttpPadding, Error> {
 
     let bytes = or_default(&x.x_padding_bytes, "100-1000");
     let (min, max) = bytes.split_once('-').unwrap_or((bytes, bytes));
-    let length = match (min.trim().parse(), max.trim().parse()) {
-        (Ok(min), Ok(max)) if 0 < min && min <= max => min..=max,
+    // `u16` keeps a config from asking for more than memory can hold.
+    let length = match (min.trim().parse::<u16>(), max.trim().parse::<u16>()) {
+        (Ok(min), Ok(max)) if 0 < min && min <= max => min.into()..=max.into(),
         _ => {
             return Err(invalid(
                 "x-padding-bytes",
                 bytes,
-                "a positive length or a range such as 100-1000",
+                "a length from 1 to 65535 or a range such as 100-1000",
             ));
         }
     };
 
     let key = or_default(&x.x_padding_key, "x_padding").to_owned();
-    let header = || {
-        let name = or_default(&x.x_padding_header, "X-Padding");
-        HeaderName::try_from(name)
-            .map_err(|_| invalid("x-padding-header", name, "a header name"))
-    };
+    let name = or_default(&x.x_padding_header, "X-Padding");
+    let header = HeaderName::try_from(name)
+        .map_err(|_| invalid("x-padding-header", name, "a header name"))?;
     let placement = match or_default(&x.x_padding_placement, "queryInHeader") {
-        "queryInHeader" => PaddingPlacement::QueryInHeader {
-            header: header()?,
-            key,
-        },
-        "header" => PaddingPlacement::Header(header()?),
+        "queryInHeader" => PaddingPlacement::QueryInHeader { header, key },
+        "header" => PaddingPlacement::Header(header),
+        // Cookie names allow the same characters as header names.
+        "cookie" if HeaderName::try_from(&key).is_err() => {
+            return Err(invalid("x-padding-key", &key, "a cookie name"));
+        }
         "cookie" => PaddingPlacement::Cookie(key),
         "query" => PaddingPlacement::Query(key),
         other => {
@@ -294,21 +294,15 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
             ));
         }
         let headers = x.headers.clone().unwrap_or_default();
-        let invalid = |e: http::Error| {
-            Error::InvalidConfig(format!("invalid xhttp options: {e}"))
-        };
 
-        let client = transport::XhttpClient::new(
+        Ok(transport::XhttpClient::new(
             host,
-            path.try_into().map_err(|e: InvalidUri| invalid(e.into()))?,
+            path.try_into().map_err(|e: InvalidUri| {
+                Error::InvalidConfig(format!("invalid xhttp options: {e}"))
+            })?,
             headers,
             xhttp_padding(x)?,
-        );
-        // Finds a key that cannot be sent now, not on every connection.
-        if matches!(client.padding, XhttpPadding::Obfs(_)) {
-            client.req().map_err(invalid)?;
-        }
-        Ok(client)
+        ))
     }
 }
 
@@ -550,6 +544,7 @@ mod tests {
             ("x-padding-bytes", "0-0"),
             ("x-padding-bytes", "200-100"),
             ("x-padding-bytes", "abc"),
+            ("x-padding-bytes", "9223372036854775808"),
         ] {
             let error = xhttp_client(&format!(
                 "{{x-padding-obfs-mode: true, {option}: {value}}}"
@@ -564,8 +559,18 @@ mod tests {
             // They have no effect without obfs mode.
             xhttp_client(&format!("{option}: {value}"))?;
         }
-        let key = r#"{x-padding-obfs-mode: true, x-padding-placement: cookie, x-padding-key: "a\nb"}"#;
-        assert!(xhttp_client(key).is_err());
+        for option in [
+            r#"x-padding-key: "a\nb""#,
+            "x-padding-key: a=b",
+            "x-padding-key: a;b",
+            "x-padding-header: a b",
+        ] {
+            let options = format!(
+                "{{x-padding-obfs-mode: true, x-padding-placement: cookie, \
+                 {option}}}"
+            );
+            assert!(xhttp_client(&options).is_err(), "{option}");
+        }
         Ok(())
     }
 }

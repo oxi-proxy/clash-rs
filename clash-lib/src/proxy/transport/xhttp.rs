@@ -139,7 +139,7 @@ impl Client {
         }
     }
 
-    pub fn req(&self) -> Result<Request<()>, http::Error> {
+    fn req(&self) -> Result<Request<()>, http::Error> {
         let uri = Uri::builder()
             .scheme("https")
             .authority(self.host.as_str())
