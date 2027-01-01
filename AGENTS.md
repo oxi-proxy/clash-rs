@@ -8,7 +8,13 @@ cargo clippy --workspace --all-targets -F plus
 cargo test --workspace -F plus
 ```
 
-For Naive changes, add `naive-static,naive-download` (i.e. `-F plus,naive-static,naive-download`) to `clippy`/`test` to match CI.
+For Naive changes, match Linux CI with Docker running and available to the current user. Without `CLASH_DOCKER_TEST=true`, Cargo skips `naive_e2e`.
+
+```bash
+export CLASH_DOCKER_TEST=true
+cargo clippy --workspace --all-targets -F plus,naive-static,naive-download
+cargo test --workspace -F plus,naive-static,naive-download
+```
 
 ## Code Changes
 

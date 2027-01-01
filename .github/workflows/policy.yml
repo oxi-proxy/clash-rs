@@ -195,10 +195,21 @@ jobs:
           # Include tests in the diff check despite the workspace exceptions.
           export CLIPPY_CONF_DIR="$(mktemp -d)"
           sed -E 's/^(allow-(unwrap|expect)-in-tests) = true$/\1 = false/' clippy.toml > "$CLIPPY_CONF_DIR/clippy.toml"
-          cargo clippy --workspace --all-targets --no-deps --message-format=short -F plus -- \
-            --cap-lints=warn -A clippy::all -W clippy::unwrap_used -W clippy::expect_used 2>&1 \
+          # Clippy spans start at the receiver. Filter on the method token instead.
+          cargo clippy --workspace --all-targets --no-deps --config=.github/docker-tests.toml --message-format=json -F plus -- \
+            --cap-lints=warn -A clippy::all -W clippy::unwrap_used -W clippy::expect_used \
+            | jq -r '
+                select(.reason == "compiler-message") | .message
+                | select(.code.code == "clippy::unwrap_used" or .code.code == "clippy::expect_used")
+                | .message as $msg | .spans[] | select(.is_primary)
+                | (.text | map(.text[.highlight_start-1:.highlight_end-1]) | join("\n")) as $src
+                | ([$src | match("\\.\\s*(unwrap|expect)(_err)?\\s*\\("; "g")] | last.captures[0].offset // 0) as $offset
+                | (.line_start + ([$src[:$offset] | scan("\n")] | length)) as $line
+                | "\(.file_name):\($line): warning: \($msg)"
+              ' \
+            | sort -u \
             | reviewdog \
-                -efm="%f:%l:%c: %t%*[^:]: %m" \
+                -efm="%f:%l: %t%*[^:]: %m" \
                 -diff="git diff --no-color --no-ext-diff --no-textconv HEAD^1" \
                 -filter-mode=added \
                 -fail-level=any \

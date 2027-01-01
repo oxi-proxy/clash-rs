@@ -10,7 +10,7 @@ authors = { workspace = true }
 default = ["standard", "dashboard"]
 standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir", "mcp"]
 
-plus = ["standard", "onion", "plugin"]
+plus = ["standard", "onion", "plugin", "naive-static", "naive-download"]
 perf = ["plus", "jemallocator"]
 
 android = ["shadowsocks", "tuic", "wireguard", "clash-lib/zero_copy", "tproxy"]
