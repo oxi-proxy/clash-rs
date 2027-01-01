@@ -274,10 +274,11 @@ fn setup_logging_inner(
         .with_http()
         .with_protocol(Protocol::HttpBinary)
         .build()
-        .map_err(std::io::Error::other)?;
+        .inspect_err(|e| eprintln!("Disabling OTLP trace export: {e}"))
+        .ok();
 
     #[cfg(feature = "telemetry")]
-    let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+    let provider_builder = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         // Customize sampling strategy
         .with_sampler(opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
             opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(
@@ -310,11 +311,14 @@ fn setup_logging_inner(
                     SCHEMA_URL,
                 )
                 .build(),
-        )
-        .with_batch_exporter(exporter)
-        .build();
+        );
     #[cfg(feature = "telemetry")]
-    let tracer = tracer_provider.tracer("tracing-otel-subscriber");
+    let tracer_provider = exporter
+        .map(|exporter| provider_builder.with_batch_exporter(exporter).build());
+    #[cfg(feature = "telemetry")]
+    let tracer = tracer_provider
+        .as_ref()
+        .map(|provider| provider.tracer("tracing-otel-subscriber"));
 
     let (filter, filter_handle) = reload::Layer::new(global_filter(filter));
     let subscriber = tracing_subscriber::registry().with(filter);
@@ -361,7 +365,7 @@ fn setup_logging_inner(
         {
             subscriber
                 .with(tracing_chrome)
-                .with(OpenTelemetryLayer::new(tracer))
+                .with(tracer.map(OpenTelemetryLayer::new))
                 .with(collector.with_filter(exclude.clone()))
                 .with(log_to_file_layer.map(|l| l.with_filter(exclude.clone())))
                 .with(log_stdout_layer.with_filter(exclude))
@@ -396,7 +400,7 @@ fn setup_logging_inner(
         #[cfg(feature = "telemetry")]
         _tracing_chrome: tracing_chrome_g.map(std::sync::Mutex::new),
         #[cfg(feature = "telemetry")]
-        _tracer_provider: Some(tracer_provider),
+        _tracer_provider: tracer_provider,
     };
     guard.sync_log_max_level();
     Ok(guard)

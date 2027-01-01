@@ -75,6 +75,8 @@ fn config_api_overrides_dispatch_stream_span() {
     };
     let status = child
         .args(["--exact", "config_api_updates_running_log_filter"])
+        // A broken exporter must not disable ordinary log events.
+        .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "invalid endpoint")
         .env("RUST_LOG", "warn,[dispatch_stream]=trace")
         .status()
         .unwrap();
