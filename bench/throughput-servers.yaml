@@ -339,18 +339,13 @@
   - -c
   - /config.json
 - name: tuic
-  image: ghcr.io/itsusinn/tuic-server@sha256:5b6e23be4b1ae2aee0e7e6b30ef477656d0bd257a024c9b176cd2d293ae9c07d
+  image: ghcr.io/itsusinn/tuic-server@sha256:d39fbe3a5e8487eecbab1932260f2b3f4843ed1c1685f2099df5bd89d401cb54
   configs:
     /etc/tuic/config.json:
       server: 0.0.0.0:10002
       data_dir: ''
       zero_rtt_handshake: false
       dual_stack: false
-      acl: 'direct 0.0.0.0/0
-
-        direct ::/0
-
-        '
       users:
         $uuid: $password
       tls:
@@ -358,12 +353,17 @@
         private_key: /certs/example.org-key.pem
         alpn:
         - h3
+      backend:
+        quinn:
+          congestion_control:
+            controller: bbr3
       outbound:
         default:
           type: direct
           ip_mode: auto
-      experimental:
+      security:
         drop_private: false
+        drop_loopback: false
   mounts:
     /certs: clash-bin/tests/data/config/certs
 - name: shadowquic

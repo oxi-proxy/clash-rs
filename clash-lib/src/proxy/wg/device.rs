@@ -132,6 +132,11 @@ pub struct DeviceManager {
     polls: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub(super) const WG_TCP_BUFFER_SIZE: usize = 64 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub(super) const WG_TCP_BUFFER_SIZE: usize = 256 * 1024;
+
 impl DeviceManager {
     pub fn new(
         addr: Ipv4Addr,
@@ -571,8 +576,8 @@ impl DeviceManager {
 
     fn new_client_socket() -> tcp::Socket<'static> {
         tcp::Socket::new(
-            smoltcp::socket::tcp::SocketBuffer::new(vec![0; 65535]),
-            smoltcp::socket::tcp::SocketBuffer::new(vec![0; 65535]),
+            smoltcp::socket::tcp::SocketBuffer::new(vec![0; WG_TCP_BUFFER_SIZE]),
+            smoltcp::socket::tcp::SocketBuffer::new(vec![0; WG_TCP_BUFFER_SIZE]),
         )
     }
 

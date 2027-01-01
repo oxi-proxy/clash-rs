@@ -6,8 +6,9 @@ use rustls::{
 use tracing::warn;
 
 use std::{
+    collections::HashMap,
     io,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use super::tls_fingerprint::ClientFingerprint;
@@ -25,6 +26,150 @@ static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
             .build()
             .expect("default WebPkiServerVerifier must build from GLOBAL_ROOT_STORE")
     });
+
+/// Shared WebPKI verifier backed by `GLOBAL_ROOT_STORE`.
+pub(crate) fn global_pki_verifier() -> Arc<WebPkiServerVerifier> {
+    GLOBAL_PKI_VERIFIER.clone()
+}
+
+fn default_client_config_with_alpn(
+    verifier: Arc<dyn ServerCertVerifier>,
+    alpn: Vec<Vec<u8>>,
+    enable_key_log: bool,
+) -> Arc<ClientConfig> {
+    let mut cfg = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    if !alpn.is_empty() {
+        cfg.alpn_protocols = alpn;
+    }
+    if enable_key_log && std::env::var_os("SSLKEYLOGFILE").is_some() {
+        cfg.key_log = Arc::new(rustls::KeyLogFile::new());
+    }
+    Arc::new(cfg)
+}
+
+static SHARED_DEFAULT_TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    default_client_config_with_alpn(global_pki_verifier(), Vec::new(), true)
+});
+
+static SHARED_DOT_TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    default_client_config_with_alpn(
+        global_pki_verifier(),
+        vec![b"dot".to_vec(), b"h2".to_vec()],
+        false,
+    )
+});
+
+static SHARED_DOH_TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    default_client_config_with_alpn(
+        global_pki_verifier(),
+        vec![b"h2".to_vec()],
+        false,
+    )
+});
+
+static SHARED_DOH_NO_HOSTNAME_TLS: LazyLock<Arc<ClientConfig>> =
+    LazyLock::new(|| {
+        default_client_config_with_alpn(
+            Arc::new(NoHostnameTlsVerifier::new()),
+            vec![b"h2".to_vec()],
+            false,
+        )
+    });
+
+/// Shared default TLS client config for HTTP and URL-test.
+pub(crate) fn shared_default_client_config() -> Arc<ClientConfig> {
+    if std::env::var_os("SSLKEYLOGFILE").is_some() {
+        return default_client_config_with_alpn(
+            global_pki_verifier(),
+            Vec::new(),
+            true,
+        );
+    }
+    SHARED_DEFAULT_TLS.clone()
+}
+
+/// Shared TLS client config for DoT upstreams.
+pub(crate) fn shared_dot_client_config() -> Arc<ClientConfig> {
+    SHARED_DOT_TLS.clone()
+}
+
+/// Shared TLS client config for DoH upstreams.
+pub(crate) fn shared_doh_client_config(verify_hostname: bool) -> Arc<ClientConfig> {
+    if verify_hostname {
+        SHARED_DOH_TLS.clone()
+    } else {
+        SHARED_DOH_NO_HOSTNAME_TLS.clone()
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ProxyTlsCacheKey {
+    skip_cert_verify: bool,
+    fingerprint: Option<String>,
+    alpn: Vec<Vec<u8>>,
+    client_fingerprint: Option<ClientFingerprint>,
+}
+
+type ProxyTlsCacheMap = HashMap<ProxyTlsCacheKey, Weak<ClientConfig>>;
+
+static PROXY_TLS_CACHE: LazyLock<Mutex<ProxyTlsCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn normalize_fingerprint(fingerprint: Option<String>) -> Option<String> {
+    fingerprint
+        .filter(|x| !x.is_empty())
+        .map(|x| x.trim().replace(':', "").to_ascii_lowercase())
+}
+
+/// Interns immutable proxy `ClientConfig`s (without mTLS) via `Weak` entries
+/// so large proxy lists share configs and session caches instead of creating
+/// hundreds of independent `ClientSessionMemoryCache(256)` instances.
+pub(crate) fn shared_proxy_client_config(
+    skip_cert_verify: bool,
+    fingerprint: Option<String>,
+    alpn: Vec<Vec<u8>>,
+    client_fingerprint: Option<ClientFingerprint>,
+) -> io::Result<Arc<ClientConfig>> {
+    let normalized_fp = normalize_fingerprint(fingerprint);
+    let effective_skip = skip_cert_verify && normalized_fp.is_none();
+    let key = ProxyTlsCacheKey {
+        skip_cert_verify: effective_skip,
+        fingerprint: normalized_fp.clone(),
+        alpn: alpn.clone(),
+        client_fingerprint,
+    };
+
+    if let Ok(guard) = PROXY_TLS_CACHE.lock()
+        && let Some(weak) = guard.get(&key)
+        && let Some(cfg) = weak.upgrade()
+    {
+        return Ok(cfg);
+    }
+
+    let verifier = Arc::new(DefaultTlsVerifier::from_normalized(
+        normalized_fp,
+        effective_skip,
+    ));
+    let mut tls_config =
+        build_tls_client_config(verifier, None, None, client_fingerprint)?;
+    if !alpn.is_empty() {
+        tls_config.alpn_protocols = alpn;
+    }
+    let cfg = Arc::new(tls_config);
+
+    if let Ok(mut guard) = PROXY_TLS_CACHE.lock() {
+        guard.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        guard.insert(key, Arc::downgrade(&cfg));
+    }
+
+    Ok(cfg)
+}
 
 fn global_root_store() -> Arc<RootCertStore> {
     let root_store = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
@@ -218,12 +363,15 @@ pub struct DefaultTlsVerifier {
 
 impl DefaultTlsVerifier {
     pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
-        let fingerprint = fingerprint
-            .filter(|x| !x.is_empty())
-            .map(|x| x.trim().replace(':', "").to_ascii_lowercase());
+        let fingerprint = normalize_fingerprint(fingerprint);
+        // A pin is worthless unless the server proves it has the key.
+        let effective_skip = skip && fingerprint.is_none();
+        Self::from_normalized(fingerprint, effective_skip)
+    }
+
+    fn from_normalized(fingerprint: Option<String>, skip: bool) -> Self {
         Self {
-            // A pin is worthless unless the server proves it has the key.
-            skip: skip && fingerprint.is_none(),
+            skip,
             fingerprint,
             pki: GLOBAL_PKI_VERIFIER.clone(),
         }
@@ -458,6 +606,95 @@ mod tests {
         handshake(key.clone(), "", true)?;
         assert!(handshake(key, "", false).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn shared_proxy_config_rejects_malformed_pin_without_poisoning_cache()
+    -> anyhow::Result<()> {
+        use rustls::{pki_types::PrivateKeyDer, sign::CertifiedKey};
+
+        #[derive(Debug)]
+        struct Resolver(Arc<CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Resolver {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+
+        crate::setup_default_crypto_provider();
+        let cert = rcgen::generate_simple_self_signed(["example.com".to_owned()])?;
+        let der = cert.cert.der().clone();
+        let key_bytes = cert.signing_key.serialize_der();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .ok_or_else(|| anyhow::anyhow!("missing default crypto provider"))?;
+        let signing_key = provider.key_provider.load_private_key(
+            PrivateKeyDer::try_from(key_bytes).map_err(anyhow::Error::msg)?,
+        )?;
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Resolver(Arc::new(
+                    CertifiedKey::new(vec![der], signing_key),
+                )))),
+        );
+
+        let run = |client_cfg: Arc<ClientConfig>| -> Result<(), rustls::Error> {
+            let mut server = rustls::ServerConnection::new(server_cfg.clone())?;
+            let mut client = rustls::ClientConnection::new(
+                client_cfg,
+                "example.com"
+                    .try_into()
+                    .map_err(|_| rustls::Error::General("bad sni".into()))?,
+            )?;
+            while client.is_handshaking() {
+                let mut buf = Vec::new();
+                let _ = client.write_tls(&mut buf);
+                let _ = server.read_tls(&mut buf.as_slice());
+                server.process_new_packets()?;
+                let mut buf = Vec::new();
+                let _ = server.write_tls(&mut buf);
+                let _ = client.read_tls(&mut buf.as_slice());
+                client.process_new_packets()?;
+            }
+            Ok(())
+        };
+
+        for bad_pin in [":", " "] {
+            // Prime cache with skip=true first, then fetch with skip=false.
+            let c1 = shared_proxy_client_config(
+                true,
+                Some(bad_pin.to_owned()),
+                Vec::new(),
+                None,
+            )?;
+            let c2 = shared_proxy_client_config(
+                false,
+                Some(bad_pin.to_owned()),
+                Vec::new(),
+                None,
+            )?;
+            assert!(run(c1).is_err(), "malformed pin {bad_pin:?} must reject");
+            assert!(
+                run(c2).is_err(),
+                "malformed pin {bad_pin:?} must reject without cache poison"
+            );
+        }
+
+        // Empty pin means no pin: skip=true accepts, skip=false rejects.
+        let empty_skip =
+            shared_proxy_client_config(true, Some(String::new()), Vec::new(), None)?;
+        let empty_verify = shared_proxy_client_config(
+            false,
+            Some(String::new()),
+            Vec::new(),
+            None,
+        )?;
+        assert!(run(empty_skip).is_ok());
+        assert!(run(empty_verify).is_err());
         Ok(())
     }
 }

@@ -3,10 +3,7 @@ use crate::{
         dispatcher::Dispatcher, dns::ThreadSafeDNSResolver,
         outbound::manager::ThreadSafeOutboundManager,
     },
-    common::{
-        domain_name::normalize_domain, http::DEFAULT_USER_AGENT,
-        tls::GLOBAL_ROOT_STORE,
-    },
+    common::{domain_name::normalize_domain, http::DEFAULT_USER_AGENT},
     config::internal::proxy::PROXY_DIRECT,
     proxy::{
         AnyStream,
@@ -129,13 +126,6 @@ impl HttpClient {
         bootstrap_outbounds: Option<OutboundHandlerRegistry>,
         timeout: Option<tokio::time::Duration>,
     ) -> std::io::Result<HttpClient> {
-        let mut tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-            .with_no_client_auth();
-        if std::env::var("SSLKEYLOGFILE").is_ok() {
-            tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
-        }
-
         Ok(HttpClient {
             dns_resolver,
             routing: HttpRouting::Bootstrap(
@@ -144,7 +134,7 @@ impl HttpClient {
                     .map(Arc::downgrade)
                     .unwrap_or_default(),
             ),
-            tls_config: Arc::new(tls_config),
+            tls_config: crate::common::tls::shared_default_client_config(),
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
         })
     }

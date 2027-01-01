@@ -173,6 +173,13 @@ impl Stream for GrpcRecv {
                             e,
                         ))));
                     }
+                    if this.buffer.is_empty()
+                        && this.msg.payload >= b.len()
+                        && !b.is_empty()
+                    {
+                        this.msg.payload -= b.len();
+                        return Poll::Ready(Some(Ok(b)));
+                    }
                     this.buffer.extend_from_slice(&b);
                 }
                 Some(Err(e)) => {
@@ -238,18 +245,21 @@ impl Sink<Bytes> for GrpcSink {
 
 /// Encode data to grpc + protobuf format.
 fn encode_buf(data: &[u8]) -> Bytes {
-    let mut protobuf_header = BytesMut::with_capacity(10 + 1);
-    protobuf_header.put_u8(0x0a);
-    encode_varint(data.len() as u64, &mut protobuf_header);
+    const PB_BUF_LEN: usize = 11;
+    let mut pb_buf = [0u8; PB_BUF_LEN];
+    let pb_len = {
+        let mut pb: &mut [u8] = &mut pb_buf;
+        pb.put_u8(0x0a);
+        encode_varint(data.len() as u64, &mut pb);
+        PB_BUF_LEN - pb.len()
+    };
     let mut grpc_header = [0u8; 5];
-    let grpc_payload_len = (protobuf_header.len() + data.len()) as u32;
+    let grpc_payload_len = (pb_len + data.len()) as u32;
     grpc_header[1..5].copy_from_slice(&grpc_payload_len.to_be_bytes());
 
-    let mut buf = BytesMut::with_capacity(
-        grpc_header.len() + protobuf_header.len() + data.len(),
-    );
-    buf.put_slice(&grpc_header[..]);
-    buf.put_slice(&protobuf_header);
+    let mut buf = BytesMut::with_capacity(grpc_header.len() + pb_len + data.len());
+    buf.put_slice(&grpc_header);
+    buf.put_slice(&pb_buf[..pb_len]);
     buf.put_slice(data);
     buf.freeze()
 }

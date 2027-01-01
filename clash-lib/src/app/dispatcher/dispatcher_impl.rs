@@ -432,10 +432,6 @@ impl Dispatcher {
             // Never waits on the outbound: a slow connect or a congested
             // association must not hold up other flows of this session.
             let send = async |route: &CachedRoute, packet: UdpPacket| {
-                let mut attempt_session = route.sess.clone();
-                attempt_session.connect_diagnostics =
-                    route.sess.connect_diagnostics.fork();
-                attempt_session.attempted_proxies = Default::default();
                 let Some(handler) = outbound_handler(
                     &outbound_manager,
                     &route.outbound_name,
@@ -460,6 +456,10 @@ impl Dispatcher {
                         (packet, route.dest.clone()),
                         single_udp_destination(&handler),
                         |forwarder, activity| {
+                            let mut attempt_session = route.sess.clone();
+                            attempt_session.connect_diagnostics =
+                                route.sess.connect_diagnostics.fork();
+                            attempt_session.attempted_proxies = Default::default();
                             tokio::spawn(connect_udp_association(
                                 handler.clone(),
                                 attempt_session,
@@ -520,27 +520,27 @@ impl Dispatcher {
                     inbound_user: packet.inbound_user.clone(),
                 };
                 let flow_started = std::time::Instant::now();
-                let diagnostics = ConnectDiagnostics::with_start(flow_started);
-                diagnostics.record_event_at(
-                    ConnectStageName::InboundDatagramReceived,
-                    flow_started,
-                    ConnectStageOutcome::Success,
-                    None,
-                );
-                let resolution_started = std::time::Instant::now();
                 // Resolved on every packet: a fake IP can be reassigned to
                 // another domain while a flow is cached.
                 let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
                 else {
                     let resolution_error = ProxyError::TargetResolution;
-                    diagnostics.record_failure(
-                        ConnectStageName::DestinationResolution,
-                        resolution_started,
-                        &resolution_error,
-                    );
                     if failed_destinations.len() < 128
                         && failed_destinations.insert(packet.dst_addr.clone())
                     {
+                        let diagnostics =
+                            ConnectDiagnostics::with_start(flow_started);
+                        diagnostics.record_event_at(
+                            ConnectStageName::InboundDatagramReceived,
+                            flow_started,
+                            ConnectStageOutcome::Success,
+                            None,
+                        );
+                        diagnostics.record_failure(
+                            ConnectStageName::DestinationResolution,
+                            flow_started,
+                            &resolution_error,
+                        );
                         let mut failed_session = sess.clone();
                         failed_session.network = Network::Udp;
                         failed_session.source = key.src_addr.to_canonical();
@@ -554,10 +554,6 @@ impl Dispatcher {
                     debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
                 };
-                diagnostics.record_success(
-                    ConnectStageName::DestinationResolution,
-                    resolution_started,
-                );
                 if let Some(route) = routes.get(&key, mode, &dest) {
                     send(route, packet).await;
                     continue;
@@ -569,6 +565,17 @@ impl Dispatcher {
                     }
                     continue;
                 }
+                let diagnostics = ConnectDiagnostics::with_start(flow_started);
+                diagnostics.record_event_at(
+                    ConnectStageName::InboundDatagramReceived,
+                    flow_started,
+                    ConnectStageOutcome::Success,
+                    None,
+                );
+                diagnostics.record_success(
+                    ConnectStageName::DestinationResolution,
+                    flow_started,
+                );
                 let (key, dest, _) = flow.clone();
                 let mut route = Box::pin(route_udp_flow(
                     &sess,

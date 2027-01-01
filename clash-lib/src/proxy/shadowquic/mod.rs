@@ -59,11 +59,23 @@ impl SocketFactory for MarkedSocketFactory {
 struct BoundSocketFactory {
     inner: Arc<dyn SocketFactory>,
     iface: OutboundInterface,
+    #[cfg(windows)]
+    peer: SocketAddr,
 }
 
 #[async_trait]
 impl SocketFactory for BoundSocketFactory {
     async fn create_socket(&self) -> io::Result<socket2::Socket> {
+        #[cfg(windows)]
+        if self.peer.is_ipv6()
+            && self.iface.addr_v6.is_none()
+            && self.iface.addr_v4.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("interface {} has no IPv6 address", self.iface.name),
+            ));
+        }
         let socket = self.inner.create_socket().await?;
         // Bound already; `Socket::domain` is Linux-only.
         let domain = socket.local_addr()?.domain();
@@ -162,6 +174,8 @@ impl Handler {
             ep.socket_factory = Arc::new(BoundSocketFactory {
                 inner: ep.socket_factory,
                 iface: iface.clone(),
+                #[cfg(windows)]
+                peer: addr,
             });
         }
         #[cfg(socket_mark)]

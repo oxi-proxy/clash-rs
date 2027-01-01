@@ -13,6 +13,20 @@ pub(crate) fn must_bind_socket_on_interface(
     iface: &OutboundInterface,
     family: Domain,
 ) -> io::Result<()> {
+    // Winsock rejects IPV6_UNICAST_IF with WSAEINVAL when the interface has no
+    // IPv6 address. Return AddrNotAvailable for v6-only sockets so Happy
+    // Eyeballs can fall back to IPv4, and bind IPv4 directly for dual-stack
+    // sockets. Loopback is excluded because InterfaceInfo filters its
+    // addresses.
+    if family == Domain::IPV6 && iface.addr_v6.is_none() && iface.addr_v4.is_some() {
+        if socket.only_v6()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("interface {} has no IPv6 address", iface.name),
+            ));
+        }
+        return bind_family(socket, Domain::IPV4, iface.index);
+    }
     bind_family(socket, family, iface.index)?;
     if family == Domain::IPV6
         && !socket.only_v6()?
@@ -69,8 +83,9 @@ fn bind_family(socket: &Socket, family: Domain, idx: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::net::InterfaceInfo;
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     #[tracing_test::traced_test]
@@ -98,6 +113,53 @@ mod tests {
                 assert_eq!(bound, socket.multicast_if_v4()?);
             }
         }
+        assert!(!logs_contain("bind socket to interface failed"));
+        Ok(())
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn ipv6_bind_rejects_ipv4_only_interface_without_setsockopt()
+    -> anyhow::Result<()> {
+        let iface: OutboundInterface = NetworkInterface::show()?
+            .into_iter()
+            .find(|iface| {
+                iface
+                    .addr
+                    .iter()
+                    .any(|addr| addr.ip() == Ipv4Addr::LOCALHOST)
+            })
+            .expect("IPv4 loopback interface")
+            .into();
+        let ipv4_only = OutboundInterface::Detected(InterfaceInfo {
+            name: iface.name.clone(),
+            addr_v4: Some(Ipv4Addr::LOCALHOST),
+            netmask_v4: iface.netmask_v4,
+            broadcast_v4: iface.broadcast_v4,
+            addr_v6: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: iface.index,
+            mac_addr: iface.mac_addr.clone(),
+        });
+
+        let v6_socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+        v6_socket.set_only_v6(true)?;
+        let err =
+            must_bind_socket_on_interface(&v6_socket, &ipv4_only, Domain::IPV6)
+                .expect_err("IPv6 bind on an IPv4-only interface must fail early");
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(err.to_string().contains("has no IPv6 address"));
+
+        let dual_socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+        dual_socket.set_only_v6(false)?;
+        must_bind_socket_on_interface(&dual_socket, &ipv4_only, Domain::IPV6)?;
+        let bound = dual_socket.multicast_if_v4()?;
+        dual_socket.set_multicast_if_v4(&ipv4_only.index.into())?;
+        assert_eq!(bound, dual_socket.multicast_if_v4()?);
+
+        let v4_socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+        must_bind_socket_on_interface(&v4_socket, &ipv4_only, Domain::IPV4)?;
         assert!(!logs_contain("bind socket to interface failed"));
         Ok(())
     }

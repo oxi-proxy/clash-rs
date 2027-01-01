@@ -177,6 +177,11 @@ struct State {
     updated_at: Option<DateTime<Utc>>,
     proxies: HashMap<ProxyName, Totals>,
     samples: VecDeque<ProxyQualitySample>,
+    /// Monotonic sequence number of `samples.front()`.
+    head_seq: u64,
+    /// Maps `(connection_id, proxy)` to the latest sample sequence number for
+    /// O(1) `record_first_response` updates without scanning `samples`.
+    sample_index: HashMap<(uuid::Uuid, ProxyName), u64>,
 }
 
 impl State {
@@ -203,9 +208,18 @@ impl State {
             entry.connect_samples += 1;
             entry.connect_duration_ms += duration;
         }
-        if self.samples.len() >= SAMPLE_CAPACITY {
-            self.samples.pop_front();
+        if self.samples.len() >= SAMPLE_CAPACITY
+            && let Some(evicted) = self.samples.pop_front()
+        {
+            let evicted_seq = self.head_seq;
+            self.head_seq += 1;
+            let key = (evicted.id, evicted.proxy);
+            if self.sample_index.get(&key) == Some(&evicted_seq) {
+                self.sample_index.remove(&key);
+            }
         }
+        let seq = self.head_seq + self.samples.len() as u64;
+        self.sample_index.insert((connection, proxy.clone()), seq);
         self.samples.push_back(ProxyQualitySample {
             proxy: proxy.clone(),
             id: connection,
@@ -234,6 +248,8 @@ impl Default for State {
             updated_at: None,
             proxies: HashMap::new(),
             samples: VecDeque::new(),
+            head_seq: 0,
+            sample_index: HashMap::new(),
         }
     }
 }
@@ -299,11 +315,10 @@ impl ProxyQualityStats {
             };
             entry.first_response_samples += 1;
             entry.first_response_ms += duration_ms;
-            if let Some(sample) = state
-                .samples
-                .iter_mut()
-                .rev()
-                .find(|s| s.id == connection && s.proxy == *proxy)
+            let key = (connection, proxy.clone());
+            if let Some(&seq) = state.sample_index.get(&key)
+                && let Some(pos) = seq.checked_sub(state.head_seq)
+                && let Some(sample) = state.samples.get_mut(pos as usize)
             {
                 sample.first_response_ms = Some(duration_ms);
             }
@@ -524,16 +539,29 @@ mod tests {
                 true,
             )
         };
-        for _ in 0..SAMPLE_CAPACITY + 10 {
-            record(run);
+        let mut first_id = uuid::Uuid::nil();
+        let mut last_id = uuid::Uuid::nil();
+        for i in 0..SAMPLE_CAPACITY + 10 {
+            let id = uuid::Uuid::new_v4();
+            if i == 0 {
+                first_id = id;
+            }
+            last_id = id;
+            stats.record(run, std::slice::from_ref(&p), id, None, true);
         }
         record(old);
+        stats.record_first_response(run, std::slice::from_ref(&p), first_id, 12.0);
+        stats.record_first_response(run, std::slice::from_ref(&p), last_id, 34.0);
+        let hist = stats.history(&p.0, |_| LiveTraffic::new());
         assert_eq!(
-            stats
-                .history(&p.0, |_| LiveTraffic::new())
-                .map(|h| (h.proxy.successes, h.samples.len())),
+            hist.as_ref().map(|h| (h.proxy.successes, h.samples.len())),
             Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
         );
+        assert_eq!(
+            hist.and_then(|h| h.samples.last().and_then(|s| s.first_response_ms)),
+            Some(34.0)
+        );
+        assert!(stats.lock().sample_index.len() <= SAMPLE_CAPACITY);
         stats.start_run("next");
         assert!(stats.report(|_| LiveTraffic::new()).proxies.is_empty());
     }

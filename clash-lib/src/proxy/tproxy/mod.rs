@@ -330,7 +330,7 @@ async fn handle_inbound_datagram(
     dns_resolver: Option<ThreadSafeDNSResolver>,
     dns_hijack: bool,
 ) -> std::io::Result<()> {
-    let (udp_stream, requests, reply_rx) = ChannelDatagram::channel(32);
+    let (udp_stream, requests, reply_rx) = ChannelDatagram::channel(256);
 
     let sess = Session {
         network: Network::Udp,

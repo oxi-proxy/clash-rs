@@ -91,12 +91,12 @@ impl From<UdpRelayMode> for WindUdpRelayMode {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CongestionControl {
     Cubic,
     NewReno,
-    #[default]
     Bbr,
+    #[default]
     Bbr3,
 }
 impl From<&str> for CongestionControl {
@@ -108,9 +108,9 @@ impl From<&str> for CongestionControl {
             || s.eq_ignore_ascii_case("newreno")
         {
             Self::NewReno
-        } else if s.eq_ignore_ascii_case("bbr") {
+        } else if s.eq_ignore_ascii_case("bbr1") || s.eq_ignore_ascii_case("bbrv1") {
             Self::Bbr
-        } else if s.eq_ignore_ascii_case("bbr3") {
+        } else if s.eq_ignore_ascii_case("bbr") || s.eq_ignore_ascii_case("bbr3") {
             Self::Bbr3
         } else {
             tracing::warn!(
@@ -128,5 +128,28 @@ impl From<CongestionControl> for WindCongestionControl {
             CongestionControl::Bbr => Self::Bbr,
             CongestionControl::Bbr3 => Self::Bbr3,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn congestion_control_defaults_and_bbr_map_to_bbr3() {
+        assert_eq!(CongestionControl::default(), CongestionControl::Bbr3);
+        assert_eq!(CongestionControl::from("bbr"), CongestionControl::Bbr3);
+        assert_eq!(CongestionControl::from("BBR3"), CongestionControl::Bbr3);
+        assert_eq!(CongestionControl::from("bbr1"), CongestionControl::Bbr);
+        assert_eq!(CongestionControl::from("bbrv1"), CongestionControl::Bbr);
+        assert_eq!(CongestionControl::from("cubic"), CongestionControl::Cubic);
+        assert_eq!(
+            CongestionControl::from("new_reno"),
+            CongestionControl::NewReno
+        );
+        assert_eq!(
+            WindCongestionControl::from(CongestionControl::from("bbr")),
+            WindCongestionControl::Bbr3
+        );
     }
 }

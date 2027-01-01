@@ -470,7 +470,7 @@ mod tests {
             reduce_rtt: false,
             request_timeout: Duration::from_millis(4000),
             idle_timeout: Duration::from_millis(4000),
-            congestion_controller: CongestionControl::Bbr,
+            congestion_controller: CongestionControl::default(),
             max_udp_relay_packet_size: 1500,
             max_open_stream: VarInt::from_u64(32)?,
             ip: Some(ip.to_owned()),

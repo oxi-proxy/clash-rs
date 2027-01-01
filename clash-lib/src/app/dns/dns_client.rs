@@ -509,17 +509,21 @@ async fn build_doh_client(
     runtime: DnsRuntimeProvider,
     root_store: Arc<rustls::RootCertStore>,
 ) -> Result<(client::Client<DnsRuntimeProvider>, JoinHandle<()>), DnsError> {
-    let mut tls_config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    tls_config.alpn_protocols = vec!["h2".into()];
-
-    if !matches!(opts.host, url::Host::Domain(_)) {
-        tls_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(tls::NoHostnameTlsVerifier::new()));
-    }
-    let stream = HttpsClientStream::builder(Arc::new(tls_config), runtime)
+    let verify_hostname = matches!(opts.host, url::Host::Domain(_));
+    let tls_config = if Arc::ptr_eq(&root_store, &GLOBAL_ROOT_STORE) {
+        tls::shared_doh_client_config(verify_hostname)
+    } else {
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec!["h2".into()];
+        if !verify_hostname {
+            let verifier = Arc::new(tls::NoHostnameTlsVerifier::new());
+            cfg.dangerous().set_certificate_verifier(verifier);
+        }
+        Arc::new(cfg)
+    };
+    let stream = HttpsClientStream::builder(tls_config, runtime)
         .build(addr, opts.host.to_string().into(), opts.doh_path().into())
         .await?;
 
@@ -567,14 +571,11 @@ async fn dns_stream_builder(
             Ok(multiplexed_client(stream, sender))
         }
         DNSNetMode::DoT => {
-            let mut tls_config = ClientConfig::builder()
-                .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                .with_no_client_auth();
-            tls_config.alpn_protocols = vec!["dot".into(), "h2".into()];
+            let tls_config = tls::shared_dot_client_config();
 
             let server_name = tls_server_name(&opts.host)?;
             let (stream_future, sender) =
-                tls_client_connect(addr, server_name, Arc::new(tls_config), runtime);
+                tls_client_connect(addr, server_name, tls_config, runtime);
 
             let stream = stream_future.await?;
             Ok(multiplexed_client(stream, sender))

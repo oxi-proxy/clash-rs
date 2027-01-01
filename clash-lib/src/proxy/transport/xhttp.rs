@@ -149,11 +149,28 @@ fn get_padding(x_padding_bytes: Option<&str>) -> Option<String> {
     }
 }
 
+/// Initial HTTP/2 flow-control windows (credits, not eager allocations).
+/// RFC 7540's 64 KiB default caps a single stream at ~5 Mbps at 100 ms RTT.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+const XHTTP_INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+const XHTTP_INITIAL_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+const XHTTP_INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+const XHTTP_INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
+
 #[async_trait]
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
-        let (mut client, h2) =
-            h2::client::handshake(stream).await.map_err(h2_io_error)?;
+        let (mut client, h2) = h2::client::Builder::new()
+            .initial_window_size(XHTTP_INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(XHTTP_INITIAL_CONN_WINDOW)
+            .enable_push(false)
+            .handshake(stream)
+            .await
+            .map_err(h2_io_error)?;
         let req = self.req()?;
         let (resp, send_stream) =
             client.send_request(req, false).map_err(h2_io_error)?;
