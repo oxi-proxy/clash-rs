@@ -232,7 +232,7 @@ dns:
     "www.baidu.com": "114.114.114.114"
     # Answer without asking a server: success (no records), format_error,
     # server_failure, name_error, not_implemented or refused. In fake-ip mode,
-    # A and AAAA queries get a fake IP unless fake-ip-filter has the domain.
+    # A and AAAA queries never get here unless fake-ip-filter has the domain.
     "+.ads.example.com": "rcode://success"
 
   # Nameservers used only for resolving proxy server hostnames (must be IPs).
