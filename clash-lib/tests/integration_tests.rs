@@ -438,6 +438,49 @@ async fn integration_test_udp_session_isolation() {
     assert_eq!(data_b, b"from-B", "client B received wrong payload");
 }
 
+/// DIRECT is a full cone NAT (RFC 4787): a client keeps one source port for
+/// every destination, and anyone can reach it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_udp_is_a_full_cone_nat() -> anyhow::Result<()> {
+    use tokio::net::UdpSocket;
+
+    let port = common::alloc_ports(1);
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(format!(
+                "socks-port: {port}\nbind-address: 127.0.0.1\nmode: direct\n"
+            )),
+            cwd: None,
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![port],
+    )?;
+    let client = Socks5UdpSession::connect(port).await;
+    let wait = std::time::Duration::from_secs(5);
+
+    // Mapping: two servers see the same source.
+    let mut buf = [0; 16];
+    let mut mapped = vec![];
+    for _ in 0..2 {
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let dst = server.local_addr()?.port();
+        client.send_ipv4(b"q", [127, 0, 0, 1], dst).await;
+        let received = tokio::time::timeout(wait, server.recv_from(&mut buf));
+        mapped.push(received.await??.1);
+    }
+    assert_eq!(mapped[0], mapped[1]);
+
+    // Filtering: a host that the client never sent to gets through, as itself.
+    let stranger = UdpSocket::bind("127.0.0.1:0").await?;
+    stranger.send_to(b"hi", mapped[0]).await?;
+    let (data, source) = tokio::time::timeout(wait, client.recv()).await?;
+    assert_eq!(data, b"hi");
+    assert_eq!(source, stranger.local_addr()?.to_string());
+    Ok(())
+}
+
 /// `ws://` through the HTTP proxy: after `101` the connection is a tunnel.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_proxy_forwards_protocol_upgrades() -> anyhow::Result<()> {

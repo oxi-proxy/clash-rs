@@ -173,6 +173,8 @@ pub struct Connected<T> {
     /// How many names at the end of `chain` belong to the connection that
     /// carries this one.
     carrier_len: usize,
+    /// Replies carry the address they really came from.
+    pub(crate) real_sources: bool,
 }
 
 impl<T> Connected<T> {
@@ -186,7 +188,13 @@ impl<T> Connected<T> {
             io,
             chain: Vec::new(),
             carrier_len: 0,
+            real_sources: false,
         }
+    }
+
+    fn with_real_sources(mut self) -> Self {
+        self.real_sources = true;
+        self
     }
 
     /// Opened by `proxy` over a connection that goes through `chain`.
@@ -201,6 +209,7 @@ impl<T> Connected<T> {
             io,
             chain,
             carrier_len,
+            real_sources: false,
         }
     }
 

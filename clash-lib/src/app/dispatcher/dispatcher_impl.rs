@@ -879,12 +879,14 @@ async fn connect_udp_association(
         rule.map(|r| r.matcher()),
     );
 
+    let real_sources = outbound.real_sources;
     let (remote_w, remote_r) = outbound.io.split();
     tokio::select! {
         biased;
         _ = closed => {}
         _ = relay_udp_session(
             remote_w, remote_r, forwarder, replies, sess, activity, tracker,
+            real_sources,
         ) => {}
     }
 }
@@ -902,7 +904,9 @@ const ORIG_MAP_MAX: usize = 256;
 /// The local -> remote arm rewrites dst_addr to the logical destination (from
 /// reverse_lookup) and saves the original for src_addr restoration. Returns
 /// when the outbound stream ends, the session's forwarder is closed, or the
-/// outbound sink can never send again.
+/// outbound sink can never send again. With `real_sources`, a reply from an
+/// unknown IP is from a third party.
+#[allow(clippy::too_many_arguments)]
 async fn relay_udp_session<W, R>(
     mut remote_w: W,
     mut remote_r: R,
@@ -911,6 +915,7 @@ async fn relay_udp_session<W, R>(
     sess: Session,
     activity: Activity,
     tracker: Tracker,
+    real_sources: bool,
 ) where
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
@@ -921,7 +926,7 @@ async fn relay_udp_session<W, R>(
     // Only kept while the session has had a single destination: with several,
     // an unmatched IP reply cannot be attributed and keeps its real source.
     let mut sole_orig: Option<SocksAddr> = None;
-    let mut many_origs = false;
+    let mut many_origs = real_sources;
     // A domain source can't reach IP-only inbounds such as TUN, so it still
     // falls back to the latest destination.
     let mut last_orig: Option<SocksAddr> = None;
@@ -1447,6 +1452,8 @@ impl Drop for OutboundHandleMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::def::DNSMode;
+    use anyhow::Context as _;
 
     #[test]
     fn relay_buffer_size_defaults_per_target_and_keeps_explicit() {
@@ -1611,6 +1618,7 @@ mod tests {
             sess,
             Activity::new(),
             tracker,
+            false,
         ));
         (handle, fwd_tx, closes)
     }
@@ -1755,6 +1763,7 @@ mod tests {
                     sess,
                     activity,
                     tracker(),
+                    false,
                 ))
             },
         )
@@ -1794,6 +1803,7 @@ mod tests {
                 sess,
                 Activity::new(),
                 tracker(),
+                false,
             ));
             for (fake, domain) in targets {
                 let fake: SocksAddr = fake.parse().unwrap();
@@ -2105,9 +2115,13 @@ mod tests {
             .expect("packet delivered");
     }
 
-    /// Rules that wait for DNS hold up the packets of their own flow only.
-    #[tokio::test]
-    async fn a_slow_dns_lookup_does_not_block_other_flows() -> anyhow::Result<()> {
+    /// A dispatcher with DIRECT as its only outbound and `dns` as nameserver.
+    async fn direct_dispatcher(
+        dns: SocketAddr,
+        enhance_mode: DNSMode,
+        rules: Vec<crate::config::rule::RuleType>,
+        mode: RunMode,
+    ) -> anyhow::Result<Dispatcher> {
         use crate::{
             app::{
                 dns::{
@@ -2119,16 +2133,13 @@ mod tests {
                 remote_content_manager::ProxyHealth,
                 router::Router,
             },
-            config::rule::RuleType,
-            proxy::{datagram::ChannelDatagram, direct},
+            proxy::direct,
         };
-        use tokio::net::UdpSocket;
 
-        let dns = UdpSocket::bind("127.0.0.1:0").await?;
         let nameserver = NameServer {
             net: DNSNetMode::Udp,
             host: url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST),
-            port: dns.local_addr()?.port(),
+            port: dns.port(),
             path: None,
             interface: None,
             proxy: None,
@@ -2137,6 +2148,8 @@ mod tests {
             EnhancedResolver::new(
                 Config {
                     nameserver: vec![nameserver],
+                    enhance_mode,
+                    fake_ip_range: "198.18.0.1/16".parse()?,
                     ..Default::default()
                 },
                 ThreadSafeCacheFile::new("", false),
@@ -2162,7 +2175,7 @@ mod tests {
         })
         .await?;
         let router = Router::new(
-            vec![RuleType::new("IP-CIDR", "127.0.0.0/8", PROXY_DIRECT, None)?],
+            rules,
             HashMap::new(),
             resolver.clone(),
             None,
@@ -2170,15 +2183,207 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(DispatcherOptions {
+        Ok(Dispatcher::new(DispatcherOptions {
             outbound_manager: Arc::new(outbounds),
             router: Arc::new(router),
             resolver,
-            mode: RunMode::Rule,
+            mode,
             statistics_manager: Manager::new(),
             tcp_buffer_size: None,
             default_interface: Default::default(),
-        });
+        }))
+    }
+
+    /// The reply to an A query: 127.0.0.1.
+    fn dns_reply(query: &[u8]) -> Vec<u8> {
+        // The question ends 4 bytes after the root label.
+        let name = query[12..].iter().position(|b| *b == 0).unwrap_or(0);
+        let mut reply = query[..12 + name + 5].to_vec();
+        reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        reply
+    }
+
+    /// One client socket whose packets all go to DIRECT. Every name is at
+    /// 127.0.0.1, except slow.test, which gets no answer.
+    struct DirectClient {
+        resolver: ThreadSafeDNSResolver,
+        packets: tokio::sync::mpsc::Sender<UdpPacket>,
+        replies: tokio::sync::mpsc::Receiver<UdpPacket>,
+        /// Gets an item once slow.test is looked up.
+        slow_lookups: tokio::sync::mpsc::Receiver<()>,
+    }
+
+    impl DirectClient {
+        async fn new(enhance_mode: DNSMode) -> anyhow::Result<Self> {
+            let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let dispatcher = direct_dispatcher(
+                dns.local_addr()?,
+                enhance_mode,
+                vec![],
+                RunMode::Direct,
+            )
+            .await?;
+            let (looked_up, slow_lookups) = tokio::sync::mpsc::channel(1);
+            tokio::spawn(async move {
+                let mut buf = [0; 512];
+                while let Ok((n, from)) = dns.recv_from(&mut buf).await {
+                    if buf[..n].windows(4).any(|label| label == b"slow") {
+                        let _ = looked_up.try_send(());
+                    } else {
+                        let _ = dns.send_to(&dns_reply(&buf[..n]), from).await;
+                    }
+                }
+            });
+            let (inbound, replies) = tokio::sync::mpsc::channel(8);
+            let (packets, outbound) = tokio::sync::mpsc::channel(8);
+            // The session goes on without its close sender.
+            let _close = dispatcher
+                .dispatch_datagram(
+                    Session {
+                        network: Network::Udp,
+                        ..Default::default()
+                    },
+                    Box::new(crate::proxy::datagram::ChannelDatagram::new(
+                        inbound, outbound,
+                    )),
+                )
+                .await;
+            Ok(Self {
+                resolver: dispatcher.resolver.clone(),
+                packets,
+                replies,
+                slow_lookups,
+            })
+        }
+
+        /// Where the client sends packets for `name`: to its fake IP, if they
+        /// are on.
+        async fn address(&self, name: &str, port: u16) -> anyhow::Result<SocksAddr> {
+            if !self.resolver.fake_ip_enabled() {
+                return Ok(SocksAddr::Domain(name.to_owned(), port));
+            }
+            let ips = self.resolver.resolve_v4(name, true).await?;
+            let ip = ips.first().context("no fake IP")?;
+            assert_eq!(ip.octets()[..2], [198, 18]);
+            Ok((*ip, port).into())
+        }
+
+        async fn send(&self, data: &[u8], dst: &SocksAddr) -> anyhow::Result<()> {
+            let packet = UdpPacket::new(data.to_vec(), src().into(), dst.clone());
+            self.packets.send(packet).await?;
+            Ok(())
+        }
+
+        /// Sends `data` to `dst` and returns the source that `server` sees.
+        async fn source_seen(
+            &self,
+            server: &tokio::net::UdpSocket,
+            data: &[u8],
+            dst: &SocksAddr,
+        ) -> anyhow::Result<SocketAddr> {
+            self.send(data, dst).await?;
+            let mut buf = [0; 64];
+            let received = server.recv_from(&mut buf);
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(2), received).await??;
+            assert_eq!(&buf[..n], data);
+            Ok(from)
+        }
+
+        /// Sends a packet from `server` to `mapped` and returns the source that
+        /// the client sees.
+        async fn reply_source(
+            &mut self,
+            server: &tokio::net::UdpSocket,
+            mapped: SocketAddr,
+        ) -> anyhow::Result<SocksAddr> {
+            server.send_to(b"r", mapped).await?;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(2), self.replies.recv())
+                    .await?
+                    .context("the session ended")?;
+            Ok(reply.src_addr)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_lookup_does_not_block_other_names() -> anyhow::Result<()> {
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let port = server.local_addr()?.port();
+            let live = client.address("live.test", port).await?;
+            let slow = client.address("slow.test", port).await?;
+            let mapped = client.source_seen(&server, b"q", &live).await?;
+
+            client.send(b"q", &slow).await?;
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.slow_lookups.recv(),
+            );
+            assert!(lookup.await?.is_some());
+
+            // The lookup is never answered. Both directions go on.
+            assert_eq!(client.reply_source(&server, mapped).await?, live);
+            assert_eq!(client.source_seen(&server, b"q", &live).await?, mapped);
+        }
+        Ok(())
+    }
+
+    /// Full cone NAT (RFC 4787): one source port for every destination, by name
+    /// or IP, and anyone can reach the client there.
+    #[tokio::test]
+    async fn direct_is_a_full_cone_nat() -> anyhow::Result<()> {
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let stranger = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let peer_address = SocksAddr::from(peer.local_addr()?);
+            let stranger_address = SocksAddr::from(stranger.local_addr()?);
+
+            let port = server.local_addr()?.port();
+            let name = client.address("a.test", port).await?;
+            let mapped = client.source_seen(&server, b"q", &name).await?;
+            // A stranger is not taken for the only destination so far.
+            let source = client.reply_source(&stranger, mapped).await?;
+            assert_eq!(source, stranger_address);
+
+            let port = other.local_addr()?.port();
+            let second = client.address("b.test", port).await?;
+            assert_eq!(client.source_seen(&other, b"q", &second).await?, mapped);
+            let seen = client.source_seen(&peer, b"q", &peer_address).await?;
+            assert_eq!(seen, mapped);
+
+            for (socket, source) in [
+                (&server, name),
+                (&other, second),
+                (&peer, peer_address),
+                (&stranger, stranger_address),
+            ] {
+                assert_eq!(client.reply_source(socket, mapped).await?, source);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rules that wait for DNS hold up the packets of their own flow only.
+    #[tokio::test]
+    async fn a_slow_dns_lookup_does_not_block_other_flows() -> anyhow::Result<()> {
+        use crate::{config::rule::RuleType, proxy::datagram::ChannelDatagram};
+        use tokio::net::UdpSocket;
+
+        let dns = UdpSocket::bind("127.0.0.1:0").await?;
+        let rule = RuleType::new("IP-CIDR", "127.0.0.0/8", PROXY_DIRECT, None)?;
+        let dispatcher = direct_dispatcher(
+            dns.local_addr()?,
+            DNSMode::Normal,
+            vec![rule],
+            RunMode::Rule,
+        )
+        .await?;
 
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
@@ -2222,13 +2427,7 @@ mod tests {
                 if !buf[..n].windows(4).any(|label| label == b"slow") {
                     continue;
                 }
-                // The question ends 4 bytes after the root label.
-                let name = buf[12..n].iter().position(|b| *b == 0).unwrap_or(0);
-                let mut reply = buf[..12 + name + 5].to_vec();
-                reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-                reply
-                    .extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
-                let _ = dns.send_to(&reply, from).await;
+                let _ = dns.send_to(&dns_reply(&buf[..n]), from).await;
             }
         });
         assert_eq!(received().await?, "slow 1");

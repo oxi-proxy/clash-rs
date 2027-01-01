@@ -232,6 +232,7 @@ impl Handler {
             io: mut stream,
             chain,
             carrier_len,
+            real_sources,
         } = stream;
         let request = Self::encode_uot_connect_request(destination);
         stream.write_all(&request).await?;
@@ -240,6 +241,7 @@ impl Handler {
             io: Box::new(new_datagram(stream, destination.clone())),
             chain,
             carrier_len,
+            real_sources,
         })
     }
 

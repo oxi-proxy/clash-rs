@@ -7,9 +7,10 @@ use crate::{
     },
     session::{ConnectDiagnostics, ConnectStageName, SocksAddr},
 };
+use futures::{StreamExt, stream::FuturesUnordered, task::AtomicWaker};
 use hashlink::LinkedHashMap;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -17,50 +18,51 @@ use std::{
     task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
-use tokio::{io::ReadBuf, net::UdpSocket, task::JoinHandle};
+use tokio::{io::ReadBuf, net::UdpSocket};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{debug, warn};
 
 const MAX_NAMES_PER_SERVER: usize = 256;
 const UDP_DOMAIN_MAP_TTL: Duration = Duration::from_secs(60);
 /// How long a reply keeps names that are past their TTL on the server: a 30 s
 /// keepalive interval plus some scheduling jitter.
 const REPLY_GRACE: Duration = Duration::from_secs(35);
-/// Other packets wait for this lookup, so it gets less time than the first one.
+/// The packets of the name wait for this lookup, so it gets less time than the
+/// first one.
 const OTHER_FAMILY_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Packets that may wait for DNS, in total and for one name. More are dropped.
+const MAX_WAITING: usize = 256;
+const MAX_WAITING_PER_NAME: usize = 32;
 
-/// A packet accepted for sending.
+/// A spawned lookup of a name. `Sync`, as the datagram has to be.
+type Lookup =
+    Pin<Box<dyn Future<Output = (SocksAddr, io::Result<SocketAddr>)> + Send + Sync>>;
+
+/// The packets for a name without a known server. They leave the sink at once,
+/// so that a lookup holds up neither other destinations nor replies.
 ///
 /// ```text
-/// start_send(ip) ──────────────────────────────▶ Ready ──sent──▶ (gone)
-/// start_send(domain) ──▶ Resolving ──resolved──▶ Ready
-///                            └──── dns error ───▶ (dropped)
-/// Ready(first) ──unreachable──▶ Resolving(other family) ──▶ Ready
+/// looking up ──found──▶ server ──all sent──▶ (gone)
+///     │  ▲                │
+///     │  └─other family───┘ first packet unreachable
+///     └──dns error──▶ (dropped)
 /// ```
-pub(crate) enum DirectOutgoing {
-    /// DNS lookup for a domain destination is in flight. A spawned task
-    /// (`JoinHandle` is `Send + Sync`) keeps the datagram `Sync`.
-    Resolving {
-        pkt: UdpPacket,
-        task: JoinHandle<io::Result<SocketAddr>>,
-        /// Why the first server failed, if this looks up the other family.
-        failed: Option<io::Error>,
-    },
-    Ready {
-        pkt: UdpPacket,
-        dst: SocketAddr,
-        /// `dst` was just resolved, and the other family is still untried.
-        first: bool,
-    },
-}
-
-impl Drop for DirectOutgoing {
-    fn drop(&mut self) {
-        if let Self::Resolving { task, .. } = self {
-            task.abort();
-        }
-    }
+#[derive(Default)]
+struct Waiting {
+    /// Oldest first.
+    packets: VecDeque<UdpPacket>,
+    /// The server that was found, until all packets are sent.
+    server: Option<SocketAddr>,
+    /// The other address family was not tried yet, and nothing was sent.
+    first: bool,
+    /// Why the first server failed, while the other family is looked up.
+    failed: Option<io::Error>,
 }
 
 /// Plain UDP socket for the DIRECT outbound.
+///
+/// Packets that wait for DNS are sent while receiving, so the stream has to be
+/// polled.
 pub(crate) struct DirectUdpIo {
     socket: UdpSocket,
     resolver: ThreadSafeDNSResolver,
@@ -76,6 +78,12 @@ pub(crate) struct DirectUdpIo {
     /// Domain endpoint → (server, resolution time), least recently sent first.
     resolved: LinkedHashMap<SocksAddr, (SocketAddr, Instant)>,
     last_sweep: Instant,
+    waiting: HashMap<SocksAddr, Waiting>,
+    lookups: FuturesUnordered<Lookup>,
+    /// Names in `waiting` whose server was found.
+    found: VecDeque<SocksAddr>,
+    /// The task that receives, which also drives `lookups`.
+    receiver: AtomicWaker,
 }
 
 impl DirectUdpIo {
@@ -98,20 +106,20 @@ impl DirectUdpIo {
             ip_to_logical: HashMap::new(),
             resolved: LinkedHashMap::new(),
             last_sweep: Instant::now(),
+            waiting: HashMap::new(),
+            lookups: FuturesUnordered::new(),
+            found: VecDeque::new(),
+            receiver: AtomicWaker::new(),
         }
     }
 
     /// Looks up a server, of the other address family than `failed` if set.
-    fn spawn_resolve(
-        &self,
-        domain: String,
-        port: u16,
-        failed: Option<SocketAddr>,
-    ) -> JoinHandle<io::Result<SocketAddr>> {
+    fn look_up(&self, name: SocksAddr, failed: Option<SocketAddr>) {
+        let (domain, port) = (name.host(), name.port());
         let is_ipv6 = self.is_ipv6;
         let resolver = self.resolver.clone();
         let diagnostics = self.diagnostics.clone();
-        tokio::spawn(async move {
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let started = Instant::now();
             let result = async {
                 let lookup = async {
@@ -152,7 +160,12 @@ impl DirectUdpIo {
                 );
             }
             result
-        })
+        }));
+        self.lookups.push(Box::pin(async move {
+            let result = task.await.unwrap_or_else(|e| Err(io::Error::other(e)));
+            (name, result)
+        }));
+        self.receiver.wake();
     }
 
     fn cache_server(&mut self, name: SocksAddr, server: SocketAddr) {
@@ -172,117 +185,131 @@ impl DirectUdpIo {
         }
     }
 
-    /// Turns `out` into a lookup of the other address family if the first
-    /// server of its name is unreachable, or else returns `error`.
+    /// Whether `name` should move to the other address family, because its
+    /// first server `dst` is unreachable.
     ///
     /// A server that recently took a packet is kept: a flow may be using it.
-    fn retry_other_family(
+    fn try_other_family(
         &self,
-        out: &mut DirectOutgoing,
-        error: io::Error,
-    ) -> io::Result<()> {
-        if let DirectOutgoing::Ready {
-            pkt,
-            dst,
-            first: true,
-        } = out
-            && self.is_ipv6
+        name: &SocksAddr,
+        dst: SocketAddr,
+        error: &io::Error,
+    ) -> bool {
+        self.is_ipv6
             && matches!(
                 error.kind(),
                 io::ErrorKind::NetworkUnreachable
                     | io::ErrorKind::HostUnreachable
                     | io::ErrorKind::AddrNotAvailable
             )
-            && let SocksAddr::Domain(domain, port) = &pkt.dst_addr
-            && parse_ip_literal(domain).is_none()
+            && parse_ip_literal(&name.host()).is_none()
             && self
                 .ip_to_logical
-                .get(dst)
+                .get(&dst)
                 .is_none_or(|(_, expires)| *expires <= Instant::now())
-        {
-            let task = self.spawn_resolve(domain.clone(), *port, Some(*dst));
-            *out = DirectOutgoing::Resolving {
-                pkt: std::mem::take(pkt),
-                task,
-                failed: Some(error),
-            };
-            return Ok(());
-        }
-        Err(error)
     }
-}
 
-impl PacketIo for DirectUdpIo {
-    type Outgoing = DirectOutgoing;
+    /// Queues `pkt` until its name is looked up.
+    fn wait_for_dns(&mut self, pkt: UdpPacket) {
+        let total: usize = self.waiting.values().map(|w| w.packets.len()).sum();
+        let name = &pkt.dst_addr;
+        let queued = self.waiting.get(name).map(|w| w.packets.len());
+        if total >= MAX_WAITING || queued >= Some(MAX_WAITING_PER_NAME) {
+            debug!("too many udp packets wait for dns, dropping one to {name}");
+            return;
+        }
+        if queued.is_none() {
+            self.look_up(name.clone(), None);
+        }
+        let waiting = self.waiting.entry(name.clone()).or_default();
+        waiting.packets.push_back(pkt);
+    }
 
-    fn prepare(&mut self, pkt: UdpPacket) -> io::Result<DirectOutgoing> {
-        let now = Instant::now();
-        let sweep = now.duration_since(self.last_sweep) >= UDP_DOMAIN_MAP_TTL;
-        if sweep {
-            self.last_sweep = now;
-            self.ip_to_logical.retain(|_, (_, expires)| *expires > now);
-        }
-        // A name stays on its server for a TTL, then while the server replies.
-        let usable = |(server, at): &(SocketAddr, Instant)| {
-            now.duration_since(*at) < UDP_DOMAIN_MAP_TTL
-                || self
-                    .ip_to_logical
-                    .get(server)
-                    .is_some_and(|(_, expires)| *expires > now + UDP_DOMAIN_MAP_TTL)
-        };
-        if sweep {
-            self.resolved.retain(|_, entry| usable(entry));
-        }
-        Ok(match &pkt.dst_addr {
-            SocksAddr::Ip(addr) => DirectOutgoing::Ready {
-                dst: addr.to_canonical(),
-                pkt,
-                first: false,
-            },
-            SocksAddr::Domain(domain, port) => {
-                match self.resolved.to_back(&pkt.dst_addr).copied().filter(usable) {
-                    Some((dst, _)) => DirectOutgoing::Ready {
-                        dst,
-                        pkt,
-                        first: false,
-                    },
-                    None => DirectOutgoing::Resolving {
-                        task: self.spawn_resolve(domain.clone(), *port, None),
-                        pkt,
-                        failed: None,
-                    },
+    /// Takes the results of lookups and sends the packets that waited for them.
+    fn poll_waiting(&mut self, cx: &mut Context<'_>) {
+        self.receiver.register(cx.waker());
+        while let Poll::Ready(Some((name, result))) =
+            self.lookups.poll_next_unpin(cx)
+        {
+            let Some(waiting) = self.waiting.get_mut(&name) else {
+                continue;
+            };
+            let failed = waiting.failed.take();
+            match result {
+                Ok(server) => {
+                    waiting.server = Some(server);
+                    waiting.first = failed.is_none();
+                    // Cached even if unreachable, so that later packets fail at
+                    // once instead of waiting for DNS.
+                    if waiting.first {
+                        self.cache_server(name.clone(), server);
+                    }
+                    self.found.push_back(name);
+                }
+                Err(e) => {
+                    let e = failed.unwrap_or(e);
+                    warn!("dropping udp packets to {name}: {e}");
+                    self.waiting.remove(&name);
                 }
             }
-        })
+        }
+        while let Some(name) = self.found.pop_front() {
+            let Some(mut waiting) = self.waiting.remove(&name) else {
+                continue;
+            };
+            let sent = self.poll_send_waiting(cx, &name, &mut waiting);
+            if !waiting.packets.is_empty() {
+                self.waiting.insert(name.clone(), waiting);
+            }
+            if sent.is_pending() {
+                self.found.push_front(name);
+                return;
+            }
+        }
     }
 
-    fn poll_send(
+    /// Ready with packets left if they wait for another lookup.
+    fn poll_send_waiting(
         &mut self,
         cx: &mut Context<'_>,
-        out: &mut DirectOutgoing,
-    ) -> Poll<io::Result<()>> {
-        if let DirectOutgoing::Resolving { pkt, task, failed } = out {
-            let dst = match ready!(Pin::new(task).poll(cx)) {
-                Ok(Ok(dst)) => dst,
-                Ok(Err(e)) => return Poll::Ready(Err(failed.take().unwrap_or(e))),
-                Err(e) => return Poll::Ready(Err(io::Error::other(e))),
-            };
-            let first = failed.is_none();
-            // Cached even if unreachable, so that later packets fail at once
-            // instead of waiting for DNS.
-            if first {
-                self.cache_server(pkt.dst_addr.clone(), dst);
+        name: &SocksAddr,
+        waiting: &mut Waiting,
+    ) -> Poll<()> {
+        while let Some(server) = waiting.server
+            && let Some(pkt) = waiting.packets.front_mut()
+        {
+            if let Err(e) = ready!(self.poll_send_to(cx, pkt, server)) {
+                if waiting.first && self.try_other_family(name, server, &e) {
+                    self.look_up_other_family(name, server, waiting, e);
+                    break;
+                }
+                warn!("failed to send udp packet to {name}: {e}");
             }
-            *out = DirectOutgoing::Ready {
-                pkt: std::mem::take(pkt),
-                dst,
-                first,
-            };
+            waiting.first = false;
+            waiting.packets.pop_front();
         }
-        let DirectOutgoing::Ready { pkt, dst, .. } = out else {
-            unreachable!("resolved above");
-        };
-        let dst = *dst;
+        Poll::Ready(())
+    }
+
+    fn look_up_other_family(
+        &self,
+        name: &SocksAddr,
+        server: SocketAddr,
+        waiting: &mut Waiting,
+        error: io::Error,
+    ) {
+        waiting.server = None;
+        waiting.failed = Some(error);
+        self.look_up(name.clone(), Some(server));
+    }
+
+    /// Takes the address of `pkt` once it is sent.
+    fn poll_send_to(
+        &mut self,
+        cx: &mut Context<'_>,
+        pkt: &mut UdpPacket,
+        dst: SocketAddr,
+    ) -> Poll<io::Result<()>> {
         // A dual-stack AF_INET6 socket needs IPv4 destinations as
         // IPv4-mapped addresses, or sendto fails with EINVAL.
         let send_dst =
@@ -292,14 +319,7 @@ impl PacketIo for DirectUdpIo {
                 ),
                 _ => dst,
             };
-        let n = match ready!(self.socket.poll_send_to(cx, &pkt.data, send_dst)) {
-            Ok(n) => n,
-            Err(e) => {
-                self.retry_other_family(out, e)?;
-                // Recurses once at most: the next server is not `first`.
-                return self.poll_send(cx, out);
-            }
-        };
+        let n = ready!(self.socket.poll_send_to(cx, &pkt.data, send_dst))?;
 
         // The other family replaces the first server only once it works. If
         // both fail, the name recovers together with its first server.
@@ -318,8 +338,63 @@ impl PacketIo for DirectUdpIo {
             .insert(dst, (std::mem::take(&mut pkt.dst_addr), expires));
         Poll::Ready(check_sent(n, pkt.data.len()))
     }
+}
+
+impl PacketIo for DirectUdpIo {
+    /// The packet and its server, or `None` if it waits for DNS.
+    type Outgoing = Option<(UdpPacket, SocketAddr)>;
+
+    fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
+        let now = Instant::now();
+        let sweep = now.duration_since(self.last_sweep) >= UDP_DOMAIN_MAP_TTL;
+        if sweep {
+            self.last_sweep = now;
+            self.ip_to_logical.retain(|_, (_, expires)| *expires > now);
+        }
+        // A name stays on its server for a TTL, then while the server replies.
+        let usable = |(server, at): &(SocketAddr, Instant)| {
+            now.duration_since(*at) < UDP_DOMAIN_MAP_TTL
+                || self
+                    .ip_to_logical
+                    .get(server)
+                    .is_some_and(|(_, expires)| *expires > now + UDP_DOMAIN_MAP_TTL)
+        };
+        if sweep {
+            self.resolved.retain(|_, entry| usable(entry));
+        }
+        let server = match &pkt.dst_addr {
+            SocksAddr::Ip(addr) => Some(addr.to_canonical()),
+            // Stays behind the packets that wait already.
+            name if self.waiting.contains_key(name) => None,
+            name => self
+                .resolved
+                .to_back(name)
+                .copied()
+                .filter(usable)
+                .map(|(server, _)| server),
+        };
+        Ok(match server {
+            Some(server) => Some((pkt, server)),
+            None => {
+                self.wait_for_dns(pkt);
+                None
+            }
+        })
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut Self::Outgoing,
+    ) -> Poll<io::Result<()>> {
+        match out {
+            Some((pkt, server)) => self.poll_send_to(cx, pkt, *server),
+            None => Poll::Ready(Ok(())),
+        }
+    }
 
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {
+        self.poll_waiting(cx);
         let mut buf = ReadBuf::new(&mut self.recv_buf);
         // Dual-stack sockets report IPv4 senders as ::ffff:x.x.x.x;
         // canonicalize so ip_to_logical lookups match.
@@ -513,10 +588,9 @@ mod tests {
         dst: &SocksAddr,
         server: Option<SocketAddr>,
     ) -> bool {
-        io.prepare(packet(dst)).is_ok_and(|out| match out {
-            DirectOutgoing::Ready { dst, .. } => server == Some(dst),
-            DirectOutgoing::Resolving { .. } => server.is_none(),
-        })
+        let cached = io.prepare(packet(dst));
+        io.waiting.clear();
+        cached.is_ok_and(|out| out.map(|(_, server)| server) == server)
     }
 
     /// Deliver one reply from `peer` and return its logical source.
@@ -555,7 +629,7 @@ mod tests {
             let route = (names[1].clone(), start + route_ttl);
             datagram.io.ip_to_logical.insert(addr, route);
             for name in &names {
-                datagram.send(packet(name)).await?;
+                send_now(&mut datagram, packet(name)).await?;
                 datagram.io.resolved.insert(name.clone(), (addr, expired));
             }
             for name in &names {
@@ -580,21 +654,41 @@ mod tests {
         Ok(())
     }
 
-    /// Send `pkt` as if DNS had just returned `server` and the system had no
-    /// route to it. Which real addresses have no route depends on the host.
-    async fn send_unreachable(
-        io: &mut DirectUdpIo,
+    /// Waits for `datagram` to look up and send everything.
+    async fn send_waiting(datagram: &mut PacketDatagram<DirectUdpIo>) {
+        std::future::poll_fn(|cx| {
+            datagram.io.poll_waiting(cx);
+            if datagram.io.waiting.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    async fn send_now(
+        datagram: &mut PacketDatagram<DirectUdpIo>,
         pkt: UdpPacket,
-        server: SocketAddr,
     ) -> io::Result<()> {
-        io.cache_server(pkt.dst_addr.clone(), server);
-        let mut out = DirectOutgoing::Ready {
-            pkt,
-            dst: server,
-            first: true,
+        datagram.send(pkt).await?;
+        send_waiting(datagram).await;
+        Ok(())
+    }
+
+    /// Queue `pkt` as if DNS had just returned `server` and the system had no
+    /// route to it. Which real addresses have no route depends on the host.
+    fn send_unreachable(io: &mut DirectUdpIo, pkt: UdpPacket, server: SocketAddr) {
+        let name = pkt.dst_addr.clone();
+        io.cache_server(name.clone(), server);
+        let error = io::ErrorKind::NetworkUnreachable.into();
+        assert!(io.try_other_family(&name, server, &error));
+        let mut waiting = Waiting {
+            packets: [pkt].into(),
+            ..Default::default()
         };
-        io.retry_other_family(&mut out, io::ErrorKind::NetworkUnreachable.into())?;
-        std::future::poll_fn(|cx| io.poll_send(cx, &mut out)).await
+        io.look_up_other_family(&name, server, &mut waiting, error);
+        io.waiting.insert(name, waiting);
     }
 
     #[tokio::test]
@@ -622,7 +716,8 @@ mod tests {
             let server = peer.local_addr()?;
             let name = SocksAddr::Domain("a.test".into(), server.port());
             let bad = SocketAddr::new(bad.parse()?, server.port());
-            send_unreachable(&mut datagram.io, packet(&name), bad).await?;
+            send_unreachable(&mut datagram.io, packet(&name), bad);
+            send_waiting(&mut datagram).await;
 
             let wait = Duration::from_secs(2);
             let mut buf = [0; 16];
@@ -642,7 +737,6 @@ mod tests {
     #[tokio::test]
     async fn name_without_a_usable_server_is_not_looked_up_again()
     -> anyhow::Result<()> {
-        let kind = io::ErrorKind::NetworkUnreachable;
         for found in [true, false] {
             let mut resolver = MockClashResolver::new();
             resolver
@@ -656,8 +750,9 @@ mod tests {
                     }
                 });
             let udp = UdpSocket::bind("127.0.0.1:0").await?;
-            let mut io = DirectUdpIo::new(udp, Arc::new(resolver));
-            io.is_ipv6 = true;
+            let mut datagram =
+                PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
+            datagram.io.is_ipv6 = true;
             let name = SocksAddr::Domain("a.test".into(), 443);
             let first: SocketAddr = "[2001:db8::1]:443".parse()?;
             // Too large to send, so the other family fails too.
@@ -665,22 +760,13 @@ mod tests {
                 data: vec![0; 65536],
                 ..packet(&name)
             };
-            let result = send_unreachable(&mut io, oversized, first).await;
-            assert!(result.is_err());
-            if !found {
-                assert_eq!(result.map_err(|e| e.kind()), Err(kind));
-            }
+            send_unreachable(&mut datagram.io, oversized, first);
+            send_waiting(&mut datagram).await;
             // Only a successful lookup of the other family is recorded.
-            let stages = io.diagnostics.snapshot();
+            let stages = datagram.io.diagnostics.snapshot();
             assert_eq!(stages.len(), usize::from(found));
             assert!(stages.iter().all(|stage| stage.error.is_none()));
-
-            for _ in 0..3 {
-                assert!(cached_as(&mut io, &name, Some(first)));
-                let mut out = io.prepare(packet(&name))?;
-                let result = io.retry_other_family(&mut out, kind.into());
-                assert_eq!(result.map_err(|e| e.kind()), Err(kind));
-            }
+            assert!(cached_as(&mut datagram.io, &name, Some(first)));
         }
         Ok(())
     }
@@ -690,7 +776,7 @@ mod tests {
         let mut datagram = make_datagram().await;
         let (peer, replied) = bind_peer().await?;
         let name = SocksAddr::Domain("a.test".into(), replied.port());
-        datagram.send(packet(&name)).await?;
+        send_now(&mut datagram, packet(&name)).await?;
         assert_eq!(reply(&peer, &mut datagram).await?, name);
 
         datagram.io.is_ipv6 = true;
@@ -710,13 +796,8 @@ mod tests {
                 io::ErrorKind::PermissionDenied,
             ),
         ] {
-            let mut out = DirectOutgoing::Ready {
-                pkt: packet(&dst_addr),
-                dst,
-                first: true,
-            };
-            let result = datagram.io.retry_other_family(&mut out, kind.into());
-            assert_eq!(result.map_err(|e| e.kind()), Err(kind), "{dst_addr}");
+            let moves = datagram.io.try_other_family(&dst_addr, dst, &kind.into());
+            assert!(!moves, "{dst_addr}");
         }
         Ok(())
     }
@@ -750,7 +831,7 @@ mod tests {
         let server = peer.local_addr()?;
         let name = SocksAddr::Domain("a.test".into(), server.port());
         for _ in 0..2 {
-            datagram.send(packet(&name)).await?;
+            send_now(&mut datagram, packet(&name)).await?;
             assert_eq!(reply(&peer, &mut datagram).await?, name);
         }
         assert!(cached_as(&mut datagram.io, &name, Some(server)));
@@ -764,7 +845,7 @@ mod tests {
         let name = |i| SocksAddr::Domain(format!("{i}.test"), server.port());
         let now = Instant::now();
         // The names share a replying server with an IP destination.
-        datagram.send(packet(&server.into())).await?;
+        send_now(&mut datagram, packet(&server.into())).await?;
         assert_eq!(reply(&peer, &mut datagram).await?, SocksAddr::Ip(server));
         for i in 0..MAX_NAMES_PER_SERVER {
             datagram.io.resolved.insert(name(i), (server, now));
@@ -776,7 +857,7 @@ mod tests {
         // The first new name fits, as name 3 is now on the other server. The
         // second one is over this server's limit.
         for added in [MAX_NAMES_PER_SERVER, MAX_NAMES_PER_SERVER + 1] {
-            datagram.send(packet(&name(added))).await?;
+            send_now(&mut datagram, packet(&name(added))).await?;
             assert_eq!(datagram.io.resolved.len(), MAX_NAMES_PER_SERVER + 1);
         }
         // Only this server's least recently sent name is gone.
@@ -798,7 +879,7 @@ mod tests {
         let (new, new_addr) = bind_peer().await?;
         let oldest_name = SocksAddr::Domain("a.test".into(), oldest_addr.port());
         let new_name = SocksAddr::Domain("a.test".into(), new_addr.port());
-        datagram.send(packet(&oldest_name)).await?;
+        send_now(&mut datagram, packet(&oldest_name)).await?;
         assert_eq!(reply(&oldest, &mut datagram).await?, oldest_name);
 
         // The state a send and a reply leave for 255 more servers.
@@ -811,7 +892,7 @@ mod tests {
             datagram.io.ip_to_logical.insert(server, route);
         }
 
-        datagram.send(packet(&new_name)).await?;
+        send_now(&mut datagram, packet(&new_name)).await?;
         assert!(cached_as(&mut datagram.io, &oldest_name, Some(oldest_addr)));
         for (peer, name) in [(oldest, oldest_name), (new, new_name)] {
             assert_eq!(reply(&peer, &mut datagram).await?, name);
@@ -828,7 +909,7 @@ mod tests {
         let mut datagram = make_datagram().await;
         let (peer, addr) = bind_peer().await?;
         let replying = SocksAddr::Domain("a.test".into(), addr.port());
-        datagram.send(packet(&replying)).await?;
+        send_now(&mut datagram, packet(&replying)).await?;
         assert_eq!(reply(&peer, &mut datagram).await?, replying);
         // DNS succeeds, but the packet is too large to send.
         let unsent = SocksAddr::Domain("b.test".into(), addr.port() ^ 1);
@@ -836,7 +917,7 @@ mod tests {
             data: vec![0; 65536],
             ..packet(&unsent)
         };
-        assert!(datagram.send(oversized).await.is_err());
+        send_now(&mut datagram, oversized).await?;
         assert!(datagram.io.resolved.contains_key(&unsent));
 
         for (_, at) in datagram.io.resolved.values_mut() {
@@ -876,16 +957,8 @@ mod tests {
         let echo_port = spawn_echo_server().await;
 
         let bad = SocksAddr::Domain("nx.test".to_owned(), echo_port);
-        assert!(
-            datagram
-                .send(UdpPacket {
-                    data: b"lost".to_vec(),
-                    dst_addr: bad,
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-        );
+        assert!(datagram.send(packet(&bad)).await.is_ok());
+        send_waiting(&mut datagram).await;
         // A failed first lookup is a DNS failure.
         let stages = datagram.io.diagnostics.snapshot();
         assert_eq!(stages.len(), 1);
@@ -910,51 +983,72 @@ mod tests {
         assert_eq!(pkt.src_addr, good);
     }
 
-    /// When DNS resolution fails, `poll_flush` must return an error and leave
-    /// `Resolving` so that a subsequent `send` can start a fresh DNS query
-    /// without panicking with "JoinHandle polled after completion".
     #[tokio::test]
-    async fn test_dns_failure_does_not_panic_on_retry() {
+    async fn packets_wait_for_one_lookup_in_order() -> anyhow::Result<()> {
+        let (peer, addr) = bind_peer().await?;
+        let name = SocksAddr::Domain("a.test".into(), addr.port());
         let mut resolver = MockClashResolver::new();
-        // First call: resolution fails.
-        // Second call (after retry): resolution succeeds.
-        let mut call_count = 0u8;
-        resolver.expect_resolve_v4().returning(move |_, _| {
-            call_count += 1;
-            if call_count == 1 {
-                Err(crate::app::dns::DnsError::NoNameserver)
-            } else {
-                Ok(vec![Ipv4Addr::LOCALHOST])
-            }
-        });
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut lookups = 0;
+        // The first lookup fails. Its packets are gone, and the next one is a
+        // new start.
+        resolver
+            .expect_resolve_v4()
+            .times(2)
+            .returning(move |_, _| {
+                lookups += 1;
+                if lookups == 1 {
+                    Err(crate::app::dns::DnsError::NoNameserver)
+                } else {
+                    Ok(vec![Ipv4Addr::LOCALHOST])
+                }
+            });
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
-
-        let echo_port = spawn_echo_server().await;
-        let dst = SocksAddr::Domain("fail.test".to_owned(), echo_port);
-
-        // First send: DNS fails — must return Err, not panic.
-        let result = datagram
-            .send(UdpPacket {
-                data: b"hello".to_vec(),
-                dst_addr: dst.clone(),
-                ..Default::default()
-            })
-            .await;
-        assert!(result.is_err(), "expected error on DNS failure");
-
-        // Second send (same destination): DNS succeeds — must NOT panic.
-        datagram
-            .send(UdpPacket {
-                data: b"hello again".to_vec(),
-                dst_addr: dst.clone(),
-                ..Default::default()
-            })
-            .await
-            .expect("second send must succeed after DNS recovers");
+        for round in 0..2u8 {
+            for i in 0..3 {
+                let data = vec![round, i];
+                datagram
+                    .send(UdpPacket {
+                        data,
+                        ..packet(&name)
+                    })
+                    .await?;
+            }
+            send_waiting(&mut datagram).await;
+        }
+        for i in 0..3 {
+            let mut buf = [0; 16];
+            let n =
+                tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf))
+                    .await??;
+            assert_eq!(buf[..n], [1, i]);
+        }
+        Ok(())
     }
-    /// inbound packets to the outbound socket and they are forwarded.
+
+    #[tokio::test]
+    async fn waiting_packets_are_bounded() -> anyhow::Result<()> {
+        let mut datagram = make_datagram().await;
+        let name = |i| SocksAddr::Domain(format!("{i}.test"), 443);
+        // Nothing receives, so the lookups have no effect yet.
+        for _ in 0..=MAX_WAITING_PER_NAME {
+            datagram.send(packet(&name(0))).await?;
+        }
+        assert_eq!(
+            datagram.io.waiting[&name(0)].packets.len(),
+            MAX_WAITING_PER_NAME
+        );
+        for i in 1..=MAX_WAITING {
+            datagram.send(packet(&name(i))).await?;
+        }
+        let names = MAX_WAITING - MAX_WAITING_PER_NAME + 1;
+        assert_eq!(datagram.io.waiting.len(), names);
+        assert_eq!(datagram.io.lookups.len(), names);
+        Ok(())
+    }
+
+    /// Full-cone NAT: anyone may send to the outbound socket.
     /// The src_addr of an unsolicited packet falls back to the raw IP.
     #[tokio::test]
     async fn test_full_cone_unsolicited_inbound_accepted() {

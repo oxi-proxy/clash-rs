@@ -11,7 +11,7 @@ use crate::{
     app::dns::{DnsError, ThreadSafeDNSResolver},
     common::errors::ProxyError,
     proxy::{
-        Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
+        AnyDatagram, Connected, ConnectedDatagram, ConnectedStream, OutboundHandler,
         datagram::PacketDatagram,
         direct::datagram::DirectUdpIo,
         utils::{new_tcp_stream_happy_eyeballs, new_udp_socket},
@@ -156,14 +156,13 @@ impl OutboundHandler for Handler {
             && sess.destination.ip().is_some_and(|ip| ip.is_loopback());
         let iface = sess.iface.as_ref().filter(|_| !to_loopback);
         let udp = new_udp_socket(None, iface, sess.so_mark, None).await?;
-        Ok(Connected::new(
+        let io: AnyDatagram =
             Box::new(PacketDatagram::new(DirectUdpIo::with_diagnostics(
                 udp,
                 resolver,
                 sess.connect_diagnostics.clone(),
-            ))),
-            self,
-        ))
+            )));
+        Ok(Connected::new(io, self).with_real_sources())
     }
 
     async fn support_connector(&self) -> ConnectorType {
