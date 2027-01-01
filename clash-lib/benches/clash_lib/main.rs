@@ -1,7 +1,11 @@
 mod config;
 mod geosite;
+mod lookup;
+mod netstack;
+mod protocols;
 mod proxy_quality;
 mod router;
+mod runtime;
 mod vmess;
 
 use std::fmt::Display;

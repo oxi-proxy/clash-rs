@@ -97,7 +97,9 @@ impl UniqueHandlers {
     }
 }
 
-async fn get_providers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub(crate) async fn get_providers(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
     let outbound_manager = state.outbound_manager();
     let mut provider_rows = Vec::new();
     let mut unique = UniqueHandlers::new();

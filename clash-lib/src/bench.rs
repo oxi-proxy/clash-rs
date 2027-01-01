@@ -201,7 +201,6 @@ pub struct ProxyQualityBench {
     stats: ProxyQualityStats,
     proxies: Vec<(ProxyName, OutboundType)>,
     run: u64,
-    oldest_id: Uuid,
     sample_capacity: usize,
 }
 
@@ -215,7 +214,6 @@ impl ProxyQualityBench {
             OutboundType::Shadowsocks,
         )];
         let sample_capacity = stats.report(|_| HashMap::new()).sample_capacity;
-        let oldest_id = Uuid::from_u128(1);
         for index in 0..sample_capacity {
             stats.record(
                 run,
@@ -229,7 +227,6 @@ impl ProxyQualityBench {
             stats,
             proxies,
             run,
-            oldest_id,
             sample_capacity,
         }
     }
@@ -238,11 +235,21 @@ impl ProxyQualityBench {
         self.sample_capacity
     }
 
-    pub fn record_first_response_oldest(&self) {
+    pub fn record(&self, id: u128) {
+        self.stats.record(
+            self.run,
+            &self.proxies,
+            Uuid::from_u128(id),
+            Some(1.0),
+            true,
+        );
+    }
+
+    pub fn record_first_response(&self, id: u128) {
         self.stats.record_first_response(
             self.run,
             &self.proxies,
-            self.oldest_id,
+            Uuid::from_u128(id),
             2.0,
         );
     }
@@ -253,6 +260,187 @@ impl ProxyQualityBench {
             .and_then(|(proxy, _)| self.stats.history(proxy, |_| HashMap::new()))
             .map_or(0, |history| history.samples.len())
     }
+}
+
+pub use crate::common::trie::StringTrie;
+
+pub async fn domain_rules() -> crate::Result<impl Fn(&str) -> bool> {
+    use crate::{
+        app::{
+            dns::RuleSets,
+            remote_content_manager::providers::rule_provider::{
+                RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+            },
+        },
+        config::def::RuleSetBehavior,
+    };
+    let provider: ThreadSafeRuleProvider =
+        Arc::new(RuleProviderImpl::new(RuleProviderOptions {
+            inline_rules: Some(
+                (0..1024).map(|i| format!("+.site{i}.example")).collect(),
+            ),
+            ..RuleProviderOptions::for_test("domains", RuleSetBehavior::Domain)
+        }));
+    provider.initialize().await?;
+    let rules = RuleSets::default();
+    let names = ["domains".to_owned()];
+    rules.bind(&HashMap::from([(names[0].clone(), provider.clone())]));
+    Ok(move |domain: &str| {
+        // The resolver holds weak references to providers.
+        let _keep_alive = &provider;
+        rules.matches(&names, domain)
+    })
+}
+
+pub struct RuntimeFixture {
+    state: Arc<crate::app::api::AppState>,
+    _cwd: tempfile::TempDir,
+}
+
+impl RuntimeFixture {
+    pub async fn new(yaml: String) -> crate::Result<Self> {
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let cfg = crate::Config::Str(yaml).try_parse()?;
+        let components =
+            crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+                .await?;
+        let state = Arc::new(crate::app::api::AppState {
+            log_source_tx: tokio::sync::broadcast::channel(1).0,
+            components: Arc::new(std::sync::RwLock::new(Arc::new(components))),
+            global: Arc::new(crate::GlobalState {
+                reload_tx: tokio::sync::mpsc::channel(1).0,
+                cwd: String::new(),
+                config_path: None,
+            }),
+            process: crate::app::process::ProcessControl::new(false, None),
+            closing: Default::default(),
+        });
+        Ok(Self { state, _cwd: cwd })
+    }
+
+    pub async fn providers(&self) -> axum::response::Response {
+        use axum::{extract::State, response::IntoResponse};
+        crate::app::api::handlers::provider::get_providers(State(self.state.clone()))
+            .await
+            .into_response()
+    }
+
+    /// Poll on an entered, idle current-thread runtime so spawned outbound
+    /// tasks cannot run or touch a socket before the session is dropped.
+    pub fn udp_dispatch(&self, warm: bool) -> impl FnMut() + use<> {
+        use crate::proxy::datagram::{ChannelDatagram, UdpPacket};
+        use std::task::{Context, Waker};
+        let (inbound, tx, _) = ChannelDatagram::channel(1);
+        let mut session =
+            Box::pin(self.state.components().dispatcher.datagram_session(
+                Session {
+                    network: crate::session::Network::Udp,
+                    ..Default::default()
+                },
+                Box::new(inbound),
+                Some("DIRECT".into()),
+            ));
+        let mut dispatch = move || {
+            let packet = UdpPacket::new(
+                vec![0; 512],
+                SocksAddr::Ip(([127, 0, 0, 1], 1234).into()),
+                SocksAddr::Ip(([192, 0, 2, 1], 443).into()),
+            );
+            assert!(tx.try_send(packet).is_ok());
+            assert!(
+                session
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_eq!(tx.capacity(), 1);
+        };
+        if warm {
+            dispatch();
+        }
+        dispatch
+    }
+}
+
+pub use crate::proxy::transport::{TLSOptions, TlsClient};
+
+pub fn grpc_encode(data: &[u8]) -> bytes::Bytes {
+    crate::proxy::transport::grpc::encode_buf(data)
+}
+
+pub fn salamander() -> impl Fn(&mut [u8]) {
+    let obfs = crate::proxy::hysteria2::salamander::SalamanderObfs::new(
+        b"benchmark-key".to_vec(),
+    );
+    move |data| obfs.obfs(b"12345678", data)
+}
+
+pub fn anytls_padding() -> impl Sized {
+    crate::proxy::anytls::default_padding()
+}
+
+pub fn shadowsocks_config() -> impl Fn() -> std::io::Result<()> {
+    use crate::proxy::shadowsocks::outbound::{Handler, HandlerOptions};
+    let handler = Handler::new(HandlerOptions {
+        name: ProxyName::new("ss", None),
+        common_opts: Default::default(),
+        server: "192.0.2.1".into(),
+        port: 443,
+        password: "benchmark-password".into(),
+        cipher: "aes-128-gcm".into(),
+        plugin: None,
+        udp: false,
+    });
+    move || {
+        std::hint::black_box(handler.server_config()?);
+        Ok(())
+    }
+}
+
+pub fn trojan_handshake() -> impl Fn() -> std::io::Result<()> {
+    use crate::proxy::trojan::{Handler, HandlerOptions};
+    let handler = Handler::new(HandlerOptions {
+        name: ProxyName::new("trojan", None),
+        common_opts: Default::default(),
+        server: "192.0.2.1".into(),
+        port: 443,
+        password: "benchmark-password".into(),
+        udp: false,
+        tls: None,
+        transport: None,
+    });
+    let session = Session {
+        destination: SocksAddr::Domain("example.org".into(), 443),
+        ..Default::default()
+    };
+    move || {
+        let (stream, _peer) = tokio::io::duplex(256);
+        futures::executor::block_on(handler.inner_proxy_stream(
+            Box::new(stream),
+            &session,
+            false,
+        ))?;
+        Ok(())
+    }
+}
+
+/// Leave the next h2 DATA frame entirely inside a gRPC payload.
+pub async fn grpc_continuation(
+    size: usize,
+) -> std::io::Result<impl tokio::io::AsyncRead + Unpin> {
+    use tokio::io::AsyncReadExt;
+    let (mut stream, _body, mut send) =
+        crate::proxy::transport::grpc::pair_with_status(http::StatusCode::OK)
+            .await?;
+    let wire = grpc_encode(&vec![42; size + 1]);
+    let split = wire.len() - size;
+    send.send_data(wire.slice(..split), false)
+        .map_err(std::io::Error::other)?;
+    send.send_data(wire.slice(split..), true)
+        .map_err(std::io::Error::other)?;
+    assert_eq!(stream.read_u8().await?, 42);
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -271,7 +459,7 @@ mod tests {
         assert!(!matcher.apply("unmatched.invalid"));
 
         let quality = ProxyQualityBench::full();
-        quality.record_first_response_oldest();
+        quality.record_first_response(1);
         assert_eq!(quality.history_len(), quality.sample_capacity());
         Ok(())
     }

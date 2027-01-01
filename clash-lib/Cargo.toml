@@ -28,12 +28,13 @@ tun = ["dep:oxi-tun"]
 redir = []
 zero_copy = []
 # Exposes the internals that `benches/` measure.
-bench = []
+bench = ["shadowsocks", "dep:watfaq-netstack", "watfaq-netstack/bench"]
 telemetry = ["tokio/tracing", "dep:console-subscriber", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]
 dashboard = ["dep:rust-embed"]
 mcp = ["dep:rmcp", "dep:schemars"]
 
 [dependencies]
+watfaq-netstack = { path = "../clash-netstack", optional = true }
 # Async
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["net", "codec", "io", "compat", "rt"] }

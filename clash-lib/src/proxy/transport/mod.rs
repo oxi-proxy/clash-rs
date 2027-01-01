@@ -1,4 +1,4 @@
-mod grpc;
+pub(crate) mod grpc;
 mod h2;
 pub(crate) mod message_io;
 mod reality;

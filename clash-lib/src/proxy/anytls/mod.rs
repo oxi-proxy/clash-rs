@@ -892,3 +892,8 @@ mod tests {
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
     }
 }
+
+#[cfg(feature = "bench")]
+pub(crate) fn default_padding() -> impl Sized {
+    CurrentPadding::default()
+}

@@ -22,7 +22,7 @@ thread_local! {
     static TX_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-struct SalamanderObfs {
+pub(crate) struct SalamanderObfs {
     base_hasher: Blake2b256,
 }
 

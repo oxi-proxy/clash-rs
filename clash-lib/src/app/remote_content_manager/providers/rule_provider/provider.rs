@@ -281,7 +281,7 @@ pub struct RuleProviderOptions {
     pub resolver: Option<ThreadSafeDNSResolver>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench"))]
 impl RuleProviderOptions {
     pub(crate) fn for_test(name: &str, behavior: RuleSetBehavior) -> Self {
         Self {

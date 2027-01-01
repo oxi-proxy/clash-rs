@@ -5,7 +5,7 @@
 mod codec;
 mod congestion;
 mod datagram;
-mod salamander;
+pub(crate) mod salamander;
 mod udp_hop;
 
 pub mod inbound;

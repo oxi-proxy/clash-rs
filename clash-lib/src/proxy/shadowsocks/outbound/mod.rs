@@ -88,7 +88,7 @@ impl Handler {
         ))))
     }
 
-    fn server_config(&self) -> Result<&ServerConfig, io::Error> {
+    pub(crate) fn server_config(&self) -> Result<&ServerConfig, io::Error> {
         if let Some(cfg) = self.server_cfg.get() {
             return Ok(cfg);
         }

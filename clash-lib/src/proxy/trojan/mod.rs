@@ -66,7 +66,7 @@ impl Handler {
 
     /// TCP: 0x01,
     /// UDP: 0x03,
-    async fn inner_proxy_stream(
+    pub(crate) async fn inner_proxy_stream(
         &self,
         mut s: AnyStream,
         sess: &Session,

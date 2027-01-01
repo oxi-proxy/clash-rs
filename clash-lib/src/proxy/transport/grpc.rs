@@ -244,7 +244,7 @@ impl Sink<Bytes> for GrpcSink {
 }
 
 /// Encode data to grpc + protobuf format.
-fn encode_buf(data: &[u8]) -> Bytes {
+pub(crate) fn encode_buf(data: &[u8]) -> Bytes {
     const PB_BUF_LEN: usize = 11;
     let mut pb_buf = [0u8; PB_BUF_LEN];
     let pb_len = {
@@ -366,6 +366,37 @@ fn next_payload(
         msg.payload = header.payload;
         msg.skip = header.skip;
     }
+}
+
+#[cfg(any(test, feature = "bench"))]
+pub(crate) async fn pair_with_status(
+    status: http::StatusCode,
+) -> io::Result<(AnyStream, RecvStream, SendStream<Bytes>)> {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = async move {
+        let mut conn = h2::server::handshake(server_io)
+            .await
+            .map_err(h2_io_error)?;
+        let (req, mut respond) = conn
+            .accept()
+            .await
+            .ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?
+            .map_err(h2_io_error)?;
+        let mut response = http::Response::new(());
+        *response.status_mut() = status;
+        let send = respond
+            .send_response(response, false)
+            .map_err(h2_io_error)?;
+        tokio::spawn(async move { while conn.accept().await.is_some() {} });
+        Ok::<_, io::Error>((req.into_body(), send))
+    };
+    let client = Client::new(
+        "example.com".into(),
+        http::uri::PathAndQuery::from_static("/x"),
+    );
+    let (stream, (body, send)) =
+        tokio::try_join!(client.proxy_stream(Box::new(client_io)), server)?;
+    Ok((stream, body, send))
 }
 
 #[cfg(test)]
@@ -498,29 +529,8 @@ mod tests {
 
     /// A client gRPC stream talking to an in-memory h2 server. Returns the
     /// stream and the server's request body and response sender.
-    async fn pair() -> (AnyStream, RecvStream, SendStream<Bytes>) {
+    async fn pair() -> io::Result<(AnyStream, RecvStream, SendStream<Bytes>)> {
         pair_with_status(http::StatusCode::OK).await
-    }
-
-    async fn pair_with_status(
-        status: http::StatusCode,
-    ) -> (AnyStream, RecvStream, SendStream<Bytes>) {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            let mut conn = h2::server::handshake(server_io).await.unwrap();
-            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let mut response = http::Response::new(());
-            *response.status_mut() = status;
-            let send = respond.send_response(response, false).unwrap();
-            tokio::spawn(async move { while conn.accept().await.is_some() {} });
-            (req.into_body(), send)
-        });
-        let stream = Client::new("example.com".into(), "/x".parse().unwrap())
-            .proxy_stream(Box::new(client_io))
-            .await
-            .unwrap();
-        let (body, send) = server.await.unwrap();
-        (stream, body, send)
     }
 
     async fn read_body(body: &mut RecvStream) -> Vec<u8> {
@@ -534,8 +544,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_trip_and_half_close() {
-        let (mut stream, mut body, mut send) = pair().await;
+    async fn round_trip_and_half_close() -> io::Result<()> {
+        let (mut stream, mut body, mut send) = pair().await?;
         let up = vec![3u8; 200 * 1024];
         let down = tokio::spawn(async move {
             let mut wire = BytesMut::new();
@@ -574,12 +584,13 @@ mod tests {
         let mut msg = MessageState::default();
         assert_eq!(drain(&mut wire, &mut msg), up);
         assert!(wire.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn non_ok_status_is_an_error() {
+    async fn non_ok_status_is_an_error() -> io::Result<()> {
         let (mut stream, _body, _send) =
-            pair_with_status(http::StatusCode::NOT_FOUND).await;
+            pair_with_status(http::StatusCode::NOT_FOUND).await?;
         let mut buf = [0u8; 1];
         let err =
             tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
@@ -587,11 +598,12 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
         assert_eq!(FailureReason::of(&err), FailureReason::ProtocolError);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn end_mid_message_is_an_error() {
-        let (mut stream, _body, mut send) = pair().await;
+    async fn end_mid_message_is_an_error() -> io::Result<()> {
+        let (mut stream, _body, mut send) = pair().await?;
         send.send_data(encode_buf(b"hello").slice(..8), true)
             .unwrap();
         let mut got = Vec::new();
@@ -603,11 +615,12 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reset_is_an_error_not_eof() {
-        let (mut stream, _body, mut send) = pair().await;
+    async fn reset_is_an_error_not_eof() -> io::Result<()> {
+        let (mut stream, _body, mut send) = pair().await?;
         send.send_reset(h2::Reason::INTERNAL_ERROR);
         let mut got = Vec::new();
         let err = tokio::time::timeout(
@@ -618,6 +631,7 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        Ok(())
     }
 
     #[test]
