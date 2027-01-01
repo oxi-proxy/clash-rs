@@ -339,7 +339,7 @@
   - -c
   - /config.json
 - name: tuic
-  image: ghcr.io/itsusinn/tuic-server@sha256:d39fbe3a5e8487eecbab1932260f2b3f4843ed1c1685f2099df5bd89d401cb54
+  image: ghcr.io/itsusinn/tuic-server@sha256:b49b4548649a37a3e564333a81bbdcb75b648a4f8cf24587076db31b562c06ec
   configs:
     /etc/tuic/config.json:
       server: 0.0.0.0:10002
