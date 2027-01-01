@@ -167,10 +167,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check if Rust files changed
+      - name: Check if Rust files or lint rules changed
         id: rust-changes
         run: |
-          if git diff --quiet HEAD^1 -- '*.rs'; then
+          if git diff --quiet HEAD^1 -- '*.rs' clippy.toml .github/clippy.toml .github/workflows/policy.yml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -190,17 +190,23 @@ jobs:
 
       - name: Run clippy unwrap/expect check on added lines
         if: steps.rust-changes.outputs.changed == 'true'
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/.github
         run: |
           set -euo pipefail
-          # Include tests in the diff check despite the workspace exceptions.
-          CLIPPY_CONF_DIR="$(mktemp -d)"
-          export CLIPPY_CONF_DIR
-          sed -E 's/^(allow-(unwrap|expect)-in-tests) = true$/\1 = false/' clippy.toml > "$CLIPPY_CONF_DIR/clippy.toml"
-          python3 -m venv "$RUNNER_TEMP/lint"
-          "$RUNNER_TEMP/lint/bin/pip" install tree-sitter==0.25.2 tree-sitter-rust==0.24.0
+          # disallowed_methods highlights the method name, including Type::method.
+          # Ignore generated calls where the span points to a macro or punctuation.
           cargo clippy --workspace --all-targets --no-deps --config=.github/docker-tests.toml --message-format=json -F plus -- \
-            --cap-lints=warn -A clippy::all -W clippy::unwrap_used -W clippy::expect_used \
-            | "$RUNNER_TEMP/lint/bin/python" .github/clippy_method.py \
+            --cap-lints=warn -A clippy::all -W clippy::disallowed_methods \
+            | jq -r '
+                select(.reason == "compiler-message") | .message
+                | select(.code.code == "clippy::disallowed_methods")
+                | .message as $msg | .spans[] | select(.is_primary and .expansion == null)
+                | select(.text[-1]
+                    | .text[.highlight_start-1:.highlight_end-1]
+                    | test("\\b(unwrap|expect)(_err)?$"))
+                | "\(.file_name):\(.line_end): warning: \($msg)"
+              ' \
             | sort -u \
             | reviewdog \
                 -efm="%f:%l: %t%*[^:]: %m" \
