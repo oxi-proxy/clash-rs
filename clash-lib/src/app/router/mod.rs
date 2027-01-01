@@ -20,9 +20,16 @@ use crate::{
     session::Session,
 };
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use hyper::Uri;
+use ip_network_table_deps_treebitmap::IpLookupTable;
 use rules::domain_regex::DomainRegex;
 use tracing::{error, info, trace, warn};
 
@@ -31,8 +38,177 @@ pub(crate) mod rules;
 use crate::app::{geodata::GeoDataLookup, mmdb::MmdbLookup};
 pub use rules::RuleMatcher;
 
+/// Minimum contiguous pure rules required to build an indexed batch instead
+/// of scanning linearly.
+const MIN_BATCH_SPAN: usize = 8;
+
+struct IpCidrBatch {
+    v4: IpLookupTable<Ipv4Addr, usize>,
+    v6: IpLookupTable<Ipv6Addr, usize>,
+}
+
+enum RuleStep {
+    Single(usize),
+    DomainBatch(HashMap<String, usize>),
+    SuffixBatch(HashMap<String, usize>),
+    IpCidrBatch(Box<IpCidrBatch>),
+}
+
+enum BatchKey {
+    Domain(String),
+    Suffix(String),
+    IpCidr(ipnet::IpNet),
+    Other,
+}
+
+fn classify_rule(rule: &RuleType) -> BatchKey {
+    match rule.kind() {
+        RuleKind::Domain { domain, .. } => {
+            BatchKey::Domain(domain.to_ascii_lowercase())
+        }
+        RuleKind::DomainSuffix { domain_suffix, .. }
+            if !domain_suffix.is_empty()
+                && !domain_suffix.starts_with('.')
+                && !domain_suffix.ends_with('.') =>
+        {
+            BatchKey::Suffix(domain_suffix.to_ascii_lowercase())
+        }
+        RuleKind::IpCidr { ipnet, .. } if rule.options().no_resolve => {
+            BatchKey::IpCidr(*ipnet)
+        }
+        _ => BatchKey::Other,
+    }
+}
+
+fn compile_rule_steps(rules: &[RuleType]) -> Vec<RuleStep> {
+    let tags: Vec<BatchKey> = rules.iter().map(classify_rule).collect();
+    let mut steps = Vec::with_capacity(rules.len().min(64));
+    let mut i = 0;
+
+    while i < tags.len() {
+        match &tags[i] {
+            BatchKey::Other => {
+                steps.push(RuleStep::Single(i));
+                i += 1;
+            }
+            BatchKey::Domain(_) => {
+                let start = i;
+                while i < tags.len() && matches!(tags[i], BatchKey::Domain(_)) {
+                    i += 1;
+                }
+                if i - start < MIN_BATCH_SPAN {
+                    steps.extend((start..i).map(RuleStep::Single));
+                } else {
+                    let mut map = HashMap::with_capacity(i - start);
+                    for (idx, tag) in tags[start..i].iter().enumerate() {
+                        if let BatchKey::Domain(dom) = tag {
+                            map.entry(dom.clone()).or_insert(start + idx);
+                        }
+                    }
+                    steps.push(RuleStep::DomainBatch(map));
+                }
+            }
+            BatchKey::Suffix(_) => {
+                let start = i;
+                while i < tags.len() && matches!(tags[i], BatchKey::Suffix(_)) {
+                    i += 1;
+                }
+                if i - start < MIN_BATCH_SPAN {
+                    steps.extend((start..i).map(RuleStep::Single));
+                } else {
+                    let mut map = HashMap::with_capacity(i - start);
+                    for (idx, tag) in tags[start..i].iter().enumerate() {
+                        if let BatchKey::Suffix(suf) = tag {
+                            map.entry(suf.clone()).or_insert(start + idx);
+                        }
+                    }
+                    steps.push(RuleStep::SuffixBatch(map));
+                }
+            }
+            BatchKey::IpCidr(_) => {
+                let start = i;
+                while i < tags.len() && matches!(tags[i], BatchKey::IpCidr(_)) {
+                    i += 1;
+                }
+                if i - start < MIN_BATCH_SPAN {
+                    steps.extend((start..i).map(RuleStep::Single));
+                } else {
+                    let mut v4 = IpLookupTable::new();
+                    let mut v6 = IpLookupTable::new();
+                    for (idx, tag) in tags[start..i].iter().enumerate() {
+                        if let BatchKey::IpCidr(net) = tag {
+                            let rule_idx = start + idx;
+                            match net {
+                                ipnet::IpNet::V4(n) => {
+                                    let addr = n.trunc().addr();
+                                    let mask = u32::from(n.prefix_len());
+                                    if v4.exact_match(addr, mask).is_none() {
+                                        v4.insert(addr, mask, rule_idx);
+                                    }
+                                }
+                                ipnet::IpNet::V6(n) => {
+                                    let addr = n.trunc().addr();
+                                    let mask = u32::from(n.prefix_len());
+                                    if v6.exact_match(addr, mask).is_none() {
+                                        v6.insert(addr, mask, rule_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    steps.push(RuleStep::IpCidrBatch(Box::new(IpCidrBatch {
+                        v4,
+                        v6,
+                    })));
+                }
+            }
+        }
+    }
+    steps
+}
+
+fn match_domain_batch(map: &HashMap<String, usize>, domain: &str) -> Option<usize> {
+    let mut stack = [0u8; 256];
+    if domain.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(domain.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&stack[..domain.len()]).ok()?;
+        map.get(lower).copied()
+    } else {
+        map.get(&domain.to_ascii_lowercase()).copied()
+    }
+}
+
+fn match_suffix_batch(map: &HashMap<String, usize>, domain: &str) -> Option<usize> {
+    let mut stack = [0u8; 256];
+    let owned;
+    let lower: &str = if domain.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(domain.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack[..domain.len()]).ok()?
+    } else {
+        owned = domain.to_ascii_lowercase();
+        &owned
+    };
+
+    let mut best = map.get(lower).copied();
+    let bytes = lower.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'.'
+            && idx + 1 < bytes.len()
+            && let Some(&rule_idx) = map.get(&lower[idx + 1..])
+        {
+            best = Some(best.map_or(rule_idx, |cur| cur.min(rule_idx)));
+        }
+    }
+    best
+}
+
 pub struct Router {
     rules: Vec<RuleEntry>,
+    steps: Vec<RuleStep>,
     dns_resolver: ThreadSafeDNSResolver,
 
     country_mmdb: Option<MmdbLookup>,
@@ -75,6 +251,8 @@ impl Router {
             cwd,
         )?;
 
+        let steps = compile_rule_steps(&rules);
+
         let rules = rules
             .into_iter()
             .map(|r| {
@@ -94,6 +272,7 @@ impl Router {
 
         Ok(Self {
             rules,
+            steps,
             dns_resolver,
 
             country_mmdb,
@@ -131,11 +310,84 @@ impl Router {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&RuleEntry>) {
-        let Some(index) = self.match_entries(sess, &self.rules).await else {
+        let Some(index) = self.match_compiled(sess).await else {
             return (MATCH, None);
         };
         let rule = &self.rules[index];
         (rule.matcher.target(), Some(rule))
+    }
+
+    async fn match_compiled(&self, sess: &mut Session) -> Option<usize> {
+        let mut resolve_attempted = false;
+        let mut process_attempted = false;
+        self.populate_geo(sess);
+
+        for step in &self.steps {
+            let matched = match step {
+                RuleStep::Single(index) => {
+                    let r = &self.rules[*index];
+                    if !resolve_attempted
+                        && r.matcher.should_resolve_ip()
+                        && let Some(domain) = sess.destination.domain()
+                    {
+                        resolve_attempted = true;
+                        if let Ok(Some(ip)) =
+                            self.dns_resolver.resolve(domain, false).await
+                            && sess
+                                .resolved_ip
+                                .replace(ip)
+                                .is_some_and(|old| old != ip)
+                        {
+                            sess.country = None;
+                            sess.country_codes = None;
+                            sess.asn = None;
+                            sess.asn_number = None;
+                        }
+                        self.populate_geo(sess);
+                    }
+                    if !process_attempted && r.matcher.should_find_process() {
+                        process_attempted = true;
+                        sess.process =
+                            rules::process::find_process(sess.source, sess.network)
+                                .await
+                                .map(Arc::new);
+                    }
+                    r.matcher.apply(sess).then_some(*index)
+                }
+                RuleStep::DomainBatch(map) => sess
+                    .destination
+                    .domain()
+                    .and_then(|domain| match_domain_batch(map, domain)),
+                RuleStep::SuffixBatch(map) => sess
+                    .destination
+                    .domain()
+                    .and_then(|domain| match_suffix_batch(map, domain)),
+                RuleStep::IpCidrBatch(batch) => sess
+                    .resolved_ip
+                    .or(sess.destination.ip())
+                    .and_then(|ip| match ip {
+                        IpAddr::V4(addr) => {
+                            batch.v4.matches(addr).map(|(_, _, &idx)| idx).min()
+                        }
+                        IpAddr::V6(addr) => {
+                            batch.v6.matches(addr).map(|(_, _, &idx)| idx).min()
+                        }
+                    }),
+            };
+
+            if let Some(index) = matched {
+                let r = &self.rules[index];
+                info!(
+                    "matched {} to target {}[{}]",
+                    &sess,
+                    r.matcher.target(),
+                    r.matcher.type_name()
+                );
+                return Some(index);
+            }
+        }
+
+        None
     }
 
     /// Preview a complete candidate rule list without changing the active
@@ -186,6 +438,7 @@ impl Router {
                 {
                     // These describe the previous address.
                     sess.country = None;
+                    sess.country_codes = None;
                     sess.asn = None;
                     sess.asn_number = None;
                 }
@@ -223,10 +476,9 @@ impl Router {
 
     /// Look up country code and ASN for an IP address.
     /// Uses `country_mmdb` for the ISO 3166-1 alpha-2 country code.
-    /// For ASN, preserves the original strategy: try
-    /// `asn_mmdb.lookup_country()` first (simplified/fast path, e.g.
-    /// Country.mmdb), fall back to `asn_mmdb.lookup_asn()` for the org
-    /// name.
+    /// For ASN, tries `asn_mmdb.lookup_asn()` first for the org name and AS
+    /// number, falling back to `asn_mmdb.lookup_country()` only when no ASN
+    /// record is present (e.g. Country.mmdb in the `asn_mmdb` slot).
     fn populate_geo_for_ip(
         ip: std::net::IpAddr,
         country_mmdb: &Option<MmdbLookup>,
@@ -245,6 +497,7 @@ impl Router {
                 Ok(country) => {
                     trace!("country for {} is {:?}", ip, country.codes);
                     sess.country = Some(country.display_code());
+                    sess.country_codes = Some(Arc::from(country.codes));
                 }
                 Err(e) => {
                     trace!("failed to lookup country for {}: {}", ip, e);
@@ -257,20 +510,19 @@ impl Router {
         {
             let asn = asn_mmdb.lookup_asn(ip);
             sess.asn_number = asn.as_ref().ok().and_then(|asn| asn.number);
-            // try simplified mmdb first (e.g. Country.mmdb doubles as a fast
-            // country-code lookup on the asn_mmdb slot)
-            if let Ok(country) = asn_mmdb.lookup_country(ip) {
-                sess.asn = Some(country.display_code());
-                return;
-            }
-            // fall back to full ASN lookup
             match asn {
-                Ok(asn) => {
+                Ok(asn) if !asn.asn_name.is_empty() => {
                     trace!("asn for {} is {:?}", ip, asn);
                     sess.asn = Some(asn.asn_name);
                 }
-                Err(e) => {
-                    trace!("failed to lookup ASN for {}: {}", ip, e);
+                Ok(_) | Err(_) => {
+                    // Fall back to country-code lookup when Country.mmdb is
+                    // configured in the asn_mmdb slot.
+                    if let Ok(country) = asn_mmdb.lookup_country(ip) {
+                        sess.asn = Some(country.display_code());
+                    } else if let Err(e) = asn {
+                        trace!("failed to lookup ASN for {}: {}", ip, e);
+                    }
                 }
             }
         }
@@ -1339,6 +1591,156 @@ mod tests {
         });
         let err = build_err(vec![], HashMap::from([("bad".to_owned(), provider)]));
         assert!(err.contains("rule provider bad: invalid url"), "{err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compiled_batches_match_linear_first_match_order() -> anyhow::Result<()>
+    {
+        use std::collections::HashMap;
+
+        let mut raw_rules = vec![
+            // Contiguous DOMAIN run (>= 8) with duplicate and mixed case.
+            "DOMAIN,Alpha.Test,FIRST",
+            "DOMAIN,alpha.test,SECOND",
+            "DOMAIN,d2.test,P2",
+            "DOMAIN,d3.test,P3",
+            "DOMAIN,d4.test,P4",
+            "DOMAIN,d5.test,P5",
+            "DOMAIN,d6.test,P6",
+            "DOMAIN,d7.test,P7",
+            "DOMAIN,d8.test,P8",
+            // Contiguous DOMAIN-SUFFIX run (>= 8) with overlapping rules.
+            "DOMAIN-SUFFIX,google.com,G_BROAD",
+            "DOMAIN-SUFFIX,mail.google.com,G_NARROW",
+            "DOMAIN-SUFFIX,a.b.net,NET_A_B",
+            "DOMAIN-SUFFIX,net,NET_TLD",
+            "DOMAIN-SUFFIX,b.net,NET_B",
+            "DOMAIN-SUFFIX,s5.org,S5",
+            "DOMAIN-SUFFIX,s6.org,S6",
+            "DOMAIN-SUFFIX,s7.org,S7",
+            "DOMAIN-SUFFIX,s8.org,S8",
+            // Contiguous IP-CIDR,no-resolve run (>= 8) incl. Case C nesting.
+            "IP-CIDR,10.0.0.0/24,CIDR_24,no-resolve",
+            "IP-CIDR,10.0.0.0/8,CIDR_8,no-resolve",
+            "IP-CIDR,10.0.0.0/16,CIDR_16,no-resolve",
+            "IP-CIDR,10.0.0.0/24,CIDR_24_DUP,no-resolve",
+            "IP-CIDR,2001:db8::/48,V6_48,no-resolve",
+            "IP-CIDR,2001:db8::/32,V6_32,no-resolve",
+            "IP-CIDR,172.16.0.0/16,C7,no-resolve",
+            "IP-CIDR,172.17.0.0/16,C8,no-resolve",
+            "IP-CIDR,172.18.0.0/16,C9,no-resolve",
+            "MATCH,FALLBACK",
+        ];
+        let rules: Vec<RuleType> = raw_rules
+            .drain(..)
+            .map(|r| r.parse())
+            .collect::<Result<_, _>>()?;
+
+        let router = super::Router::new(
+            rules,
+            HashMap::new(),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )?;
+        assert!(
+            router
+                .steps
+                .iter()
+                .any(|s| matches!(s, super::RuleStep::DomainBatch(_)))
+        );
+        assert!(
+            router
+                .steps
+                .iter()
+                .any(|s| matches!(s, super::RuleStep::SuffixBatch(_)))
+        );
+        assert!(
+            router
+                .steps
+                .iter()
+                .any(|s| matches!(s, super::RuleStep::IpCidrBatch(_)))
+        );
+
+        let probes = [
+            "alpha.test:443",
+            "ALPHA.TEST:443",
+            "mail.google.com:443",
+            "x.a.b.net:443",
+            "x.b.net:443",
+            "other.net:443",
+            "notgoogle.com:443",
+            "10.0.0.5:443",
+            "10.0.1.5:443",
+            "10.5.0.5:443",
+            "[2001:db8::1]:443",
+            "[2001:db8:1::1]:443",
+            "198.51.100.1:443",
+        ];
+        for dest in probes {
+            let mut s1 = Session {
+                destination: dest.parse()?,
+                ..Default::default()
+            };
+            let mut s2 = s1.clone();
+            let compiled = router.match_compiled(&mut s1).await;
+            let linear = router.match_entries(&mut s2, &router.rules).await;
+            assert_eq!(compiled, linear, "mismatch for {dest}");
+        }
+
+        // Spot-check exact Case C winners.
+        let mut s = Session {
+            destination: "10.0.1.5:443".parse()?,
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut s).await.0, "CIDR_8");
+        let mut s = Session {
+            destination: "10.0.0.5:443".parse()?,
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut s).await.0, "CIDR_24");
+        let mut s = Session {
+            destination: "x.b.net:443".parse()?,
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut s).await.0, "NET_TLD");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn geoip_rules_reuse_cached_country_codes() -> anyhow::Result<()> {
+        use crate::app::mmdb::{MmdbLookup, MockMmdbLookupTrait};
+        use std::collections::HashMap;
+
+        let mut mmdb = MockMmdbLookupTrait::new();
+        mmdb.expect_lookup_country().times(1).returning(|_| {
+            Ok(crate::app::mmdb::MmdbLookupCountry {
+                codes: vec!["TELEGRAM".to_owned(), "NL".to_owned()],
+            })
+        });
+        let router = super::Router::new(
+            vec![
+                "GEOIP,CN,DIRECT".parse()?,
+                "GEOIP,US,US_PROXY".parse()?,
+                "GEOIP,TELEGRAM,TG_PROXY".parse()?,
+                "MATCH,FALLBACK".parse()?,
+            ],
+            HashMap::new(),
+            Arc::new(MockClashResolver::new()),
+            Some(Arc::new(mmdb) as MmdbLookup),
+            None,
+            None,
+            String::new(),
+        )?;
+        let mut sess = Session {
+            destination: "149.154.167.99:443".parse()?,
+            ..Default::default()
+        };
+        assert_eq!(router.match_route(&mut sess).await.0, "TG_PROXY");
+        assert_eq!(sess.country.as_deref(), Some("NL"));
         Ok(())
     }
 }

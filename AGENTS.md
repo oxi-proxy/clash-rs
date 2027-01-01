@@ -16,6 +16,16 @@ cargo clippy --workspace --all-targets -F plus,naive-static,naive-download
 cargo test --workspace -F plus,naive-static,naive-download
 ```
 
+## Benchmarks
+
+CPU-bound micro-benchmarks live in `clash-lib/benches/` (divan). CI runs them with [CodSpeed](https://codspeed.io) on every PR and on `master`.
+```bash
+cargo install cargo-codspeed --locked
+cargo codspeed build -p clash-lib --bench clash_lib --no-default-features --features bench --locked
+cargo codspeed run -p clash-lib --bench clash_lib
+```
+End-to-end throughput tests are described in [bench/README.md](bench/README.md).
+
 ## Code Changes
 
 - Search for an existing function or type and extend it instead of adding a duplicate; remove replaced old paths in the same PR, and do not add unused code, options, or parameters.

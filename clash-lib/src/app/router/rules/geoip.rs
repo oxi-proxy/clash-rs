@@ -46,6 +46,10 @@ impl RuleMatcher for GeoIP {
         if let Some(ip) = ip {
             if self.country_code.eq_ignore_ascii_case("LAN") {
                 is_lan(ip)
+            } else if let Some(codes) = &sess.country_codes {
+                codes
+                    .iter()
+                    .any(|code| code.eq_ignore_ascii_case(&self.country_code))
             } else if let Some(mmdb) = &self.mmdb {
                 mmdb.lookup_country(ip)
                     .is_ok_and(|country| country.matches(&self.country_code))
