@@ -69,7 +69,7 @@ target = "armv7-unknown-linux-gnueabi"
 release-name = "armv7-unknown-linux-gnueabi"
 tool = "cross"
 # The Cronet ARM archive uses the hard-float ABI.
-extra-args = "--config=.github/docker-tests.toml -F plus"
+extra-args = "--config=.github/docker-tests.toml -F standard,onion,plugin"
 # Temporarily skip tests after repeated runner shutdowns during cross test.
 skip-test = true
 

@@ -192,18 +192,11 @@ jobs:
         if: steps.rust-changes.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          # Clippy spans start at the receiver. Filter on the method token instead.
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install tree-sitter==0.25.2 tree-sitter-rust==0.24.0
           cargo clippy --workspace --all-targets --no-deps --config=.github/docker-tests.toml --message-format=json -F plus -- \
             --cap-lints=warn -A clippy::all -W clippy::unwrap_used -W clippy::expect_used \
-            | jq -r '
-                select(.reason == "compiler-message") | .message
-                | select(.code.code == "clippy::unwrap_used" or .code.code == "clippy::expect_used")
-                | .message as $msg | .spans[] | select(.is_primary)
-                | (.text | map(.text[.highlight_start-1:.highlight_end-1]) | join("\n")) as $src
-                | ([$src | match("\\.\\s*(unwrap|expect)(_err)?\\s*\\("; "g")] | last.captures[0].offset // 0) as $offset
-                | (.line_start + ([$src[:$offset] | scan("\n")] | length)) as $line
-                | "\(.file_name):\($line): warning: \($msg)"
-              ' \
+            | "$RUNNER_TEMP/lint/bin/python" .github/clippy_method.py \
             | sort -u \
             | reviewdog \
                 -efm="%f:%l: %t%*[^:]: %m" \
