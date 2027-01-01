@@ -481,12 +481,7 @@ impl OutboundManager {
         outbound_groups: Vec<OutboundGroupProtocol>,
         cache_store: ThreadSafeCacheFile,
     ) -> Result<(), Error> {
-        // Sort outbound groups to ensure dependencies are resolved
-        let mut outbound_groups = outbound_groups;
-        proxy_groups_dag_sort(&mut outbound_groups)?;
-
-        // Initialize handlers for each outbound group protocol
-        for outbound_group in outbound_groups.iter() {
+        for outbound_group in proxy_groups_dag_sort(&outbound_groups)? {
             let name = outbound_group.name().to_owned();
             let group = Group {
                 name: name.as_str().into(),

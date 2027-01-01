@@ -2,88 +2,76 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::{Error, config::internal::proxy::OutboundGroupProtocol};
 
-pub fn proxy_groups_dag_sort(
-    groups: &mut [OutboundGroupProtocol],
-) -> Result<(), Error> {
-    #[derive(Default)]
-    struct Node {
-        proto: Option<OutboundGroupProtocol>,
-        incoming: usize,
-        outgoing: usize,
-    }
-
-    let mut graph = HashMap::<String, Node>::new();
-    for group in groups.iter() {
-        let name = group.name();
-        let node = graph.entry(name.to_owned()).or_default();
-        if node.proto.replace(group.clone()).is_some() {
+/// Load groups after their dependencies. Plain proxies are already registered.
+pub(super) fn proxy_groups_dag_sort(
+    groups: &[OutboundGroupProtocol],
+) -> Result<Vec<&OutboundGroupProtocol>, Error> {
+    let mut by_name = HashMap::with_capacity(groups.len());
+    for (index, group) in groups.iter().enumerate() {
+        if by_name.insert(group.name(), index).is_some() {
             return Err(Error::InvalidConfig(format!(
-                "duplicate proxy group name: {name}"
+                "duplicate proxy group name: {}",
+                group.name()
             )));
         }
-        if let Some(proxies) = group.proxies() {
-            for proxy in proxies {
-                graph.entry(proxy.clone()).or_default().incoming += 1;
-            }
+    }
+
+    let dependencies = |index: usize| {
+        groups[index]
+            .proxies()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| by_name.get(name.as_str()).copied())
+    };
+    let mut dependents = vec![Vec::new(); groups.len()];
+    let mut pending = vec![0usize; groups.len()];
+    let mut ready = VecDeque::new();
+    for (index, count) in pending.iter_mut().enumerate() {
+        for dependency in dependencies(index) {
+            dependents[dependency].push(index);
+            *count += 1;
+        }
+        if *count == 0 {
+            ready.push_back(index);
         }
     }
 
-    // Fill from the end so each dependency precedes its users.
-    let mut queue: VecDeque<_> = graph
+    let mut ordered = Vec::with_capacity(groups.len());
+    while let Some(index) = ready.pop_front() {
+        ordered.push(&groups[index]);
+        for &user in &dependents[index] {
+            pending[user] -= 1;
+            if pending[user] == 0 {
+                ready.push_back(user);
+            }
+        }
+    }
+    if ordered.len() == groups.len() {
+        return Ok(ordered);
+    }
+
+    // A group can depend on a cycle without being part of it. Prune unused
+    // groups from the other end before reporting the remaining names.
+    let mut dependent_count: Vec<_> = dependents.iter().map(Vec::len).collect();
+    for (index, &count) in dependent_count.iter().enumerate() {
+        if count == 0 {
+            ready.push_back(index);
+        }
+    }
+    while let Some(index) = ready.pop_front() {
+        for dependency in dependencies(index) {
+            dependent_count[dependency] -= 1;
+            if dependent_count[dependency] == 0 {
+                ready.push_back(dependency);
+            }
+        }
+    }
+    let looped_groups: Vec<_> = groups
         .iter()
-        .filter(|(_, node)| node.incoming == 0)
-        .map(|(name, _)| name.clone())
+        .enumerate()
+        .filter(|(i, _)| pending[*i] > 0 && dependent_count[*i] > 0)
+        .map(|(_, group)| group.name())
         .collect();
-    let mut output = groups.iter_mut().rev();
-    while let Some(name) = queue.pop_front() {
-        let Some(group) = graph.remove(&name).and_then(|node| node.proto) else {
-            continue;
-        };
-        if let Some(proxies) = group.proxies() {
-            for proxy in proxies {
-                if let Some(node) = graph.get_mut(proxy) {
-                    node.incoming -= 1;
-                    if node.incoming == 0 {
-                        queue.push_back(proxy.clone());
-                    }
-                }
-            }
-        }
-        if let Some(slot) = output.next() {
-            *slot = group;
-        }
-    }
-    if graph.is_empty() {
-        return Ok(());
-    }
-
-    // Prune leaves too, so the error excludes dependencies outside the loop.
-    let mut parents = HashMap::<String, Vec<String>>::new();
-    for (name, node) in &mut graph {
-        if let Some(proxies) = node.proto.as_ref().and_then(|group| group.proxies())
-        {
-            node.outgoing = proxies.len();
-            for proxy in proxies {
-                parents.entry(proxy.clone()).or_default().push(name.clone());
-            }
-        }
-        if node.outgoing == 0 {
-            queue.push_back(name.clone());
-        }
-    }
-    while let Some(name) = queue.pop_front() {
-        graph.remove(&name);
-        for parent in parents.remove(&name).unwrap_or_default() {
-            if let Some(node) = graph.get_mut(&parent) {
-                node.outgoing -= 1;
-                if node.outgoing == 0 {
-                    queue.push_back(parent);
-                }
-            }
-        }
-    }
-    let looped_groups: Vec<_> = graph.into_keys().collect();
-
     Err(Error::InvalidConfig(format!(
         "loop detected in proxy groups: {looped_groups:?}"
     )))
@@ -98,7 +86,7 @@ mod tests {
     };
 
     #[test]
-    fn test_proxy_groups_dag_sort_ok() {
+    fn test_proxy_groups_dag_sort_ok() -> anyhow::Result<()> {
         let g1 = OutboundGroupRelay {
             name: "relay".to_owned(),
             proxies: Some(vec![
@@ -142,7 +130,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut groups = vec![
+        let groups = [
             OutboundGroupProtocol::Relay(g1),
             OutboundGroupProtocol::UrlTest(g2),
             OutboundGroupProtocol::Fallback(g3),
@@ -151,48 +139,54 @@ mod tests {
             OutboundGroupProtocol::Select(g6),
         ];
 
-        super::proxy_groups_dag_sort(&mut groups).unwrap();
+        let ordered = super::proxy_groups_dag_sort(&groups)?;
+        assert_eq!(ordered.len(), groups.len());
+        assert_eq!(ordered.last().map(|group| group.name()), Some("relay"));
+        Ok(())
+    }
 
-        assert_eq!(groups.last().unwrap().name(), "relay");
+    fn select(name: &str, proxies: &[&str]) -> OutboundGroupProtocol {
+        OutboundGroupProtocol::Select(OutboundGroupSelect {
+            name: name.into(),
+            proxies: Some(proxies.iter().map(|&s| s.to_owned()).collect()),
+            ..Default::default()
+        })
     }
 
     #[test]
-    fn test_proxy_groups_dag_sort_cycle() {
-        let g1 = OutboundGroupRelay {
-            name: "relay".to_owned(),
-            proxies: Some(vec![
-                "ss".to_owned(),
-                "auto".to_owned(),
-                "fallback-auto".to_owned(),
-            ]),
-            ..Default::default()
-        };
-        let g2 = OutboundGroupUrlTest {
-            name: "auto".to_owned(),
-            proxies: Some(vec![
-                "ss".to_owned(),
-                "DIRECT".to_owned(),
-                "cycle".to_owned(),
-            ]),
-            ..Default::default()
-        };
-        let g3 = OutboundGroupFallback {
-            name: "cycle".to_owned(),
-            proxies: Some(vec![
-                "ss".to_owned(),
-                "DIRECT".to_owned(),
-                "relay".to_owned(),
-            ]),
-            ..Default::default()
-        };
-
-        let mut groups = vec![
-            OutboundGroupProtocol::Relay(g1),
-            OutboundGroupProtocol::UrlTest(g2),
-            OutboundGroupProtocol::Fallback(g3),
+    fn shared_dependencies_are_loaded_once_in_profile_order() -> anyhow::Result<()> {
+        let groups = [
+            select("top", &["left", "right"]),
+            select("right", &["shared"]),
+            select("left", &["shared", "shared"]),
+            select("shared", &["DIRECT"]),
         ];
+        let ordered = super::proxy_groups_dag_sort(&groups)?;
+        let names: Vec<_> = ordered.iter().map(|group| group.name()).collect();
+        assert_eq!(names, ["shared", "right", "left", "top"]);
+        Ok(())
+    }
 
-        let e = super::proxy_groups_dag_sort(&mut groups).unwrap_err();
-        assert!(e.to_string().contains("loop detected in proxy groups"));
+    #[test]
+    fn duplicate_names_are_rejected() {
+        let groups = [select("same", &["DIRECT"]), select("same", &["REJECT"])];
+        assert!(matches!(
+            super::proxy_groups_dag_sort(&groups),
+            Err(crate::Error::InvalidConfig(msg)) if msg == "duplicate proxy group name: same"
+        ));
+    }
+
+    #[test]
+    fn cycle_error_excludes_dependencies_and_users() {
+        let groups = [
+            select("user", &["a"]),
+            select("a", &["b", "leaf"]),
+            select("b", &["a", "DIRECT"]),
+            select("leaf", &["DIRECT"]),
+        ];
+        assert!(matches!(
+            super::proxy_groups_dag_sort(&groups),
+            Err(crate::Error::InvalidConfig(msg)) if msg == r#"loop detected in proxy groups: ["a", "b"]"#
+        ));
     }
 }
