@@ -193,7 +193,8 @@ jobs:
         run: |
           set -euo pipefail
           # Include tests in the diff check despite the workspace exceptions.
-          export CLIPPY_CONF_DIR="$(mktemp -d)"
+          CLIPPY_CONF_DIR="$(mktemp -d)"
+          export CLIPPY_CONF_DIR
           sed -E 's/^(allow-(unwrap|expect)-in-tests) = true$/\1 = false/' clippy.toml > "$CLIPPY_CONF_DIR/clippy.toml"
           # Clippy spans start at the receiver. Filter on the method token instead.
           cargo clippy --workspace --all-targets --no-deps --config=.github/docker-tests.toml --message-format=json -F plus -- \
