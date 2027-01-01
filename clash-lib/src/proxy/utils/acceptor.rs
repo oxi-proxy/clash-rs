@@ -46,7 +46,6 @@ impl TcpAcceptor {
         ))
     }
 
-    #[cfg(all(feature = "redir", target_os = "linux"))]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }

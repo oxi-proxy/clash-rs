@@ -45,11 +45,13 @@ impl TunnelInbound {
         target: String,
         fw_mark: Option<SocketMark>,
     ) -> crate::Result<Self> {
+        let target = SocksAddr::from_str(&target)?;
+        info!("Tunnel inbound on {addr} forwards {network:?} to {target}");
         Ok(Self {
             listen: addr,
             dispatcher,
             network,
-            target: SocksAddr::from_str(&target)?,
+            target,
             fw_mark,
             proxy: None,
         })
@@ -72,13 +74,9 @@ impl InboundHandlerTrait for TunnelInbound {
     }
 
     async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
-        info!(
-            "[Tunnel-TCP] listening on {}, remote: {}",
-            self.listen, self.target
-        );
         let acceptor = TcpAcceptor::bind(self.listen, true, "tunnel")?;
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(acceptor.local_addr()?, async move {
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
@@ -104,11 +102,7 @@ impl InboundHandlerTrait for TunnelInbound {
 
     async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         let socket = UdpSocket::bind(self.listen).await?;
-        info!(
-            "[Tunnel-UDP] listening on {}, remote: {}",
-            socket.local_addr().unwrap_or(self.listen),
-            self.target
-        );
+        let local_addr = socket.local_addr()?;
         let sess = Session {
             network: Network::Udp,
             typ: Type::Tunnel,
@@ -124,7 +118,7 @@ impl InboundHandlerTrait for TunnelInbound {
             Box::new(inbound),
             self.proxy.clone(),
         );
-        Ok(Box::pin(session.map(Ok)))
+        Ok(Serving::new(local_addr, session.map(Ok)))
     }
 }
 

@@ -71,7 +71,7 @@ impl InboundHandlerTrait for MixedInbound {
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "mixed")?;
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(acceptor.local_addr()?, async move {
             let stopped = CancellationToken::new();
             let _stop = stopped.clone().drop_guard();
             loop {

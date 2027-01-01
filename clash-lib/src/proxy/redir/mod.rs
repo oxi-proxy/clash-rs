@@ -55,7 +55,7 @@ impl InboundHandlerTrait for RedirInbound {
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "redir")?;
         let listen_addr = acceptor.local_addr()?;
 
-        Ok(Box::pin(async move {
+        Ok(Serving::new(listen_addr, async move {
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
