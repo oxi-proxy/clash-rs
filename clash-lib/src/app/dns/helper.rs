@@ -31,6 +31,14 @@ pub async fn make_clients(
     rule_dispatch: Option<Arc<RuleDispatch>>,
     options: &ClientOptions,
 ) -> Vec<ThreadSafeDNSClient> {
+    // As in mihomo, a fixed answer wins over the other servers of its list.
+    if let Some(code) = servers.iter().find_map(|s| match s.net {
+        DNSNetMode::Rcode(code) => Some(code),
+        _ => None,
+    }) {
+        return vec![Arc::new(RcodeClient(code))];
+    }
+
     let mut rv: Vec<ThreadSafeDNSClient> = Vec::new();
 
     for s in servers {
@@ -46,11 +54,6 @@ pub async fn make_clients(
                     ..options.clone()
                 },
             )));
-            continue;
-        }
-
-        if let DNSNetMode::Rcode(code) = s.net {
-            rv.push(Arc::new(RcodeClient(code)));
             continue;
         }
 

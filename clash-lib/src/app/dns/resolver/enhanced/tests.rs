@@ -2633,7 +2633,7 @@ dns:
     servfail.test: rcode://server_failure
     nx.test: rcode://name_error
     notimp.test: rcode://not_implemented
-    refused.test: rcode://refused
+    refused.test: [192.0.2.3, rcode://refused]
 "#
     .parse()?;
     let mut resolver = EnhancedResolver::new(
