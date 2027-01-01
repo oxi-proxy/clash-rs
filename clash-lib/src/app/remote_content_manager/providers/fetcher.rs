@@ -593,7 +593,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{path::Path, sync::Arc, time::Duration};
+    use tokio_test::assert_ok;
 
     use futures::future::BoxFuture;
     use tokio::time::sleep;
@@ -605,7 +607,7 @@ mod tests {
     use super::{DOWNLOAD_TIMEOUT, Fetcher};
 
     #[tokio::test]
-    async fn test_fetcher() {
+    async fn test_fetcher() -> anyhow::Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let tx1 = tx.clone();
 
@@ -615,14 +617,14 @@ mod tests {
             "mock_provider_vehicle",
             uuid::Uuid::new_v4()
         ));
-        if Path::new(mock_file.to_str().unwrap()).exists() {
-            std::fs::remove_file(&mock_file).unwrap();
+        if Path::new(mock_file.to_str().context("path is not UTF-8")?).exists() {
+            std::fs::remove_file(&mock_file)?;
         }
-        std::fs::write(&mock_file, vec![1, 2, 3]).unwrap();
+        std::fs::write(&mock_file, vec![1, 2, 3])?;
 
-        mock_vehicle
-            .expect_path()
-            .return_const(mock_file.to_str().unwrap().to_owned());
+        mock_vehicle.expect_path().return_const(
+            mock_file.to_str().context("path is not UTF-8")?.to_owned(),
+        );
         mock_vehicle.expect_read().returning(|| Ok(vec![4, 5, 6]));
         mock_vehicle
             .expect_typ()
@@ -630,7 +632,7 @@ mod tests {
 
         let parser = move |i: &[u8]| -> anyhow::Result<String> {
             let copy = i.to_owned();
-            tx1.try_send(copy).unwrap();
+            assert_ok!(tx1.try_send(copy));
             Ok("parsed".to_owned())
         };
 
@@ -666,13 +668,15 @@ mod tests {
         assert!(parsed.len() > 5);
         assert_eq!(parsed[0], vec![1, 2, 3]);
         assert_eq!(parsed[1], vec![4, 5, 6]);
+
+        Ok(())
     }
 
     fn http_vehicle(path: &Path, body: &'static [u8]) -> MockProviderVehicle {
         let mut vehicle = MockProviderVehicle::new();
-        vehicle
-            .expect_path()
-            .return_const(path.to_str().unwrap().to_owned());
+        vehicle.expect_path().return_const(
+            assert_ok!(path.to_str().ok_or("path is not UTF-8")).to_owned(),
+        );
         vehicle.expect_read().returning(move || Ok(body.to_vec()));
         vehicle.expect_typ().return_const(ProviderVehicleType::Http);
         vehicle
@@ -682,7 +686,7 @@ mod tests {
     /// saved to the cache and timestamped now, not left at the epoch or at
     /// the bad file's age until the first poll.
     #[tokio::test]
-    async fn initial_download_is_timestamped_and_cached() {
+    async fn initial_download_is_timestamped_and_cached() -> anyhow::Result<()> {
         let parser = |i: &[u8]| -> anyhow::Result<String> {
             anyhow::ensure!(i != b"bad", "bad cache");
             Ok(String::from_utf8_lossy(i).into_owned())
@@ -690,7 +694,7 @@ mod tests {
         let recent = chrono::Utc::now() - chrono::Duration::seconds(60);
 
         // No cache yet.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let cache = dir.path().join("sub").join("cache.yaml");
         let f = Fetcher::<_, _>::new(
             "fresh".to_string(),
@@ -699,18 +703,18 @@ mod tests {
             parser,
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
-        assert_eq!(f.initial().await.unwrap(), "good");
-        assert_eq!(std::fs::read(&cache).unwrap(), b"good");
+        assert_eq!(f.initial().await?, "good");
+        assert_eq!(std::fs::read(&cache)?, b"good");
         assert!(f.updated_at().await > recent);
 
         // An old cache that no longer parses.
-        std::fs::write(&cache, "bad").unwrap();
+        std::fs::write(&cache, "bad")?;
         std::fs::File::options()
             .write(true)
-            .open(&cache)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
+            .open(&cache)?
+            .set_modified(
+                std::time::SystemTime::now() - Duration::from_secs(3600),
+            )?;
         let f = Fetcher::<_, _>::new(
             "recovered".to_string(),
             Duration::from_secs(60),
@@ -718,31 +722,34 @@ mod tests {
             parser,
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
-        assert_eq!(f.initial().await.unwrap(), "good");
-        assert_eq!(std::fs::read(&cache).unwrap(), b"good");
+        assert_eq!(f.initial().await?, "good");
+        assert_eq!(std::fs::read(&cache)?, b"good");
         assert!(f.updated_at().await > recent);
         assert!(!f.state.inner.read().await.stale);
+
+        Ok(())
     }
 
     /// With a stale cache, the immediate refresh must not run before the
     /// caller installs the cached items, or they would overwrite the fresh
     /// content.
     #[tokio::test]
-    async fn stale_cache_refreshes_after_initial_items_are_installed() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn stale_cache_refreshes_after_initial_items_are_installed()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let cache = dir.path().join("cache.yaml");
-        std::fs::write(&cache, "old").unwrap();
+        std::fs::write(&cache, "old")?;
         std::fs::File::options()
             .write(true)
-            .open(&cache)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
+            .open(&cache)?
+            .set_modified(
+                std::time::SystemTime::now() - Duration::from_secs(3600),
+            )?;
 
         let mut vehicle = MockProviderVehicle::new();
         vehicle
             .expect_path()
-            .return_const(cache.to_str().unwrap().to_owned());
+            .return_const(cache.to_str().context("path is not UTF-8")?.to_owned());
         vehicle.expect_read().returning(|| Ok(b"new".to_vec()));
         vehicle.expect_typ().return_const(ProviderVehicleType::Http);
 
@@ -750,7 +757,7 @@ mod tests {
         let updater = {
             let installed = installed.clone();
             move |input: String| -> BoxFuture<'static, ()> {
-                installed.lock().unwrap().push(input);
+                assert_ok!(installed.lock()).push(input);
                 Box::pin(async {})
             }
         };
@@ -766,50 +773,50 @@ mod tests {
             Some(updater),
         );
 
-        let items = f.initial().await.unwrap();
+        let items = f.initial().await?;
         assert_eq!(items, "old");
         sleep(Duration::from_millis(200)).await;
         assert!(
-            installed.lock().unwrap().is_empty(),
+            assert_ok!(installed.lock()).is_empty(),
             "refresh ran before the initial items were installed"
         );
 
         // What a provider's `initialize` does: install, then start polling.
-        (f.on_update.as_ref().unwrap())(items).await;
+        (f.on_update.as_ref().context("missing f.on_update")?)(items).await;
         f.start_polling().await;
         for _ in 0..50 {
-            if installed.lock().unwrap().len() == 2 {
+            if assert_ok!(installed.lock()).len() == 2 {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(*installed.lock().unwrap(), ["old", "new"]);
+        assert_eq!(*assert_ok!(installed.lock()), ["old", "new"]);
+
+        Ok(())
     }
 
     /// Polling must not download again right after `initial`: once for a
     /// fresh cache would be wasted, and a stale cache already refreshes
     /// immediately.
     #[tokio::test]
-    async fn first_poll_waits_one_interval() {
+    async fn first_poll_waits_one_interval() -> anyhow::Result<()> {
         for stale in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir()?;
             let cache = dir.path().join("cache.yaml");
-            std::fs::write(&cache, "old").unwrap();
+            std::fs::write(&cache, "old")?;
             if stale {
                 std::fs::File::options()
                     .write(true)
-                    .open(&cache)
-                    .unwrap()
+                    .open(&cache)?
                     .set_modified(
                         std::time::SystemTime::now() - Duration::from_secs(3600),
-                    )
-                    .unwrap();
+                    )?;
             }
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut vehicle = MockProviderVehicle::new();
-            vehicle
-                .expect_path()
-                .return_const(cache.to_str().unwrap().to_owned());
+            vehicle.expect_path().return_const(
+                cache.to_str().context("path is not UTF-8")?.to_owned(),
+            );
             let r = reads.clone();
             vehicle.expect_read().returning(move || {
                 r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -825,7 +832,7 @@ mod tests {
                 },
                 None::<fn(String) -> BoxFuture<'static, ()>>,
             );
-            f.initial().await.unwrap();
+            f.initial().await?;
             f.start_polling().await;
             sleep(Duration::from_millis(500)).await;
             assert_eq!(
@@ -838,17 +845,19 @@ mod tests {
                 usize::from(stale) + 1
             );
         }
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn failed_first_load_is_retried() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn failed_first_load_is_retried() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("rules.yaml");
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut vehicle = MockProviderVehicle::new();
         vehicle
             .expect_path()
-            .return_const(path.to_str().unwrap().to_owned());
+            .return_const(path.to_str().context("path is not UTF-8")?.to_owned());
         let r = reads.clone();
         vehicle.expect_read().returning(move || {
             if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
@@ -864,7 +873,7 @@ mod tests {
         let updater = {
             let installed = installed.clone();
             move |input: String| -> BoxFuture<'static, ()> {
-                installed.lock().unwrap().push(input);
+                assert_ok!(installed.lock()).push(input);
                 Box::pin(async {})
             }
         };
@@ -885,27 +894,29 @@ mod tests {
         // Retries run at 5s, 15s and 35s; the last one succeeds.
         sleep(Duration::from_secs(34)).await;
         assert_eq!(reads(), 3);
-        assert!(installed.lock().unwrap().is_empty());
+        assert!(assert_ok!(installed.lock()).is_empty());
         sleep(Duration::from_secs(2)).await;
         assert_eq!(reads(), 4);
-        assert_eq!(*installed.lock().unwrap(), ["rules"]);
+        assert_eq!(*assert_ok!(installed.lock()), ["rules"]);
 
         // Regular polling counts from the successful load.
         sleep(Duration::from_secs(3598)).await;
         assert_eq!(reads(), 4);
         sleep(Duration::from_secs(2)).await;
         assert_eq!(reads(), 5);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn failed_first_load_is_retried_without_interval() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn failed_first_load_is_retried_without_interval() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("rules.yaml");
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut vehicle = MockProviderVehicle::new();
         vehicle
             .expect_path()
-            .return_const(path.to_str().unwrap().to_owned());
+            .return_const(path.to_str().context("path is not UTF-8")?.to_owned());
         let r = reads.clone();
         vehicle.expect_read().returning(move || {
             if r.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1 {
@@ -931,17 +942,19 @@ mod tests {
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn manual_update_stops_first_load_retries() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn manual_update_stops_first_load_retries() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("rules.yaml");
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut vehicle = MockProviderVehicle::new();
         vehicle
             .expect_path()
-            .return_const(path.to_str().unwrap().to_owned());
+            .return_const(path.to_str().context("path is not UTF-8")?.to_owned());
         let r = reads.clone();
         vehicle.expect_read().returning(move || {
             // Only the manual update succeeds.
@@ -964,9 +977,11 @@ mod tests {
         assert!(f.initial().await.is_err());
         f.start_polling().await;
         sleep(Duration::from_secs(2)).await;
-        assert!(f.update().await.unwrap());
+        assert!(f.update().await?);
         sleep(Duration::from_secs(3600)).await;
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        Ok(())
     }
 
     /// Returns "v1", "v2", ... after `delay`.
@@ -1000,7 +1015,7 @@ mod tests {
         delay: Duration,
     ) -> Arc<SlowVehicle> {
         Arc::new(SlowVehicle {
-            path: path.to_str().unwrap().to_owned(),
+            path: assert_ok!(path.to_str().ok_or("path is not UTF-8")).to_owned(),
             typ,
             delay,
             reads: Default::default(),
@@ -1012,7 +1027,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn concurrent_updates_install_in_order() {
+    async fn concurrent_updates_install_in_order() -> anyhow::Result<()> {
         let installed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let i = installed.clone();
         let f = Fetcher::new(
@@ -1030,14 +1045,16 @@ mod tests {
                     if input == "v1" {
                         sleep(Duration::from_secs(1)).await;
                     }
-                    installed.lock().unwrap().push(input);
+                    assert_ok!(installed.lock()).push(input);
                 })
             }),
         );
 
         let (a, b) = tokio::join!(f.update(), f.update());
-        assert!(a.unwrap() && b.unwrap());
-        assert_eq!(*installed.lock().unwrap(), ["v1", "v2"]);
+        assert!(a? && b?);
+        assert_eq!(*assert_ok!(installed.lock()), ["v1", "v2"]);
+
+        Ok(())
     }
 
     /// Whether the source still has the same content or is back at the old one.
@@ -1085,8 +1102,8 @@ mod tests {
     /// A fetcher replaced by a config reload must leave the cache file to its
     /// successor, even when stopped in the middle of a download.
     #[tokio::test]
-    async fn stopped_fetcher_does_not_write_cache() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn stopped_fetcher_does_not_write_cache() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let cache = dir.path().join("cache.yaml");
         let f = Fetcher::new(
             "stopped".to_string(),
@@ -1108,6 +1125,8 @@ mod tests {
         assert!(updated.is_err());
         assert!(f.initial().await.is_err());
         assert!(!cache.exists());
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -1130,10 +1149,10 @@ mod tests {
 
     /// An http cache is replaced atomically, leaving no temp file behind.
     #[tokio::test]
-    async fn update_replaces_http_cache_atomically() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn update_replaces_http_cache_atomically() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let cache = dir.path().join("cache.yaml");
-        std::fs::write(&cache, "old").unwrap();
+        std::fs::write(&cache, "old")?;
         let f = Fetcher::new(
             "atomic".to_string(),
             Duration::from_secs(60),
@@ -1143,20 +1162,22 @@ mod tests {
             },
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
-        assert_eq!(f.initial().await.unwrap(), "old");
-        assert!(f.update().await.unwrap());
-        assert_eq!(std::fs::read(&cache).unwrap(), b"new");
-        assert!(!f.update().await.unwrap());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(f.initial().await?, "old");
+        assert!(f.update().await?);
+        assert_eq!(std::fs::read(&cache)?, b"new");
+        assert!(!f.update().await?);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
 
         // Written again if it was deleted, though the content is the same.
-        std::fs::remove_file(&cache).unwrap();
-        assert!(!f.update().await.unwrap());
-        assert_eq!(std::fs::read(&cache).unwrap(), b"new");
+        std::fs::remove_file(&cache)?;
+        assert!(!f.update().await?);
+        assert_eq!(std::fs::read(&cache)?, b"new");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn updated_at_does_not_wait_for_a_download() {
+    async fn updated_at_does_not_wait_for_a_download() -> anyhow::Result<()> {
         use crate::app::remote_content_manager::providers::ProviderVehicle;
 
         struct SlowVehicle(String, Arc<tokio::sync::Notify>);
@@ -1177,8 +1198,13 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("p.yaml").to_str().unwrap().to_owned();
+        let dir = tempfile::tempdir()?;
+        let path = dir
+            .path()
+            .join("p.yaml")
+            .to_str()
+            .context("path is not UTF-8")?
+            .to_owned();
         let release = Arc::new(tokio::sync::Notify::new());
         let f = Fetcher::new(
             "p".into(),
@@ -1192,9 +1218,11 @@ mod tests {
         assert!(futures::poll!(&mut update).is_pending());
         tokio::time::timeout(Duration::from_secs(1), f.updated_at())
             .await
-            .expect("updated_at blocked by the download");
+            .context("updated_at blocked by the download")?;
         release.notify_one();
-        update.await.unwrap();
+        update.await?;
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

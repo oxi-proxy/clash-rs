@@ -188,6 +188,7 @@ fn new_tls_obfs(inner: AnyStream, server: String) -> TLSObfs {
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_test::assert_err;
 
     use super::*;
     use crate::common::io::chunked::tests::Scripted;
@@ -208,7 +209,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_records_split_anywhere() {
+    async fn reads_records_split_anywhere() -> anyhow::Result<()> {
         let mut wire = record(FIRST_SKIP, b"first");
         wire.extend(record(RECORD_SKIP, b""));
         wire.extend(record(RECORD_SKIP, b"second"));
@@ -216,7 +217,7 @@ mod tests {
             let mut s = ChunkedStream::new(Scripted::pieces(&wire, piece), codec());
             let mut out = Vec::new();
             // EOF right after a record is a clean EOF
-            s.read_to_end(&mut out).await.unwrap();
+            s.read_to_end(&mut out).await?;
             assert_eq!(out, b"firstsecond", "piece {piece}");
         }
         let mut s = ChunkedStream::new(
@@ -224,23 +225,25 @@ mod tests {
             codec(),
         );
         let mut out = Vec::new();
-        let err = s.read_to_end(&mut out).await.unwrap_err();
+        let err = assert_err!(s.read_to_end(&mut out).await);
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        Ok(())
     }
 
     #[tokio::test]
     async fn eof_before_preamble_is_error() {
         let mut s = ChunkedStream::new(Scripted::new(vec![]), codec());
-        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+        let err = assert_err!(s.read(&mut [0u8; 8]).await);
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]
-    async fn writes_hello_then_records() {
+    async fn writes_hello_then_records() -> anyhow::Result<()> {
         let data = vec![1u8; FIRST_CHUNK_SIZE + CHUNK_SIZE + 10];
         let mut s = ChunkedStream::new(Scripted::new(vec![]), codec());
-        s.write_all(&data).await.unwrap();
-        s.flush().await.unwrap();
+        s.write_all(&data).await?;
+        s.flush().await?;
         let wire = &s.get_mut().written;
         assert_eq!(wire[0], 22);
         let hello_len = 5 + u16::from_be_bytes([wire[3], wire[4]]) as usize;
@@ -253,5 +256,7 @@ mod tests {
             off += 5 + len;
         }
         assert_eq!(sizes, vec![CHUNK_SIZE, 10]);
+
+        Ok(())
     }
 }

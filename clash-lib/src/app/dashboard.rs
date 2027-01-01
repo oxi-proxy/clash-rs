@@ -362,7 +362,9 @@ fn extract_tgz(bytes: &[u8], target_dir: &Path) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{io::Write, sync::Arc};
+    use tokio_test::assert_ok;
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -373,33 +375,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn dashboard_download_times_out_waiting_for_headers_or_body() {
+    async fn dashboard_download_times_out_waiting_for_headers_or_body()
+    -> anyhow::Result<()> {
         crate::setup_default_crypto_provider();
-        let resolver =
-            Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
+        let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
         // Only the overall deadline may end the download.
         let client =
-            HttpClient::new(resolver, None, Some(DASHBOARD_DOWNLOAD_TIMEOUT * 2))
-                .unwrap();
+            HttpClient::new(resolver, None, Some(DASHBOARD_DOWNLOAD_TIMEOUT * 2))?;
 
         for send_headers in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir()?;
             let dir = temp.path().join("dashboard");
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url =
-                format!("http://{}/dashboard.zip", listener.local_addr().unwrap());
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/dashboard.zip", listener.local_addr()?);
             let mut download =
                 std::pin::pin!(download_dashboard(&dir, &url, &client));
             let stall = async {
-                let (mut peer, _) = listener.accept().await.unwrap();
-                assert_ne!(peer.read(&mut [0; 1024]).await.unwrap(), 0);
+                let (mut peer, _) = assert_ok!(listener.accept().await);
+                assert_ne!(assert_ok!(peer.read(&mut [0; 1024]).await), 0);
                 if send_headers {
-                    peer.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial",
-                    )
-                    .await
-                    .unwrap();
-                    while temp.path().read_dir().unwrap().next().is_none() {
+                    assert_ok!(
+                        peer.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial",
+                        )
+                        .await
+                    );
+                    while assert_ok!(temp.path().read_dir()).next().is_none() {
                         tokio::task::yield_now().await;
                     }
                 }
@@ -407,7 +408,7 @@ mod tests {
             };
             let _peer = tokio::select! {
                 peer = timeout(Duration::from_secs(5), stall) => {
-                    peer.expect("download did not reach the stalled phase")
+                    peer.context("download did not reach the stalled phase")?
                 },
                 result = &mut download => panic!("download finished before deadline: {result:?}"),
             };
@@ -418,8 +419,10 @@ mod tests {
             resume();
 
             assert!(matches!(result, Ok(Err(Error::Timeout(..)))));
-            assert!(temp.path().read_dir().unwrap().next().is_none());
+            assert!(temp.path().read_dir()?.next().is_none());
         }
+
+        Ok(())
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────
@@ -430,18 +433,17 @@ mod tests {
         let mut w = zip::ZipWriter::new(buf);
         let opts = zip::write::SimpleFileOptions::default();
         for (name, data) in entries {
-            w.start_file(*name, opts).unwrap();
-            w.write_all(data).unwrap();
+            assert_ok!(w.start_file(*name, opts));
+            assert_ok!(w.write_all(data));
         }
-        w.finish().unwrap().into_inner()
+        assert_ok!(w.finish()).into_inner()
     }
 
     #[tokio::test]
-    async fn dashboard_download_extracts_completed_archive() {
+    async fn dashboard_download_extracts_completed_archive() -> anyhow::Result<()> {
         crate::setup_default_crypto_provider();
-        let resolver =
-            Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
-        let client = HttpClient::new(resolver, None, None).unwrap();
+        let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
+        let client = HttpClient::new(resolver, None, None)?;
         let server = httpmock::MockServer::start_async().await;
         let response = server
             .mock_async(|when, then| {
@@ -450,16 +452,16 @@ mod tests {
                     .body(make_zip(&[("dist/index.html", b"hello")]));
             })
             .await;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir()?;
         let dir = temp.path().join("dashboard");
 
-        download_dashboard(&dir, &server.url("/dashboard.zip"), &client)
-            .await
-            .unwrap();
+        download_dashboard(&dir, &server.url("/dashboard.zip"), &client).await?;
 
         response.assert_async().await;
-        assert_eq!(fs::read(dir.join("index.html")).unwrap(), b"hello");
-        assert_eq!(temp.path().read_dir().unwrap().count(), 1);
+        assert_eq!(fs::read(dir.join("index.html"))?, b"hello");
+        assert_eq!(temp.path().read_dir()?.count(), 1);
+
+        Ok(())
     }
 
     /// Build an in-memory .tgz archive from a list of (path, content) pairs.
@@ -476,9 +478,9 @@ mod tests {
             header.set_size(data.len() as u64);
             header.set_mode(0o644);
             header.set_cksum();
-            ar.append_data(&mut header, name, *data).unwrap();
+            assert_ok!(ar.append_data(&mut header, name, *data));
         }
-        ar.into_inner().unwrap().finish().unwrap()
+        assert_ok!(assert_ok!(ar.into_inner()).finish())
     }
 
     /// Build a .tgz archive while bypassing `tar`'s own path validation by
@@ -506,70 +508,83 @@ mod tests {
             }
             header.set_cksum();
             // append() writes the header as-is (no path validation).
-            ar.append(&header, *data).unwrap();
+            assert_ok!(ar.append(&header, *data));
         }
-        ar.into_inner().unwrap().finish().unwrap()
+        assert_ok!(assert_ok!(ar.into_inner()).finish())
     }
 
     // ── zip tests ────────────────────────────────────────────────────────────
 
     #[test]
-    fn zip_strips_common_top_level_dir() {
+    fn zip_strips_common_top_level_dir() -> anyhow::Result<()> {
         let bytes =
             make_zip(&[("dist/index.html", b"hello"), ("dist/app.js", b"js")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_zip(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_zip(&bytes, tmp.path())?;
         assert!(tmp.path().join("index.html").exists());
         assert!(tmp.path().join("app.js").exists());
         assert!(!tmp.path().join("dist").exists());
+
+        Ok(())
     }
 
     #[test]
-    fn zip_no_common_dir_keeps_paths() {
+    fn zip_no_common_dir_keeps_paths() -> anyhow::Result<()> {
         let bytes = make_zip(&[("index.html", b"hello"), ("app.js", b"js")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_zip(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_zip(&bytes, tmp.path())?;
         assert!(tmp.path().join("index.html").exists());
         assert!(tmp.path().join("app.js").exists());
+
+        Ok(())
     }
 
     #[test]
-    fn zip_no_false_prefix_match() {
+    fn zip_no_false_prefix_match() -> anyhow::Result<()> {
         // "dist" and "dist2" share a textual prefix but not a path-segment
         // prefix.
         let bytes = make_zip(&[("dist/a.html", b"a"), ("dist2/b.html", b"b")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_zip(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_zip(&bytes, tmp.path())?;
         // No stripping should happen; both top-level dirs must be present.
         assert!(tmp.path().join("dist/a.html").exists());
         assert!(tmp.path().join("dist2/b.html").exists());
+
+        Ok(())
     }
 
     #[test]
-    fn zip_rejects_traversal_paths() {
+    fn zip_rejects_traversal_paths() -> anyhow::Result<()> {
         // zip::ZipArchive::enclosed_name() filters these out; verify nothing
         // is written outside target_dir.
         let bytes = make_zip(&[("../evil.txt", b"bad"), ("ok.txt", b"good")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_zip(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_zip(&bytes, tmp.path())?;
         assert!(!tmp.path().join("../evil.txt").exists());
         // The harmless file may or may not be extracted depending on the prefix
         // logic, but the traversal entry must never escape the target dir.
-        let parent = tmp.path().parent().unwrap();
+        let parent = tmp
+            .path()
+            .parent()
+            .context("temporary directory has no parent")?;
         assert!(!parent.join("evil.txt").exists());
+
+        Ok(())
     }
 
     // ── tgz tests ────────────────────────────────────────────────────────────
 
     #[test]
-    fn tgz_strips_common_top_level_dir() {
+    fn tgz_strips_common_top_level_dir() -> anyhow::Result<()> {
         let bytes =
             make_tgz(&[("dist/index.html", b"hello"), ("dist/app.js", b"js")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_tgz(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_tgz(&bytes, tmp.path())?;
         assert!(tmp.path().join("index.html").exists());
         assert!(tmp.path().join("app.js").exists());
         assert!(!tmp.path().join("dist").exists());
+
+        Ok(())
     }
 
     /// As written by `tar czf x.tgz dist` and `tar czf x.tgz ./dist`.
@@ -605,46 +620,57 @@ mod tests {
     }
 
     #[test]
-    fn tgz_no_common_dir_keeps_paths() {
+    fn tgz_no_common_dir_keeps_paths() -> anyhow::Result<()> {
         let bytes = make_tgz(&[("index.html", b"hello"), ("app.js", b"js")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_tgz(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_tgz(&bytes, tmp.path())?;
         assert!(tmp.path().join("index.html").exists());
         assert!(tmp.path().join("app.js").exists());
+
+        Ok(())
     }
 
     #[test]
-    fn tgz_no_false_prefix_match() {
+    fn tgz_no_false_prefix_match() -> anyhow::Result<()> {
         let bytes = make_tgz(&[("dist/a.html", b"a"), ("dist2/b.html", b"b")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_tgz(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_tgz(&bytes, tmp.path())?;
         assert!(tmp.path().join("dist/a.html").exists());
         assert!(tmp.path().join("dist2/b.html").exists());
+
+        Ok(())
     }
 
     #[test]
-    fn tgz_rejects_traversal_paths() {
+    fn tgz_rejects_traversal_paths() -> anyhow::Result<()> {
         // Build an archive that contains a traversal path using raw header
         // bytes (the safe tar builder would reject this itself).
         let bytes =
             make_tgz_unchecked(&[("../evil.txt", b"bad"), ("ok.txt", b"good")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_tgz(&bytes, tmp.path()).unwrap();
-        let parent = tmp.path().parent().unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_tgz(&bytes, tmp.path())?;
+        let parent = tmp
+            .path()
+            .parent()
+            .context("temporary directory has no parent")?;
         assert!(!parent.join("evil.txt").exists());
         // "ok.txt" is a harmless single-component path; it should be extracted.
         assert!(tmp.path().join("ok.txt").exists());
+
+        Ok(())
     }
 
     #[test]
-    fn tgz_rejects_absolute_paths() {
+    fn tgz_rejects_absolute_paths() -> anyhow::Result<()> {
         // Use a distinctive name that is guaranteed not to pre-exist so the
         // assertion is unambiguous and portable (avoids reading /etc/passwd).
         let abs_name = "/clash_rs_must_not_exist_absolute_4d9e2a1b";
         let bytes = make_tgz_unchecked(&[(abs_name, b"bad"), ("ok.txt", b"good")]);
-        let tmp = tempfile::tempdir().unwrap();
-        extract_tgz(&bytes, tmp.path()).unwrap();
+        let tmp = tempfile::tempdir()?;
+        extract_tgz(&bytes, tmp.path())?;
         assert!(!Path::new(abs_name).exists());
         assert!(tmp.path().join("ok.txt").exists());
+
+        Ok(())
     }
 }

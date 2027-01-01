@@ -224,7 +224,7 @@ mod header_tests {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
-
+    use anyhow::Context as _;
     use std::{collections::HashMap, io::Write};
 
     use super::*;
@@ -323,9 +323,18 @@ mod tests {
         let result = DockerTestRunnerBuilder::new()
             .image(IMAGE_TROJAN_GO)
             .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/trojan-go/config.json"),
-                (trojan_cert.to_str().unwrap(), "/fullchain.pem"),
-                (trojan_key.to_str().unwrap(), "/privkey.pem"),
+                (
+                    tmp.path().to_str().context("path is not UTF-8")?,
+                    "/etc/trojan-go/config.json",
+                ),
+                (
+                    trojan_cert.to_str().context("path is not UTF-8")?,
+                    "/fullchain.pem",
+                ),
+                (
+                    trojan_key.to_str().context("path is not UTF-8")?,
+                    "/privkey.pem",
+                ),
             ])
             .host_port(host_port, 10002)
             .build()
@@ -356,7 +365,7 @@ mod tests {
 
             ..Default::default()
         })
-        .expect("failed to create TLS client");
+        .context("failed to create TLS client")?;
 
         let container = get_ws_runner(host_port).await?;
 
@@ -387,9 +396,18 @@ mod tests {
         let result = DockerTestRunnerBuilder::new()
             .image(IMAGE_XRAY)
             .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/xray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
+                (
+                    tmp.path().to_str().context("path is not UTF-8")?,
+                    "/etc/xray/config.json",
+                ),
+                (
+                    cert.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/fullchain.pem",
+                ),
+                (
+                    key.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/privkey.pem",
+                ),
             ])
             .host_port(host_port, 10002)
             .build()
@@ -407,7 +425,7 @@ mod tests {
             "/example"
                 .to_owned()
                 .try_into()
-                .expect("invalid grpc service name"),
+                .context("invalid grpc service name")?,
         );
         let tls = transport::TlsClient::new(transport::TLSOptions {
             skip_cert_verify: true,
@@ -415,7 +433,7 @@ mod tests {
             alpn: vec!["http/1.1".to_owned(), "h2".to_owned()],
             ..Default::default()
         })
-        .expect("failed to create TLS client");
+        .context("failed to create TLS client")?;
 
         let runner = get_grpc_runner(host_port).await?;
 

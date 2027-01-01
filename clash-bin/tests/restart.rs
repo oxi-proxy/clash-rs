@@ -37,6 +37,8 @@ fn request(socket: &Path, method: &str, path: &str) -> anyhow::Result<String> {
 #[test]
 fn restart_resolves_relative_directory_in_compatibility_mode() -> anyhow::Result<()>
 {
+    use anyhow::Context as _;
+
     // The emulator would have to run the restarted binary too.
     if std::env::var_os("CROSS_TARGET_RUNNER").is_some_and(|v| !v.is_empty()) {
         return Ok(());
@@ -67,7 +69,8 @@ fn restart_resolves_relative_directory_in_compatibility_mode() -> anyhow::Result
 
     // Printed once the configuration is loaded, by both processes. The channel
     // closes if the process exits.
-    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let stdout =
+        BufReader::new(child.stdout.take().context("child stdout was not piped")?);
     let (started, starts) = mpsc::channel();
     std::thread::spawn(move || {
         for line in stdout.lines().map_while(Result::ok) {

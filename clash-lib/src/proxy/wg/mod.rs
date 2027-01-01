@@ -343,7 +343,6 @@ impl PlainProxyAPIResponse for Handler {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
-
     use crate::proxy::utils::{
         DirectConnector,
         test_utils::{
@@ -365,6 +364,8 @@ mod tests {
     // we shouldn't run the wireguard server with host mode, or
     // the sysctl of `net.ipv4.conf.all.src_valid_mark` will fail
     async fn get_runner(host_port: u16) -> anyhow::Result<DockerTestRunner> {
+        use anyhow::Context as _;
+
         let test_config_dir = test_config_base_dir();
         let wg_config = test_config_dir.join("wg");
         // the following configs is in accordance with the config in `wg`
@@ -382,7 +383,7 @@ mod tests {
                 "INTERNAL_SUBNET=10.13.13.0",
                 "ALLOWEDIPS=0.0.0.0/0",
             ])
-            .mounts(&[(wg_config.to_str().unwrap(), "/config")])
+            .mounts(&[(wg_config.to_str().context("path is not UTF-8")?, "/config")])
             .sysctls(&[("net.ipv4.conf.all.src_valid_mark", "1")])
             .cap_add(&["NET_ADMIN"])
             .net_mode("bridge") // the default network mode for testing is `host`

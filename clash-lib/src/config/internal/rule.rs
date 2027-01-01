@@ -634,24 +634,32 @@ fn normalize_keyword(keyword: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
-    fn nested_process_paths_are_visible_before_router_startup() {
+    fn nested_process_paths_are_visible_before_router_startup() -> anyhow::Result<()>
+    {
         let expr = "((DOMAIN-REGEX,^(a,b)$),(NOT,((PROCESS-PATH, curl \
                     ))),(PROCESS-PATH,/bin/curl))";
-        let rule = format!("AND,{expr},REJECT").parse::<RuleType>().unwrap();
+        let rule = format!("AND,{expr},REJECT").parse::<RuleType>()?;
         let warnings: Vec<_> = rule.process_path_warnings().collect();
-        assert_eq!(warnings, [process_path_warning("curl").unwrap()]);
+        assert_eq!(
+            warnings,
+            [process_path_warning("curl")
+                .context("missing process path warning")?]
+        );
+
+        Ok(())
     }
 
     #[test]
-    fn process_path_warns_about_legacy_fragments_without_rewriting_them() {
+    fn process_path_warns_about_legacy_fragments_without_rewriting_them()
+    -> anyhow::Result<()> {
         for path in ["", "curl", "bin/curl", r"C:curl.exe"] {
-            let warning = process_path_warning(path).unwrap();
+            let warning = process_path_warning(path)
+                .context("missing process path warning")?;
             assert!(warning.contains("PROCESS-NAME"));
-            let rule = format!("PROCESS-PATH,{path},REJECT")
-                .parse::<RuleType>()
-                .unwrap();
+            let rule = format!("PROCESS-PATH,{path},REJECT").parse::<RuleType>()?;
             assert!(matches!(
                 rule.kind,
                 RuleKind::ProcessPath { process_path, target }
@@ -666,6 +674,8 @@ mod tests {
         ] {
             assert!(process_path_warning(path).is_none(), "{path}");
         }
+
+        Ok(())
     }
 
     #[test]
@@ -709,9 +719,9 @@ mod tests {
     }
 
     #[test]
-    fn test_network_rule_parsing() {
+    fn test_network_rule_parsing() -> anyhow::Result<()> {
         // Test TCP network rule
-        let rule = RuleType::try_from("NETWORK,TCP,PROXY".to_string()).unwrap();
+        let rule = RuleType::try_from("NETWORK,TCP,PROXY".to_string())?;
         match rule.kind {
             RuleKind::Network {
                 network, target, ..
@@ -723,7 +733,7 @@ mod tests {
         }
 
         // Test UDP network rule
-        let rule = RuleType::try_from("NETWORK,UDP,PROXY".to_string()).unwrap();
+        let rule = RuleType::try_from("NETWORK,UDP,PROXY".to_string())?;
         match rule.kind {
             RuleKind::Network {
                 network, target, ..
@@ -735,7 +745,7 @@ mod tests {
         }
 
         // Test lowercase network types
-        let rule = RuleType::try_from("NETWORK,tcp,PROXY".to_string()).unwrap();
+        let rule = RuleType::try_from("NETWORK,tcp,PROXY".to_string())?;
         match rule.kind {
             RuleKind::Network {
                 network, target, ..
@@ -749,29 +759,31 @@ mod tests {
         // Test invalid network type
         let rule = RuleType::try_from("NETWORK,INVALID,PROXY".to_string());
         assert!(rule.is_err());
+
+        Ok(())
     }
 
     #[test]
-    fn test_interface_option_does_not_change_target() {
+    fn test_interface_option_does_not_change_target() -> anyhow::Result<()> {
         let rule = RuleType::try_from(
             "DOMAIN,google.com,IFACE_en0,interface=pdp_ip0".to_string(),
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(rule.target(), "IFACE_en0");
         assert_eq!(rule.interface(), Some("pdp_ip0"));
 
-        let rule = RuleType::try_from("DOMAIN,google.com,interface=en0".to_string())
-            .unwrap();
+        let rule =
+            RuleType::try_from("DOMAIN,google.com,interface=en0".to_string())?;
         assert_eq!(rule.target(), "interface=en0");
         assert_eq!(rule.interface(), None);
+
+        Ok(())
     }
 
     #[test]
-    fn test_no_resolve_option_accepted() {
+    fn test_no_resolve_option_accepted() -> anyhow::Result<()> {
         let rule =
-            RuleType::try_from("RULE-SET,cncidr,DIRECT,no-resolve".to_string())
-                .unwrap();
+            RuleType::try_from("RULE-SET,cncidr,DIRECT,no-resolve".to_string())?;
         assert_eq!(rule.target(), "DIRECT");
         assert!(rule.options.no_resolve);
 
@@ -781,37 +793,42 @@ mod tests {
             )
             .is_err()
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_ip_asn_rule() {
-        let rule =
-            RuleType::try_from("IP-ASN,62041,PROXY,no-resolve".to_string()).unwrap();
+    fn test_ip_asn_rule() -> anyhow::Result<()> {
+        let rule = RuleType::try_from("IP-ASN,62041,PROXY,no-resolve".to_string())?;
         assert_eq!(rule.target(), "PROXY");
         assert!(rule.options.no_resolve);
         assert!(matches!(rule.kind, RuleKind::IpAsn { asn: 62041, .. }));
         assert!(RuleType::try_from("IP-ASN,AS62041,PROXY".to_string()).is_err());
+
+        Ok(())
     }
 
     #[test]
-    fn test_match_interface_option() {
-        let rule =
-            RuleType::try_from("MATCH,DIRECT,interface=en0".to_string()).unwrap();
+    fn test_match_interface_option() -> anyhow::Result<()> {
+        let rule = RuleType::try_from("MATCH,DIRECT,interface=en0".to_string())?;
 
         assert_eq!(rule.target(), "DIRECT");
         assert_eq!(rule.interface(), Some("en0"));
+
+        Ok(())
     }
 
     #[test]
-    fn test_composite_interface_option() {
+    fn test_composite_interface_option() -> anyhow::Result<()> {
         let rule = RuleType::try_from(
             "AND,((DOMAIN,google.com),(NETWORK,TCP)),PROXY,interface=en0"
                 .to_string(),
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(rule.target(), "PROXY");
         assert_eq!(rule.interface(), Some("en0"));
+
+        Ok(())
     }
 
     #[test]
@@ -833,9 +850,9 @@ mod tests {
     }
 
     #[test]
-    fn test_port_range_and_inbound_rules_parsing() {
-        let rule = RuleType::try_from("DST-PORT,80/443/8000-8080,PROXY".to_string())
-            .unwrap();
+    fn test_port_range_and_inbound_rules_parsing() -> anyhow::Result<()> {
+        let rule =
+            RuleType::try_from("DST-PORT,80/443/8000-8080,PROXY".to_string())?;
         assert_eq!(rule.target(), "PROXY");
         match rule.kind {
             RuleKind::DSTPort {
@@ -851,8 +868,7 @@ mod tests {
             _ => panic!("Expected DSTPort rule"),
         }
 
-        let rule =
-            RuleType::try_from("PORT-RANGE,3000:4000,DIRECT".to_string()).unwrap();
+        let rule = RuleType::try_from("PORT-RANGE,3000:4000,DIRECT".to_string())?;
         match rule.kind {
             RuleKind::DSTPort { ports, .. } => {
                 assert!(ports[0].contains(3500));
@@ -860,8 +876,7 @@ mod tests {
             _ => panic!("Expected DSTPort rule for PORT-RANGE"),
         }
 
-        let rule = RuleType::try_from("SRC-PORT-RANGE,1000-2000,PROXY".to_string())
-            .unwrap();
+        let rule = RuleType::try_from("SRC-PORT-RANGE,1000-2000,PROXY".to_string())?;
         match rule.kind {
             RuleKind::SRCPort { ports, .. } => {
                 assert!(ports[0].contains(1500));
@@ -869,7 +884,7 @@ mod tests {
             _ => panic!("Expected SRCPort rule for SRC-PORT-RANGE"),
         }
 
-        let rule = RuleType::try_from("IN-TYPE,TUN,DIRECT".to_string()).unwrap();
+        let rule = RuleType::try_from("IN-TYPE,TUN,DIRECT".to_string())?;
         assert_eq!(rule.target(), "DIRECT");
         match rule.kind {
             RuleKind::InType { in_type, .. } => {
@@ -878,7 +893,7 @@ mod tests {
             _ => panic!("Expected InType rule"),
         }
 
-        let rule = RuleType::try_from("IN-USER,alice,PROXY".to_string()).unwrap();
+        let rule = RuleType::try_from("IN-USER,alice,PROXY".to_string())?;
         assert_eq!(rule.target(), "PROXY");
         match rule.kind {
             RuleKind::InUser { user, .. } => {
@@ -894,6 +909,8 @@ mod tests {
         assert!(parse_ports("").is_err());
         assert!(RuleType::try_from("DST-PORT,70000,DIRECT".to_string()).is_err());
         assert!(RuleType::try_from("DST-PORT,100-50,DIRECT".to_string()).is_err());
+
+        Ok(())
     }
 
     #[test]

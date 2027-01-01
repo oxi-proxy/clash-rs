@@ -339,7 +339,7 @@ mod tests {
     async fn send_query(
         client: &mut Client<TokioRuntimeProvider>,
     ) -> anyhow::Result<()> {
-        let name = Name::from_ascii("www.example.com.").unwrap();
+        let name = Name::from_ascii("www.example.com.")?;
 
         let mut retries = 3;
         let response = loop {
@@ -377,14 +377,16 @@ mod tests {
 
         let mut mock_exchanger = MockDnsMessageExchanger::new();
         mock_exchanger.expect_ipv6().returning(|| false);
-        mock_exchanger.expect_exchange().returning(|_| {
-            async {
+        let name = Name::from_ascii("www.example.com")?;
+        mock_exchanger.expect_exchange().returning(move |_| {
+            let name = name.clone();
+            async move {
                 let mut m = hickory_proto::op::Message::response(
                     0,
                     hickory_proto::op::OpCode::Query,
                 );
                 m.add_answer(hickory_proto::rr::Record::from_rdata(
-                    "www.example.com".parse().unwrap(),
+                    name,
                     60,
                     hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(
                         std::net::Ipv4Addr::new(93, 184, 215, 14),
@@ -481,9 +483,9 @@ mod tests {
         tls_config.alpn_protocols = vec!["dot".into()];
         tls_config
             .dangerous()
-            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()));
+            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()?));
 
-        let server_name = ServerName::try_from("dns.example.com").unwrap();
+        let server_name = ServerName::try_from("dns.example.com")?;
         let (stream_future, sender) = tls_client_connect(
             dot_addr,
             server_name,
@@ -510,7 +512,7 @@ mod tests {
 
         tls_config
             .dangerous()
-            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()));
+            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()?));
 
         let stream = HttpsClientStream::builder(
             Arc::new(tls_config),
@@ -531,7 +533,7 @@ mod tests {
 
         tls_config
             .dangerous()
-            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()));
+            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()?));
 
         let stream = H3ClientStream::builder()
             .crypto_config(tls_config)

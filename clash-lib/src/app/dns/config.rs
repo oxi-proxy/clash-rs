@@ -924,9 +924,12 @@ fn parse_fallback_rule(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+    use tokio_test::assert_ok;
 
     #[test]
-    fn shared_tun_profile_can_use_default_nameserver_as_upstream() {
+    fn shared_tun_profile_can_use_default_nameserver_as_upstream()
+    -> anyhow::Result<()> {
         for (nameserver, expected) in [
             ("", "192.0.2.1"),
             (", nameserver: []", "192.0.2.1"),
@@ -936,14 +939,15 @@ mod tests {
                 "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
                  default-nameserver: [192.0.2.1]{nameserver}}}"
             ))
-            .try_parse_strict()
-            .unwrap();
+            .try_parse_strict()?;
             assert_eq!(profile.dns.nameserver[0].host.to_string(), expected);
         }
+
+        Ok(())
     }
 
     #[test]
-    fn shared_tun_requires_a_usable_default_upstream() {
+    fn shared_tun_requires_a_usable_default_upstream() -> anyhow::Result<()> {
         let config = |servers| {
             crate::Config::Str(format!(
                 "tun: {{enable: true, stack: mixed}}\ndns: {{enable: true, \
@@ -952,45 +956,47 @@ mod tests {
             .try_parse_strict()
         };
         assert!(matches!(config(""), Err(Error::InvalidConfig(_))));
-        let parsed = config("system, 192.0.2.1").unwrap();
+        let parsed = config("system, 192.0.2.1")?;
         assert_eq!(parsed.dns.nameserver.len(), 2);
         assert_eq!(parsed.dns.nameserver[0].net, DNSNetMode::System);
+
+        Ok(())
     }
 
     #[test]
-    fn empty_nameserver_is_rejected_without_an_enabled_shared_tun() {
+    fn empty_nameserver_is_rejected_without_an_enabled_shared_tun()
+    -> anyhow::Result<()> {
         for tun in ["{}", "{enable: false, stack: mixed}", "{enable: true}"] {
             let profile: crate::config::def::Config =
                 serde_yaml::from_str(&format!(
                     "tun: {tun}\ndns: {{enable: true, default-nameserver: \
                      [192.0.2.1]}}"
-                ))
-                .unwrap();
+                ))?;
             assert!(Config::try_from(&profile).is_err(), "{tun}");
         }
+
+        Ok(())
     }
 
     #[test]
-    fn fake_ip_ranges_validate_family_and_capacity() {
+    fn fake_ip_ranges_validate_family_and_capacity() -> anyhow::Result<()> {
         let parse = |fields: &str| {
             let yaml = format!("dns:\n  enhanced-mode: fake-ip\n{fields}");
             let raw: crate::config::def::Config =
-                serde_yaml::from_str(&yaml).unwrap();
+                assert_ok!(serde_yaml::from_str(&yaml));
             Config::try_from(raw)
         };
-        let defaults = parse("").unwrap();
+        let defaults = parse("")?;
         assert_eq!(
-            defaults.fake_ip_range.0.unwrap().to_string(),
+            defaults
+                .fake_ip_range
+                .0
+                .context("missing defaults.fake_ip_range.0")?
+                .to_string(),
             "198.18.0.1/16"
         );
         assert!(defaults.fake_ip_range6.0.is_none());
-        assert!(
-            parse("  fake-ip-range6: ''")
-                .unwrap()
-                .fake_ip_range6
-                .0
-                .is_none()
-        );
+        assert!(parse("  fake-ip-range6: ''")?.fake_ip_range6.0.is_none());
         for fields in [
             "  fake-ip-range: 'fd00::/64'",
             "  fake-ip-range6: '198.18.0.1/16'",
@@ -1001,40 +1007,45 @@ mod tests {
         ] {
             assert!(parse(fields).is_err(), "{fields}");
         }
+
+        Ok(())
     }
 
     #[test]
-    fn ipv6_only_fake_ip_requires_both_ipv6_settings() {
+    fn ipv6_only_fake_ip_requires_both_ipv6_settings() -> anyhow::Result<()> {
         for global in [false, true] {
             for dns in [false, true] {
                 let yaml = format!(
                     "ipv6: {global}\ndns: {{ipv6: {dns}, enhanced-mode: fake-ip, \
                      fake-ip-range: '', fake-ip-range6: 'fd00::/64'}}"
                 );
-                let raw: crate::config::def::Config =
-                    serde_yaml::from_str(&yaml).unwrap();
+                let raw: crate::config::def::Config = serde_yaml::from_str(&yaml)?;
                 assert_eq!(Config::try_from(raw).is_ok(), global && dns);
             }
         }
+
+        Ok(())
     }
 
     #[test]
-    fn parse_nameserver_ipv6_without_scheme() {
+    fn parse_nameserver_ipv6_without_scheme() -> anyhow::Result<()> {
         let servers = vec!["2400:3200::1".to_string()];
-        let ns = Config::parse_nameserver(&servers).expect("parse failed");
+        let ns = Config::parse_nameserver(&servers).context("parse failed")?;
         assert_eq!(ns.len(), 1);
         assert_eq!(ns[0].host.to_string(), "[2400:3200::1]");
         assert_eq!(ns[0].port, 53);
         assert_eq!(ns[0].net, DNSNetMode::Udp);
         let _sock: std::net::SocketAddr = format!("{}:{}", ns[0].host, ns[0].port)
             .parse()
-            .expect("address should parse to SocketAddr");
+            .context("address should parse to SocketAddr")?;
+
+        Ok(())
     }
 
     #[test]
-    fn auto_nameserver_interface_follows_the_outbound_interface() {
-        let ns = Config::parse_nameserver(&["1.1.1.1#interface=auto".to_owned()])
-            .unwrap();
+    fn auto_nameserver_interface_follows_the_outbound_interface()
+    -> anyhow::Result<()> {
+        let ns = Config::parse_nameserver(&["1.1.1.1#interface=auto".to_owned()])?;
         assert!(ns[0].interface.is_none());
         assert!(
             Config::parse_nameserver(&[
@@ -1042,10 +1053,12 @@ mod tests {
             ])
             .is_err()
         );
+
+        Ok(())
     }
 
     #[test]
-    fn bad_fallback_ip_cidr_entry_keeps_the_rest() {
+    fn bad_fallback_ip_cidr_entry_keeps_the_rest() -> anyhow::Result<()> {
         let nets = Config::parse_fallback_ip_cidr(&[
             "240.0.0.0/4".to_owned(),
             "not-a-cidr".to_owned(),
@@ -1054,19 +1067,20 @@ mod tests {
         assert_eq!(
             nets,
             vec![
-                "240.0.0.0/4".parse::<ipnet::IpNet>().unwrap(),
-                "0.0.0.0/32".parse().unwrap()
+                "240.0.0.0/4".parse::<ipnet::IpNet>()?,
+                "0.0.0.0/32".parse()?
             ]
         );
+
+        Ok(())
     }
 
     #[test]
-    fn dns_domain_keys_are_normalized() {
+    fn dns_domain_keys_are_normalized() -> anyhow::Result<()> {
         let policy = Config::parse_nameserver_policy(&IndexMap::from([(
             "Example.ORG.".to_owned(),
             OneOrMany::One("192.0.2.1".to_owned()),
-        )]))
-        .unwrap();
+        )]))?;
         assert_eq!(
             policy[0].matcher,
             PolicyMatcher::Domains(vec!["example.org".to_owned()])
@@ -1077,6 +1091,8 @@ mod tests {
             OneOrMany::One("192.168.1.2".to_owned()),
         )]));
         assert!(hosts.search("myhost.lan").is_some());
+
+        Ok(())
     }
 
     #[test]
@@ -1098,59 +1114,77 @@ mod tests {
     }
 
     #[test]
-    fn hosts_accept_a_list() {
+    fn hosts_accept_a_list() -> anyhow::Result<()> {
         let dns = parse_dns(
             "hosts:\n  a.test: [192.0.2.1, bad, 2001:db8::1]\n  b.test: 192.0.2.2",
-        )
-        .unwrap();
-        let hosts = dns.hosts.unwrap();
-        let entry = |host| hosts.search(host).unwrap().get_data().unwrap().clone();
+        )?;
+        let hosts = dns.hosts.context("missing dns.hosts")?;
+        let entry = |host| {
+            assert_ok!(
+                assert_ok!(hosts.search(host).ok_or("missing host entry"))
+                    .get_data()
+                    .ok_or("missing host entry")
+            )
+            .clone()
+        };
         assert_eq!(
             entry("a.test"),
-            HostValue::Ips(
-                ["192.0.2.1", "2001:db8::1"]
-                    .map(|x| x.parse::<IpAddr>().unwrap())
-                    .to_vec()
-            )
+            HostValue::Ips(vec![
+                "192.0.2.1".parse::<IpAddr>()?,
+                "2001:db8::1".parse::<IpAddr>()?
+            ])
         );
         assert_eq!(
             entry("b.test"),
-            HostValue::Ips(vec!["192.0.2.2".parse::<IpAddr>().unwrap()])
+            HostValue::Ips(vec!["192.0.2.2".parse::<IpAddr>()?])
         );
+
+        Ok(())
     }
 
     #[test]
-    fn hosts_accept_domain_mapping_and_reject_invalid_values() {
+    fn hosts_accept_domain_mapping_and_reject_invalid_values() -> anyhow::Result<()>
+    {
         let dns = parse_dns(
             "hosts:\n  alias.example.com: Target.Relay.Example.\n  multi.test: \
              [first.example, second.example]\n  mixed.test: [192.0.2.1, \
              target.example]\n  bad-ip.test: 999.999.999.999\n  num-tld.test: \
              foo.123\n  empty-lbl.test: a..b.example\n  bad-dash.test: \
              -bad.example\n  wild.test: '*.target.example'",
-        )
-        .unwrap();
-        let hosts = dns.hosts.unwrap();
+        )?;
+        let hosts = dns.hosts.context("missing dns.hosts")?;
         assert_eq!(
-            hosts.search("alias.example.com").unwrap().get_data(),
+            hosts
+                .search("alias.example.com")
+                .context("missing host entry")?
+                .get_data(),
             Some(&HostValue::Domain("target.relay.example".to_owned()))
         );
         assert_eq!(
-            hosts.search("multi.test").unwrap().get_data(),
+            hosts
+                .search("multi.test")
+                .context("missing host entry")?
+                .get_data(),
             Some(&HostValue::Domain("first.example".to_owned()))
         );
         assert_eq!(
-            hosts.search("mixed.test").unwrap().get_data(),
-            Some(&HostValue::Ips(vec!["192.0.2.1".parse().unwrap()]))
+            hosts
+                .search("mixed.test")
+                .context("missing host entry")?
+                .get_data(),
+            Some(&HostValue::Ips(vec!["192.0.2.1".parse()?]))
         );
         assert!(hosts.search("bad-ip.test").is_none());
         assert!(hosts.search("num-tld.test").is_none());
         assert!(hosts.search("empty-lbl.test").is_none());
         assert!(hosts.search("bad-dash.test").is_none());
         assert!(hosts.search("wild.test").is_none());
+
+        Ok(())
     }
 
     #[test]
-    fn rule_sets_and_lists_in_dns_options() {
+    fn rule_sets_and_lists_in_dns_options() -> anyhow::Result<()> {
         let dns = parse_dns(
             r#"
 rule-providers:
@@ -1162,8 +1196,7 @@ dns:
     "rule-set:one,two": [192.0.2.1, 192.0.2.2]
     "+.a.test,B.test": 192.0.2.3
 "#,
-        )
-        .unwrap();
+        )?;
         assert_eq!(dns.fake_ip_filter, ["*.lan"]);
         assert_eq!(dns.fake_ip_filter_rule_sets, ["one"]);
         let [sets, domains] = dns.nameserver_policy.as_slice() else {
@@ -1178,10 +1211,12 @@ dns:
             domains.matcher,
             PolicyMatcher::Domains(vec!["+.a.test".into(), "b.test".into()])
         );
+
+        Ok(())
     }
 
     #[test]
-    fn unusable_rule_sets_are_rejected() {
+    fn unusable_rule_sets_are_rejected() -> anyhow::Result<()> {
         let providers = "rule-providers:\n  ip: {type: inline, behavior: ipcidr, \
                          payload: [192.0.2.0/24]}\n";
         for option in [
@@ -1192,13 +1227,15 @@ dns:
                 let dns = option.replace("NAME", name);
                 let err = parse_dns(&format!("{providers}dns: {dns}"))
                     .err()
-                    .unwrap()
+                    .context("expected failure")?
                     .to_string();
                 assert!(err.contains(expected), "{err}");
             }
         }
         // The filter is unused without fake-ip.
-        parse_dns("dns: {fake-ip-filter: ['rule-set:x']}").unwrap();
+        parse_dns("dns: {fake-ip-filter: ['rule-set:x']}")?;
+
+        Ok(())
     }
 
     const FALLBACK_PROVIDERS: &str = r#"
@@ -1308,17 +1345,19 @@ dns:
     }
 
     #[test]
-    fn invalid_nameserver_policies_are_rejected() {
+    fn invalid_nameserver_policies_are_rejected() -> anyhow::Result<()> {
         for (policy, expected) in [
             ("{a.test: []}", "no usable nameserver"),
             ("{'a.test,b..test': 192.0.2.1}", "invalid domain"),
         ] {
             let err = parse_dns(&format!("dns:\n  nameserver-policy: {policy}"))
                 .err()
-                .unwrap()
+                .context("expected failure")?
                 .to_string();
             assert!(err.contains(expected), "{err}");
         }
+
+        Ok(())
     }
 
     #[test]
@@ -1340,19 +1379,21 @@ dns:
     }
 
     #[test]
-    fn nameserver_fragment_is_decoded() {
+    fn nameserver_fragment_is_decoded() -> anyhow::Result<()> {
         for server in [
             "https://192.0.2.1/dns-query#全球策略",
             "https://192.0.2.1/dns-query#proxy=全球策略",
         ] {
-            let ns = Config::parse_nameserver(&[server.to_owned()]).unwrap();
+            let ns = Config::parse_nameserver(&[server.to_owned()])?;
             assert_eq!(ns[0].proxy.as_deref(), Some("全球策略"));
         }
-        let url = Url::parse("udp://192.0.2.1#interface=以太网").unwrap();
+        let url = Url::parse("udp://192.0.2.1#interface=以太网")?;
         assert_eq!(
             Config::parse_outbound_interface(&url).as_deref(),
             Some("以太网")
         );
+
+        Ok(())
     }
 
     #[test]
@@ -1389,7 +1430,7 @@ dns:
     }
 
     #[test]
-    fn parse_nameserver_without_scheme() {
+    fn parse_nameserver_without_scheme() -> anyhow::Result<()> {
         for (server, host, port, proxy) in [
             ("192.0.2.1", "192.0.2.1", 53, None),
             ("192.0.2.1:5353", "192.0.2.1", 5353, None),
@@ -1401,12 +1442,15 @@ dns:
             // Proxy names are kept as written.
             ("192.0.2.1#P\u{a0}", "192.0.2.1", 53, Some("P\u{a0}")),
         ] {
-            let ns = Config::parse_nameserver(&[server.to_owned()]).expect(server);
+            let ns = Config::parse_nameserver(&[server.to_owned()])
+                .context(server.to_owned())?;
             assert_eq!(ns[0].net, DNSNetMode::Udp, "{server}");
             assert_eq!(ns[0].host.to_string(), host, "{server}");
             assert_eq!(ns[0].port, port, "{server}");
             assert_eq!(ns[0].proxy.as_deref(), proxy, "{server}");
         }
+
+        Ok(())
     }
 
     #[test]
@@ -1415,15 +1459,17 @@ dns:
     }
 
     #[test]
-    fn parse_nameserver_ipv6_with_brackets_and_port() {
+    fn parse_nameserver_ipv6_with_brackets_and_port() -> anyhow::Result<()> {
         let servers = vec!["[2400:3200::1]:5353".to_string()];
-        let ns = Config::parse_nameserver(&servers).expect("parse failed");
+        let ns = Config::parse_nameserver(&servers).context("parse failed")?;
         assert_eq!(ns.len(), 1);
         assert_eq!(ns[0].host.to_string(), "[2400:3200::1]");
         assert_eq!(ns[0].port, 5353);
         assert_eq!(ns[0].net, DNSNetMode::Udp);
         let _sock: std::net::SocketAddr = format!("{}:{}", ns[0].host, ns[0].port)
             .parse()
-            .expect("address should parse to SocketAddr");
+            .context("address should parse to SocketAddr")?;
+
+        Ok(())
     }
 }

@@ -248,6 +248,8 @@ mod tests {
     async fn get_ss_runner_with_plugin(
         port: u16,
     ) -> anyhow::Result<DockerTestRunner> {
+        use anyhow::Context as _;
+
         let test_config_dir = test_config_base_dir();
         let cert = test_config_dir.join("certs/example.org.pem");
         let key = test_config_dir.join("certs/example.org-key.pem");
@@ -272,11 +274,11 @@ mod tests {
             ])
             .mounts(&[
                 (
-                    cert.to_str().unwrap(),
+                    cert.to_str().context("path is not UTF-8")?,
                     "/root/.acme.sh/example.org/fullchain.cer",
                 ),
                 (
-                    key.to_str().unwrap(),
+                    key.to_str().context("path is not UTF-8")?,
                     "/root/.acme.sh/example.org/example.org.key",
                 ),
             ])

@@ -1187,6 +1187,7 @@ impl Display for RuleSetBehavior {
 #[cfg(test)]
 mod tests {
     use crate::config::{def::Port, internal::proxy::OutboundProxyProviderDef};
+    use anyhow::Context as _;
     // Only the feature-gated tests below match on these.
     #[cfg(feature = "shadowsocks")]
     use crate::config::internal::proxy::OutboundGroupProtocol;
@@ -1211,16 +1212,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_simple() {
+    fn parse_simple() -> anyhow::Result<()> {
         let cfg = r#"
         port: 9090
         "#;
-        let c = cfg.parse::<Config>().expect("should parse");
+        let c = cfg.parse::<Config>().context("should parse")?;
         assert_eq!(c.port, Some(Port(9090)));
+
+        Ok(())
     }
 
     #[test]
-    fn tun_enable_defaults_to_false() {
+    fn tun_enable_defaults_to_false() -> anyhow::Result<()> {
         for (yaml, expected) in [
             ("tun: {}", false),
             ("tun: {mtu: 1400}", false),
@@ -1229,19 +1232,25 @@ mod tests {
         ] {
             for parsed in [yaml.parse::<Config>(), super::check_unknown_fields(yaml)]
             {
-                assert_eq!(parsed.unwrap().tun.unwrap().enable, expected, "{yaml}");
+                assert_eq!(
+                    parsed?.tun.context("missing TUN config")?.enable,
+                    expected,
+                    "{yaml}"
+                );
             }
         }
+
+        Ok(())
     }
 
     #[test]
-    fn parse_routing_marks() {
+    fn parse_routing_marks() -> anyhow::Result<()> {
         for value in [1 << 21, 1 << 23, 1 << 26, 1 << 28, 0x7ce0_0000] {
             let yaml = format!("routing-mark: {value}");
             for parsed in
                 [yaml.parse::<Config>(), super::check_unknown_fields(&yaml)]
             {
-                assert_eq!(parsed.unwrap().routing_mark, Some(value.into()));
+                assert_eq!(parsed?.routing_mark, Some(value.into()));
             }
         }
         for value in [
@@ -1261,7 +1270,7 @@ mod tests {
                 let mark = parsed.map(|cfg| cfg.routing_mark);
                 #[cfg(all(target_os = "android", socket_mark))]
                 {
-                    let message = mark.unwrap_err().to_string();
+                    let message = tokio_test::assert_err!(mark).to_string();
                     assert!(
                         message.contains(&format!(
                             "routing-mark {value} ({value:#010x})"
@@ -1271,18 +1280,22 @@ mod tests {
                     assert!(message.contains("mask 0x7ce00000"), "{message}");
                 }
                 #[cfg(not(all(target_os = "android", socket_mark)))]
-                assert_eq!(mark.unwrap(), Some(value.into()));
+                assert_eq!(mark?, Some(value.into()));
             }
         }
+
+        Ok(())
     }
 
     #[test]
-    fn test_str_port() {
+    fn test_str_port() -> anyhow::Result<()> {
         let cfg = r#"
         port: "9090"
         "#;
-        let c = cfg.parse::<Config>().expect("should parse");
+        let c = cfg.parse::<Config>().context("should parse")?;
         assert_eq!(c.port, Some(Port(9090)));
+
+        Ok(())
     }
 
     #[test]
@@ -1321,19 +1334,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_unknown_top_level_field() {
+    fn parse_ignores_unknown_top_level_field() -> anyhow::Result<()> {
         let cfg = r#"
 port: 9090
 ports: 8080
 "#;
         let parsed = cfg
             .parse::<Config>()
-            .expect("unknown top-level fields should be ignored");
-        assert_eq!(parsed.port.expect("port should be set"), Port(9090));
+            .context("unknown top-level fields should be ignored")?;
+        assert_eq!(parsed.port.context("port should be set")?, Port(9090));
+
+        Ok(())
     }
 
     #[test]
-    fn parse_ignores_unknown_nested_dns_field() {
+    fn parse_ignores_unknown_nested_dns_field() -> anyhow::Result<()> {
         let cfg = r#"
 dns:
   enable: true
@@ -1343,12 +1358,14 @@ dns:
 "#;
         let parsed = cfg
             .parse::<Config>()
-            .expect("unknown dns fields should be ignored");
+            .context("unknown dns fields should be ignored")?;
         assert!(parsed.dns.enable);
+
+        Ok(())
     }
 
     #[test]
-    fn parse_ignores_unknown_field_in_inner_struct() {
+    fn parse_ignores_unknown_field_in_inner_struct() -> anyhow::Result<()> {
         // Unknown key in an inner struct is ignored; known fields still apply.
         let cfg = r#"
 dns:
@@ -1358,8 +1375,10 @@ dns:
 "#;
         let parsed = cfg
             .parse::<Config>()
-            .expect("unknown inner-struct field should be ignored");
+            .context("unknown inner-struct field should be ignored")?;
         assert_eq!(parsed.dns.fallback_filter.geo_ip, Some(false));
+
+        Ok(())
     }
 
     #[test]
@@ -1404,13 +1423,13 @@ dns:
     }
 
     #[test]
-    fn check_unknown_fields_tun_exclude_interface() {
+    fn check_unknown_fields_tun_exclude_interface() -> anyhow::Result<()> {
         let yaml = "tun:\n  exclude-interface: [eth0, eth1]\n";
         let config = super::check_unknown_fields(yaml);
         #[cfg(windows)]
         {
             assert_eq!(
-                config.unwrap().tun.unwrap().exclude_interface,
+                config?.tun.context("missing TUN config")?.exclude_interface,
                 ["eth0", "eth1"]
             );
             assert!(
@@ -1420,6 +1439,8 @@ dns:
         }
         #[cfg(not(windows))]
         assert!(config.is_err());
+
+        Ok(())
     }
 
     #[test]
@@ -1439,7 +1460,7 @@ dns:
 
     /// Verify multi-protocol DNS listen config parses correctly.
     #[test]
-    fn parse_dns_multiple_listen() {
+    fn parse_dns_multiple_listen() -> anyhow::Result<()> {
         let cfg = r#"
 dns:
   enable: true
@@ -1463,26 +1484,28 @@ dns:
     - 8.8.8.8
 "#;
         use crate::config::def::DNSListen;
-        let c = cfg.parse::<Config>().expect("should parse");
-        let listen = c.dns.listen.expect("listen should be set");
+        let c = cfg.parse::<Config>().context("should parse")?;
+        let listen = c.dns.listen.context("listen should be set")?;
         if let DNSListen::Multiple(m) = listen {
             assert_eq!(m.udp.as_deref(), Some("127.0.0.1:53"));
             assert_eq!(m.tcp.as_deref(), Some("127.0.0.1:53"));
-            let doh = m.doh.as_ref().expect("doh should be set");
+            let doh = m.doh.as_ref().context("doh should be set")?;
             assert_eq!(doh.addr, "127.0.0.1:443");
             assert_eq!(doh.hostname.as_deref(), Some("dns.example.com"));
-            let dot = m.dot.as_ref().expect("dot should be set");
+            let dot = m.dot.as_ref().context("dot should be set")?;
             assert_eq!(dot.addr, "127.0.0.1:853");
-            let doh3 = m.doh3.as_ref().expect("doh3 should be set");
+            let doh3 = m.doh3.as_ref().context("doh3 should be set")?;
             assert_eq!(doh3.addr, "127.0.0.1:8443");
         } else {
             panic!("expected Multiple DNS listen");
         }
+
+        Ok(())
     }
 
     /// Verify rule-providers with all three types parse correctly.
     #[test]
-    fn parse_rule_providers() {
+    fn parse_rule_providers() -> anyhow::Result<()> {
         use crate::config::def::RuleProviderDef;
         let cfg = r#"
 rule-providers:
@@ -1501,8 +1524,8 @@ rule-providers:
     payload:
       - "DOMAIN,example.com"
 "#;
-        let c = cfg.parse::<Config>().expect("should parse");
-        let providers = c.rule_provider.expect("rule_provider should be set");
+        let c = cfg.parse::<Config>().context("should parse")?;
+        let providers = c.rule_provider.context("rule_provider should be set")?;
         assert_eq!(providers.len(), 3);
         assert!(matches!(providers["http-rules"], RuleProviderDef::Http(_)));
         assert!(matches!(providers["file-rules"], RuleProviderDef::File(_)));
@@ -1517,12 +1540,14 @@ rule-providers:
         if let RuleProviderDef::Inline(i) = &providers["inline-rules"] {
             assert_eq!(i.inline_rules.len(), 1);
         }
+
+        Ok(())
     }
 
     /// The example uses `type: ss` proxies.
     #[cfg(feature = "shadowsocks")]
     #[test]
-    fn parse_example() {
+    fn parse_example() -> anyhow::Result<()> {
         let example_cfg = r###"
 # Port of HTTP(S) proxy server on the local end
 port: 7890
@@ -1814,18 +1839,18 @@ rules:
   "###;
 
         let des: Config =
-            serde_yaml::from_str(example_cfg).expect("should parse yaml");
-        assert_eq!(des.port.expect("invalid port"), Port(7890));
+            serde_yaml::from_str(example_cfg).context("should parse yaml")?;
+        assert_eq!(des.port.context("invalid port")?, Port(7890));
         assert!(des.dns.fallback_filter.geo_ip_code.is_none());
 
-        let proxies = des.proxy.as_ref().expect("proxies should be set");
+        let proxies = des.proxy.as_ref().context("proxies should be set")?;
         assert_eq!(proxies.len(), 14);
 
         // vless parses with correct name
         let vless = proxies
             .iter()
             .find(|p| matches!(p, OutboundProxyProtocol::Vless(_)))
-            .expect("vless proxy should be present");
+            .context("vless proxy should be present")?;
         if let OutboundProxyProtocol::Vless(v) = vless {
             assert_eq!(v.common_opts.name, "vless");
             assert_eq!(v.tls, Some(true));
@@ -1835,7 +1860,7 @@ rules:
         let anytls = proxies
             .iter()
             .find(|p| matches!(p, OutboundProxyProtocol::Anytls(_)))
-            .expect("anytls proxy should be present");
+            .context("anytls proxy should be present")?;
         if let OutboundProxyProtocol::Anytls(a) = anytls {
             assert_eq!(a.common_opts.name, "anytls");
             assert_eq!(a.password, "anytls-password");
@@ -1845,7 +1870,7 @@ rules:
         let hy2 = proxies
             .iter()
             .find(|p| matches!(p, OutboundProxyProtocol::Hysteria2(_)))
-            .expect("hysteria2 proxy should be present");
+            .context("hysteria2 proxy should be present")?;
         if let OutboundProxyProtocol::Hysteria2(h) = hy2 {
             assert_eq!(h.name, "hy2");
             assert_eq!(h.password, "hy2-password");
@@ -1857,9 +1882,9 @@ rules:
             assert_eq!(
                 ss.plugin_opts
                     .as_ref()
-                    .unwrap()
+                    .context("missing plugin options")?
                     .get("mode")
-                    .unwrap()
+                    .context("missing entry")?
                     .as_str(),
                 Some("websocket")
             );
@@ -1871,7 +1896,7 @@ rules:
         let groups = des
             .proxy_group
             .as_ref()
-            .expect("proxy-groups should be set");
+            .context("proxy-groups should be set")?;
         assert!(
             groups
                 .iter()
@@ -1913,7 +1938,7 @@ rules:
         let lb = groups
             .iter()
             .find(|g| matches!(g, OutboundGroupProtocol::LoadBalance(_)))
-            .unwrap();
+            .context("missing proxy group")?;
         if let OutboundGroupProtocol::LoadBalance(l) = lb {
             use crate::config::internal::proxy::LoadBalanceStrategy;
             assert!(matches!(l.strategy, Some(LoadBalanceStrategy::RoundRobin)));
@@ -1923,21 +1948,25 @@ rules:
         let ut = groups
             .iter()
             .find(|g| matches!(g, OutboundGroupProtocol::UrlTest(_)))
-            .unwrap();
+            .context("missing proxy group")?;
         if let OutboundGroupProtocol::UrlTest(u) = ut {
             assert_eq!(u.tolerance, Some(150));
             assert_eq!(u.lazy, Some(true));
         }
 
         // Verify proxy providers
-        let providers = des.proxy_provider.expect("proxy-providers should be set");
+        let providers = des
+            .proxy_provider
+            .context("proxy-providers should be set")?;
         assert_eq!(providers.len(), 2);
         assert!(providers.contains_key("provider1"));
         assert!(providers.contains_key("test"));
+
+        Ok(())
     }
 
     #[test]
-    fn parse_http_provider_headers() {
+    fn parse_http_provider_headers() -> anyhow::Result<()> {
         let cfg = r#"
 proxy-providers:
   sub:
@@ -1963,32 +1992,54 @@ inbound-providers:
 "#;
         let des = cfg
             .parse::<Config>()
-            .expect("should parse provider headers");
+            .context("should parse provider headers")?;
 
-        let providers = des.proxy_provider.expect("proxy-providers should be set");
-        let OutboundProxyProviderDef::Http(h) = providers.get("sub").unwrap() else {
+        let providers = des
+            .proxy_provider
+            .context("proxy-providers should be set")?;
+        let OutboundProxyProviderDef::Http(h) =
+            providers.get("sub").context("missing entry")?
+        else {
             panic!("expected Http proxy provider");
         };
         let m = h.header.header_map();
-        assert_eq!(m.get("user-agent").unwrap(), "clash.meta");
-        assert_eq!(m.get("authorization").unwrap(), "token abc");
+        assert_eq!(m.get("user-agent").context("missing entry")?, "clash.meta");
+        assert_eq!(
+            m.get("authorization").context("missing entry")?,
+            "token abc"
+        );
 
-        let rules = des.rule_provider.expect("rule-providers should be set");
-        let RuleProviderDef::Http(r) = rules.get("rules").unwrap() else {
+        let rules = des.rule_provider.context("rule-providers should be set")?;
+        let RuleProviderDef::Http(r) =
+            rules.get("rules").context("missing entry")?
+        else {
             panic!("expected Http rule provider");
         };
         assert_eq!(
-            r.header.header_map().get("user-agent").unwrap(),
+            r.header
+                .header_map()
+                .get("user-agent")
+                .context("missing entry")?,
             "clash.meta"
         );
 
         let inbound = des
             .inbound_provider
-            .expect("inbound-providers should be set");
-        let InboundProviderDef::Http(i) = inbound.get("listeners").unwrap() else {
+            .context("inbound-providers should be set")?;
+        let InboundProviderDef::Http(i) =
+            inbound.get("listeners").context("missing entry")?
+        else {
             panic!("expected Http inbound provider");
         };
-        assert_eq!(i.header.header_map().get("x-token").unwrap(), "secret");
+        assert_eq!(
+            i.header
+                .header_map()
+                .get("x-token")
+                .context("missing entry")?,
+            "secret"
+        );
+
+        Ok(())
     }
 
     #[test]
@@ -2005,7 +2056,7 @@ proxy-providers:
     }
 
     #[test]
-    fn parse_proxy_providers_without_path() {
+    fn parse_proxy_providers_without_path() -> anyhow::Result<()> {
         let cfg = r#"
 proxy-providers:
   kycloud:
@@ -2014,12 +2065,14 @@ proxy-providers:
 "#;
         let des = cfg
             .parse::<Config>()
-            .expect("should parse config with optional proxy-provider path");
-        let providers = des.proxy_provider.expect("proxy-providers should be set");
+            .context("should parse config with optional proxy-provider path")?;
+        let providers = des
+            .proxy_provider
+            .context("proxy-providers should be set")?;
         assert_eq!(providers.len(), 1);
         let p = providers
             .get("kycloud")
-            .expect("kycloud provider should exist");
+            .context("kycloud provider should exist")?;
         if let OutboundProxyProviderDef::Http(h) = p {
             assert_eq!(
                 h.url,
@@ -2032,12 +2085,14 @@ proxy-providers:
         } else {
             panic!("expected Http proxy provider");
         }
+
+        Ok(())
     }
 
     /// Feature-gated tests for TUIC proxy type parsing.
     #[cfg(feature = "tuic")]
     #[test]
-    fn parse_tuic_proxy() {
+    fn parse_tuic_proxy() -> anyhow::Result<()> {
         let cfg = r#"
 proxies:
   - name: "tuic"
@@ -2052,8 +2107,8 @@ proxies:
     udp-relay-mode: native
     congestion-controller: bbr
 "#;
-        let c = cfg.parse::<Config>().expect("should parse tuic");
-        let proxies = c.proxy.unwrap();
+        let c = cfg.parse::<Config>().context("should parse tuic")?;
+        let proxies = c.proxy.context("missing c.proxy")?;
         assert_eq!(proxies.len(), 1);
         if let OutboundProxyProtocol::Tuic(t) = &proxies[0] {
             assert_eq!(t.common_opts.name, "tuic");
@@ -2062,12 +2117,14 @@ proxies:
         } else {
             panic!("expected tuic proxy");
         }
+
+        Ok(())
     }
 
     /// Feature-gated tests for WireGuard proxy type parsing.
     #[cfg(feature = "wireguard")]
     #[test]
-    fn parse_wireguard_proxy() {
+    fn parse_wireguard_proxy() -> anyhow::Result<()> {
         let cfg = r#"
 proxies:
   - name: "wg"
@@ -2080,8 +2137,8 @@ proxies:
     dns:
       - 1.1.1.1
 "#;
-        let c = cfg.parse::<Config>().expect("should parse wireguard");
-        let proxies = c.proxy.unwrap();
+        let c = cfg.parse::<Config>().context("should parse wireguard")?;
+        let proxies = c.proxy.context("missing c.proxy")?;
         assert_eq!(proxies.len(), 1);
         if let OutboundProxyProtocol::Wireguard(w) = &proxies[0] {
             assert_eq!(w.common_opts.name, "wg");
@@ -2089,12 +2146,14 @@ proxies:
         } else {
             panic!("expected wireguard proxy");
         }
+
+        Ok(())
     }
 
     /// Feature-gated tests for SSH proxy type parsing.
     #[cfg(feature = "ssh")]
     #[test]
-    fn parse_ssh_proxy() {
+    fn parse_ssh_proxy() -> anyhow::Result<()> {
         let cfg = r#"
 proxies:
   - name: "ssh"
@@ -2104,8 +2163,8 @@ proxies:
     username: user
     password: "ssh-pass"
 "#;
-        let c = cfg.parse::<Config>().expect("should parse ssh");
-        let proxies = c.proxy.unwrap();
+        let c = cfg.parse::<Config>().context("should parse ssh")?;
+        let proxies = c.proxy.context("missing c.proxy")?;
         assert_eq!(proxies.len(), 1);
         if let OutboundProxyProtocol::Ssh(s) = &proxies[0] {
             assert_eq!(s.common_opts.name, "ssh");
@@ -2113,5 +2172,7 @@ proxies:
         } else {
             panic!("expected ssh proxy");
         }
+
+        Ok(())
     }
 }

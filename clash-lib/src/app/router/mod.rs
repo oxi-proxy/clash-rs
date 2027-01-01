@@ -597,7 +597,9 @@ pub fn map_rule_type(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::sync::Arc;
+    use tokio_test::assert_ok;
 
     use crate::{
         app::{
@@ -664,8 +666,9 @@ mod tests {
     #[test]
     fn test_interface_metadata_is_mapped() -> anyhow::Result<()> {
         let entry = super::map_rule_entry(
-            RuleType::try_from("DOMAIN,example.com,PROXY,interface=en0".to_string())
-                .unwrap(),
+            RuleType::try_from(
+                "DOMAIN,example.com,PROXY,interface=en0".to_string(),
+            )?,
             None,
             None,
             None,
@@ -715,7 +718,7 @@ mod tests {
 
         let should_resolve = |line: &str| {
             super::map_rule_type(
-                RuleType::try_from(line.to_string()).unwrap(),
+                assert_ok!(RuleType::try_from(line.to_string())),
                 None,
                 None,
                 Some(&registry),
@@ -749,7 +752,7 @@ mod tests {
             let mut resolver = MockClashResolver::new();
             resolver
                 .expect_resolve()
-                .returning(|_, _| Ok(Some("192.0.2.1".parse().unwrap())));
+                .returning(|_, _| Ok(Some(assert_ok!("192.0.2.1".parse()))));
             let mut mmdb = MockMmdbLookupTrait::new();
             mmdb.expect_lookup_country()
                 .returning(|_| Err(std::io::ErrorKind::NotFound.into()));
@@ -761,9 +764,9 @@ mod tests {
             });
             let router = super::Router::new(
                 vec![
-                    "DOMAIN,other.test,OTHER".parse().unwrap(),
-                    rule.parse().unwrap(),
-                    "MATCH,DIRECT".parse().unwrap(),
+                    "DOMAIN,other.test,OTHER".parse()?,
+                    rule.parse()?,
+                    "MATCH,DIRECT".parse()?,
                 ],
                 HashMap::new(),
                 Arc::new(resolver),
@@ -773,7 +776,7 @@ mod tests {
                 String::new(),
             )?;
             let mut sess = Session {
-                destination: SocksAddr::try_from((host.to_owned(), 443)).unwrap(),
+                destination: SocksAddr::try_from((host.to_owned(), 443))?,
                 resolved_ip,
                 ..Default::default()
             };
@@ -819,7 +822,7 @@ mod tests {
             resolver
                 .expect_resolve()
                 .times(expected_resolves)
-                .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
+                .returning(|_, _| Ok(Some(assert_ok!("10.1.2.3".parse()))));
             resolver.expect_rule_set_loaded().return_const(());
 
             let providers = HashMap::from([
@@ -842,7 +845,7 @@ mod tests {
             ]);
 
             let router = super::Router::new(
-                vec![RuleType::try_from(rule.to_owned()).unwrap()],
+                vec![RuleType::try_from(rule.to_owned())?],
                 providers,
                 Arc::new(resolver),
                 None,
@@ -853,7 +856,7 @@ mod tests {
             // providers are initialized in the background; make sure they are
             // loaded before matching
             for p in router.get_rule_providers().values() {
-                p.initialize().await.unwrap();
+                p.initialize().await?;
             }
 
             Ok(router
@@ -903,7 +906,7 @@ mod tests {
                 "RULE-SET,sites,D",
             ]
             .into_iter()
-            .map(|r| RuleType::try_from(r.to_owned()).unwrap())
+            .map(|r| assert_ok!(RuleType::try_from(r.to_owned())))
             .collect(),
             HashMap::from([
                 ("apps".to_owned(), provider(&["PROCESS-NAME,curl"])),
@@ -916,7 +919,7 @@ mod tests {
             String::new(),
         )?;
         for p in router.get_rule_providers().values() {
-            p.initialize().await.unwrap();
+            p.initialize().await?;
         }
 
         let found: Vec<_> = router
@@ -945,7 +948,7 @@ mod tests {
                 "GEOIP,CN,C",
             ]
             .into_iter()
-            .map(|r| RuleType::try_from(r.to_owned()).unwrap())
+            .map(|r| assert_ok!(RuleType::try_from(r.to_owned())))
             .collect(),
             Default::default(),
             Arc::new(resolver),
@@ -978,9 +981,9 @@ mod tests {
 
         let router = super::Router::new(
             vec![
-                RuleType::try_from("DOMAIN,a.example,A".to_owned()).unwrap(),
-                RuleType::try_from("DOMAIN,b.example,B".to_owned()).unwrap(),
-                RuleType::try_from("DOMAIN,c.example,C".to_owned()).unwrap(),
+                RuleType::try_from("DOMAIN,a.example,A".to_owned())?,
+                RuleType::try_from("DOMAIN,b.example,B".to_owned())?,
+                RuleType::try_from("DOMAIN,c.example,C".to_owned())?,
             ],
             Default::default(),
             Arc::new(MockClashResolver::new()),
@@ -991,9 +994,7 @@ mod tests {
         )?;
 
         let mut sess = Session {
-            destination: crate::session::SocksAddr::Ip(
-                "192.168.1.2:443".parse().unwrap(),
-            ),
+            destination: crate::session::SocksAddr::Ip("192.168.1.2:443".parse()?),
             ..Default::default()
         };
         router.match_route(&mut sess).await;
@@ -1010,10 +1011,10 @@ mod tests {
             resolver
                 .expect_resolve()
                 .times(expected_resolves)
-                .returning(|_, _| Ok(Some("10.1.2.3".parse().unwrap())));
+                .returning(|_, _| Ok(Some(assert_ok!("10.1.2.3".parse()))));
 
             let router = super::Router::new(
-                vec![RuleType::try_from(rule.to_owned()).unwrap()],
+                vec![RuleType::try_from(rule.to_owned())?],
                 Default::default(),
                 Arc::new(resolver),
                 None,
@@ -1065,40 +1066,38 @@ mod tests {
         let mut mock_resolver = MockClashResolver::new();
         mock_resolver.expect_resolve().returning(|host, _| {
             if host == "china.com" {
-                Ok(Some("114.114.114.114".parse().unwrap()))
+                Ok(Some(assert_ok!("114.114.114.114".parse())))
             } else if host == "t.me" {
-                Ok(Some("149.154.0.1".parse().unwrap()))
+                Ok(Some(assert_ok!("149.154.0.1".parse())))
             } else if host == "git.io" {
-                Ok(Some("8.8.8.8".parse().unwrap()))
+                Ok(Some(assert_ok!("8.8.8.8".parse())))
             } else {
                 Ok(None)
             }
         });
         let mock_resolver = Arc::new(mock_resolver);
 
-        let real_resolver = Arc::new(SystemResolver::new(false).unwrap());
+        let real_resolver = Arc::new(SystemResolver::new(false)?);
 
-        let client = HttpClient::new(real_resolver.clone(), None, None).unwrap();
+        let client = HttpClient::new(real_resolver.clone(), None, None)?;
 
-        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir()?;
 
         let mmdb = Mmdb::new(
             temp_dir.path().join("mmdb.mmdb"),
             DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL.to_string(),
             client,
         )
-        .await
-        .unwrap();
+        .await?;
 
-        let client = HttpClient::new(real_resolver.clone(), None, None).unwrap();
+        let client = HttpClient::new(real_resolver.clone(), None, None)?;
 
         let geodata = GeoData::new(
             &temp_dir.path().join("geodata.geodata"),
             DEFAULT_GEOSITE_DOWNLOAD_URLS,
             &client,
         )
-        .await
-        .unwrap();
+        .await?;
 
         let router = super::Router::new(
             vec![
@@ -1108,7 +1107,7 @@ mod tests {
                 }
                 .into(),
                 RuleKind::DomainRegex {
-                    regex: regex::Regex::new(r"^regex").unwrap(),
+                    regex: regex::Regex::new(r"^regex")?,
                     target: "regex-match".to_string(),
                 }
                 .into(),
@@ -1118,7 +1117,7 @@ mod tests {
                 }
                 .into(),
                 RuleKind::IpCidr {
-                    ipnet: "149.154.0.0/16".parse().unwrap(),
+                    ipnet: "149.154.0.0/16".parse()?,
                     target: "IC".to_string(),
                 }
                 .into(),
@@ -1133,7 +1132,11 @@ mod tests {
             Some(Arc::new(mmdb)),
             None,
             Some(Arc::new(geodata)),
-            temp_dir.path().to_str().unwrap().to_string(),
+            temp_dir
+                .path()
+                .to_str()
+                .context("path is not UTF-8")?
+                .to_string(),
         )?;
 
         let cases = vec![
@@ -1200,7 +1203,10 @@ mod tests {
             None,
             None,
             None,
-            std::env::temp_dir().to_str().unwrap().to_string(),
+            std::env::temp_dir()
+                .to_str()
+                .context("path is not UTF-8")?
+                .to_string(),
         )?;
 
         // Test TCP network rule
@@ -1249,12 +1255,11 @@ mod tests {
         // enclosing composite rule instead of inverting `false` into `true`.
         let router_no_db = Router::new(
             vec![
-                "GEOSITE,google-play,PROXY".parse().unwrap(),
-                "NOT,((GEOSITE,missing)),PROXY".parse().unwrap(),
+                "GEOSITE,google-play,PROXY".parse()?,
+                "NOT,((GEOSITE,missing)),PROXY".parse()?,
                 "OR,((NOT,((GEOSITE,missing))),(DOMAIN,other.example)),PROXY"
-                    .parse()
-                    .unwrap(),
-                "MATCH,DIRECT".parse().unwrap(),
+                    .parse()?,
+                "MATCH,DIRECT".parse()?,
             ],
             HashMap::new(),
             mock_resolver.clone(),
@@ -1282,10 +1287,10 @@ mod tests {
         });
         let router_missing_cat = Router::new(
             vec![
-                "GEOSITE,google-play,PROXY".parse().unwrap(),
-                "NOT,((GEOSITE,google-play)),PROXY".parse().unwrap(),
-                "DOMAIN-SUFFIX,googleapis.com,FALLBACK".parse().unwrap(),
-                "MATCH,DIRECT".parse().unwrap(),
+                "GEOSITE,google-play,PROXY".parse()?,
+                "NOT,((GEOSITE,google-play)),PROXY".parse()?,
+                "DOMAIN-SUFFIX,googleapis.com,FALLBACK".parse()?,
+                "MATCH,DIRECT".parse()?,
             ],
             HashMap::new(),
             mock_resolver,

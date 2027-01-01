@@ -66,7 +66,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_matchers() {
+    fn test_matchers() -> anyhow::Result<()> {
         let full_matcher = FullMatcher("https://google.com".to_string());
         assert!(full_matcher.matches("https://google.com"));
         assert!(full_matcher.matches("HTTPS://GOOGLE.COM"));
@@ -87,12 +87,13 @@ mod tests {
         let regex_matcher = RegexMatcher(
             regex::RegexBuilder::new(r".*google\..*")
                 .case_insensitive(true)
-                .build()
-                .unwrap(),
+                .build()?,
         );
         assert!(regex_matcher.matches("https://www.google.com"));
         assert!(regex_matcher.matches("HTTPS://WWW.GOOGLE.COM"));
         assert!(regex_matcher.matches("https://www.fakegoogle.com"));
         assert!(!regex_matcher.matches("https://goo.gle.com"));
+
+        Ok(())
     }
 }

@@ -411,6 +411,7 @@ impl<S: AsyncWrite + Unpin, C: Unpin> AsyncWrite for ChunkedReads<S, C> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::VecDeque;
+    use tokio_test::{assert_err, assert_ok};
 
     use bytes::BufMut;
     use futures::task::noop_waker;
@@ -592,7 +593,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn reads_split_at_every_offset() {
+    async fn reads_split_at_every_offset() -> anyhow::Result<()> {
         let w = wire(&[b"hello", b"!skip", b"world", b"x"]);
         // an empty read is EOF, so cut strictly inside
         for cut in 1..w.len() {
@@ -604,15 +605,17 @@ pub(crate) mod tests {
             ]);
             let mut s = ChunkedStream::new(inner, toy());
             let mut out = Vec::new();
-            s.read_to_end(&mut out).await.unwrap();
+            s.read_to_end(&mut out).await?;
             assert_eq!(out, b"helloworldx", "cut at {cut}");
         }
         for piece in 1..4 {
             let mut s = ChunkedStream::new(Scripted::pieces(&w, piece), toy());
             let mut out = Vec::new();
-            s.read_to_end(&mut out).await.unwrap();
+            s.read_to_end(&mut out).await?;
             assert_eq!(out, b"helloworldx");
         }
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -641,30 +644,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn small_caller_buffer() {
+    async fn small_caller_buffer() -> anyhow::Result<()> {
         let w = wire(&[b"hello world", b"again"]);
         let mut s = ChunkedStream::new(Scripted::new(vec![Step::Data(w)]), toy());
         let mut out = Vec::new();
         let mut small = [0u8; 3];
         loop {
-            let n = s.read(&mut small).await.unwrap();
+            let n = s.read(&mut small).await?;
             if n == 0 {
                 break;
             }
             out.extend_from_slice(&small[..n]);
         }
         assert_eq!(out, b"hello worldagain");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn eof_at_boundary_and_mid_frame() {
+    async fn eof_at_boundary_and_mid_frame() -> anyhow::Result<()> {
         // inner EOF at a frame boundary is a clean EOF
         let mut s = ChunkedStream::new(Scripted::new(vec![]), toy());
-        assert_eq!(s.read(&mut [0u8; 8]).await.unwrap(), 0);
+        assert_eq!(s.read(&mut [0u8; 8]).await?, 0);
         let w = wire(&[b"abc"]);
         let mut s = ChunkedStream::new(Scripted::new(vec![Step::Data(w)]), toy());
         let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
+        s.read_to_end(&mut out).await?;
         assert_eq!(out, b"abc");
 
         // inner EOF inside a header or body is an error
@@ -675,8 +680,8 @@ pub(crate) mod tests {
                 toy(),
             );
             let mut mem = [0u8; 8];
-            assert_eq!(s.read(&mut mem).await.unwrap(), 3);
-            let err = s.read(&mut mem).await.unwrap_err();
+            assert_eq!(s.read(&mut mem).await?, 3);
+            let err = assert_err!(s.read(&mut mem).await);
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
 
@@ -684,19 +689,23 @@ pub(crate) mod tests {
         let w = wire(&[b"abc", b"", b"ignored"]);
         let mut s = ChunkedStream::new(Scripted::new(vec![Step::Data(w)]), toy());
         let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
+        s.read_to_end(&mut out).await?;
         assert_eq!(out, b"abc");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn errors_are_deferred_after_data() {
+    async fn errors_are_deferred_after_data() -> anyhow::Result<()> {
         let mut w = wire(&[b"good"]);
         w.push(0xfe);
         let mut s = ChunkedStream::new(Scripted::new(vec![Step::Data(w)]), toy());
         let mut mem = [0u8; 16];
-        assert_eq!(s.read(&mut mem).await.unwrap(), 4);
-        let err = s.read(&mut mem).await.unwrap_err();
+        assert_eq!(s.read(&mut mem).await?, 4);
+        let err = assert_err!(s.read(&mut mem).await);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        Ok(())
     }
 
     #[test]
@@ -721,7 +730,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn passthrough_after_last_frame() {
+    async fn passthrough_after_last_frame() -> anyhow::Result<()> {
         let mut w = wire(&[b"framed"]);
         w.push(0xff);
         w.extend_from_slice(b"raw1");
@@ -734,28 +743,32 @@ pub(crate) mod tests {
             toy(),
         );
         let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
+        s.read_to_end(&mut out).await?;
         assert_eq!(out, b"framedraw1raw2");
         // the drained frame buffer is released
         assert_eq!(s.rbuf.capacity(), 0);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn large_write_is_split_into_chunks() {
+    async fn large_write_is_split_into_chunks() -> anyhow::Result<()> {
         let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
         let mut s = ChunkedStream::new(Scripted::new(vec![]), toy());
-        s.write_all(&data).await.unwrap();
-        s.flush().await.unwrap();
+        s.write_all(&data).await?;
+        s.flush().await?;
         let chunks: Vec<&[u8]> = data.chunks(100).collect();
         assert_eq!(s.get_mut().written, wire(&chunks));
 
         // one chunk per call
         let mut s = ChunkedStream::new(Scripted::new(vec![]), toy());
-        assert_eq!(s.write(&data).await.unwrap(), 100);
+        assert_eq!(s.write(&data).await?, 100);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn write_error_after_accepting_is_deferred() {
+    async fn write_error_after_accepting_is_deferred() -> anyhow::Result<()> {
         struct Broken;
         impl AsyncWrite for Broken {
             fn poll_write(
@@ -781,9 +794,11 @@ pub(crate) mod tests {
             }
         }
         let mut s = ChunkedStream::new(Broken, toy());
-        assert_eq!(s.write(b"abc").await.unwrap(), 3);
-        let err = s.flush().await.unwrap_err();
+        assert_eq!(s.write(b"abc").await?, 3);
+        let err = assert_err!(s.flush().await);
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        Ok(())
     }
 
     #[test]
@@ -805,27 +820,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn write_then_read_without_flush() {
+    async fn write_then_read_without_flush() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         // the peer answers only after the whole request arrives
         let (client, mut server) = tokio::io::duplex(4);
         let peer = tokio::spawn(async move {
             let mut req = vec![0u8; 1 + 64];
-            server.read_exact(&mut req).await.unwrap();
+            assert_ok!(server.read_exact(&mut req).await);
             assert_eq!(req, wire(&[&[9u8; 64]]));
-            server.write_all(&wire(&[b"ok"])).await.unwrap();
+            assert_ok!(server.write_all(&wire(&[b"ok"])).await);
         });
         let mut s = ChunkedStream::new(client, toy());
-        s.write_all(&[9u8; 64]).await.unwrap();
+        s.write_all(&[9u8; 64]).await?;
         let mut resp = [0u8; 2];
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             s.read_exact(&mut resp),
         )
         .await
-        .expect("request stuck in the write buffer")
-        .unwrap();
+        .context("request stuck in the write buffer")??;
         assert_eq!(&resp, b"ok");
-        peer.await.unwrap();
+        peer.await?;
+
+        Ok(())
     }
 
     #[test]
@@ -848,7 +866,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn failed_encode_leaves_nothing_to_send() {
+    async fn failed_encode_leaves_nothing_to_send() -> anyhow::Result<()> {
         struct Failing;
         impl ChunkEncoder for Failing {
             fn max_payload(&self) -> usize {
@@ -865,22 +883,26 @@ pub(crate) mod tests {
             }
         }
         let mut s = ChunkedStream::new(Scripted::new(vec![]), Failing);
-        let err = s.write(b"secret").await.unwrap_err();
+        let err = assert_err!(s.write(b"secret").await);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        s.flush().await.unwrap();
+        s.flush().await?;
         assert!(s.get_mut().written.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn zero_length_write_emits_nothing() {
+    async fn zero_length_write_emits_nothing() -> anyhow::Result<()> {
         let mut s = ChunkedStream::new(Scripted::new(vec![]), toy());
-        assert_eq!(s.write(&[]).await.unwrap(), 0);
-        s.flush().await.unwrap();
+        assert_eq!(s.write(&[]).await?, 0);
+        s.flush().await?;
         assert!(s.get_mut().written.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn flush_and_shutdown_drain_pending_output() {
+    async fn flush_and_shutdown_drain_pending_output() -> anyhow::Result<()> {
         let data = vec![7u8; 250];
         for shutdown in [false, true] {
             let mut inner = Scripted::new(vec![]);
@@ -889,23 +911,25 @@ pub(crate) mod tests {
             let mut s = ChunkedStream::new(inner, toy());
             let mut sent = 0;
             while sent < data.len() {
-                sent += s.write(&data[sent..]).await.unwrap();
+                sent += s.write(&data[sent..]).await?;
             }
             if shutdown {
-                s.shutdown().await.unwrap();
+                s.shutdown().await?;
                 assert!(s.get_mut().shutdown);
             } else {
-                s.flush().await.unwrap();
+                s.flush().await?;
                 let inner = s.get_mut();
                 assert_eq!(inner.flushed, inner.written.len());
             }
             let chunks: Vec<&[u8]> = data.chunks(100).collect();
             assert_eq!(s.get_mut().written, wire(&chunks));
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn into_parts_keeps_undecoded_bytes() {
+    async fn into_parts_keeps_undecoded_bytes() -> anyhow::Result<()> {
         let w = wire(&[b"ab", b"cd"]);
         let mut s = ChunkedStream::new(
             Scripted::new(vec![Step::Data(w)]),
@@ -915,8 +939,10 @@ pub(crate) mod tests {
             },
         );
         let mut mem = [0u8; 1];
-        assert_eq!(s.read(&mut mem).await.unwrap(), 1);
+        assert_eq!(s.read(&mut mem).await?, 1);
         let (_, rest) = s.into_parts();
         assert_eq!(&rest[..], &wire(&[b"cd"])[..]);
+
+        Ok(())
     }
 }

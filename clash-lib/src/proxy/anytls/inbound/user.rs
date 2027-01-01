@@ -56,15 +56,19 @@ mod tests {
     }
 
     #[test]
-    fn test_build_user_map_empty_uses_fallback() {
+    fn test_build_user_map_empty_uses_fallback() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let map = build_user_map(&[], "secret");
         let hash: [u8; 32] = Sha256::digest("secret".as_bytes()).into();
         assert!(map.contains_key(&hash), "fallback hash must be in the map");
         assert_eq!(
-            map.get(&hash).unwrap(),
+            map.get(&hash).context("missing entry")?,
             "",
             "fallback user name must be empty"
         );
+
+        Ok(())
     }
 
     #[test]

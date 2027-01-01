@@ -238,17 +238,17 @@ fn collect_routes(network: IpNet, excluded: &[IpNet], routes: &mut Vec<IpNet>) {
 mod tests {
     use super::*;
     use crate::{Config, session::Network};
+    use anyhow::Context as _;
     use ipnet::IpNet;
+    use tokio_test::assert_ok;
 
     fn parsed(yaml: &str) -> crate::config::config::TunConfig {
-        Config::Str(format!("tun: {{{yaml}}}"))
-            .try_parse_strict()
-            .unwrap()
-            .tun
+        assert_ok!(Config::Str(format!("tun: {{{yaml}}}")).try_parse_strict()).tun
     }
 
     #[test]
-    fn tun_dns_hijack_matches_listed_destinations_on_both_transports() {
+    fn tun_dns_hijack_matches_listed_destinations_on_both_transports()
+    -> anyhow::Result<()> {
         let hijack = parsed(
             "dns-hijack: ['192.0.2.53:53', 'tcp://[2001:db8::53]:53', 'any:5353']",
         )
@@ -260,11 +260,13 @@ mod tests {
                 "192.0.2.1:5353",
                 "[2001:db8::1]:5353",
             ] {
-                assert!(hijack.matches(address.parse().unwrap(), network));
+                assert!(hijack.matches(address.parse()?, network));
             }
-            assert!(!hijack.matches("192.0.2.1:53".parse().unwrap(), network));
-            assert!(!hijack.matches("192.0.2.53:54".parse().unwrap(), network));
+            assert!(!hijack.matches("192.0.2.1:53".parse()?, network));
+            assert!(!hijack.matches("192.0.2.53:54".parse()?, network));
         }
+
+        Ok(())
     }
 
     #[cfg(feature = "tun")]
@@ -284,8 +286,8 @@ mod tests {
     }
 
     #[test]
-    fn tun_dns_hijack_boolean_keeps_legacy_udp_behavior() {
-        let destination = "192.0.2.53:53".parse().unwrap();
+    fn tun_dns_hijack_boolean_keeps_legacy_udp_behavior() -> anyhow::Result<()> {
+        let destination = "192.0.2.53:53".parse()?;
         let enabled = parsed("dns-hijack: true").dns_interception;
         assert!(enabled.matches(destination, Network::Udp));
         assert!(!enabled.matches(destination, Network::Tcp));
@@ -294,17 +296,21 @@ mod tests {
             assert!(!disabled.matches(destination, Network::Udp));
             assert!(!disabled.matches(destination, Network::Tcp));
         }
+
+        Ok(())
     }
 
     #[test]
-    fn tun_dns_hijack_rejects_invalid_destinations() {
+    fn tun_dns_hijack_rejects_invalid_destinations() -> anyhow::Result<()> {
         for address in ["any:65536", "192.0.2.53", "host.example:53"] {
             let err = Config::Str(format!("tun: {{dns-hijack: ['{address}']}}"))
                 .try_parse_strict()
                 .err()
-                .expect("invalid DNS destination must fail");
+                .context("invalid DNS destination must fail")?;
             assert!(err.to_string().contains("tun.dns-hijack"));
         }
+
+        Ok(())
     }
 
     #[test]
@@ -327,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_route_defaults_to_true_and_can_be_disabled() {
+    fn auto_route_defaults_to_true_and_can_be_disabled() -> anyhow::Result<()> {
         assert!(parsed("auto-route: true").route_all);
         assert!(parsed("enable: true").route_all);
         assert!(!parsed("").enable);
@@ -340,8 +346,10 @@ mod tests {
         ] {
             let tun = parsed(yaml);
             assert!(!tun.route_all);
-            assert_eq!(tun.routes, ["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+            assert_eq!(tun.routes, ["192.0.2.0/24".parse::<IpNet>()?]);
         }
+
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -352,11 +360,12 @@ mod tests {
             Some(4567.into())
         );
         let configured = |tun| {
-            Config::Str(format!("routing-mark: 71\ntun: {{enable: true{tun}}}"))
-                .try_parse()
-                .unwrap()
-                .tun
-                .so_mark
+            assert_ok!(
+                Config::Str(format!("routing-mark: 71\ntun: {{enable: true{tun}}}"))
+                    .try_parse()
+            )
+            .tun
+            .so_mark
         };
         assert_eq!(configured(""), Some(71.into()));
         assert_eq!(configured(", so-mark: 92"), Some(92.into()));
@@ -370,36 +379,45 @@ mod tests {
     }
 
     #[test]
-    fn excluded_prefixes_are_removed_from_automatic_and_native_routes() {
+    fn excluded_prefixes_are_removed_from_automatic_and_native_routes()
+    -> anyhow::Result<()> {
         let tun = parsed(
             "route-address: [192.0.2.0/24, '2001:db8::/64'], routes: \
              [198.51.100.9/32], route-exclude-address: [192.0.2.0/25, \
              '2001:db8::/64', 198.51.100.9/32]",
         );
         assert!(!tun.route_all);
-        assert_eq!(tun.routes, ["192.0.2.128/25".parse::<IpNet>().unwrap()]);
+        assert_eq!(tun.routes, ["192.0.2.128/25".parse::<IpNet>()?]);
         let tun = parsed(
             "route-address: [192.0.2.9/32], route-exclude-address: [192.0.2.0/24]",
         );
         assert!(!tun.route_all && tun.routes.is_empty());
+
+        Ok(())
     }
 
     #[test]
-    fn exclusions_without_includes_use_configured_gateway_families() {
+    fn exclusions_without_includes_use_configured_gateway_families()
+    -> anyhow::Result<()> {
         let yaml = "route-exclude-address: [0.0.0.0/1]";
         let tun = parsed(yaml);
         assert!(!tun.route_all);
-        assert_eq!(tun.routes, ["128.0.0.0/1".parse::<IpNet>().unwrap()]);
+        assert_eq!(tun.routes, ["128.0.0.0/1".parse::<IpNet>()?]);
         let tun = parsed(&format!("{yaml}, gateway-v6: '2001:db8::1/64'"));
         assert_eq!(
             tun.routes,
-            ["128.0.0.0/1", "::/1", "8000::/1"]
-                .map(|net| net.parse::<IpNet>().unwrap())
+            [
+                "128.0.0.0/1".parse::<IpNet>()?,
+                "::/1".parse::<IpNet>()?,
+                "8000::/1".parse::<IpNet>()?
+            ]
         );
+
+        Ok(())
     }
 
     #[test]
-    fn fake_ipv6_range_provides_the_default_gateway() {
+    fn fake_ipv6_range_provides_the_default_gateway() -> anyhow::Result<()> {
         let gateway = |ipv6: bool, tun: &str| {
             Config::Str(format!(
                 "ipv6: true
@@ -412,23 +430,25 @@ tun: {{enable: true{tun}}}"
         };
         let automatic = (!cfg!(target_vendor = "apple"))
             .then(|| "fdfe:dcba:9876::1/125".to_owned());
-        assert_eq!(gateway(true, "").unwrap(), automatic);
-        assert_eq!(gateway(false, "").unwrap(), None);
+        assert_eq!(gateway(true, "")?, automatic);
+        assert_eq!(gateway(false, "")?, None);
         for address in [
             "fd00::1/64",
             "fdfe:dcba:9876::3/125",
             "fdfe:dcba:9876::7/125",
         ] {
             let tun = format!(", gateway-v6: '{address}'");
-            assert_eq!(gateway(true, &tun).unwrap().as_deref(), Some(address));
+            assert_eq!(gateway(true, &tun)?.as_deref(), Some(address));
         }
         for address in ["fdfe:dcba:9876::4/125", "fdfe:dcba:9876::6/125"] {
             assert!(gateway(true, &format!(", gateway-v6: '{address}'")).is_err());
         }
+
+        Ok(())
     }
 
     #[test]
-    fn shared_tun_ipv4_gateway_uses_the_reserved_first_host() {
+    fn shared_tun_ipv4_gateway_uses_the_reserved_first_host() -> anyhow::Result<()> {
         for (tun, pool, expected) in [
             (
                 "enable: true, stack: mixed",
@@ -446,10 +466,11 @@ tun: {{enable: true{tun}}}"
             let config = Config::Str(format!(
                 "dns: {{fake-ip-range: '{pool}'}}\ntun: {{{tun}}}"
             ))
-            .try_parse_strict()
-            .unwrap();
+            .try_parse_strict()?;
             assert_eq!(config.tun.gateway.to_string(), expected, "{tun}");
         }
+
+        Ok(())
     }
 
     #[test]
@@ -477,7 +498,7 @@ tun: {{enable: true{tun}}}"
     }
 
     #[test]
-    fn shared_profile_dns_modes_and_stack_values() {
+    fn shared_profile_dns_modes_and_stack_values() -> anyhow::Result<()> {
         let yaml = include_str!("../../../../tests/data/config/shared-tun.yaml");
         for (stack, mode, expected) in [
             ("mips", "", None),
@@ -488,15 +509,20 @@ tun: {{enable: true{tun}}}"
             let yaml = yaml
                 .replace("stack: mips", &format!("stack: {stack}"))
                 .replace("dns-mode: ''", &format!("dns-mode: '{mode}'"));
-            let tun = Config::Str(yaml).try_parse_strict().unwrap().tun;
+            let tun = Config::Str(yaml).try_parse_strict()?.tun;
             assert!(tun.enable && tun.route_all);
             assert_eq!(tun.mtu, Some(1500));
             assert_eq!(tun.device_id, "utun1989");
             assert_eq!(tun.gateway.to_string(), "198.18.0.1/30");
-            assert_eq!(tun.gateway_v6.unwrap().to_string(), "fdfe:dcba:9876::1/126");
+            assert_eq!(
+                tun.gateway_v6
+                    .context("missing tun.gateway_v6")?
+                    .to_string(),
+                "fdfe:dcba:9876::1/126"
+            );
             assert!(
                 tun.dns_interception
-                    .matches("8.8.8.8:53".parse().unwrap(), Network::Tcp)
+                    .matches("8.8.8.8:53".parse()?, Network::Tcp)
             );
             assert_eq!(tun.auto_detect_interface, Some(true));
             if let Some(expected) = expected {
@@ -522,11 +548,13 @@ tun: {{enable: true{tun}}}"
         assert!(
             def::check_unknown_fields(&yaml.replace("mips", "invalid")).is_err()
         );
+
+        Ok(())
     }
 
     #[test]
-    fn shared_dns_defaults_respect_explicit_hijack_settings() {
-        let destination = "192.0.2.1:53".parse().unwrap();
+    fn shared_dns_defaults_respect_explicit_hijack_settings() -> anyhow::Result<()> {
+        let destination = "192.0.2.1:53".parse()?;
         for (extra, udp, tcp) in [
             ("", true, true),
             (", dns-hijack: false", false, false),
@@ -537,8 +565,7 @@ tun: {{enable: true{tun}}}"
                 "dns: {{enable: true}}\ntun: {{enable: true, dns-mode: '', \
                  auto-route: false{extra}}}"
             ))
-            .try_parse_strict()
-            .unwrap()
+            .try_parse_strict()?
             .tun;
             assert_eq!(tun.dns_mode, Some(def::TunDnsMode::Disabled));
             assert_eq!(tun.dns_interception.matches(destination, Network::Udp), udp);
@@ -547,10 +574,13 @@ tun: {{enable: true{tun}}}"
         let tun = parsed("");
         assert_eq!(tun.dns_mode, None);
         assert!(tun.gateway_v6.is_none());
+
+        Ok(())
     }
 
     #[test]
-    fn automatic_adapter_dns_requires_interception_and_a_resolver() {
+    fn automatic_adapter_dns_requires_interception_and_a_resolver()
+    -> anyhow::Result<()> {
         for extra in ["", ", dns-hijack: ['any:53']"] {
             let tun = parsed(&format!("enable: true, stack: mixed{extra}"));
             assert!(!tun.dns_interception.is_enabled());
@@ -559,10 +589,9 @@ tun: {{enable: true{tun}}}"
         let enabled = Config::Str(
             "dns: {enable: true}\ntun: {enable: true, stack: mixed}".into(),
         )
-        .try_parse_strict()
-        .unwrap()
+        .try_parse_strict()?
         .tun;
-        let target = "192.0.2.53:53".parse().unwrap();
+        let target = "192.0.2.53:53".parse()?;
         for network in [Network::Tcp, Network::Udp] {
             assert!(enabled.dns_interception.matches(target, network));
         }
@@ -577,8 +606,7 @@ tun: {{enable: true{tun}}}"
                 "dns: {{enable: true}}\ntun: {{enable: true, stack: mixed, \
                  dns-hijack: {opt_out}}}"
             ))
-            .try_parse_strict()
-            .unwrap();
+            .try_parse_strict()?;
             assert!(!config.tun.dns_interception.is_enabled());
             assert_eq!(config.tun.dns_mode, Some(def::TunDnsMode::Disabled));
         }
@@ -589,27 +617,32 @@ tun: {{enable: true{tun}}}"
                     .is_err()
             );
         }
+
+        Ok(())
     }
 
     #[test]
-    fn shared_ipv6_gateway_respects_profile_and_overrides() {
+    fn shared_ipv6_gateway_respects_profile_and_overrides() -> anyhow::Result<()> {
         let gateway = |ipv6, fields| {
-            Config::Str(format!("ipv6: {ipv6}\ntun: {{enable: true{fields}}}"))
-                .try_parse_strict()
-                .unwrap()
-                .tun
-                .gateway_v6
+            assert_ok!(
+                Config::Str(format!("ipv6: {ipv6}\ntun: {{enable: true{fields}}}"))
+                    .try_parse_strict()
+            )
+            .tun
+            .gateway_v6
         };
         assert_eq!(gateway(false, ", stack: mixed"), None);
         assert_eq!(gateway(true, ""), None);
         assert_eq!(
             gateway(true, ", stack: mixed"),
-            Some("fdfe:dcba:9876::1/126".parse().unwrap())
+            Some("fdfe:dcba:9876::1/126".parse()?)
         );
         assert_eq!(
             gateway(true, ", stack: mixed, gateway-v6: '2001:db8::1/64'"),
-            Some("2001:db8::1/64".parse().unwrap())
+            Some("2001:db8::1/64".parse()?)
         );
+
+        Ok(())
     }
 
     #[test]
@@ -621,7 +654,7 @@ tun: {{enable: true{tun}}}"
             yaml.to_owned()
         };
         let parse =
-            |yaml: &str| Config::Str(yaml.into()).try_parse_strict().unwrap().tun;
+            |yaml: &str| assert_ok!(Config::Str(yaml.into()).try_parse_strict()).tun;
         assert!(!parse(&yaml).strict_route);
         let enabled = yaml.replace("strict-route: false", "strict-route: true");
         assert_eq!(parse(&enabled).strict_route, cfg!(windows));
@@ -633,7 +666,8 @@ tun: {{enable: true{tun}}}"
 
     #[cfg(windows)]
     #[test]
-    fn strict_route_keeps_explicit_ipv6_exclusions_without_a_gateway() {
+    fn strict_route_keeps_explicit_ipv6_exclusions_without_a_gateway()
+    -> anyhow::Result<()> {
         let tun = parsed(
             "strict-route: true, route-exclude-address: ['192.0.2.0/24', \
              '2001:db8::/32']",
@@ -641,33 +675,36 @@ tun: {{enable: true{tun}}}"
         assert!(tun.gateway_v6.is_none());
         assert_eq!(
             tun.strict_route_ipv6_exclusions,
-            ["2001:db8::/32".parse::<ipnet::Ipv6Net>().unwrap()]
+            ["2001:db8::/32".parse::<ipnet::Ipv6Net>()?]
         );
+
+        Ok(())
     }
 
     #[test]
-    fn strict_route_alone_preserves_dns_and_ipv6_defaults() {
+    fn strict_route_alone_preserves_dns_and_ipv6_defaults() -> anyhow::Result<()> {
         let tun = Config::Str(
             "ipv6: true\ndns: {enable: true, nameserver: [127.0.0.1]}\ntun: \
              {enable: true, strict-route: true}"
                 .into(),
         )
-        .try_parse_strict()
-        .unwrap()
+        .try_parse_strict()?
         .tun;
         assert_eq!(tun.strict_route, cfg!(windows));
         assert!(tun.gateway_v6.is_none());
         assert!(!tun.dns_interception.is_enabled());
         assert_eq!(tun.dns_mode, None);
+
+        Ok(())
     }
 
     #[test]
-    fn native_dns_list_matches_the_tun_dns_host() {
+    fn native_dns_list_matches_the_tun_dns_host() -> anyhow::Result<()> {
         let tun = parsed("enable: true, dns-hijack: ['any:5353']");
         assert_eq!(tun.gateway.to_string(), "198.18.0.1/24");
         for network in [Network::Udp, Network::Tcp] {
             for ip in ["192.0.2.1", "2001:db8::1"] {
-                let ip = ip.parse().unwrap();
+                let ip = ip.parse()?;
                 assert!(
                     tun.dns_interception
                         .matches(SocketAddr::new(ip, 5353), network)
@@ -679,16 +716,19 @@ tun: {{enable: true{tun}}}"
             }
             assert!(
                 tun.dns_interception
-                    .matches("198.18.0.2:53".parse().unwrap(), network),
+                    .matches("198.18.0.2:53".parse()?, network),
                 "the adapter DNS address must be hijacked"
             );
         }
+
+        Ok(())
     }
 
     #[test]
     fn tun_dns_uses_a_host_address() {
         let dns = |net: &str| {
-            config::tun_dns_servers(net.parse().unwrap(), None).collect::<Vec<_>>()
+            config::tun_dns_servers(assert_ok!(net.parse()), None)
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             dns("198.18.0.2/30"),

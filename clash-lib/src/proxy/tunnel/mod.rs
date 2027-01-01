@@ -186,20 +186,21 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn rejected_reply_does_not_block_later_replies() {
-        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let listen_addr = listener.local_addr().unwrap();
-        let target: SocksAddr = "1.2.3.4:53".parse::<SocketAddr>().unwrap().into();
+    async fn rejected_reply_does_not_block_later_replies() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let listener = UdpSocket::bind("127.0.0.1:0").await?;
+        let listen_addr = listener.local_addr()?;
+        let target: SocksAddr = "1.2.3.4:53".parse::<SocketAddr>()?.into();
         let mut session =
             PacketDatagram::new(TunnelUdpIo::new(listener, target.clone()));
 
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client_addr = client.local_addr().unwrap();
-        client.send_to(b"req", listen_addr).await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let client_addr = client.local_addr()?;
+        client.send_to(b"req", listen_addr).await?;
         let req = tokio::time::timeout(Duration::from_secs(2), session.next())
-            .await
-            .unwrap()
-            .unwrap();
+            .await?
+            .context("stream ended early")?;
         assert_eq!(req.data, b"req");
         assert_eq!(req.src_addr, SocksAddr::Ip(client_addr));
         assert_eq!(req.dst_addr, target);
@@ -211,14 +212,14 @@ mod tests {
         );
         assert!(session.send(bad).await.is_err());
         let good = UdpPacket::new(b"resp".to_vec(), target, client_addr.into());
-        session.send(good).await.unwrap();
+        session.send(good).await?;
 
         let mut buf = [0u8; 16];
         let (n, _) =
             tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
-                .await
-                .unwrap()
-                .unwrap();
+                .await??;
         assert_eq!(&buf[..n], b"resp");
+
+        Ok(())
     }
 }

@@ -221,6 +221,7 @@ fn advance_packet_id(control: &mut UdpSocketControlData) {
 mod tests {
     use super::*;
     use crate::proxy::datagram::PacketDatagram;
+    use anyhow::Context as _;
     use futures::{SinkExt, StreamExt};
     use shadowsocks::{
         ServerConfig,
@@ -234,12 +235,11 @@ mod tests {
     /// Classic AEAD clients carry no per-packet control data. Replies to them
     /// used to be dropped with "no control entry"; check one makes it back.
     #[tokio::test]
-    async fn classic_aead_reply_reaches_client() {
-        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = server_udp.local_addr().unwrap();
+    async fn classic_aead_reply_reaches_client() -> anyhow::Result<()> {
+        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let server_addr = server_udp.local_addr()?;
         let cfg =
-            ServerConfig::new(server_addr, "password", CipherKind::AES_256_GCM)
-                .unwrap();
+            ServerConfig::new(server_addr, "password", CipherKind::AES_256_GCM)?;
 
         let server = ProxySocket::from_socket(
             UdpSocketType::Server,
@@ -252,8 +252,8 @@ mod tests {
             SourceFilter::new(true),
         ));
 
-        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client_addr = client_udp.local_addr().unwrap();
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let client_addr = client_udp.local_addr()?;
         let client = ProxySocket::from_socket(
             UdpSocketType::Client,
             Context::new_shared(ServerType::Local),
@@ -261,16 +261,14 @@ mod tests {
             shadowsocks::net::UdpSocket::from(client_udp),
         );
 
-        let target: SocketAddr = "1.2.3.4:53".parse().unwrap();
+        let target: SocketAddr = "1.2.3.4:53".parse()?;
         client
             .send_to(server_addr, &Address::SocketAddress(target), b"ping")
-            .await
-            .unwrap();
+            .await?;
 
         let req = tokio::time::timeout(Duration::from_secs(5), inbound.next())
-            .await
-            .unwrap()
-            .unwrap();
+            .await?
+            .context("stream ended early")?;
         assert_eq!(req.data, b"ping");
         assert_eq!(req.src_addr, SocksAddr::Ip(client_addr));
 
@@ -281,27 +279,26 @@ mod tests {
                 dst_addr: client_addr.into(),
                 inbound_user: None,
             })
-            .await
-            .unwrap();
+            .await?;
 
         let mut buf = [0u8; 1024];
         let (n, addr, _) =
             tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
                 .await
-                .expect("reply was dropped")
-                .unwrap();
+                .context("reply was dropped")??;
         assert_eq!(&buf[..n], b"pong");
         assert_eq!(addr, Address::SocketAddress(target));
+
+        Ok(())
     }
 
     /// Undecryptable input from anyone must not end the shared listener.
     #[tokio::test]
-    async fn invalid_packet_is_skipped() {
-        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = server_udp.local_addr().unwrap();
+    async fn invalid_packet_is_skipped() -> anyhow::Result<()> {
+        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let server_addr = server_udp.local_addr()?;
         let cfg =
-            ServerConfig::new(server_addr, "password", CipherKind::AES_256_GCM)
-                .unwrap();
+            ServerConfig::new(server_addr, "password", CipherKind::AES_256_GCM)?;
         let server = ProxySocket::from_socket(
             UdpSocketType::Server,
             Context::new_shared(ServerType::Server),
@@ -313,8 +310,8 @@ mod tests {
             SourceFilter::new(true),
         ));
 
-        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client_udp.send_to(&[0u8; 64], server_addr).await.unwrap();
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        client_udp.send_to(&[0u8; 64], server_addr).await?;
         let client = ProxySocket::from_socket(
             UdpSocketType::Client,
             Context::new_shared(ServerType::Local),
@@ -324,28 +321,27 @@ mod tests {
         client
             .send_to(
                 server_addr,
-                &Address::SocketAddress("1.2.3.4:53".parse().unwrap()),
+                &Address::SocketAddress("1.2.3.4:53".parse()?),
                 b"ping",
             )
-            .await
-            .unwrap();
+            .await?;
 
         let req = tokio::time::timeout(Duration::from_secs(5), inbound.next())
-            .await
-            .unwrap()
-            .expect("stream must survive the invalid packet");
+            .await?
+            .context("stream must survive the invalid packet")?;
         assert_eq!(req.data, b"ping");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn idle_clients_are_evicted() {
-        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    async fn idle_clients_are_evicted() -> anyhow::Result<()> {
+        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let cfg = ServerConfig::new(
-            server_udp.local_addr().unwrap(),
+            server_udp.local_addr()?,
             "password",
             CipherKind::AES_256_GCM,
-        )
-        .unwrap();
+        )?;
         let server = ProxySocket::from_socket(
             UdpSocketType::Server,
             Context::new_shared(ServerType::Server),
@@ -361,10 +357,10 @@ mod tests {
         let Some(long_ago) =
             Instant::now().checked_sub(CLIENT_IDLE_TIMEOUT + Duration::from_secs(1))
         else {
-            return;
+            return Ok(());
         };
         inbound.io.client_controls.insert(
-            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:1".parse()?,
             ClientControl {
                 control: UdpSocketControlData::default(),
                 last_active: long_ago,
@@ -373,7 +369,7 @@ mod tests {
         inbound.io.last_sweep = long_ago;
 
         // Any received packet triggers the sweep.
-        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let client = ProxySocket::from_socket(
             UdpSocketType::Client,
             Context::new_shared(ServerType::Local),
@@ -382,24 +378,24 @@ mod tests {
         );
         client
             .send_to(
-                cfg.addr().to_string().parse().unwrap(),
-                &Address::SocketAddress("1.2.3.4:53".parse().unwrap()),
+                cfg.addr().to_string().parse()?,
+                &Address::SocketAddress("1.2.3.4:53".parse()?),
                 b"x",
             )
-            .await
-            .unwrap();
+            .await?;
         tokio::time::timeout(Duration::from_secs(5), inbound.next())
-            .await
-            .unwrap()
-            .unwrap();
+            .await?
+            .context("stream ended early")?;
 
         assert_eq!(inbound.io.client_controls.len(), 1);
         assert!(
             !inbound
                 .io
                 .client_controls
-                .contains_key(&"127.0.0.1:1".parse().unwrap())
+                .contains_key(&"127.0.0.1:1".parse()?)
         );
+
+        Ok(())
     }
     #[test]
     fn packet_id_overflow_starts_a_new_session() {

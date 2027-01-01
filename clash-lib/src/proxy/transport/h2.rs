@@ -212,7 +212,9 @@ impl Sink<Bytes> for H2Sink {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::time::Duration;
+    use tokio_test::assert_ok;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -246,94 +248,95 @@ mod tests {
     ) -> (Http2Stream, RecvStream, SendStream<Bytes>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            let mut conn = h2::server::Builder::new()
-                .initial_window_size(window)
-                .handshake(server_io)
-                .await
-                .unwrap();
-            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
-            let send = respond
-                .send_response(http::Response::new(()), false)
-                .unwrap();
+            let mut conn = assert_ok!(
+                h2::server::Builder::new()
+                    .initial_window_size(window)
+                    .handshake(server_io)
+                    .await
+            );
+            let (req, mut respond) = assert_ok!(assert_ok!(
+                conn.accept()
+                    .await
+                    .ok_or("connection closed before request")
+            ));
+            let send =
+                assert_ok!(respond.send_response(http::Response::new(()), false));
             tokio::spawn(async move { while conn.accept().await.is_some() {} });
             (req.into_body(), send)
         });
 
-        let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+        let (mut client, conn) = assert_ok!(h2::client::handshake(client_io).await);
         tokio::spawn(conn);
-        let req = Request::builder()
-            .uri("https://example.com/")
-            .body(())
-            .unwrap();
-        let (resp, send) = client.send_request(req, false).unwrap();
-        let (server_body, server_send) = server.await.unwrap();
-        let recv = resp.await.unwrap().into_body();
+        let req =
+            assert_ok!(Request::builder().uri("https://example.com/").body(()));
+        let (resp, send) = assert_ok!(client.send_request(req, false));
+        let (server_body, server_send) = assert_ok!(server.await);
+        let recv = assert_ok!(resp.await).into_body();
         (Http2Stream::new(recv, send), server_body, server_send)
     }
 
     #[tokio::test]
-    async fn shutdown_sends_end_stream() {
+    async fn shutdown_sends_end_stream() -> anyhow::Result<()> {
         let (mut stream, mut server_body, _server_send) = pair().await;
         let got = tokio::time::timeout(Duration::from_secs(1), async {
-            stream.write_all(b"hello").await.unwrap();
-            stream.shutdown().await.unwrap();
+            assert_ok!(stream.write_all(b"hello").await);
+            assert_ok!(stream.shutdown().await);
             // Shutting down twice is harmless.
-            stream.shutdown().await.unwrap();
+            assert_ok!(stream.shutdown().await);
 
             // The peer only sees the end of the body if END_STREAM was sent.
             let mut got = Vec::new();
             while let Some(chunk) = server_body.data().await {
-                let chunk = chunk.unwrap();
-                server_body
-                    .flow_control()
-                    .release_capacity(chunk.len())
-                    .unwrap();
+                let chunk = assert_ok!(chunk);
+                assert_ok!(server_body.flow_control().release_capacity(chunk.len()));
                 got.extend_from_slice(&chunk);
             }
             got
         })
         .await
-        .expect("shutdown and END_STREAM must not hang");
+        .context("shutdown and END_STREAM must not hang")?;
         assert_eq!(got, b"hello");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn empty_data_frames_are_not_eof() {
+    async fn empty_data_frames_are_not_eof() -> anyhow::Result<()> {
         let (mut stream, _server_body, mut server_send) = pair().await;
-        server_send.send_data(Bytes::new(), false).unwrap();
-        server_send
-            .send_data(Bytes::from_static(b"x"), false)
-            .unwrap();
-        server_send.send_data(Bytes::new(), true).unwrap();
+        server_send.send_data(Bytes::new(), false)?;
+        server_send.send_data(Bytes::from_static(b"x"), false)?;
+        server_send.send_data(Bytes::new(), true)?;
 
         let mut got = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut got))
-            .await
-            .unwrap()
-            .unwrap();
+            .await??;
         assert_eq!(got, b"x");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reset_is_an_error_not_eof() {
+    async fn reset_is_an_error_not_eof() -> anyhow::Result<()> {
         let (mut stream, _server_body, mut server_send) = pair().await;
         server_send.send_reset(h2::Reason::INTERNAL_ERROR);
 
         let mut got = Vec::new();
-        let err = tokio::time::timeout(
-            Duration::from_secs(1),
-            stream.read_to_end(&mut got),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
+        let err = tokio_test::assert_err!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                stream.read_to_end(&mut got),
+            )
+            .await?
+        );
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+
+        Ok(())
     }
 
     /// Writes run at most one message ahead of the peer's window, and all of
     /// it arrives once the peer reads.
     #[tokio::test]
-    async fn large_write_follows_flow_control() {
+    async fn large_write_follows_flow_control() -> anyhow::Result<()> {
         let (mut stream, mut server_body, _server_send) =
             pair_with_window(1024).await;
         let data: Vec<u8> = (0..1024 * 1024).map(|i| i as u8).collect();
@@ -346,7 +349,7 @@ mod tests {
         )
         .await
         {
-            off += n.unwrap();
+            off += n?;
             assert!(off <= 1024 + MAX_WRITE, "wrote {off} bytes past the window");
         }
         assert!(off > 0);
@@ -354,26 +357,24 @@ mod tests {
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
             while let Some(chunk) = server_body.data().await {
-                let chunk = chunk.unwrap();
-                server_body
-                    .flow_control()
-                    .release_capacity(chunk.len())
-                    .unwrap();
+                let chunk = assert_ok!(chunk);
+                assert_ok!(server_body.flow_control().release_capacity(chunk.len()));
                 got.extend_from_slice(&chunk);
             }
             got
         });
         tokio::time::timeout(Duration::from_secs(5), async {
-            stream.write_all(&data[off..]).await.unwrap();
-            stream.shutdown().await.unwrap();
+            assert_ok!(stream.write_all(&data[off..]).await);
+            assert_ok!(stream.shutdown().await);
         })
-        .await
-        .unwrap();
-        assert_eq!(reader.await.unwrap(), data);
+        .await?;
+        assert_eq!(reader.await?, data);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn write_after_reset_is_an_error() {
+    async fn write_after_reset_is_an_error() -> anyhow::Result<()> {
         let (mut stream, _server_body, mut server_send) = pair().await;
         server_send.send_reset(h2::Reason::CANCEL);
         let err = tokio::time::timeout(Duration::from_secs(1), async {
@@ -384,13 +385,14 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn shutdown_after_reset_keeps_failing() {
+    async fn shutdown_after_reset_keeps_failing() -> anyhow::Result<()> {
         let (mut stream, _server_body, mut server_send) = pair().await;
         server_send.send_reset(h2::Reason::CANCEL);
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -399,8 +401,10 @@ mod tests {
             }
         })
         .await
-        .expect("the reset reaches the client");
+        .context("the reset reaches the client")?;
         assert!(stream.shutdown().await.is_err());
         assert!(stream.shutdown().await.is_err(), "a retry is no success");
+
+        Ok(())
     }
 }

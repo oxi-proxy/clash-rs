@@ -274,31 +274,35 @@ mod tests {
 
     #[cfg(feature = "naive")]
     #[tokio::test]
-    async fn naive_provider_rejects_local_paths_and_accepts_inline_ca() {
+    async fn naive_provider_rejects_local_paths_and_accepts_inline_ca()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         use serde_json::json;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let cache = dir.path().join("provider.yaml");
-        let pem = rcgen::generate_simple_self_signed(vec!["localhost".into()])
-            .unwrap()
+        let pem = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
             .cert
             .pem();
-        std::fs::write(dir.path().join("ca.pem"), &pem).unwrap();
+        std::fs::write(dir.path().join("ca.pem"), &pem)?;
         let payload = |field: &str, value: &str| {
             let mut proxy = json!({
                 "type": "naive", "name": "test", "server": "localhost",
                 "port": 443, "username": "user", "password": "test"
             });
             proxy[field] = json!(value);
-            serde_json::to_vec(&json!({ "proxies": [proxy] })).unwrap()
+            tokio_test::assert_ok!(serde_json::to_vec(
+                &json!({ "proxies": [proxy] })
+            ))
         };
 
         let cached = payload("ca-cert", &pem);
-        std::fs::write(&cache, &cached).unwrap();
+        std::fs::write(&cache, &cached)?;
         let mut vehicle = MockProviderVehicle::new();
         vehicle
             .expect_path()
-            .return_const(cache.to_str().unwrap().to_owned());
+            .return_const(cache.to_str().context("path is not UTF-8")?.to_owned());
         vehicle.expect_typ().return_const(ProviderVehicleType::Http);
         for (field, value) in [
             ("cronet-lib-path", "custom-library"),
@@ -328,14 +332,16 @@ mod tests {
             Default::default(),
         );
 
-        let proxies = provider.fetcher.initial().await.unwrap();
+        let proxies = provider.fetcher.initial().await?;
         assert_eq!(proxies.len(), 1);
         assert_eq!(proxies[0].name(), "test");
         for message in ["cronet-lib-path", "inline PEM", "ca-cert"] {
-            let error = provider.update().await.unwrap_err();
+            let error = tokio_test::assert_err!(provider.update().await);
             assert!(error.to_string().contains(message), "{error}");
-            assert_eq!(std::fs::read(&cache).unwrap(), cached);
+            assert_eq!(std::fs::read(&cache)?, cached);
         }
+
+        Ok(())
     }
 
     /// WebSocket without its options cannot be built.
@@ -404,7 +410,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proxy_set_provider() {
+    async fn test_proxy_set_provider() -> anyhow::Result<()> {
         let mut mock_vehicle = MockProviderVehicle::new();
 
         mock_vehicle.expect_read().returning(|| {
@@ -451,10 +457,12 @@ proxies:
 
         assert_eq!(provider.proxies().await.len(), 0);
 
-        provider.initialize().await.unwrap();
+        provider.initialize().await?;
 
         sleep(Duration::from_secs_f64(1.5)).await;
 
         assert_eq!(provider.proxies().await.len(), 1);
+
+        Ok(())
     }
 }

@@ -207,6 +207,7 @@ impl ProxyStream for Stream {}
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_test::{assert_err, assert_ok};
     use wind_core::{tcp::AbstractTcpStream, udp::UdpStream};
 
     enum TestOutbound {
@@ -291,7 +292,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn naive_connect_propagates_failure_before_returning_stream() {
+    async fn naive_connect_propagates_failure_before_returning_stream()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let result = connect(
             Arc::new(TestOutbound::Reject),
             super::super::tcp_flow(&Default::default()),
@@ -300,85 +304,93 @@ mod tests {
         assert!(
             result
                 .err()
-                .unwrap()
+                .context("expected failure")?
                 .to_string()
                 .contains("authentication rejected")
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn naive_connect_preserves_short_reply_when_relay_already_ended() {
+    async fn naive_connect_preserves_short_reply_when_relay_already_ended()
+    -> anyhow::Result<()> {
         // On the current-thread runtime the relay writes and exits in one poll.
         for fail in [false, true] {
             let mut stream = connect(
                 Arc::new(TestOutbound::ShortReply { fail }),
                 super::super::tcp_flow(&Default::default()),
             )
-            .await
-            .unwrap();
+            .await?;
             let mut reply = Vec::new();
             let result = stream.read_to_end(&mut reply).await;
             assert_eq!(reply, b"hello");
             if fail {
                 assert!(
-                    result
-                        .unwrap_err()
+                    assert_err!(result)
                         .to_string()
                         .contains("short relay failed")
                 );
             } else {
-                assert_eq!(result.unwrap(), reply.len());
+                assert_eq!(result?, reply.len());
             }
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn naive_stream_relays() {
+    async fn naive_stream_relays() -> anyhow::Result<()> {
         let mut stream = connect(
             Arc::new(TestOutbound::Echo),
             super::super::tcp_flow(&Default::default()),
         )
-        .await
-        .unwrap();
-        stream.write_all(b"test").await.unwrap();
+        .await?;
+        stream.write_all(b"test").await?;
         let mut data = [0; 4];
-        stream.read_exact(&mut data).await.unwrap();
+        stream.read_exact(&mut data).await?;
         assert_eq!(&data, b"test");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn naive_stream_reports_failure_after_buffered_response() {
+    async fn naive_stream_reports_failure_after_buffered_response()
+    -> anyhow::Result<()> {
         let mut stream = connect(
             Arc::new(TestOutbound::FailAfterReply),
             super::super::tcp_flow(&Default::default()),
         )
-        .await
-        .unwrap();
-        stream.write_all(b"data").await.unwrap();
+        .await?;
+        stream.write_all(b"data").await?;
         let mut response = Vec::new();
-        let error = stream.read_to_end(&mut response).await.unwrap_err();
+        let error = assert_err!(stream.read_to_end(&mut response).await);
         assert_eq!(response, b"data");
         assert!(error.to_string().contains("relay failed after CONNECT"));
-        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn naive_stream_remote_half_close_preserves_upload() {
+    async fn naive_stream_remote_half_close_preserves_upload() -> anyhow::Result<()>
+    {
         use crate::app::dispatcher::relay::copy_buf_bidirectional_with_timeout;
         use std::time::Duration;
 
         tokio::time::timeout(Duration::from_secs(2), async {
             let resume = Arc::new(tokio::sync::Notify::new());
             let (received, mut upload) = tokio::sync::mpsc::channel(1);
-            let mut stream = connect(
-                Arc::new(TestOutbound::RemoteHalfClose {
-                    resume: resume.clone(),
-                    received,
-                }),
-                super::super::tcp_flow(&Default::default()),
-            )
-            .await
-            .unwrap();
+            let mut stream = assert_ok!(
+                connect(
+                    Arc::new(TestOutbound::RemoteHalfClose {
+                        resume: resume.clone(),
+                        received,
+                    }),
+                    super::super::tcp_flow(&Default::default()),
+                )
+                .await
+            );
             let (mut client, mut inbound) = tokio::io::duplex(64 * 1024);
             let mut copy = Box::pin(copy_buf_bidirectional_with_timeout(
                 &mut inbound,
@@ -390,25 +402,30 @@ mod tests {
             ));
             assert!(futures::poll!(&mut copy).is_pending());
             let mut response = Vec::new();
-            client.read_to_end(&mut response).await.unwrap();
+            assert_ok!(client.read_to_end(&mut response).await);
             assert_eq!(response, b"done");
             let payload: Vec<_> = (0..65536).map(|i| (i % 251) as u8).collect();
-            client.write_all(&payload).await.unwrap();
-            client.shutdown().await.unwrap();
+            assert_ok!(client.write_all(&payload).await);
+            assert_ok!(client.shutdown().await);
             assert!(
                 futures::poll!(&mut copy).is_pending(),
                 "copy finished before the writer could drain"
             );
             resume.notify_one();
-            assert_eq!(copy.await.unwrap(), (65536, 4));
-            assert_eq!(upload.recv().await.unwrap(), payload);
+            assert_eq!(assert_ok!(copy.await), (65536, 4));
+            assert_eq!(
+                assert_ok!(upload.recv().await.ok_or("stream ended early")),
+                payload
+            );
         })
-        .await
-        .unwrap();
+        .await?;
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn naive_final_half_close_reports_writer_failure_in_either_order() {
+    async fn naive_final_half_close_reports_writer_failure_in_either_order()
+    -> anyhow::Result<()> {
         for local_first in [false, true] {
             let resume = Arc::new(tokio::sync::Notify::new());
             let mut stream = connect(
@@ -418,14 +435,13 @@ mod tests {
                 }),
                 super::super::tcp_flow(&Default::default()),
             )
-            .await
-            .unwrap();
+            .await?;
             if local_first {
-                stream.shutdown().await.unwrap();
+                stream.shutdown().await?;
             }
-            assert_eq!(stream.read_u8().await.unwrap(), b'x');
+            assert_eq!(stream.read_u8().await?, b'x');
             if !local_first {
-                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(stream.read(&mut [0]).await?, 0);
             }
             let finish = async {
                 if local_first {
@@ -438,33 +454,35 @@ mod tests {
             assert!(futures::poll!(&mut finish).is_pending());
             resume.notify_one();
             assert!(
-                finish
-                    .await
-                    .unwrap_err()
+                assert_err!(finish.await)
                     .to_string()
                     .contains("native writer failed")
             );
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn naive_stream_write_shutdown_preserves_response() {
+    async fn naive_stream_write_shutdown_preserves_response() -> anyhow::Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let mut stream = connect(
-                Arc::new(TestOutbound::EchoAfterEof),
-                super::super::tcp_flow(&Default::default()),
-            )
-            .await
-            .unwrap();
+            let mut stream = assert_ok!(
+                connect(
+                    Arc::new(TestOutbound::EchoAfterEof),
+                    super::super::tcp_flow(&Default::default()),
+                )
+                .await
+            );
             let payload = vec![0x5a; 256 * 1024];
-            stream.write_all(&payload).await.unwrap();
-            stream.shutdown().await.unwrap();
-            stream.shutdown().await.unwrap();
+            assert_ok!(stream.write_all(&payload).await);
+            assert_ok!(stream.shutdown().await);
+            assert_ok!(stream.shutdown().await);
             let mut response = Vec::new();
-            stream.read_to_end(&mut response).await.unwrap();
+            assert_ok!(stream.read_to_end(&mut response).await);
             assert_eq!(response, payload);
         })
-        .await
-        .unwrap();
+        .await?;
+
+        Ok(())
     }
 }

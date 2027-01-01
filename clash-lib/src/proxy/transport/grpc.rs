@@ -361,6 +361,7 @@ fn next_payload(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    use tokio_test::{assert_err, assert_ok};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -369,7 +370,7 @@ mod tests {
 
     fn drain(buffer: &mut BytesMut, msg: &mut MessageState) -> Vec<u8> {
         let mut out = Vec::new();
-        while let Some(chunk) = next_payload(buffer, msg).unwrap() {
+        while let Some(chunk) = assert_ok!(next_payload(buffer, msg)) {
             out.extend_from_slice(&chunk);
         }
         out
@@ -433,16 +434,21 @@ mod tests {
     /// Payload already copied is returned before a later malformed message
     /// is reported.
     #[test]
-    fn drain_returns_payload_before_a_bad_header() {
+    fn drain_returns_payload_before_a_bad_header() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let mut buffer = BytesMut::new();
         buffer.extend_from_slice(&encode_buf(b"hello"));
         buffer.extend_from_slice(&[0, 0, 0, 0, 2, 0x12, 0]);
         let mut msg = MessageState::default();
         assert_eq!(
-            next_payload(&mut buffer, &mut msg).unwrap().unwrap(),
+            next_payload(&mut buffer, &mut msg)?
+                .context("incomplete gRPC payload")?,
             &b"hello"[..]
         );
         assert!(next_payload(&mut buffer, &mut msg).is_err());
+
+        Ok(())
     }
 
     #[test]
@@ -497,34 +503,39 @@ mod tests {
     ) -> (AnyStream, RecvStream, SendStream<Bytes>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            let mut conn = h2::server::handshake(server_io).await.unwrap();
-            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut conn = assert_ok!(h2::server::handshake(server_io).await);
+            let (req, mut respond) = assert_ok!(assert_ok!(
+                conn.accept()
+                    .await
+                    .ok_or("connection closed before request")
+            ));
             let mut response = http::Response::new(());
             *response.status_mut() = status;
-            let send = respond.send_response(response, false).unwrap();
+            let send = assert_ok!(respond.send_response(response, false));
             tokio::spawn(async move { while conn.accept().await.is_some() {} });
             (req.into_body(), send)
         });
-        let stream = Client::new("example.com".into(), "/x".parse().unwrap())
-            .proxy_stream(Box::new(client_io))
-            .await
-            .unwrap();
-        let (body, send) = server.await.unwrap();
+        let stream = assert_ok!(
+            Client::new("example.com".into(), assert_ok!("/x".parse()))
+                .proxy_stream(Box::new(client_io))
+                .await
+        );
+        let (body, send) = assert_ok!(server.await);
         (stream, body, send)
     }
 
     async fn read_body(body: &mut RecvStream) -> Vec<u8> {
         let mut got = Vec::new();
         while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            body.flow_control().release_capacity(chunk.len()).unwrap();
+            let chunk = assert_ok!(chunk);
+            assert_ok!(body.flow_control().release_capacity(chunk.len()));
             got.extend_from_slice(&chunk);
         }
         got
     }
 
     #[tokio::test]
-    async fn round_trip_and_half_close() {
+    async fn round_trip_and_half_close() -> anyhow::Result<()> {
         let (mut stream, mut body, mut send) = pair().await;
         let up = vec![3u8; 200 * 1024];
         let down = tokio::spawn(async move {
@@ -534,10 +545,10 @@ mod tests {
             wire.extend_from_slice(&encode_buf(b"llo"));
             // Split mid-header to exercise reassembly.
             let tail = wire.split_off(3);
-            send.send_data(wire.freeze(), false).unwrap();
+            assert_ok!(send.send_data(wire.freeze(), false));
             let got = read_body(&mut body).await;
             // The download goes on after the client's half-close.
-            send.send_data(tail.freeze(), true).unwrap();
+            assert_ok!(send.send_data(tail.freeze(), true));
             (got, send)
         });
 
@@ -545,69 +556,74 @@ mod tests {
         let (_, read) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 async {
-                    w.write_all(&up).await.unwrap();
-                    w.shutdown().await.unwrap();
+                    assert_ok!(w.write_all(&up).await);
+                    assert_ok!(w.shutdown().await);
                 },
                 async {
                     let mut got = Vec::new();
-                    r.read_to_end(&mut got).await.unwrap();
+                    assert_ok!(r.read_to_end(&mut got).await);
                     got
                 }
             )
         })
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(read, b"hello");
 
-        let (wire, _send) = down.await.unwrap();
+        let (wire, _send) = down.await?;
         let mut wire = BytesMut::from(&wire[..]);
         let mut msg = MessageState::default();
         assert_eq!(drain(&mut wire, &mut msg), up);
         assert!(wire.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn non_ok_status_is_an_error() {
+    async fn non_ok_status_is_an_error() -> anyhow::Result<()> {
         let (mut stream, _body, _send) =
             pair_with_status(http::StatusCode::NOT_FOUND).await;
         let mut buf = [0u8; 1];
-        let err =
+        let err = assert_err!(
             tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
-                .await
-                .unwrap()
-                .unwrap_err();
+                .await?
+        );
         assert_eq!(FailureReason::of(&err), FailureReason::ProtocolError);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn end_mid_message_is_an_error() {
+    async fn end_mid_message_is_an_error() -> anyhow::Result<()> {
         let (mut stream, _body, mut send) = pair().await;
-        send.send_data(encode_buf(b"hello").slice(..8), true)
-            .unwrap();
+        send.send_data(encode_buf(b"hello").slice(..8), true)?;
         let mut got = Vec::new();
-        let err = tokio::time::timeout(
-            Duration::from_secs(1),
-            stream.read_to_end(&mut got),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
+        let err = assert_err!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                stream.read_to_end(&mut got),
+            )
+            .await?
+        );
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reset_is_an_error_not_eof() {
+    async fn reset_is_an_error_not_eof() -> anyhow::Result<()> {
         let (mut stream, _body, mut send) = pair().await;
         send.send_reset(h2::Reason::INTERNAL_ERROR);
         let mut got = Vec::new();
-        let err = tokio::time::timeout(
-            Duration::from_secs(1),
-            stream.read_to_end(&mut got),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
+        let err = assert_err!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                stream.read_to_end(&mut got),
+            )
+            .await?
+        );
         assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+
+        Ok(())
     }
 
     #[test]

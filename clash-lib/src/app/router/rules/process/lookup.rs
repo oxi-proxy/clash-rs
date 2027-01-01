@@ -135,6 +135,7 @@ mod tests {
         Protocol::{TCP, UDP},
         SocketState::*,
     };
+    use tokio_test::assert_ok;
 
     fn row(
         socket: &str,
@@ -143,7 +144,7 @@ mod tests {
         pid: u32,
     ) -> Listener {
         Listener {
-            socket: socket.parse().unwrap(),
+            socket: assert_ok!(socket.parse()),
             protocol,
             state,
             process: listeners::Process {
@@ -160,13 +161,15 @@ mod tests {
         sockets: &[Listener],
     ) -> Option<u32> {
         let owners = index_sockets(sockets.iter().cloned());
-        socket_owner(source.parse().unwrap(), protocol, &owners)
+        socket_owner(assert_ok!(source.parse()), protocol, &owners)
             .await
             .map(|p| p.pid)
     }
 
     #[tokio::test]
-    async fn queued_lookups_share_a_scan_without_caching_it() {
+    async fn queued_lookups_share_a_scan_without_caching_it() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let busy = SCAN.lock().await;
         let mut a = std::pin::pin!(socket_table());
         let mut b = std::pin::pin!(socket_table());
@@ -174,9 +177,14 @@ mod tests {
         assert!(futures::poll!(&mut b).is_pending());
         drop(busy);
         let (a, b) = tokio::join!(a, b);
-        let a = a.unwrap();
-        assert!(Arc::ptr_eq(&a, &b.unwrap()));
-        assert!(!Arc::ptr_eq(&a, &socket_table().await.unwrap()));
+        let a = a.context("missing a")?;
+        assert!(Arc::ptr_eq(&a, &b.context("missing b")?));
+        assert!(!Arc::ptr_eq(
+            &a,
+            &socket_table().await.context("missing socket table")?
+        ));
+
+        Ok(())
     }
 
     #[tokio::test]

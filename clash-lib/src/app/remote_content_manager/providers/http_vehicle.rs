@@ -88,6 +88,7 @@ mod tests {
     use httpmock::{Method::GET, MockServer};
     use hyper::Uri;
     use std::{str, sync::Arc};
+    use tokio_test::{assert_err, assert_ok};
 
     fn http_error(err: &std::io::Error) -> Option<&HttpError> {
         err.get_ref()?.downcast_ref()
@@ -103,7 +104,7 @@ mod tests {
                 .header("content-type", "text/html; charset=UTF-8")
                 .body("HTTPBIN is awesome");
         });
-        let u = server.url("/test_http_vehicle").parse::<Uri>().unwrap();
+        let u = server.url("/test_http_vehicle").parse::<Uri>()?;
         let p = std::env::temp_dir().join("test_http_vehicle");
         let r = Arc::new(EnhancedResolver::new_default().await);
         let v = super::Vehicle::new(
@@ -115,9 +116,9 @@ mod tests {
             None,
         )?;
 
-        let data = v.read().await.unwrap();
+        let data = v.read().await?;
         mock.assert();
-        assert_eq!(str::from_utf8(&data).unwrap(), "HTTPBIN is awesome");
+        assert_eq!(str::from_utf8(&data)?, "HTTPBIN is awesome");
         Ok(())
     }
 
@@ -130,14 +131,14 @@ mod tests {
             then.status(404).body("not found");
         });
         let v = super::Vehicle::new(
-            server.url("/missing").parse::<Uri>().unwrap(),
+            server.url("/missing").parse::<Uri>()?,
             std::env::temp_dir().join("test_http_vehicle_error_status"),
             None,
             Default::default(),
             Arc::new(EnhancedResolver::new_default().await) as ThreadSafeDNSResolver,
             None,
         )?;
-        let err = v.read().await.unwrap_err();
+        let err = assert_err!(v.read().await);
         assert!(
             matches!(http_error(&err), Some(HttpError::Status(s)) if s.as_u16() == 404),
             "{err}"
@@ -177,23 +178,28 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_body_times_out() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         initialize();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
+            let (mut s, _) = assert_ok!(listener.accept().await);
             let mut buf = [0u8; 1024];
             let _ = s.read(&mut buf).await;
-            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial")
+            assert_ok!(
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial"
+                )
                 .await
-                .unwrap();
+            );
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         });
         let r: ThreadSafeDNSResolver =
             Arc::new(EnhancedResolver::new_default().await);
         let mut v = super::Vehicle::new(
-            format!("http://{addr}/").parse::<Uri>().unwrap(),
+            format!("http://{addr}/").parse::<Uri>()?,
             std::env::temp_dir().join("test_http_vehicle_stalled"),
             None,
             Default::default(),
@@ -204,12 +210,12 @@ mod tests {
             r,
             None,
             Some(std::time::Duration::from_millis(200)),
-        )
-        .unwrap();
-        let err = tokio::time::timeout(std::time::Duration::from_secs(5), v.read())
-            .await
-            .expect("body read must not hang")
-            .unwrap_err();
+        )?;
+        let err = assert_err!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), v.read())
+                .await
+                .context("body read must not hang")?
+        );
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         Ok(())
     }
@@ -224,7 +230,7 @@ mod tests {
                 .header("user-agent", crate::common::http::DEFAULT_USER_AGENT);
             then.status(200).body("ok");
         });
-        let u = server.url("/ua").parse::<Uri>().unwrap();
+        let u = server.url("/ua").parse::<Uri>()?;
         let p = std::env::temp_dir().join("test_http_vehicle_default_ua");
         let r = Arc::new(EnhancedResolver::new_default().await);
         let v = super::Vehicle::new(
@@ -236,7 +242,7 @@ mod tests {
             None,
         )?;
 
-        assert_eq!(v.read().await.unwrap(), b"ok");
+        assert_eq!(v.read().await?, b"ok");
         mock.assert();
         Ok(())
     }
@@ -254,9 +260,8 @@ mod tests {
         });
         let headers: crate::common::http::HttpHeaders = serde_yaml::from_str(
             "User-Agent: [clash.meta]\nAuthorization: token abc\n",
-        )
-        .unwrap();
-        let u = server.url("/headers").parse::<Uri>().unwrap();
+        )?;
+        let u = server.url("/headers").parse::<Uri>()?;
         let p = std::env::temp_dir().join("test_http_vehicle_custom_headers");
         let r = Arc::new(EnhancedResolver::new_default().await);
         let v = super::Vehicle::new(
@@ -268,7 +273,7 @@ mod tests {
             None,
         )?;
 
-        assert_eq!(v.read().await.unwrap(), b"ok");
+        assert_eq!(v.read().await?, b"ok");
         mock.assert();
         Ok(())
     }

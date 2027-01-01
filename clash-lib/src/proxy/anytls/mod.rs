@@ -372,6 +372,7 @@ impl PlainProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
@@ -447,15 +448,15 @@ mod tests {
             password: "secret".to_owned(),
             udp,
             tls: if with_tls {
-                Some(TransportLayer::Tls(
+                Some(TransportLayer::Tls(tokio_test::assert_ok!(
                     TlsClient::new(TLSOptions {
                         skip_cert_verify: true,
                         sni: "example.org".to_owned(),
 
                         ..Default::default()
-                    })
-                    .expect("failed to create TLS client"),
-                ))
+                    }),
+                    "failed to create TLS client"
+                )))
             } else {
                 None
             },
@@ -465,23 +466,27 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_uot_connect_request() {
-        let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
+    fn test_encode_uot_connect_request() -> anyhow::Result<()> {
+        let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?;
         let req = Handler::encode_uot_connect_request(&dst);
 
         assert_eq!(req[0], 1);
-        let parsed = SocksAddr::try_from(&req[1..]).unwrap();
+        let parsed = SocksAddr::try_from(&req[1..])?;
         assert_eq!(parsed, dst);
+
+        Ok(())
     }
 
     #[test]
-    fn test_encode_uot_connect_request_domain() {
-        let dst = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
+    fn test_encode_uot_connect_request_domain() -> anyhow::Result<()> {
+        let dst = SocksAddr::try_from(("example.com".to_owned(), 80))?;
         let req = Handler::encode_uot_connect_request(&dst);
 
         assert_eq!(req[0], 1);
-        let parsed = SocksAddr::try_from(&req[1..]).unwrap();
+        let parsed = SocksAddr::try_from(&req[1..])?;
         assert_eq!(parsed, dst);
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -522,32 +527,36 @@ mod tests {
     // ---- write_frame / read_frame tests ----
 
     #[tokio::test]
-    async fn test_write_read_frame_roundtrip() {
+    async fn test_write_read_frame_roundtrip() -> anyhow::Result<()> {
         let (mut a, mut b) = duplex(4096);
-        write_frame(&mut a, CMD_PSH, 1, b"hello").await.unwrap();
-        let (cmd, sid, data) = read_frame(&mut b).await.unwrap();
+        write_frame(&mut a, CMD_PSH, 1, b"hello").await?;
+        let (cmd, sid, data) = read_frame(&mut b).await?;
         assert_eq!(cmd, CMD_PSH);
         assert_eq!(sid, 1);
         assert_eq!(data, b"hello");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_write_frame_empty_payload() {
+    async fn test_write_frame_empty_payload() -> anyhow::Result<()> {
         let (mut a, mut b) = duplex(4096);
-        write_frame(&mut a, CMD_SYN, 1, &[]).await.unwrap();
-        let (cmd, sid, data) = read_frame(&mut b).await.unwrap();
+        write_frame(&mut a, CMD_SYN, 1, &[]).await?;
+        let (cmd, sid, data) = read_frame(&mut b).await?;
         assert_eq!(cmd, CMD_SYN);
         assert_eq!(sid, 1);
         assert!(data.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
     async fn test_write_frame_rejects_oversized_payload() {
         let (mut a, _b) = duplex(4096);
         let oversized = vec![0u8; u16::MAX as usize + 1];
-        let err = write_frame(&mut a, CMD_PSH, 1, &oversized)
-            .await
-            .unwrap_err();
+        let err = tokio_test::assert_err!(
+            write_frame(&mut a, CMD_PSH, 1, &oversized).await
+        );
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
@@ -730,41 +739,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ephemeral_sessions_are_not_pooled() {
-        let (addr, mut opened) = echo_server(2).await.unwrap();
+    async fn ephemeral_sessions_are_not_pooled() -> anyhow::Result<()> {
+        let (addr, mut opened) = echo_server(2).await?;
         let handler = handler_for(addr);
 
         // Seed one normal idle session in the pool; ephemeral probes must
         // neither borrow it nor add new idle sessions.
-        let mut warm = open(&handler).await.unwrap();
-        echo(&mut warm).await.unwrap();
+        let mut warm = open(&handler).await?;
+        echo(&mut warm).await?;
         drop(warm);
         assert_eq!(opened.recv().await, Some((0, 1)));
-        idle_sessions(&handler, 1).await.unwrap();
+        idle_sessions(&handler, 1).await?;
 
         let sess = Session {
-            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap(),
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80))?,
             ephemeral: true,
             ..Default::default()
         };
         for connection in 1..=2 {
-            let resolver =
-                Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
-            let mut stream =
-                handler.connect_stream(&sess, resolver).await.unwrap().io;
-            echo(&mut stream).await.unwrap();
+            let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
+            let mut stream = handler.connect_stream(&sess, resolver).await?.io;
+            echo(&mut stream).await?;
             drop(stream);
             assert_eq!(opened.recv().await, Some((connection, 1)));
             assert_eq!(opened.recv().await, Some((connection, 0)));
         }
         assert_eq!(handler.pool.len(), 1);
+
+        Ok(())
     }
 
     // ---- datagram framing tests ----
 
     #[tokio::test]
-    async fn test_datagram_write_length_prefix() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
+    async fn test_datagram_write_length_prefix() -> anyhow::Result<()> {
+        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?;
         let (client, mut server) = duplex(4096);
         let mut dg = new_datagram(Box::new(client), target);
 
@@ -775,19 +784,20 @@ mod tests {
             dst_addr: SocksAddr::any_ipv4(),
             inbound_user: None,
         })
-        .await
-        .unwrap();
+        .await?;
 
         // The wire format is: 2-byte big-endian length followed by payload.
         let mut raw = vec![0u8; 2 + payload.len()];
-        server.read_exact(&mut raw).await.unwrap();
+        server.read_exact(&mut raw).await?;
         assert_eq!(u16::from_be_bytes([raw[0], raw[1]]) as usize, payload.len());
         assert_eq!(&raw[2..], payload);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_datagram_roundtrip() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
+    async fn test_datagram_roundtrip() -> anyhow::Result<()> {
+        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?;
         let payload = b"roundtrip payload";
 
         // Build a raw response (length-prefixed) that the server "sends back".
@@ -798,16 +808,18 @@ mod tests {
         let (client, mut server) = duplex(4096);
         let mut dg = new_datagram(Box::new(client), target.clone());
 
-        server.write_all(&wire).await.unwrap();
+        server.write_all(&wire).await?;
 
-        let pkt = dg.next().await.expect("should receive a packet");
+        let pkt = dg.next().await.context("should receive a packet")?;
         assert_eq!(pkt.data, payload);
         assert_eq!(pkt.src_addr, target);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_datagram_oversized_packet_dropped() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
+    async fn test_datagram_oversized_packet_dropped() -> anyhow::Result<()> {
+        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?;
         let (client, mut server) = duplex(1 << 17);
         let mut dg = new_datagram(Box::new(client), target);
 
@@ -816,23 +828,33 @@ mod tests {
             ..Default::default()
         })
         .await
-        .expect("oversized packet is dropped, not an error");
-        dg.send(UdpPacket::default()).await.unwrap();
-        dg.close().await.unwrap();
+        .context("oversized packet is dropped, not an error")?;
+        dg.send(UdpPacket::default()).await?;
+        dg.close().await?;
 
         let mut raw = Vec::new();
-        server.read_to_end(&mut raw).await.unwrap();
+        server.read_to_end(&mut raw).await?;
         assert_eq!(raw, [0, 0], "only the empty packet is on the wire");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_datagram_reads_empty_packet() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
+    async fn test_datagram_reads_empty_packet() -> anyhow::Result<()> {
+        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?;
         let (client, mut server) = duplex(4096);
         let mut dg = new_datagram(Box::new(client), target);
-        server.write_all(&[0, 0, 0, 1, b'x']).await.unwrap();
-        assert!(dg.next().await.unwrap().data.is_empty());
-        assert_eq!(dg.next().await.unwrap().data, b"x");
+        server.write_all(&[0, 0, 0, 1, b'x']).await?;
+        assert!(
+            dg.next()
+                .await
+                .context("stream ended early")?
+                .data
+                .is_empty()
+        );
+        assert_eq!(dg.next().await.context("stream ended early")?.data, b"x");
+
+        Ok(())
     }
 
     // ---- docker integration tests ----
@@ -850,9 +872,18 @@ mod tests {
             .image(IMAGE_SINGBOX)
             .cmd(&["run", "-c", "/etc/sing-box/config.json"])
             .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/sing-box/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
+                (
+                    tmp.path().to_str().context("path is not UTF-8")?,
+                    "/etc/sing-box/config.json",
+                ),
+                (
+                    cert.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/fullchain.pem",
+                ),
+                (
+                    key.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/privkey.pem",
+                ),
             ])
             .host_port(host_port, 10002)
             .build()
@@ -873,7 +904,7 @@ mod tests {
             alpn: vec!["http/1.1".to_owned(), "h2".to_owned()],
             ..Default::default()
         })
-        .expect("failed to create TLS client");
+        .context("failed to create TLS client")?;
 
         let runner = get_runner(host_port).await?;
 

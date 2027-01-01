@@ -153,7 +153,9 @@ where
     <T as hyper::body::Body>::Data: Send,
     <T as hyper::body::Body>::Error: Sync + Send + std::error::Error,
 {
-    let host = url.host().expect("uri has no host");
+    let host = url
+        .host()
+        .ok_or_else(|| std::io::Error::other("uri has no host"))?;
     let port = url.port_u16().unwrap_or(80);
     let addr = format!("{}:{}", host, port);
 
@@ -198,60 +200,69 @@ pub struct Socks5UdpSession {
 impl Socks5UdpSession {
     /// Perform a SOCKS5 UDP ASSOCIATE handshake against `proxy_port` on
     /// 127.0.0.1 and return the ready session.
-    pub async fn connect(proxy_port: u16) -> Self {
+    pub async fn connect(proxy_port: u16) -> std::io::Result<Self> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
-            .await
-            .unwrap();
+        let mut tcp =
+            tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)).await?;
 
         // Auth: no-auth
-        tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        tcp.write_all(&[0x05, 0x01, 0x00]).await?;
         let mut resp = [0u8; 2];
-        tcp.read_exact(&mut resp).await.unwrap();
+        tcp.read_exact(&mut resp).await?;
         assert_eq!(resp, [0x05, 0x00], "SOCKS5 auth failed");
 
         // UDP ASSOCIATE with zeroed client address
         tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-            .await
-            .unwrap();
+            .await?;
 
         let mut hdr = [0u8; 4];
-        tcp.read_exact(&mut hdr).await.unwrap();
+        tcp.read_exact(&mut hdr).await?;
         assert_eq!(hdr[1], 0x00, "SOCKS5 UDP ASSOCIATE rejected");
 
         let relay_addr: std::net::SocketAddr = match hdr[3] {
             0x01 => {
                 let mut ip = [0u8; 4];
                 let mut port = [0u8; 2];
-                tcp.read_exact(&mut ip).await.unwrap();
-                tcp.read_exact(&mut port).await.unwrap();
+                tcp.read_exact(&mut ip).await?;
+                tcp.read_exact(&mut port).await?;
                 (std::net::Ipv4Addr::from(ip), u16::from_be_bytes(port)).into()
             }
             atyp => panic!("unexpected ATYP {atyp} in UDP ASSOCIATE reply"),
         };
 
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
 
-        Self {
+        Ok(Self {
             _tcp: tcp,
             socket,
             relay_addr,
-        }
+        })
     }
 
     /// Send `data` addressed to `dst_ip:dst_port` (ATYP=0x01, IPv4).
-    pub async fn send_ipv4(&self, data: &[u8], dst_ip: [u8; 4], dst_port: u16) {
+    pub async fn send_ipv4(
+        &self,
+        data: &[u8],
+        dst_ip: [u8; 4],
+        dst_port: u16,
+    ) -> std::io::Result<()> {
         let mut dgram = Vec::with_capacity(10 + data.len());
         dgram.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]); // RSV, FRAG, ATYP=IPv4
         dgram.extend_from_slice(&dst_ip);
         dgram.extend_from_slice(&dst_port.to_be_bytes());
         dgram.extend_from_slice(data);
-        self.socket.send_to(&dgram, self.relay_addr).await.unwrap();
+        self.socket.send_to(&dgram, self.relay_addr).await?;
+        Ok(())
     }
 
     /// Send `data` addressed to `domain:port` (ATYP=0x03, domain name).
-    pub async fn send_domain(&self, data: &[u8], domain: &str, port: u16) {
+    pub async fn send_domain(
+        &self,
+        data: &[u8],
+        domain: &str,
+        port: u16,
+    ) -> std::io::Result<()> {
         let domain_bytes = domain.as_bytes();
         assert!(domain_bytes.len() <= 255, "domain too long");
         let mut dgram = Vec::with_capacity(5 + domain_bytes.len() + 2 + data.len());
@@ -260,13 +271,14 @@ impl Socks5UdpSession {
         dgram.extend_from_slice(domain_bytes);
         dgram.extend_from_slice(&port.to_be_bytes());
         dgram.extend_from_slice(data);
-        self.socket.send_to(&dgram, self.relay_addr).await.unwrap();
+        self.socket.send_to(&dgram, self.relay_addr).await?;
+        Ok(())
     }
 
     /// Receive one SOCKS5 UDP datagram. Returns `(payload, src_addr_str)`
-    pub async fn recv(&self) -> (Vec<u8>, String) {
+    pub async fn recv(&self) -> anyhow::Result<(Vec<u8>, String)> {
         let mut buf = vec![0u8; 65535];
-        let (n, sender) = self.socket.recv_from(&mut buf).await.unwrap();
+        let (n, sender) = self.socket.recv_from(&mut buf).await?;
         assert_eq!(
             sender, self.relay_addr,
             "UDP datagram came from unexpected sender: expected {}, got {}",
@@ -295,9 +307,7 @@ impl Socks5UdpSession {
             0x03 => {
                 let len = pkt[pos] as usize;
                 pos += 1;
-                let domain = std::str::from_utf8(&pkt[pos..pos + len])
-                    .unwrap()
-                    .to_owned();
+                let domain = std::str::from_utf8(&pkt[pos..pos + len])?.to_owned();
                 pos += len;
                 let port = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
                 pos += 2;
@@ -315,6 +325,6 @@ impl Socks5UdpSession {
             atyp => panic!("unknown ATYP {atyp}"),
         };
 
-        (pkt[pos..].to_vec(), src)
+        Ok((pkt[pos..].to_vec(), src))
     }
 }

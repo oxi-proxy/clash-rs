@@ -148,7 +148,7 @@ impl UdpHop {
 
     #[cfg(test)]
     pub fn current_port(&self) -> u16 {
-        self.state.lock().unwrap().cur_port
+        tokio_test::assert_ok!(self.state.lock()).cur_port
     }
 
     /// A socket for sending to the server's `port`.
@@ -358,10 +358,12 @@ impl AsyncUdpSocket for UdpHop {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         task::Waker,
     };
+    use tokio_test::assert_ok;
 
     use super::*;
 
@@ -428,7 +430,7 @@ mod tests {
         ));
         let mut poller = hop.clone().create_io_poller();
 
-        hop.state.lock().unwrap().cur_conn = second;
+        assert_ok!(hop.state.lock()).cur_conn = second;
 
         let mut cx = Context::from_waker(Waker::noop());
         assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
@@ -437,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn huge_hop_interval_is_rejected() {
+    fn huge_hop_interval_is_rejected() -> anyhow::Result<()> {
         let err = UdpHop::new(
             SocketAddr::from(([127, 0, 0, 1], 443)),
             PortGenerator::new(443),
@@ -446,15 +448,15 @@ mod tests {
             None,
         )
         .err()
-        .unwrap();
+        .context("expected failure")?;
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn check_hop_returns_the_socket_it_hopped_to() {
-        let port_gen = PortGenerator::new(443)
-            .parse_ports_str("1000-1005")
-            .unwrap();
+    async fn check_hop_returns_the_socket_it_hopped_to() -> anyhow::Result<()> {
+        let port_gen = PortGenerator::new(443).parse_ports_str("1000-1005")?;
         let all_ports = port_gen.all_ports();
         let hop = UdpHop::new(
             SocketAddr::from(([127, 0, 0, 1], 443)),
@@ -462,35 +464,34 @@ mod tests {
             Some(Duration::from_secs(300)),
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
-        hop.state.lock().unwrap().next_hop_at =
+        assert_ok!(hop.state.lock()).next_hop_at =
             Instant::now() + Duration::from_secs(3600);
         let (conn, port) = hop.check_hop();
         assert!(Arc::ptr_eq(&conn, &hop.current_conn()));
         assert_eq!(port, 443);
 
         // A hop in progress elsewhere: keep the current socket.
-        hop.state.lock().unwrap().next_hop_at = Instant::now();
-        hop.state.lock().unwrap().hopping = true;
+        assert_ok!(hop.state.lock()).next_hop_at = Instant::now();
+        assert_ok!(hop.state.lock()).hopping = true;
         assert!(Arc::ptr_eq(&hop.check_hop().0, &conn));
 
-        hop.state.lock().unwrap().hopping = false;
+        assert_ok!(hop.state.lock()).hopping = false;
         let (hopped, new_port) = hop.check_hop();
         assert!(!Arc::ptr_eq(&conn, &hopped));
         assert!(Arc::ptr_eq(&hopped, &hop.current_conn()));
         assert_eq!(new_port, hop.current_port());
         assert!(all_ports.contains(&new_port));
-        assert!(!hop.state.lock().unwrap().hopping);
-        assert!(hop.state.lock().unwrap().next_hop_at > Instant::now());
+        assert!(!assert_ok!(hop.state.lock()).hopping);
+        assert!(assert_ok!(hop.state.lock()).next_hop_at > Instant::now());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_udp_hop_ipv4_and_ipv6_binding() {
-        let port_gen = PortGenerator::new(443)
-            .parse_ports_str("1000-1005")
-            .unwrap();
+    async fn test_udp_hop_ipv4_and_ipv6_binding() -> anyhow::Result<()> {
+        let port_gen = PortGenerator::new(443).parse_ports_str("1000-1005")?;
 
         let hop_v4 = UdpHop::new(
             SocketAddr::from(([127, 0, 0, 1], 443)),
@@ -499,8 +500,8 @@ mod tests {
             None,
             None,
         )
-        .expect("IPv4 hop creation failed");
-        assert!(hop_v4.local_addr().unwrap().is_ipv4());
+        .context("IPv4 hop creation failed")?;
+        assert!(hop_v4.local_addr()?.is_ipv4());
 
         let hop_v6 = UdpHop::new(
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 443)),
@@ -509,15 +510,15 @@ mod tests {
             None,
             None,
         )
-        .expect("IPv6 hop creation failed");
-        assert!(hop_v6.local_addr().unwrap().is_ipv6());
+        .context("IPv6 hop creation failed")?;
+        assert!(hop_v6.local_addr()?.is_ipv6());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_udp_hop_multi_hop_cycle() {
-        let port_gen = PortGenerator::new(443)
-            .parse_ports_str("2000-2010")
-            .unwrap();
+    async fn test_udp_hop_multi_hop_cycle() -> anyhow::Result<()> {
+        let port_gen = PortGenerator::new(443).parse_ports_str("2000-2010")?;
         let all_ports = port_gen.all_ports();
         let hop = UdpHop::new(
             SocketAddr::from(([127, 0, 0, 1], 443)),
@@ -525,8 +526,7 @@ mod tests {
             Some(Duration::from_millis(10)),
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         let initial_socket = hop.current_conn();
         let initial_port = hop.current_port();
@@ -538,7 +538,7 @@ mod tests {
         let socket_1 = hop.current_conn();
         let port_1 = hop.current_port();
         assert!(!Arc::ptr_eq(&initial_socket, &socket_1));
-        assert!(hop.state.lock().unwrap().prev_conn.is_some());
+        assert!(assert_ok!(hop.state.lock()).prev_conn.is_some());
         assert!(all_ports.contains(&port_1));
 
         // Hop 2 (must continue hopping!)
@@ -547,7 +547,7 @@ mod tests {
         let socket_2 = hop.current_conn();
         let port_2 = hop.current_port();
         assert!(!Arc::ptr_eq(&socket_1, &socket_2));
-        assert!(hop.state.lock().unwrap().prev_conn.is_some());
+        assert!(assert_ok!(hop.state.lock()).prev_conn.is_some());
         assert!(all_ports.contains(&port_2));
 
         // Hop 3
@@ -568,40 +568,35 @@ mod tests {
             ecn: None,
         }];
         let _ = hop.poll_recv(&mut cx, &mut bufs, &mut meta);
-        assert!(hop.state.lock().unwrap().prev_conn.is_none());
+        assert!(assert_ok!(hop.state.lock()).prev_conn.is_none());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_udp_hop_packet_rewrite_and_drain() {
-        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = server_sock.local_addr().unwrap();
+    async fn test_udp_hop_packet_rewrite_and_drain() -> anyhow::Result<()> {
+        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let server_addr = server_sock.local_addr()?;
 
-        let port_gen = PortGenerator::new(server_addr.port())
-            .parse_ports_str(&format!(
-                "{}-{}",
-                server_addr.port() + 1,
-                server_addr.port() + 5
-            ))
-            .unwrap();
+        let port_gen = PortGenerator::new(server_addr.port()).parse_ports_str(
+            &format!("{}-{}", server_addr.port() + 1, server_addr.port() + 5),
+        )?;
 
-        let hop = Arc::new(
-            UdpHop::new(
-                server_addr,
-                port_gen,
-                Some(Duration::from_millis(300)),
-                None,
-                None,
-            )
-            .unwrap(),
-        );
+        let hop = Arc::new(UdpHop::new(
+            server_addr,
+            port_gen,
+            Some(Duration::from_millis(300)),
+            None,
+            None,
+        )?);
 
-        let initial_local_addr = hop.local_addr().unwrap();
+        let initial_local_addr = hop.local_addr()?;
 
         // 1. Hop to new socket
         tokio::time::sleep(Duration::from_millis(350)).await;
         hop.check_hop();
 
-        let new_local_addr = hop.local_addr().unwrap();
+        let new_local_addr = hop.local_addr()?;
         assert_ne!(initial_local_addr, new_local_addr);
 
         // 2. Send packet from server to the PREVIOUS socket
@@ -611,7 +606,7 @@ mod tests {
         // target socket's port.
         let prev_target =
             SocketAddr::new(server_addr.ip(), initial_local_addr.port());
-        server_sock.send_to(b"prev_packet", prev_target).unwrap();
+        server_sock.send_to(b"prev_packet", prev_target)?;
 
         let mut buf = [0u8; 64];
         let mut io_slices = [io::IoSliceMut::new(&mut buf)];
@@ -651,7 +646,7 @@ mod tests {
 
         // 3. Send packet from server to the CURRENT socket
         let cur_target = SocketAddr::new(server_addr.ip(), new_local_addr.port());
-        server_sock.send_to(b"cur_packet", cur_target).unwrap();
+        server_sock.send_to(b"cur_packet", cur_target)?;
 
         let mut buf2 = [0u8; 64];
         let mut io_slices2 = [io::IoSliceMut::new(&mut buf2)];
@@ -687,10 +682,12 @@ mod tests {
             }
             other => panic!("expected Poll::Ready(Ok(1)), got {:?}", other),
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_check_hop_wakes_recv_driver() {
+    async fn test_check_hop_wakes_recv_driver() -> anyhow::Result<()> {
         use std::sync::atomic::AtomicBool;
 
         struct TestWaker(Arc<AtomicBool>);
@@ -700,17 +697,14 @@ mod tests {
             }
         }
 
-        let port_gen = PortGenerator::new(443)
-            .parse_ports_str("1000-1005")
-            .unwrap();
+        let port_gen = PortGenerator::new(443).parse_ports_str("1000-1005")?;
         let hop = UdpHop::new(
             SocketAddr::from(([127, 0, 0, 1], 443)),
             port_gen,
             Some(Duration::from_millis(10)),
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         let woken = Arc::new(AtomicBool::new(false));
         let waker = Waker::from(Arc::new(TestWaker(woken.clone())));
@@ -739,5 +733,7 @@ mod tests {
 
         // The receive waker must have been triggered!
         assert!(woken.load(Ordering::SeqCst));
+
+        Ok(())
     }
 }

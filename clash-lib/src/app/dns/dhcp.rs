@@ -434,17 +434,15 @@ mod test {
         let client =
             DhcpClient::new("missing-clashrs-test-interface", None, None, None)
                 .await;
-        let err = client.resolve().await.unwrap_err();
+        let err = tokio_test::assert_err!(client.resolve().await);
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[tokio::test]
-    async fn reset_reaches_discovered_servers_and_forgets_them() {
+    async fn reset_reaches_discovered_servers_and_forgets_them() -> anyhow::Result<()>
+    {
         use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
-            .unwrap()
-            .remove(0)
-            .name;
+        let name = network_interface::NetworkInterface::show()?.remove(0).name;
         let client = DhcpClient::new(&name, None, None, None).await;
         let upstream = Arc::new(Upstream::default());
         client.inner.lock().await.clients = vec![upstream.clone()];
@@ -453,15 +451,14 @@ mod test {
 
         assert!(upstream.0.load(Ordering::Relaxed));
         assert!(client.inner.lock().await.clients.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn a_valid_lease_comes_with_its_servers() {
+    async fn a_valid_lease_comes_with_its_servers() -> anyhow::Result<()> {
         use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
-            .unwrap()
-            .remove(0)
-            .name;
+        let name = network_interface::NetworkInterface::show()?.remove(0).name;
         let client = DhcpClient::new(&name, None, None, None).await;
         {
             let mut inner = client.inner.lock().await;
@@ -469,22 +466,22 @@ mod test {
             inner.iface_expires_at = std::time::Instant::now() + super::IFACE_TTL;
         }
         // Reset after the decision: the servers taken with it stay usable.
-        let lease = client.check_lease().await.unwrap();
+        let lease = client.check_lease().await?;
         client.reset().await;
         assert!(matches!(lease, super::Lease::Valid(clients) if clients.len() == 1));
         assert!(matches!(
-            client.check_lease().await.unwrap(),
+            client.check_lease().await?,
             super::Lease::Expired { generation: 1, .. }
         ));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn waiting_caller_reuses_servers_discovered_meanwhile() {
+    async fn waiting_caller_reuses_servers_discovered_meanwhile()
+    -> anyhow::Result<()> {
         use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
-            .unwrap()
-            .remove(0)
-            .name;
+        let name = network_interface::NetworkInterface::show()?.remove(0).name;
         let client = DhcpClient::new(&name, None, None, None).await;
         let upstream: crate::dns::ThreadSafeDNSClient =
             Arc::new(Upstream::default());
@@ -494,16 +491,15 @@ mod test {
         assert!(futures::poll!(&mut resolve).is_pending());
         assert!(client.store_discovered(0, vec![upstream]).await);
         drop(probing);
-        assert_eq!(resolve.await.unwrap().len(), 1);
+        assert_eq!(resolve.await?.len(), 1);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn discoveries_from_before_a_reset_are_not_kept() {
+    async fn discoveries_from_before_a_reset_are_not_kept() -> anyhow::Result<()> {
         use network_interface::NetworkInterfaceConfig;
-        let name = network_interface::NetworkInterface::show()
-            .unwrap()
-            .remove(0)
-            .name;
+        let name = network_interface::NetworkInterface::show()?.remove(0).name;
         let client = DhcpClient::new(&name, None, None, None).await;
         let upstream: crate::dns::ThreadSafeDNSClient =
             Arc::new(Upstream::default());
@@ -520,16 +516,22 @@ mod test {
         let after = client.inner.lock().await.generation;
         assert!(client.store_discovered(after, vec![upstream]).await);
         assert_eq!(client.inner.lock().await.clients.len(), 1);
+
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires DHCP server on CI"]
-    async fn test_probe_ns() {
+    async fn test_probe_ns() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let ns = probe_dns_server(
-            &get_outbound_interface().expect("cant find outbound interface"),
+            &get_outbound_interface().context("cant find outbound interface")?,
         )
         .await
-        .expect("must prob");
+        .context("must prob")?;
         assert!(!ns.is_empty());
+
+        Ok(())
     }
 }

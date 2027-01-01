@@ -337,12 +337,18 @@ impl CacheFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+    use tokio_test::assert_ok;
 
     #[tokio::test(start_paused = true)]
-    async fn cache_writer_skips_clean_db_and_replaces_atomically() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn cache_writer_skips_clean_db_and_replaces_atomically()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("cache.yaml");
-        let cache = ThreadSafeCacheFile::new(path.to_str().unwrap(), true);
+        let cache = ThreadSafeCacheFile::new(
+            path.to_str().context("path is not UTF-8")?,
+            true,
+        );
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(11)).await;
         for _ in 0..10 {
@@ -354,17 +360,21 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_secs(10)).await;
         tokio::time::resume();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while ThreadSafeCacheFile::new(path.to_str().unwrap(), true)
-                .get_selected("group")
-                .await
-                .is_none()
+            while ThreadSafeCacheFile::new(
+                assert_ok!(path.to_str().ok_or("path is not UTF-8")),
+                true,
+            )
+            .get_selected("group")
+            .await
+            .is_none()
             {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        .await?;
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -409,21 +419,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fake_ip_cache_reopens_legacy_and_dual_stack_leases() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn fake_ip_cache_reopens_legacy_and_dual_stack_leases()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("cache.yaml");
         let host = "cdn.example";
-        let v4 = "198.18.0.5".parse().unwrap();
-        let v6 = "fdfe:dcba:9876::4".parse().unwrap();
+        let v4 = "198.18.0.5".parse()?;
+        let v6 = "fdfe:dcba:9876::4".parse()?;
         std::fs::write(
             &path,
             "ip_to_host: {198.18.0.5: cdn.example}\nhost_to_ip: {cdn.example: \
              198.18.0.5}",
-        )
-        .unwrap();
-        let open = || ThreadSafeCacheFile::new(path.to_str().unwrap(), false);
+        )?;
+        let open = || {
+            ThreadSafeCacheFile::new(
+                assert_ok!(path.to_str().ok_or("path is not UTF-8")),
+                false,
+            )
+        };
         let cache = ThreadSafeCacheFile::with_persistence(
-            path.to_str().unwrap(),
+            path.to_str().context("path is not UTF-8")?,
             Persistence {
                 selected: false,
                 fake_ip: true,
@@ -446,8 +461,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
-            .await
-            .unwrap();
+            .await?;
         drop(cache);
         for ip in [v4, v6] {
             assert_eq!(reopened.fake_ip_for(host, ip.is_ipv6()).await, Some(ip));
@@ -458,6 +472,8 @@ mod tests {
         reopened.flush_fake_ip_family(true).await;
         assert_eq!(reopened.fake_host_for(v6).await, None);
         assert_eq!(reopened.fake_host_for(v4).await.as_deref(), Some(host));
+
+        Ok(())
     }
 
     #[tokio::test]

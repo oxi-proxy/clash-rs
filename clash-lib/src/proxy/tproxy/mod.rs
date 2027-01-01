@@ -483,6 +483,7 @@ mod tests {
         sendto_with_src, udp_datagrams,
     };
     use std::{io, net::SocketAddr, time::Duration};
+    use tokio_test::assert_ok;
 
     #[tokio::test]
     async fn closed_dispatcher_reply_channel_returns_broken_pipe() {
@@ -490,9 +491,9 @@ mod tests {
         let sockets = ReplySockets { v4: None, v6: None };
         drop(tx);
 
-        let err = handle_packet_from_dispatcher(rx, &sockets)
-            .await
-            .unwrap_err();
+        let err = tokio_test::assert_err!(
+            handle_packet_from_dispatcher(rx, &sockets).await
+        );
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(err.to_string(), "dispatcher reply channel closed");
     }
@@ -550,7 +551,7 @@ mod tests {
             v4: Some(new_reply_socket(socket2::Domain::IPV4)?),
             v6: None,
         };
-        let src = "[::ffff:127.0.0.1]:32188".parse::<SocketAddr>().unwrap();
+        let src = assert_ok!("[::ffff:127.0.0.1]:32188".parse::<SocketAddr>());
         sendto_with_src(&sockets, b"reply", receiver.local_addr()?, src).await?;
         let mut buf = [0; 5];
         let (len, peer) = tokio::time::timeout(
@@ -559,7 +560,7 @@ mod tests {
         )
         .await??;
         assert_eq!(&buf[..len], b"reply");
-        assert_eq!(peer, "127.0.0.1:32188".parse::<SocketAddr>().unwrap());
+        assert_eq!(peer, assert_ok!("127.0.0.1:32188".parse::<SocketAddr>()));
         Ok(())
     }
 }

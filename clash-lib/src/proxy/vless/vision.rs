@@ -164,6 +164,7 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio_test::assert_ok;
 
     const TEST_UUID_STR: &str = "5415d8e0-df92-3655-afa4-b79de66413f5";
     const TEST_UUID: [u8; 16] = [
@@ -174,8 +175,11 @@ mod tests {
     fn make_vision_pair() -> (VisionStream, tokio::io::DuplexStream) {
         let (client, server) = tokio::io::duplex(65536);
         (
-            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)
-                .unwrap(),
+            assert_ok!(new_vision_stream(
+                Box::new(client),
+                TEST_UUID_STR.to_owned(),
+                None
+            )),
             server,
         )
     }
@@ -188,12 +192,11 @@ mod tests {
             read_flag: Arc::clone(&read_flag),
         };
         (
-            new_vision_stream(
+            assert_ok!(new_vision_stream(
                 Box::new(client),
                 TEST_UUID_STR.to_owned(),
                 Some(opts),
-            )
-            .unwrap(),
+            )),
             server,
             read_flag,
         )
@@ -240,15 +243,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_first_frame_has_uuid_and_padding() {
+    async fn test_write_first_frame_has_uuid_and_padding() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         let payload = b"hello";
-        vs.write_all(payload).await.unwrap();
-        vs.flush().await.unwrap();
+        vs.write_all(payload).await?;
+        vs.flush().await?;
 
         let mut received = vec![0u8; 65536];
-        let n = server.read(&mut received).await.unwrap();
+        let n = server.read(&mut received).await?;
         let received = &received[..n];
 
         // First 16 bytes: UUID
@@ -259,23 +262,25 @@ mod tests {
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, payload);
         assert!(plen > 0, "first frame should carry padding");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_write_second_frame_no_uuid_no_padding() {
+    async fn test_write_second_frame_no_uuid_no_padding() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
-        vs.write_all(b"first").await.unwrap();
-        vs.flush().await.unwrap();
+        vs.write_all(b"first").await?;
+        vs.flush().await?;
 
         let mut buf = vec![0u8; 65536];
-        let _ = server.read(&mut buf).await.unwrap(); // drain first frame
+        let _ = server.read(&mut buf).await?; // drain first frame
 
         let payload = b"second";
-        vs.write_all(payload).await.unwrap();
-        vs.flush().await.unwrap();
+        vs.write_all(payload).await?;
+        vs.flush().await?;
 
-        let n = server.read(&mut buf).await.unwrap();
+        let n = server.read(&mut buf).await?;
         let received = &buf[..n];
 
         // No UUID prefix on second frame.
@@ -283,6 +288,8 @@ mod tests {
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, payload);
         assert_eq!(plen, 0);
+
+        Ok(())
     }
 
     /// Only the server switches to direct copy, so ApplicationData must be
@@ -290,17 +297,17 @@ mod tests {
     /// (a client-side `CMD_PADDING_DIRECT` would make the server read raw
     /// bytes while this side still encrypts).
     #[tokio::test]
-    async fn test_write_app_data_stays_framed() {
+    async fn test_write_app_data_stays_framed() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         // A fake TLS ApplicationData record.
         let app_data = [0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4];
-        let written = vs.write(&app_data).await.unwrap();
+        let written = vs.write(&app_data).await?;
         assert_eq!(written, app_data.len());
-        vs.flush().await.unwrap();
+        vs.flush().await?;
 
         let mut buf = vec![0u8; 65536];
-        let n = server.read(&mut buf).await.unwrap();
+        let n = server.read(&mut buf).await?;
         let received = &buf[..n];
 
         // UUID prefix on first frame, then a plain Continue frame.
@@ -311,27 +318,29 @@ mod tests {
 
         // The next write must still be Vision-framed.
         let payload = b"more app data";
-        assert_eq!(vs.write(payload).await.unwrap(), payload.len());
-        vs.flush().await.unwrap();
+        assert_eq!(vs.write(payload).await?, payload.len());
+        vs.flush().await?;
 
-        let n = server.read(&mut buf).await.unwrap();
+        let n = server.read(&mut buf).await?;
         let (cmd, content, plen, next) = parse_frame(&buf[..n], 0);
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, payload);
         assert_eq!(plen, 0);
         assert_eq!(next, n, "exactly one frame on the wire");
+
+        Ok(())
     }
 
     /// Read exactly one Vision frame (no UUID prefix) off the wire.
     async fn read_frame(server: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>, u16) {
         let mut head = [0u8; 5];
-        server.read_exact(&mut head).await.unwrap();
+        assert_ok!(server.read_exact(&mut head).await);
         let content_len = u16::from_be_bytes([head[1], head[2]]) as usize;
         let padding_len = u16::from_be_bytes([head[3], head[4]]);
         let mut content = vec![0u8; content_len];
-        server.read_exact(&mut content).await.unwrap();
+        assert_ok!(server.read_exact(&mut content).await);
         let mut padding = vec![0u8; padding_len as usize];
-        server.read_exact(&mut padding).await.unwrap();
+        assert_ok!(server.read_exact(&mut padding).await);
         (head[0], content, padding_len)
     }
 
@@ -339,12 +348,11 @@ mod tests {
     /// `select!`).  The returned count must never exceed the current buffer,
     /// and bytes reported as written must actually reach the wire.
     #[tokio::test]
-    async fn test_write_after_pending_with_different_buffer() {
+    async fn test_write_after_pending_with_different_buffer() -> anyhow::Result<()> {
         // Tiny pipe so the first frame cannot be written in one go.
         let (client, mut server) = tokio::io::duplex(8);
         let mut vs =
-            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)
-                .unwrap();
+            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)?;
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
         // The frame is accepted even though the pipe is full.
@@ -360,7 +368,7 @@ mod tests {
 
         let reader = tokio::spawn(async move {
             let mut uuid = [0u8; 16];
-            server.read_exact(&mut uuid).await.unwrap();
+            assert_ok!(server.read_exact(&mut uuid).await);
             assert_eq!(uuid, TEST_UUID);
             let (cmd, content, _) = read_frame(&mut server).await;
             assert_eq!(cmd, CMD_PADDING_CONTINUE);
@@ -371,27 +379,28 @@ mod tests {
             assert_eq!(plen, 0);
         });
 
-        assert_eq!(vs.write(b"z").await.unwrap(), 1);
-        vs.flush().await.unwrap();
-        reader.await.unwrap();
+        assert_eq!(vs.write(b"z").await?, 1);
+        vs.flush().await?;
+        reader.await?;
+
+        Ok(())
     }
 
     /// `content_len` is a `u16`: a larger write is split into several frames
     /// instead of silently truncating the length field.
     #[tokio::test]
-    async fn test_write_splits_payload_larger_than_u16() {
+    async fn test_write_splits_payload_larger_than_u16() -> anyhow::Result<()> {
         let (client, mut server) = tokio::io::duplex(1 << 20);
         let mut vs =
-            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)
-                .unwrap();
+            new_vision_stream(Box::new(client), TEST_UUID_STR.to_owned(), None)?;
 
         let payload = vec![0x5au8; MAX_FRAME_CONTENT + 100];
-        let written = vs.write(&payload).await.unwrap();
+        let written = vs.write(&payload).await?;
         assert_eq!(written, MAX_FRAME_CONTENT, "first frame is capped");
-        vs.flush().await.unwrap();
+        vs.flush().await?;
 
         let mut uuid = [0u8; 16];
-        server.read_exact(&mut uuid).await.unwrap();
+        server.read_exact(&mut uuid).await?;
         assert_eq!(&uuid, &TEST_UUID);
         let (cmd, content, _) = read_frame(&mut server).await;
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
@@ -400,12 +409,14 @@ mod tests {
 
         // Remainder goes out as its own frame.
         let rest = &payload[MAX_FRAME_CONTENT..];
-        assert_eq!(vs.write(rest).await.unwrap(), rest.len());
-        vs.flush().await.unwrap();
+        assert_eq!(vs.write(rest).await?, rest.len());
+        vs.flush().await?;
         let (cmd, content, plen) = read_frame(&mut server).await;
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, rest);
         assert_eq!(plen, 0);
+
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -443,7 +454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_decodes_first_server_frame() {
+    async fn test_read_decodes_first_server_frame() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         let tls_hello = b"server hello";
@@ -454,16 +465,17 @@ mod tests {
                 tls_hello,
                 10,
             ))
-            .await
-            .unwrap();
+            .await?;
 
         let mut out = vec![0u8; 64];
-        let n = vs.read(&mut out).await.unwrap();
+        let n = vs.read(&mut out).await?;
         assert_eq!(&out[..n], tls_hello);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_skips_padding_in_frames() {
+    async fn test_read_skips_padding_in_frames() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         let payload = b"cert data";
@@ -474,16 +486,17 @@ mod tests {
                 payload,
                 32,
             ))
-            .await
-            .unwrap();
+            .await?;
 
         let mut out = vec![0u8; 64];
-        let n = vs.read(&mut out).await.unwrap();
+        let n = vs.read(&mut out).await?;
         assert_eq!(&out[..n], payload);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_switches_to_direct_on_cmd_direct() {
+    async fn test_read_switches_to_direct_on_cmd_direct() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         let tls_finished = b"finished";
@@ -494,21 +507,23 @@ mod tests {
             server_first_frame(&TEST_UUID, CMD_PADDING_CONTINUE, tls_finished, 0);
         msg.extend(server_frame(CMD_PADDING_DIRECT, b"last-vision"));
         msg.extend_from_slice(raw_after);
-        server.write_all(&msg).await.unwrap();
+        server.write_all(&msg).await?;
         drop(server);
 
         let mut out = Vec::new();
-        vs.read_to_end(&mut out).await.unwrap();
+        vs.read_to_end(&mut out).await?;
 
         // Content from both Vision frames, then raw splice bytes.
         let mut expected = tls_finished.to_vec();
         expected.extend_from_slice(b"last-vision");
         expected.extend_from_slice(raw_after);
         assert_eq!(out, expected);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_switches_to_direct_on_cmd_end() {
+    async fn test_read_switches_to_direct_on_cmd_end() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         let content = b"end-frame-content";
@@ -516,38 +531,41 @@ mod tests {
 
         let mut msg = server_first_frame(&TEST_UUID, CMD_PADDING_END, content, 0);
         msg.extend_from_slice(raw_after);
-        server.write_all(&msg).await.unwrap();
+        server.write_all(&msg).await?;
         drop(server);
 
         let mut out = Vec::new();
-        vs.read_to_end(&mut out).await.unwrap();
+        vs.read_to_end(&mut out).await?;
 
         let mut expected = content.to_vec();
         expected.extend_from_slice(raw_after);
         assert_eq!(out, expected);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_cmd_end_does_not_trigger_splice_flag() {
+    async fn test_read_cmd_end_does_not_trigger_splice_flag() -> anyhow::Result<()> {
         let (mut vs, mut server, read_flag) = make_vision_pair_with_splice_flags();
 
         let content = b"end-frame-content";
         server
             .write_all(&server_first_frame(&TEST_UUID, CMD_PADDING_END, content, 0))
-            .await
-            .unwrap();
+            .await?;
 
         let mut out = vec![0u8; 64];
-        let n = vs.read(&mut out).await.unwrap();
+        let n = vs.read(&mut out).await?;
         assert_eq!(&out[..n], content);
         assert!(
             !read_flag.load(Ordering::Acquire),
             "CMD_PADDING_END must not enable XTLS splice"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_cmd_direct_triggers_splice_flag() {
+    async fn test_read_cmd_direct_triggers_splice_flag() -> anyhow::Result<()> {
         let (mut vs, mut server, read_flag) = make_vision_pair_with_splice_flags();
 
         let content = b"direct-frame-content";
@@ -558,20 +576,21 @@ mod tests {
                 content,
                 0,
             ))
-            .await
-            .unwrap();
+            .await?;
 
         let mut out = vec![0u8; 64];
-        let n = vs.read(&mut out).await.unwrap();
+        let n = vs.read(&mut out).await?;
         assert_eq!(&out[..n], content);
         assert!(
             read_flag.load(Ordering::Acquire),
             "CMD_PADDING_DIRECT must enable XTLS splice"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_multiple_continue_frames() {
+    async fn test_read_multiple_continue_frames() -> anyhow::Result<()> {
         let (mut vs, mut server) = make_vision_pair();
 
         let part1 = b"chunk1";
@@ -579,19 +598,21 @@ mod tests {
 
         let mut msg = server_first_frame(&TEST_UUID, CMD_PADDING_CONTINUE, part1, 0);
         msg.extend(server_frame(CMD_PADDING_DIRECT, part2));
-        server.write_all(&msg).await.unwrap();
+        server.write_all(&msg).await?;
         drop(server);
 
         let mut out = Vec::new();
-        vs.read_to_end(&mut out).await.unwrap();
+        vs.read_to_end(&mut out).await?;
 
         let mut expected = part1.to_vec();
         expected.extend_from_slice(part2);
         assert_eq!(out, expected);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_frames_split_anywhere() {
+    async fn test_read_frames_split_anywhere() -> anyhow::Result<()> {
         use crate::common::io::chunked::tests::{Scripted, Step};
 
         let mut wire =
@@ -606,11 +627,12 @@ mod tests {
                 Step::Data(wire[cut..].to_vec()),
             ]);
             let mut vs =
-                new_vision_stream(Box::new(inner), TEST_UUID_STR.to_owned(), None)
-                    .unwrap();
+                new_vision_stream(Box::new(inner), TEST_UUID_STR.to_owned(), None)?;
             let mut out = Vec::new();
-            vs.read_to_end(&mut out).await.unwrap();
+            vs.read_to_end(&mut out).await?;
             assert_eq!(out, b"onetwothreeraw", "cut {cut}");
         }
+
+        Ok(())
     }
 }

@@ -52,15 +52,17 @@ impl FromStr for SocksAddr {
     }
 }
 #[test]
-fn test_from_str() {
+fn test_from_str() -> anyhow::Result<()> {
     assert_eq!(
-        SocksAddr::from_str("127.0.0.1").unwrap(),
-        SocksAddr::Ip(SocketAddr::V4("127.0.0.1:80".parse().unwrap()))
+        SocksAddr::from_str("127.0.0.1")?,
+        SocksAddr::Ip(SocketAddr::V4("127.0.0.1:80".parse()?))
     );
     assert!(SocksAddr::from_str("127.0.0.1:80").is_ok());
     assert!(SocksAddr::from_str("hosta.com").is_ok());
     assert!(SocksAddr::from_str("hosta.com:443").is_ok());
     assert!(SocksAddr::from_str("hosta.:com:443").is_err());
+
+    Ok(())
 }
 
 impl Default for SocksAddr {
@@ -1097,20 +1099,22 @@ mod tests {
     }
 
     #[test]
-    fn peek_read_domain_ok() {
-        let addr =
-            SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c', 0, 80, 0xff]).unwrap();
+    fn peek_read_domain_ok() -> anyhow::Result<()> {
+        let addr = SocksAddr::peek_read(&[0x03, 3, b'a', b'b', b'c', 0, 80, 0xff])?;
         assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
+
+        Ok(())
     }
 
     #[test]
-    fn try_from_slice_domain_truncated_is_err() {
+    fn try_from_slice_domain_truncated_is_err() -> anyhow::Result<()> {
         assert!(SocksAddr::try_from(&[0x03u8][..]).is_err());
         assert!(SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c'][..]).is_err());
         assert!(SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0][..]).is_err());
-        let addr =
-            SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0, 80][..]).unwrap();
+        let addr = SocksAddr::try_from(&[0x03u8, 3, b'a', b'b', b'c', 0, 80][..])?;
         assert_eq!(addr, SocksAddr::Domain("abc".to_owned(), 80));
+
+        Ok(())
     }
 
     #[test]

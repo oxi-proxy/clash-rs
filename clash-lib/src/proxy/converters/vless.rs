@@ -190,7 +190,7 @@ mod tests {
             handler.is_err(),
             "VLess handler with invalid network should fail"
         );
-        let err = handler.unwrap_err();
+        let err = tokio_test::assert_err!(handler);
         assert!(
             err.to_string().contains("unsupported network"),
             "Error should mention unsupported network"
@@ -232,15 +232,16 @@ mod tests {
     }
 
     #[test]
-    fn reality_short_id_is_optional() {
+    fn reality_short_id_is_optional() -> anyhow::Result<()> {
         for short_id in ["", "short-id:", "short-id: abcd"] {
             let config: OutboundVless = serde_yaml::from_str(&format!(
                 "name: test\nserver: example.com\nport: 443\nuuid: \
                  test-uuid\nreality-opts:\n  public-key: {}\n  {short_id}\n",
                 "A".repeat(43)
-            ))
-            .unwrap();
-            Handler::try_from(&config).unwrap();
+            ))?;
+            Handler::try_from(&config)?;
         }
+
+        Ok(())
     }
 }

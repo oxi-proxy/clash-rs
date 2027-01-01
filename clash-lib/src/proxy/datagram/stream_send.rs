@@ -149,6 +149,7 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::io::AsyncWrite;
+    use tokio_test::assert_err;
 
     /// Writer that accepts at most `chunk` bytes per call and returns Pending
     /// on every other call, to exercise resumption.
@@ -227,72 +228,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drains_across_pending_then_flushes() {
+    async fn drains_across_pending_then_flushes() -> anyhow::Result<()> {
         let mut w = trickle(false);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"hello world"[..])).unwrap();
+        st.start(BytesMut::from(&b"hello world"[..]))?;
         assert!(st.start(BytesMut::new()).is_err(), "busy sink rejects");
 
-        std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx)).await?;
         assert_eq!(w.out, b"hello world");
         assert_eq!(w.flushes, 1);
         assert!(st.is_idle());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn write_zero_breaks_sink() {
+    async fn write_zero_breaks_sink() -> anyhow::Result<()> {
         let mut w = trickle(true);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"x"[..])).unwrap();
-        let err = std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
-            .await
-            .unwrap_err();
+        st.start(BytesMut::from(&b"x"[..]))?;
+        let err = assert_err!(
+            std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx)).await
+        );
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
         // The stream is closed: later frames are refused, not queued.
-        let err = st.start(BytesMut::from(&b"y"[..])).unwrap_err();
+        let err = assert_err!(st.start(BytesMut::from(&b"y"[..])));
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn write_zero_mid_frame_breaks_sink() {
+    async fn write_zero_mid_frame_breaks_sink() -> anyhow::Result<()> {
         let mut w = trickle(false);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"frame-one"[..])).unwrap();
+        st.start(BytesMut::from(&b"frame-one"[..]))?;
         // Accept one chunk, then report the stream closed mid-frame.
-        std::future::poll_fn(|cx| {
-            let r = st.poll_send(Pin::new(&mut w), cx);
-            if !w.out.is_empty() {
-                w.closed = true;
-            }
-            r
-        })
-        .await
-        .unwrap_err();
+        assert_err!(
+            std::future::poll_fn(|cx| {
+                let r = st.poll_send(Pin::new(&mut w), cx);
+                if !w.out.is_empty() {
+                    w.closed = true;
+                }
+                r
+            })
+            .await
+        );
         assert_eq!(w.out, b"fra");
-        let err = st.start(BytesMut::from(&b"x"[..])).unwrap_err();
+        let err = assert_err!(st.start(BytesMut::from(&b"x"[..])));
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn error_after_partial_write_breaks_sink() {
+    async fn error_after_partial_write_breaks_sink() -> anyhow::Result<()> {
         let mut w = trickle(false);
         w.fail_after = Some(3);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"frame-one"[..])).unwrap();
+        st.start(BytesMut::from(&b"frame-one"[..]))?;
         // Writes 3 bytes, then the writer errors mid-frame.
         assert!(
             std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
@@ -303,56 +309,60 @@ mod tests {
 
         // Even if the writer recovers, no later frame may follow the fragment.
         w.fail_after = None;
-        let err = st.start(BytesMut::from(&b"frame-two"[..])).unwrap_err();
+        let err = assert_err!(st.start(BytesMut::from(&b"frame-two"[..])));
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
-        let err = std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
-            .await
-            .unwrap_err();
+        let err = assert_err!(
+            std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx)).await
+        );
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
         assert_eq!(w.out, b"fra", "nothing written after the fragment");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn error_before_any_byte_still_breaks_sink() {
+    async fn error_before_any_byte_still_breaks_sink() -> anyhow::Result<()> {
         // A layered writer (TLS, VMess) may have emitted part of a record
         // even when it reports an error with no progress, so this is
         // terminal too.
         let mut w = trickle(false);
         w.fail_after = Some(0);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"lost"[..])).unwrap();
+        st.start(BytesMut::from(&b"lost"[..]))?;
         assert!(
             std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
                 .await
                 .is_err()
         );
         w.fail_after = None;
-        let err = st.start(BytesMut::from(&b"next"[..])).unwrap_err();
+        let err = assert_err!(st.start(BytesMut::from(&b"next"[..])));
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
         assert!(w.out.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn close_shuts_down_even_when_broken() {
+    async fn close_shuts_down_even_when_broken() -> anyhow::Result<()> {
         let mut w = trickle(false);
         w.fail_after = Some(3);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"frame-one"[..])).unwrap();
-        let err = std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx))
-            .await
-            .unwrap_err();
+        st.start(BytesMut::from(&b"frame-one"[..]))?;
+        let err = assert_err!(
+            std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx)).await
+        );
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
@@ -362,29 +372,32 @@ mod tests {
 
         // Retrying close still reaches the stream instead of erroring early,
         // and reports the same failure.
-        let err = std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx))
-            .await
-            .unwrap_err();
+        let err = assert_err!(
+            std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx)).await
+        );
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(
             crate::proxy::datagram::is_sink_closed(&err),
             "error marks the sink closed"
         );
         assert_eq!(w.shutdowns, 2);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn close_reports_flush_error_across_pending_shutdown() {
+    async fn close_reports_flush_error_across_pending_shutdown() -> anyhow::Result<()>
+    {
         let mut w = trickle(false);
         w.fail_flush = true;
         w.shutdown_pending = true;
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"bye"[..])).unwrap();
+        st.start(BytesMut::from(&b"bye"[..]))?;
         // First poll: flush fails, shutdown is Pending. The retry must not
         // forget the flush error just because shutdown then succeeds.
-        let err = std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx))
-            .await
-            .unwrap_err();
+        let err = assert_err!(
+            std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx)).await
+        );
         assert_eq!(w.shutdowns, 1);
         assert_eq!(w.flushes, 1, "retry reused the stored error, no re-flush");
         assert_eq!(
@@ -400,18 +413,20 @@ mod tests {
             st.start(BytesMut::from(&b"x"[..])).is_err(),
             "sink is broken"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn close_flushes_queued_frame_then_shuts_down() {
+    async fn close_flushes_queued_frame_then_shuts_down() -> anyhow::Result<()> {
         let mut w = trickle(false);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"bye"[..])).unwrap();
-        std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx))
-            .await
-            .unwrap();
+        st.start(BytesMut::from(&b"bye"[..]))?;
+        std::future::poll_fn(|cx| st.poll_close(Pin::new(&mut w), cx)).await?;
         assert_eq!(w.out, b"bye");
         assert_eq!((w.flushes, w.shutdowns), (1, 1));
+
+        Ok(())
     }
 
     #[test]

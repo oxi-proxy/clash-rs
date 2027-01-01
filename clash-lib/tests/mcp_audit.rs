@@ -8,6 +8,7 @@ use clash_lib::{Config, Options};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use tokio_test::assert_ok;
 
 mod common;
 
@@ -59,16 +60,15 @@ async fn request(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let req = req
-        .body(http_body_util::Full::new(Bytes::from(body.to_string())))
-        .unwrap();
-    let res = send_http_request(url.parse().unwrap(), req).await.unwrap();
+    let req = assert_ok!(
+        req.body(http_body_util::Full::new(Bytes::from(body.to_string())))
+    );
+    let res = assert_ok!(send_http_request(assert_ok!(url.parse()), req).await);
     let mut s = String::new();
-    std::io::Read::read_to_string(
-        &mut res.collect().await.unwrap().aggregate().reader(),
+    assert_ok!(std::io::Read::read_to_string(
+        &mut assert_ok!(res.collect().await).aggregate().reader(),
         &mut s,
-    )
-    .unwrap();
+    ));
     s
 }
 
@@ -100,11 +100,12 @@ async fn tool(port: u16, name: &str, args: Value) -> Value {
     )
     .await;
     // The reply may be framed as server-sent events.
-    let start = text.find('{').expect(&text);
-    let end = text.rfind('}').expect(&text);
-    let rpc: Value = serde_json::from_str(&text[start..=end]).expect(&text);
-    let out = rpc["result"]["content"][0]["text"].as_str().expect(&text);
-    serde_json::from_str(out).unwrap()
+    let start = assert_ok!(text.find('{').ok_or(&text));
+    let end = assert_ok!(text.rfind('}').ok_or(&text));
+    let rpc: Value =
+        assert_ok!(serde_json::from_str(&text[start..=end]), "{}", &text);
+    let out = assert_ok!(rpc["result"]["content"][0]["text"].as_str().ok_or(&text));
+    assert_ok!(serde_json::from_str(out))
 }
 
 /// Routing through groups, a relay, REJECT and TCP.
@@ -122,49 +123,57 @@ const ROUTED_DNS: &str = r#"  respect-rules: true
 fn start(dns: &str) -> (ClashInstance, u16, u16) {
     let base = alloc_ports(3);
     let (api, http) = (base, base + 1);
-    let clash = ClashInstance::start(
-        Options {
-            config: Config::Str(config(api, http, dns)),
-            // Has the geo databases, so startup does not download them.
-            cwd: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/data/config/client")
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            rt: None,
-            log_file: None,
-            config_path: None,
-        },
-        vec![api, http],
-    )
-    .expect("start");
+    let clash = assert_ok!(
+        ClashInstance::start(
+            Options {
+                config: Config::Str(config(api, http, dns)),
+                // Has the geo databases, so startup does not download them.
+                cwd: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/data/config/client")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                rt: None,
+                log_file: None,
+                config_path: None,
+            },
+            vec![api, http],
+        ),
+        "start"
+    );
     (clash, api, base + 2)
 }
 
 fn finding<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
-    v["findings"]
-        .as_array()
-        .unwrap()
+    assert_ok!(v["findings"].as_array().ok_or("expected an array"))
         .iter()
         .find(|f| f["id"] == id)
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn audit_and_leaks_follow_runtime_state() {
+async fn audit_and_leaks_follow_runtime_state() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let (_clash, api, spare) = start(ROUTED_DNS);
 
     let audit = tool(api, "audit_config", json!({})).await;
-    let shadow = finding(&audit, "shadowed-rule").expect("shadowed-rule");
+    let shadow = finding(&audit, "shadowed-rule").context("shadowed-rule")?;
     assert_eq!(shadow["rules"], json!([3]), "{audit}");
     // Dial is only used as s1's dialer-proxy.
     if let Some(u) = finding(&audit, "unused-group") {
-        assert!(!u["detail"].as_str().unwrap().contains("Dial"), "{u}");
+        assert!(
+            !u["detail"]
+                .as_str()
+                .context("expected a string")?
+                .contains("Dial"),
+            "{u}"
+        );
     }
 
     let leaks = tool(api, "check_leaks", json!({})).await;
-    let plain = finding(&leaks, "plaintext-dns").expect("plaintext-dns");
-    let d = plain["detail"].as_str().unwrap();
+    let plain = finding(&leaks, "plaintext-dns").context("plaintext-dns")?;
+    let d = plain["detail"].as_str().context("expected a string")?;
     // Sel is on DIRECT. TCP skips the UDP rule and reaches MATCH (s1).
     assert!(d.contains("udp://8.8.8.8:53#Sel"), "{d}");
     assert!(!d.contains("1.1.1.1"), "tcp is routed to s1: {d}");
@@ -172,16 +181,21 @@ async fn audit_and_leaks_follow_runtime_state() {
     assert!(d.contains("1.0.0.1:53#DChain"), "DIRECT-only relay: {d}");
     assert!(!d.contains("8.8.8.5"), "url-test may pick either: {d}");
     let unverified =
-        finding(&leaks, "plaintext-dns-unverified").expect("unverified");
+        finding(&leaks, "plaintext-dns-unverified").context("unverified")?;
     assert!(
         unverified["detail"]
             .as_str()
-            .unwrap()
+            .context("expected a string")?
             .contains("8.8.8.5:53#UT"),
         "{unverified}"
     );
-    let blocked = finding(&leaks, "dns-upstream-blocked").expect("blocked");
-    assert!(blocked["detail"].as_str().unwrap().contains("4.4.4.4"));
+    let blocked = finding(&leaks, "dns-upstream-blocked").context("blocked")?;
+    assert!(
+        blocked["detail"]
+            .as_str()
+            .context("expected a string")?
+            .contains("4.4.4.4")
+    );
     assert!(
         finding(&leaks, "dns-resolve-before-proxy").is_some(),
         "{leaks}"
@@ -192,6 +206,8 @@ async fn audit_and_leaks_follow_runtime_state() {
     assert!(!res.contains("failed"), "{res}");
     let audit = tool(api, "audit_config", json!({})).await;
     assert!(audit["findings"].is_array(), "{audit}");
+
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]

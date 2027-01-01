@@ -415,6 +415,7 @@ pub(crate) mod test_utils;
 #[cfg(test)]
 mod tests {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
+    use tokio_test::assert_ok;
 
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -556,6 +557,8 @@ mod tests {
         ignore = "QUIC under qemu-user (cross test) is unreliable"
     )]
     async fn test_tuic_reduce_rtt_tcp() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         crate::tests::initialize();
         let server = TuicServerProcess::start().await?;
         let port = server.port();
@@ -570,8 +573,8 @@ mod tests {
         let session = |target_port: u16| Session {
             network: crate::session::Network::Tcp,
             typ: crate::session::Type::Socks5,
-            source: "127.0.0.1:54321".parse().unwrap(),
-            destination: format!("127.0.0.1:{target_port}").parse().unwrap(),
+            source: assert_ok!("127.0.0.1:54321".parse()),
+            destination: assert_ok!(format!("127.0.0.1:{target_port}").parse()),
             resolved_ip: None,
             so_mark: None,
             iface: None,
@@ -601,7 +604,7 @@ mod tests {
         let outbound = handler
             .outbound
             .get(None)
-            .expect("outbound must be initialized")
+            .context("outbound must be initialized")?
             .outbound;
         outbound
             .connection
@@ -873,6 +876,8 @@ mod tests {
     }
 
     async fn udp_roundtrip(mode: UdpRelayMode) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         use crate::proxy::datagram::UdpPacket;
 
         crate::tests::initialize();
@@ -917,8 +922,8 @@ mod tests {
             let reply =
                 tokio::time::timeout(Duration::from_secs(4), datagram.next())
                     .await
-                    .expect("UDP reply timed out")
-                    .expect("UDP session ended before the reply");
+                    .context("UDP reply timed out")?
+                    .context("UDP session ended before the reply")?;
             assert_eq!(reply.data, probe);
         }
 
@@ -934,6 +939,8 @@ mod tests {
         ignore = "QUIC under qemu-user (cross test) is unreliable"
     )]
     async fn test_tuic_udp_association_ends_on_reconnect() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         use crate::proxy::datagram::UdpPacket;
 
         crate::tests::initialize();
@@ -972,8 +979,8 @@ mod tests {
             .await?;
         let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
             .await
-            .expect("UDP reply timed out")
-            .expect("UDP session ended before the reply");
+            .context("UDP reply timed out")?
+            .context("UDP session ended before the reply")?;
         assert_eq!(reply.data, b"hello-udp");
 
         // Force the connection down; the supervisor reconnects with the
@@ -981,7 +988,7 @@ mod tests {
         let outbound = handler
             .outbound
             .get(None)
-            .expect("outbound must be initialized")
+            .context("outbound must be initialized")?
             .outbound;
         outbound
             .connection
@@ -1028,8 +1035,8 @@ mod tests {
             .await?;
         let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
             .await
-            .expect("UDP reply after reconnect timed out")
-            .expect("UDP session ended before the reply after reconnect");
+            .context("UDP reply after reconnect timed out")?
+            .context("UDP session ended before the reply after reconnect")?;
         assert_eq!(reply.data, b"after-reconnect");
 
         Ok(())

@@ -1,10 +1,12 @@
 #![cfg(test)]
 #![cfg(all(any(windows, target_os = "macos"), feature = "tun"))]
 
+use anyhow::Context as _;
 use std::{
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     time::Duration,
 };
+use tokio_test::assert_ok;
 
 use clash_lib::{Config, Options};
 use hickory_proto::{op, rr};
@@ -18,30 +20,32 @@ mod common;
 #[test]
 #[serial_test::serial]
 #[ignore = "requires an isolated macOS guest with permission to create utun devices"]
-fn macos_utun_routes_udp_and_tcp_dns() {
+fn macos_utun_routes_udp_and_tcp_dns() -> anyhow::Result<()> {
     use std::process::Command;
 
     const SERVER: &str = "192.0.2.53";
     let route_interface = || {
-        let route = Command::new("/sbin/route")
-            .args(["-n", "get", SERVER])
-            .output()
-            .unwrap();
+        let route = assert_ok!(
+            Command::new("/sbin/route")
+                .args(["-n", "get", SERVER])
+                .output()
+        );
         assert!(route.status.success(), "route get: {route:?}");
-        String::from_utf8(route.stdout)
-            .unwrap()
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("interface:"))
-            .expect("route has no interface")
-            .trim()
-            .to_owned()
+        assert_ok!(
+            assert_ok!(String::from_utf8(route.stdout))
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("interface:"))
+                .ok_or("route has no interface")
+        )
+        .trim()
+        .to_owned()
     };
     let original = route_interface();
     let device = format!("utun{}", 100 + std::process::id());
     assert_ne!(original, device);
-    let cwd = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let cwd = tempfile::tempdir()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
     drop(listener);
     let config = format!(
         "external-controller: 127.0.0.1:{port}
@@ -61,14 +65,13 @@ tun:
     let instance = common::ClashInstance::start(
         Options {
             config: Config::Str(config),
-            cwd: Some(cwd.path().to_str().unwrap().into()),
+            cwd: Some(cwd.path().to_str().context("path is not UTF-8")?.into()),
             rt: None,
             log_file: None,
             config_path: None,
         },
         vec![port],
-    )
-    .unwrap();
+    )?;
     let wait_for_route = |expected: &str| {
         let start = std::time::Instant::now();
         loop {
@@ -85,22 +88,23 @@ tun:
     };
     wait_for_route(&device);
     let lookup = |transport: &str| {
-        let reply = Command::new("/usr/bin/dig")
-            .env("HOME", cwd.path())
-            .args([
-                "+short",
-                "+ignore",
-                "+tries=1",
-                "+time=5",
-                transport,
-                &format!("@{SERVER}"),
-                "clash-utun.test.",
-                "A",
-            ])
-            .output()
-            .unwrap();
+        let reply = assert_ok!(
+            Command::new("/usr/bin/dig")
+                .env("HOME", cwd.path())
+                .args([
+                    "+short",
+                    "+ignore",
+                    "+tries=1",
+                    "+time=5",
+                    transport,
+                    &format!("@{SERVER}"),
+                    "clash-utun.test.",
+                    "A",
+                ])
+                .output()
+        );
         assert!(reply.status.success(), "dig {transport}: {reply:?}");
-        let address = String::from_utf8(reply.stdout).unwrap();
+        let address = assert_ok!(String::from_utf8(reply.stdout));
         let ip: Ipv4Addr = address.trim().parse().unwrap_or_else(|_| {
             panic!("dig {transport} returned {address:?}, expected one fake IP")
         });
@@ -110,25 +114,29 @@ tun:
     assert_eq!(lookup("+notcp"), lookup("+tcp"));
     drop(instance);
     wait_for_route(&original);
+
+    Ok(())
 }
 
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "requires an isolated guest with permission to create TUN devices"]
-async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap() {
-    check_tun_reload(false).await;
+async fn tun_reload_restores_on_failure_and_releases_before_dns_bootstrap()
+-> anyhow::Result<()> {
+    check_tun_reload(false).await
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[serial_test::serial]
 #[ignore = "requires an isolated macOS guest with permission to create utun devices"]
-async fn macos_utun_stays_up_during_dns_bootstrap_and_recovers_after_failure() {
-    check_tun_reload(true).await;
+async fn macos_utun_stays_up_during_dns_bootstrap_and_recovers_after_failure()
+-> anyhow::Result<()> {
+    check_tun_reload(true).await
 }
 
-async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
-    let cwd = tempfile::tempdir().unwrap();
+async fn check_tun_reload(expect_tun_during_bootstrap: bool) -> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
     let gateway = Ipv4Addr::new(198, 19, 67, 1);
     let tun_address_available = || UdpSocket::bind((gateway, 0)).is_ok();
     let wait_for_tun_address = |available, stage| async move {
@@ -146,10 +154,10 @@ async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
         !tun_address_available(),
         "test TUN address is already in use"
     );
-    let controller_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mixed_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = controller_socket.local_addr().unwrap().port();
-    let mixed_addr = mixed_socket.local_addr().unwrap();
+    let controller_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mixed_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = controller_socket.local_addr()?.port();
+    let mixed_addr = mixed_socket.local_addr()?;
     drop((controller_socket, mixed_socket));
     let controller = format!("external-controller: 127.0.0.1:{port}\n");
     #[cfg(windows)]
@@ -164,23 +172,23 @@ async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
     let instance = common::ClashInstance::start(
         Options {
             config: Config::Str(config.clone()),
-            cwd: Some(cwd.path().to_str().unwrap().into()),
+            cwd: Some(cwd.path().to_str().context("path is not UTF-8")?.into()),
             rt: None,
             log_file: None,
             config_path: None,
         },
         vec![port, mixed_addr.port()],
-    )
-    .unwrap();
+    )?;
     wait_for_tun_address(true, "after startup").await;
 
     let url = format!("http://127.0.0.1:{port}/configs");
     let send_reload = |payload: String| {
-        let request = http::Request::put(&url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(json!({"payload": payload}).to_string())
-            .unwrap();
-        common::send_http_request(url.parse().unwrap(), request)
+        let request = assert_ok!(
+            http::Request::put(&url)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(json!({"payload": payload}).to_string())
+        );
+        common::send_http_request(assert_ok!(url.parse()), request)
     };
     let reload = |payload| {
         tokio::time::timeout(Duration::from_secs(20), send_reload(payload))
@@ -193,25 +201,25 @@ async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
     let (invalid_device, expected_error) = ("utun-invalid", "invalid digit");
     let unsupported_device =
         format!("{controller}tun: {{enable: true, device: '{invalid_device}'}}");
-    let response = reload(unsupported_device).await.unwrap().unwrap();
+    let response = reload(unsupported_device).await??;
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let body = response.into_body().collect().await?.to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
     assert!(
-        error["message"].as_str().unwrap().contains(expected_error),
+        error["message"]
+            .as_str()
+            .context("missing activation error message")?
+            .contains(expected_error),
         "expected device activation error, got {error}"
     );
     wait_for_tun_address(true, "after failed activation").await;
     assert!(TcpStream::connect(mixed_addr).is_ok());
 
-    let dns = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let bootstrap = dns.local_addr().unwrap();
-    let mmdb_server = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let mmdb_addr = mmdb_server.local_addr().unwrap();
+    let dns = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let bootstrap = dns.local_addr()?;
+    let mmdb_server =
+        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mmdb_addr = mmdb_server.local_addr()?;
     let invalid = format!(
         "{controller}tun: {{enable: false}}\n\
          dns: {{enable: true, default-nameserver: ['udp://{bootstrap}'], nameserver: ['https://upstream.test/dns-query']}}\n\
@@ -219,9 +227,9 @@ async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
     );
     let observe_bootstrap = async {
         let mut buf = [0; 4096];
-        let (len, peer) = dns.recv_from(&mut buf).await.unwrap();
+        let (len, peer) = assert_ok!(dns.recv_from(&mut buf).await);
         let tun_was_up = tun_address_available();
-        let query = op::Message::from_vec(&buf[..len]).unwrap();
+        let query = assert_ok!(op::Message::from_vec(&buf[..len]));
         let name = query.queries[0].name().clone();
         assert!(name.to_ascii().eq_ignore_ascii_case("upstream.test."));
         let mut reply = op::Message::response(query.metadata.id, op::OpCode::Query);
@@ -231,26 +239,26 @@ async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
             60,
             rr::RData::A(rr::rdata::A(Ipv4Addr::LOCALHOST)),
         ));
-        dns.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+        assert_ok!(dns.send_to(&assert_ok!(reply.to_vec()), peer).await);
         tun_was_up
     };
     let stall_geodata = async {
-        let (mut peer, _) = mmdb_server.accept().await.unwrap();
-        assert_ne!(peer.read(&mut [0; 1024]).await.unwrap(), 0);
-        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial")
-            .await
-            .unwrap();
+        let (mut peer, _) = assert_ok!(mmdb_server.accept().await);
+        assert_ne!(assert_ok!(peer.read(&mut [0; 1024]).await), 0);
+        assert_ok!(
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial")
+                .await
+        );
         peer
     };
     let (response, tun_was_up, _stalled_peer) =
         tokio::time::timeout(Duration::from_secs(85), async {
             tokio::join!(send_reload(invalid), observe_bootstrap, stall_geodata)
         })
-        .await
-        .unwrap();
-    let response = response.unwrap();
+        .await?;
+    let response = response?;
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = response.into_body().collect().await?.to_bytes();
     assert!(
         String::from_utf8_lossy(&body).contains("initial GeoData load timed out")
     );
@@ -262,14 +270,16 @@ async fn check_tun_reload(expect_tun_during_bootstrap: bool) {
     assert!(TcpStream::connect(mixed_addr).is_ok());
 
     let disabled = format!("{controller}tun: {{enable: false}}");
-    let response = reload(disabled).await.unwrap().unwrap();
+    let response = reload(disabled).await??;
     assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
     wait_for_tun_address(false, "after disable").await;
     assert!(TcpStream::connect(mixed_addr).is_err());
 
-    let response = reload(config).await.unwrap().unwrap();
+    let response = reload(config).await??;
     assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
     wait_for_tun_address(true, "after re-enable").await;
     drop(instance);
     wait_for_tun_address(false, "after shutdown").await;
+
+    Ok(())
 }

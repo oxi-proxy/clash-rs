@@ -759,6 +759,7 @@ mod tests {
     use crate::config::internal::facts::{
         GroupFacts, ListenerFacts, NameServerFacts,
     };
+    use anyhow::Context as _;
 
     fn rule(kind: &str, payload: &str, target: &str) -> RuleView {
         RuleView {
@@ -787,7 +788,11 @@ mod tests {
             rule("Domain", "late.example", "DIRECT"),
         ];
         let f = audit(&ConfigFacts::default(), &rules, RunMode::Rule);
-        let get = |id| f.iter().find(|x| x.id == id).unwrap();
+        let get = |id| {
+            tokio_test::assert_ok!(
+                f.iter().find(|x| x.id == id).ok_or("missing audit finding")
+            )
+        };
         assert_eq!(get("shadowed-rule").rules, vec![1]);
         assert_eq!(get("redundant-rule").rules, vec![2, 4]);
         assert_eq!(get("duplicate-rule").rules, vec![5]);
@@ -798,12 +803,12 @@ mod tests {
     }
 
     #[test]
-    fn security_and_groups() {
+    fn security_and_groups() -> anyhow::Result<()> {
         let mut facts = ConfigFacts {
             listeners: vec![ListenerFacts {
                 name: "MIXED-IN".into(),
                 kind: "mixed".into(),
-                listen: "0.0.0.0".parse().unwrap(),
+                listen: "0.0.0.0".parse()?,
                 port: 7890,
                 allow_lan: true,
                 uses_proxy_auth: true,
@@ -845,6 +850,8 @@ mod tests {
         let got = audit(&facts, &[rule("Match", "", "Auto")], RunMode::Rule);
         assert!(!ids(&got).contains(&"lan-open-proxy"));
         assert!(!ids(&got).contains(&"weak-secret"));
+
+        Ok(())
     }
 
     #[test]
@@ -881,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn coderabbit_cases() {
+    fn coderabbit_cases() -> anyhow::Result<()> {
         // Case-insensitive suffix shadowing.
         let r = vec![
             rule("DomainSuffix", "EXAMPLE.COM", "DIRECT"),
@@ -919,7 +926,11 @@ mod tests {
         facts.tun.ipv6 = true;
         let r = [rule("Match", "", "DIRECT")];
         let f = static_leaks(&facts, &r, RunMode::Rule, false, &HashMap::new());
-        let d = &f.iter().find(|x| x.id == "plaintext-dns").unwrap().detail;
+        let d = &f
+            .iter()
+            .find(|x| x.id == "plaintext-dns")
+            .context("missing audit finding")?
+            .detail;
         assert!(d.contains("8.8.8.8") && d.contains("9.9.9.9"), "{d}");
         facts.dns.respect_rules = true;
         let routes: HashMap<_, _> = [
@@ -928,12 +939,18 @@ mod tests {
         ]
         .into();
         let f = static_leaks(&facts, &r, RunMode::Rule, false, &routes);
-        let d = &f.iter().find(|x| x.id == "plaintext-dns").unwrap().detail;
+        let d = &f
+            .iter()
+            .find(|x| x.id == "plaintext-dns")
+            .context("missing audit finding")?
+            .detail;
         assert!(d.contains("8.8.8.8") && !d.contains("9.9.9.9"), "{d}");
+
+        Ok(())
     }
 
     #[test]
-    fn coderabbit_second_pass() {
+    fn coderabbit_second_pass() -> anyhow::Result<()> {
         // Identical keyword rules are duplicates; trailing dots stay distinct.
         let r = vec![
             rule("DomainKeyword", "ads", "REJECT"),
@@ -945,9 +962,15 @@ mod tests {
             rule("Match", "", "DIRECT"),
         ];
         let f = audit(&ConfigFacts::default(), &r, RunMode::Rule);
-        let dup = f.iter().find(|x| x.id == "duplicate-rule").unwrap();
+        let dup = f
+            .iter()
+            .find(|x| x.id == "duplicate-rule")
+            .context("missing audit finding")?;
         assert_eq!(dup.rules, vec![1]);
-        let sh = f.iter().find(|x| x.id == "shadowed-rule").unwrap();
+        let sh = f
+            .iter()
+            .find(|x| x.id == "shadowed-rule")
+            .context("missing audit finding")?;
         assert_eq!(sh.rules, vec![5]);
 
         // Proxied only before the resolving rule: no resolve warning.
@@ -1017,10 +1040,12 @@ mod tests {
         facts.tun.ipv6 = true;
         let f = static_leaks(&facts, &[], RunMode::Rule, false, &routes);
         assert!(f.iter().any(|x| x.id == "tun-dns-hijack-partial"));
+
+        Ok(())
     }
 
     #[test]
-    fn leaks() {
+    fn leaks() -> anyhow::Result<()> {
         let mut facts = ConfigFacts::default();
         facts.dns.enable = true;
         facts.dns.nameservers = vec![NameServerFacts {
@@ -1042,7 +1067,10 @@ mod tests {
             assert!(got.contains(&id), "missing {id} in {got:?}");
         }
         assert_eq!(
-            f.iter().find(|x| x.id == "plaintext-dns").unwrap().severity,
+            f.iter()
+                .find(|x| x.id == "plaintext-dns")
+                .context("missing audit finding")?
+                .severity,
             Severity::High
         );
 
@@ -1055,5 +1083,7 @@ mod tests {
             static_leaks(&facts, &r, RunMode::Rule, true, &HashMap::new())
                 .is_empty()
         );
+
+        Ok(())
     }
 }

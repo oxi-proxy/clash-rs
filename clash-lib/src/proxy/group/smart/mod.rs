@@ -1016,6 +1016,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_smart_group_smoke() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         initialize();
         let ss_port = alloc_docker_port();
 
@@ -1060,7 +1062,9 @@ mod tests {
         let temp_dir_hdl = tempdir()?;
         let cache_path = temp_dir_hdl.path().join("smart_test_cache.db");
         let cache_store = ThreadSafeCacheFile::new(
-            cache_path.to_str().expect("Cache path is not valid UTF-8"),
+            cache_path
+                .to_str()
+                .context("Cache path is not valid UTF-8")?,
             false,
         );
 

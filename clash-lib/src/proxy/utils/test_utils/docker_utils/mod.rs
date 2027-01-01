@@ -373,9 +373,10 @@ pub async fn ping_pong_udp_test(
         tokio::time::sleep(Duration::from_secs(3)).await;
 
         for destination in &destination_list {
-            let src = ("127.0.0.1".to_owned(), 10005)
-                .try_into()
-                .expect("Failed to parse source address");
+            let src = tokio_test::assert_ok!(
+                ("127.0.0.1".to_owned(), 10005).try_into(),
+                "Failed to parse source address"
+            );
 
             let dst: SocksAddr = match (destination.clone(), port).try_into() {
                 Ok(addr) => addr,
@@ -468,15 +469,17 @@ pub async fn latency_test(
 }
 
 pub async fn dns_test(handler: Arc<dyn OutboundHandler>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let src = SocksAddr::Ip(
         "127.0.0.1:0"
             .parse()
-            .expect("Failed to parse source address"),
+            .context("Failed to parse source address")?,
     );
     let dst = SocksAddr::Ip(
         "1.0.0.1:53"
             .parse()
-            .expect("Failed to parse destination address"),
+            .context("Failed to parse destination address")?,
     );
 
     let sess = Session {

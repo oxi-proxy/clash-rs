@@ -172,22 +172,26 @@ mod tests {
     use crate::app::dns::{ClashResolver, resolver::SystemResolver};
 
     #[tokio::test]
-    async fn test_system_resolver_default_config() {
-        let resolver = SystemResolver::new(false).unwrap();
-        let response = resolver.resolve("www.google.com", false).await.unwrap();
+    async fn test_system_resolver_default_config() -> anyhow::Result<()> {
+        let resolver = SystemResolver::new(false)?;
+        let response = resolver.resolve("www.google.com", false).await?;
         assert!(response.is_some());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn concurrent_lookups_of_a_host_agree() {
-        let resolver = SystemResolver::new(false).unwrap();
+    async fn concurrent_lookups_of_a_host_agree() -> anyhow::Result<()> {
+        let resolver = SystemResolver::new(false)?;
         let (all, v4) = tokio::join!(
             resolver.resolve_all("localhost", false),
             resolver.resolve_v4("localhost", false),
         );
-        let all = all.unwrap();
-        let v4 = v4.unwrap();
+        let all = all?;
+        let v4 = v4?;
         assert!(!v4.is_empty());
         assert!(v4.into_iter().all(|ip| all.contains(&ip.into())));
+
+        Ok(())
     }
 }

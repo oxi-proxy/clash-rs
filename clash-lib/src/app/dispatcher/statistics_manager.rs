@@ -989,7 +989,7 @@ impl Manager {
     /// connections without going through the full `Tracker` machinery.
     #[cfg(test)]
     pub fn inject_closed_user_bytes(&self, user: &str, upload: u64, download: u64) {
-        let mut stats = self.user_period_stats.lock().unwrap();
+        let mut stats = tokio_test::assert_ok!(self.user_period_stats.lock());
         let entry = stats.entry(user.to_string()).or_default();
         entry.upload += upload;
         entry.download += download;
@@ -1056,6 +1056,7 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     fn stage(name: ConnectStageName, outcome: ConnectStageOutcome) -> ConnectStage {
         ConnectStage {
@@ -1310,7 +1311,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ticker_resumes_interrupted_stop_and_stops_sampling() {
+    async fn ticker_resumes_interrupted_stop_and_stops_sampling()
+    -> anyhow::Result<()> {
         use std::time::Duration;
 
         let mgr = Manager::new();
@@ -1327,7 +1329,7 @@ mod tests {
             let mut stop = std::pin::pin!(mgr.stop());
             assert!(futures::poll!(&mut stop).is_pending());
         }
-        let ticker = mgr.ticker.get().unwrap();
+        let ticker = mgr.ticker.get().context("missing entry")?;
         assert!(matches!(*ticker.lock().await, TickerState::Stopping(_)));
         drop(dns_resolver);
 
@@ -1341,13 +1343,15 @@ mod tests {
         assert_eq!(mgr.now(), (4, 9));
         let snapshot = mgr.snapshot();
         assert_eq!((snapshot.upload_total, snapshot.download_total), (6, 12));
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dropping_manager_wakes_idle_ticker() {
+    async fn dropping_manager_wakes_idle_ticker() -> anyhow::Result<()> {
         let mgr = Manager::new();
         let weak = Arc::downgrade(&mgr);
-        let task = match &*mgr.ticker.get().unwrap().lock().await {
+        let task = match &*mgr.ticker.get().context("missing entry")?.lock().await {
             TickerState::Running { task, .. } => task.abort_handle(),
             _ => panic!("a new statistics manager must have a running ticker"),
         };
@@ -1357,6 +1361,8 @@ mod tests {
         assert!(weak.upgrade().is_none());
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         assert!(task.is_finished());
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -1428,14 +1434,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drain_user_stats_returns_closed_connection_bytes() {
+    async fn test_drain_user_stats_returns_closed_connection_bytes()
+    -> anyhow::Result<()> {
         let mgr = Manager::new();
         mgr.inject_closed_user_bytes("user1", 1000, 2000);
 
         let stats = mgr.drain_user_stats();
-        let u = stats.get("user1").expect("user1 not found");
+        let u = stats.get("user1").context("user1 not found")?;
         assert_eq!(u.upload, 1000);
         assert_eq!(u.download, 2000);
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -1468,18 +1477,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drain_user_stats_accumulates_across_connections() {
+    async fn test_drain_user_stats_accumulates_across_connections()
+    -> anyhow::Result<()> {
         let mgr = Manager::new();
         // Same user closes two separate connections before a drain.
         mgr.inject_closed_user_bytes("user1", 100, 200);
         mgr.inject_closed_user_bytes("user1", 50, 80);
 
         let stats = mgr.drain_user_stats();
-        let u = stats.get("user1").expect("user1 not found");
+        let u = stats.get("user1").context("user1 not found")?;
         assert_eq!(u.upload, 150, "upload should be sum of both connections");
         assert_eq!(
             u.download, 280,
             "download should be sum of both connections"
         );
+
+        Ok(())
     }
 }

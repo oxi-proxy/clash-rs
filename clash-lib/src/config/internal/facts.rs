@@ -341,7 +341,9 @@ mod tests {
     fn dns_hijack_scope() {
         let dst = |v: &[&str]| {
             TunDnsHijack::Destinations(Arc::from(
-                v.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>(),
+                v.iter()
+                    .map(|a| tokio_test::assert_ok!(a.parse()))
+                    .collect::<Vec<_>>(),
             ))
         };
         let of = |h: &TunDnsHijack| DnsHijackFacts::from(h);

@@ -176,22 +176,25 @@ impl Mmdb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_test::assert_ok;
 
     /// Builds a one-node IPv4 MMDB by replacing the data record inside the
     /// test fixture while keeping its search tree and metadata footer intact.
     fn mmdb_with_record(data_record: &[u8]) -> Mmdb {
         let template = include_bytes!("../../tests/data/geo-update.mmdb");
         let marker = b"\xab\xcd\xefMaxMind.com";
-        let meta_pos = template
-            .windows(marker.len())
-            .position(|w| w == marker)
-            .expect("metadata marker");
+        let meta_pos = assert_ok!(
+            template
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .ok_or("metadata marker")
+        );
         // 1 node (6 bytes) + 16-byte null separator = 22 bytes before data
         // section.
         let mut bytes = Vec::from(&template[..22]);
         bytes.extend_from_slice(data_record);
         bytes.extend_from_slice(&template[meta_pos..]);
-        let reader = maxminddb::Reader::from_source(bytes).expect("valid mmdb");
+        let reader = assert_ok!(maxminddb::Reader::from_source(bytes), "valid mmdb");
         Mmdb { reader }
     }
 
@@ -215,8 +218,8 @@ mod tests {
     }
 
     #[test]
-    fn lookup_country_reads_geolite2_and_mihomo_records() {
-        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    fn lookup_country_reads_geolite2_and_mihomo_records() -> anyhow::Result<()> {
+        let ip: IpAddr = "1.1.1.1".parse()?;
         let iso_code =
             |code| mmdb_map("country", &mmdb_map("iso_code", &mmdb_str(code)));
         let list = |a, b| [vec![0x02, 0x04], mmdb_str(a), mmdb_str(b)].concat();
@@ -229,22 +232,26 @@ mod tests {
             (list("telegram", "nl"), vec!["TELEGRAM", "NL"], "NL"),
             (list("hk", "cn"), vec!["HK", "CN"], "HK"),
         ] {
-            let country = mmdb_with_record(&record).lookup_country(ip).unwrap();
+            let country = mmdb_with_record(&record).lookup_country(ip)?;
             assert_eq!(country.codes, codes);
             assert_eq!(country.display_code(), display);
             assert!(codes.iter().all(|c| country.matches(&c.to_lowercase())));
             assert!(!country.matches("US"));
         }
+
+        Ok(())
     }
 
     #[test]
-    fn lookup_country_rejects_asn_records() {
-        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    fn lookup_country_rejects_asn_records() -> anyhow::Result<()> {
+        let ip: IpAddr = "1.1.1.1".parse()?;
         let db = mmdb_with_record(&mmdb_map(
             "autonomous_system_organization",
             &mmdb_str("CLOUDFLARENET"),
         ));
         assert!(db.lookup_country(ip).is_err());
-        assert_eq!(db.lookup_asn(ip).unwrap().asn_name, "CLOUDFLARENET");
+        assert_eq!(db.lookup_asn(ip)?.asn_name, "CLOUDFLARENET");
+
+        Ok(())
     }
 }

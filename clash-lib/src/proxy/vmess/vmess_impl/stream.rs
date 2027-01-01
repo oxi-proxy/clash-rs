@@ -414,6 +414,7 @@ pub(super) mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+    use tokio_test::{assert_err, assert_ok};
 
     use futures::task::noop_waker;
     use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
@@ -441,13 +442,16 @@ pub(super) mod tests {
     pub(in super::super) fn cipher(sec: Sec) -> Option<AeadCipher> {
         match sec {
             Sec::None => None,
-            Sec::Aes => Some(
-                AeadCipher::new(AeadAlgorithm::Aes128Gcm, &AES_KEY, &IV).unwrap(),
-            ),
-            Sec::ChaCha => Some(
-                AeadCipher::new(AeadAlgorithm::ChaCha20Poly1305, &CHACHA_KEY, &IV)
-                    .unwrap(),
-            ),
+            Sec::Aes => Some(assert_ok!(AeadCipher::new(
+                AeadAlgorithm::Aes128Gcm,
+                &AES_KEY,
+                &IV
+            ))),
+            Sec::ChaCha => Some(assert_ok!(AeadCipher::new(
+                AeadAlgorithm::ChaCha20Poly1305,
+                &CHACHA_KEY,
+                &IV
+            ))),
         }
     }
 
@@ -478,13 +482,14 @@ pub(super) mod tests {
     pub(in super::super) fn encode(sec: Sec, chunks: &[&[u8]]) -> Vec<u8> {
         let reference = match sec {
             Sec::None => None,
-            Sec::Aes => Some(
-                RustCryptoAead::new(AeadAlgorithm::Aes128Gcm, &AES_KEY).unwrap(),
-            ),
-            Sec::ChaCha => Some(
-                RustCryptoAead::new(AeadAlgorithm::ChaCha20Poly1305, &CHACHA_KEY)
-                    .unwrap(),
-            ),
+            Sec::Aes => Some(assert_ok!(RustCryptoAead::new(
+                AeadAlgorithm::Aes128Gcm,
+                &AES_KEY
+            ))),
+            Sec::ChaCha => Some(assert_ok!(RustCryptoAead::new(
+                AeadAlgorithm::ChaCha20Poly1305,
+                &CHACHA_KEY
+            ))),
         };
         let mut out = Vec::new();
         for (i, c) in chunks.iter().enumerate() {
@@ -494,7 +499,7 @@ pub(super) mod tests {
                 nonce[..2].copy_from_slice(&(i as u16).to_be_bytes());
                 nonce[2..].copy_from_slice(&IV[2..12]);
                 body.resize(c.len() + 16, 0);
-                r.seal_in_place(&nonce, &[], &mut body).unwrap();
+                assert_ok!(r.seal_in_place(&nonce, &[], &mut body));
             }
             out.extend_from_slice(&(body.len() as u16).to_be_bytes());
             out.extend_from_slice(&body);
@@ -524,7 +529,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn coalesced_chunks_in_one_read() {
+    async fn coalesced_chunks_in_one_read() -> anyhow::Result<()> {
         for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
             let p = payloads();
             let refs: Vec<&[u8]> = p.iter().map(|v| v.as_slice()).collect();
@@ -542,13 +547,15 @@ pub(super) mod tests {
             assert_eq!(buf.filled(), concat(&p).as_slice());
 
             let mut rest = Vec::new();
-            s.read_to_end(&mut rest).await.unwrap();
+            s.read_to_end(&mut rest).await?;
             assert!(rest.is_empty());
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn chunks_split_across_reads() {
+    async fn chunks_split_across_reads() -> anyhow::Result<()> {
         for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
             for piece in [1usize, 2, 7, 1000, 16385] {
                 let p = payloads();
@@ -560,14 +567,16 @@ pub(super) mod tests {
                     .collect();
                 let mut s = body_stream(Scripted::new(steps), cipher(sec), None);
                 let mut out = Vec::new();
-                s.read_to_end(&mut out).await.unwrap();
+                s.read_to_end(&mut out).await?;
                 assert_eq!(out, concat(&p), "piece size {piece}");
             }
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn small_caller_buffer() {
+    async fn small_caller_buffer() -> anyhow::Result<()> {
         for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
             let p = payloads();
             let refs: Vec<&[u8]> = p.iter().map(|v| v.as_slice()).collect();
@@ -580,7 +589,7 @@ pub(super) mod tests {
             let mut out = Vec::new();
             let mut small = [0u8; 10];
             loop {
-                let n = s.read(&mut small).await.unwrap();
+                let n = s.read(&mut small).await?;
                 if n == 0 {
                     break;
                 }
@@ -589,10 +598,12 @@ pub(super) mod tests {
             }
             assert_eq!(out, concat(&p));
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn eof_mid_chunk_is_error() {
+    async fn eof_mid_chunk_is_error() -> anyhow::Result<()> {
         for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
             for cut in [1usize, 2, 10] {
                 let mut wire = encode(sec, &[b"first", b"second chunk"]);
@@ -603,9 +614,9 @@ pub(super) mod tests {
                     None,
                 );
                 let mut storage = [0u8; 64];
-                let n = s.read(&mut storage).await.unwrap();
+                let n = s.read(&mut storage).await?;
                 assert_eq!(&storage[..n], b"first");
-                let err = s.read(&mut storage).await.unwrap_err();
+                let err = assert_err!(s.read(&mut storage).await);
                 assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
             }
         }
@@ -615,12 +626,14 @@ pub(super) mod tests {
             cipher(Sec::Aes),
             None,
         );
-        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+        let err = assert_err!(s.read(&mut [0u8; 8]).await);
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn clean_eof_and_end_marker() {
+    async fn clean_eof_and_end_marker() -> anyhow::Result<()> {
         // EOF at a chunk boundary
         let wire = encode(Sec::Aes, &[b"abc"]);
         let mut s = body_stream(
@@ -629,7 +642,7 @@ pub(super) mod tests {
             None,
         );
         let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
+        s.read_to_end(&mut out).await?;
         assert_eq!(out, b"abc");
 
         // empty chunk ends the stream even if more bytes follow
@@ -640,8 +653,10 @@ pub(super) mod tests {
             None,
         );
         let mut out = Vec::new();
-        s.read_to_end(&mut out).await.unwrap();
+        s.read_to_end(&mut out).await?;
         assert_eq!(out, b"abc");
+
+        Ok(())
     }
 
     #[test]
@@ -668,7 +683,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_bad_chunks_after_delivering_good_ones() {
+    async fn rejects_bad_chunks_after_delivering_good_ones() -> anyhow::Result<()> {
         let mut wire = encode(Sec::Aes, &[b"good", b"tampered"]);
         let last = wire.len() - 1;
         wire[last] ^= 0x80;
@@ -678,9 +693,9 @@ pub(super) mod tests {
             None,
         );
         let mut storage = [0u8; 64];
-        let n = s.read(&mut storage).await.unwrap();
+        let n = s.read(&mut storage).await?;
         assert_eq!(&storage[..n], b"good");
-        let err = s.read(&mut storage).await.unwrap_err();
+        let err = assert_err!(s.read(&mut storage).await);
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         // length smaller than the tag
@@ -689,7 +704,7 @@ pub(super) mod tests {
             cipher(Sec::Aes),
             None,
         );
-        let err = s.read(&mut storage).await.unwrap_err();
+        let err = assert_err!(s.read(&mut storage).await);
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         // length larger than allowed
@@ -699,16 +714,18 @@ pub(super) mod tests {
             cipher(Sec::Aes),
             None,
         );
-        let err = s.read(&mut storage).await.unwrap_err();
+        let err = assert_err!(s.read(&mut storage).await);
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn write_then_read_round_trip() {
+    async fn write_then_read_round_trip() -> anyhow::Result<()> {
         for sec in [Sec::None, Sec::Aes, Sec::ChaCha] {
             let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
             let mut w = body_stream(Scripted::new(vec![]), None, cipher(sec));
-            w.write_all(&data).await.unwrap();
+            w.write_all(&data).await?;
             let wire = std::mem::take(&mut w.get_mut().written);
 
             // the written chunks match the reference encoder
@@ -730,13 +747,17 @@ pub(super) mod tests {
                 None,
             );
             let mut out = Vec::new();
-            r.read_to_end(&mut out).await.unwrap();
+            r.read_to_end(&mut out).await?;
             assert_eq!(out, data);
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejects_domain_longer_than_255_bytes() {
+    async fn rejects_domain_longer_than_255_bytes() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let id = super::super::user::new_id(&uuid::Uuid::nil());
         for (len, ok) in [(255usize, true), (256, false)] {
             let dst = SocksAddr::Domain("a".repeat(len), 443);
@@ -752,15 +773,17 @@ pub(super) mod tests {
                 )
                 .await;
                 if ok {
-                    res.unwrap();
+                    res?;
                     assert!(!inner.written.is_empty());
                 } else {
-                    let err = res.err().unwrap();
+                    let err = res.err().context("expected failure")?;
                     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
                     assert!(inner.written.is_empty());
                 }
             }
         }
+
+        Ok(())
     }
 
     const RESP_KEY: [u8; 16] = [3u8; 16];
@@ -770,27 +793,23 @@ pub(super) mod tests {
         let plain = [resp_v, 0, 0, 0];
         if !aead {
             let mut h = plain.to_vec();
-            crypto::aes_cfb_encrypt(&RESP_KEY, &RESP_IV, &mut h).unwrap();
+            assert_ok!(crypto::aes_cfb_encrypt(&RESP_KEY, &RESP_IV, &mut h));
             return h;
         }
         let k = |salt| kdf::vmess_kdf_1_one_shot(&RESP_KEY, salt);
         let iv = |salt| kdf::vmess_kdf_1_one_shot(&RESP_IV, salt);
-        let mut out = crypto::aes_gcm_encrypt(
+        let mut out = assert_ok!(crypto::aes_gcm_encrypt(
             &k(KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_KEY)[..16],
             &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV)[..12],
             &(plain.len() as u16).to_be_bytes(),
             None,
-        )
-        .unwrap();
-        out.extend(
-            crypto::aes_gcm_encrypt(
-                &k(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY)[..16],
-                &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV)[..12],
-                &plain,
-                None,
-            )
-            .unwrap(),
-        );
+        ));
+        out.extend(assert_ok!(crypto::aes_gcm_encrypt(
+            &k(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_KEY)[..16],
+            &iv(KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV)[..12],
+            &plain,
+            None,
+        )));
         out
     }
 
@@ -818,7 +837,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn response_header_then_body_split_anywhere() {
+    async fn response_header_then_body_split_anywhere() -> anyhow::Result<()> {
         for aead in [true, false] {
             let mut wire = resp_header(aead, 42);
             wire.extend(encode(Sec::Aes, &[b"hello", b"world"]));
@@ -830,17 +849,19 @@ pub(super) mod tests {
                 ]);
                 let mut s = header_stream(inner, aead);
                 let mut out = Vec::new();
-                s.read_to_end(&mut out).await.unwrap();
+                s.read_to_end(&mut out).await?;
                 assert_eq!(out, b"helloworld", "aead {aead} cut {cut}");
             }
         }
+
+        Ok(())
     }
 
     #[tokio::test]
     async fn eof_before_response_header_is_error() {
         for aead in [true, false] {
             let mut s = header_stream(Scripted::new(vec![]), aead);
-            let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            let err = assert_err!(s.read(&mut [0u8; 8]).await);
             assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         }
     }
@@ -850,7 +871,7 @@ pub(super) mod tests {
         for aead in [true, false] {
             let wire = resp_header(aead, 7);
             let mut s = header_stream(Scripted::new(vec![Step::Data(wire)]), aead);
-            let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            let err = assert_err!(s.read(&mut [0u8; 8]).await);
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         }
     }

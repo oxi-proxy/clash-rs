@@ -16,19 +16,21 @@ use tokio::{
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 #[tokio::test]
-async fn process_rules_for_http_connect_and_socks_udp() {
-    let api_socket = TcpListener::bind((LOCAL, 0)).await.unwrap();
-    let mixed_socket = TcpListener::bind((LOCAL, 0)).await.unwrap();
-    let api = api_socket.local_addr().unwrap().port();
-    let mixed = mixed_socket.local_addr().unwrap().port();
-    let exe = std::env::current_exe().unwrap();
-    let path = exe.to_str().unwrap();
+async fn process_rules_for_http_connect_and_socks_udp() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let api_socket = TcpListener::bind((LOCAL, 0)).await?;
+    let mixed_socket = TcpListener::bind((LOCAL, 0)).await?;
+    let api = api_socket.local_addr()?.port();
+    let mixed = mixed_socket.local_addr()?.port();
+    let exe = std::env::current_exe()?;
+    let path = exe.to_str().context("path is not UTF-8")?;
     // Linux reports the process leader's comm, which can differ from the
     // executable name under qemu-user and can also be truncated.
     #[cfg(target_os = "linux")]
-    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    let comm = std::fs::read_to_string("/proc/self/comm")?;
     let rule = format!("PROCESS-PATH,{path},DIRECT");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir()?;
     let config = format!(
         r#"external-controller: {LOCAL}:{api}
 bind-address: {LOCAL}
@@ -47,42 +49,42 @@ rules: [{rule:?}, "MATCH,REJECT"]
             config_path: None,
         },
         vec![api, mixed],
-    )
-    .unwrap();
+    )?;
 
     // Both clients connect to the proxy, while the rules see IP targets
     // on different ports. Keep both flows open for the API snapshot.
     timeout(Duration::from_secs(10), async {
-        let server = TcpListener::bind((LOCAL, 0)).await.unwrap();
-        let target = server.local_addr().unwrap();
-        let mut tcp = TcpStream::connect((LOCAL, mixed)).await.unwrap();
+        let server = TcpListener::bind((LOCAL, 0)).await?;
+        let target = server.local_addr()?;
+        let mut tcp = TcpStream::connect((LOCAL, mixed)).await?;
         tcp.write_all(
             format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\nping")
                 .as_bytes(),
         )
-        .await
-        .unwrap();
-        let (mut peer, _) = server.accept().await.unwrap();
+        .await?;
+        let (mut peer, _) = server.accept().await?;
         let mut bytes = [0; 4];
-        peer.read_exact(&mut bytes).await.unwrap();
+        peer.read_exact(&mut bytes).await?;
         assert_eq!(&bytes, b"ping");
 
-        let sink = UdpSocket::bind((LOCAL, 0)).await.unwrap();
-        let udp = Socks5UdpSession::connect(mixed).await;
-        udp.send_ipv4(b"pong", LOCAL.octets(), sink.local_addr().unwrap().port())
-            .await;
-        let n = sink.recv(&mut bytes).await.unwrap();
+        let sink = UdpSocket::bind((LOCAL, 0)).await?;
+        let udp = Socks5UdpSession::connect(mixed).await?;
+        udp.send_ipv4(b"pong", LOCAL.octets(), sink.local_addr()?.port())
+            .await?;
+        let n = sink.recv(&mut bytes).await?;
         assert_eq!(&bytes[..n], b"pong");
 
         let url = format!("http://{LOCAL}:{api}/connections");
-        let req = hyper::Request::get(&url).body(String::new()).unwrap();
-        let response = send_http_request(url.parse().unwrap(), req).await.unwrap();
-        let body = response.collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let connections = json["connections"].as_array().unwrap();
+        let req = hyper::Request::get(&url).body(String::new())?;
+        let response = send_http_request(url.parse()?, req).await?;
+        let body = response.collect().await?.to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        let connections = json["connections"]
+            .as_array()
+            .context("expected an array")?;
         for (network, source) in [
-            ("Tcp", tcp.local_addr().unwrap()),
-            ("Udp", udp.socket.local_addr().unwrap()),
+            ("Tcp", tcp.local_addr()?),
+            ("Udp", udp.socket.local_addr()?),
         ] {
             let conn = connections
                 .iter()
@@ -93,14 +95,25 @@ rules: [{rule:?}, "MATCH,REJECT"]
                 .unwrap_or_else(|| panic!("missing {network} flow in {json}"));
             assert_eq!(conn["rule"], "ProcessPath");
             assert_eq!(conn["metadata"]["processPath"], path);
-            let name = conn["metadata"]["process"].as_str().unwrap();
+            let name = conn["metadata"]["process"]
+                .as_str()
+                .context("expected a string")?;
             assert!(!name.is_empty());
             #[cfg(target_os = "linux")]
             assert_eq!(name, comm.trim_end_matches('\n'));
             #[cfg(not(target_os = "linux"))]
-            assert!(exe.file_name().unwrap().to_str().unwrap().starts_with(name));
+            assert!(
+                exe.file_name()
+                    .context("missing executable name")?
+                    .to_str()
+                    .context("missing executable name")?
+                    .starts_with(name)
+            );
         }
+        anyhow::Ok(())
     })
     .await
-    .expect("process-routed loopback traffic timed out");
+    .context("process-routed loopback traffic timed out")??;
+
+    Ok(())
 }

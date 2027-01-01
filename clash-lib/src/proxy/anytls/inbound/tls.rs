@@ -33,13 +33,15 @@ mod tests {
     }
 
     #[test]
-    fn test_build_tls_acceptor_with_inline_pem() {
+    fn test_build_tls_acceptor_with_inline_pem() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         install_crypto_provider();
         let rcgen::CertifiedKey {
             cert,
             signing_key: key_pair,
         } = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-            .expect("rcgen cert generation failed");
+            .context("rcgen cert generation failed")?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
 
@@ -49,6 +51,8 @@ mod tests {
             "build_tls_acceptor must succeed with valid inline PEM: {:?}",
             result.err()
         );
+
+        Ok(())
     }
 
     #[test]

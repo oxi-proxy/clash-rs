@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_units() {
+    fn bandwidth_units() -> anyhow::Result<()> {
         for (text, bytes) in [
             ("50", 6_250_000),
             ("'50'", 6_250_000),
@@ -218,13 +218,15 @@ mod tests {
             ("1 Gbps", 125_000_000),
             ("7 Bps", 7),
         ] {
-            let parsed: Bandwidth = serde_yaml::from_str(text).unwrap();
+            let parsed: Bandwidth = serde_yaml::from_str(text)?;
             assert_eq!(parsed, Bandwidth(bytes), "{text}");
-            let written = serde_yaml::to_string(&parsed).unwrap();
-            assert_eq!(serde_yaml::from_str::<Bandwidth>(&written).unwrap(), parsed);
+            let written = serde_yaml::to_string(&parsed)?;
+            assert_eq!(serde_yaml::from_str::<Bandwidth>(&written)?, parsed);
         }
         for text in ["fast", "50 mbps", "50 M", "-1", "99999999999 Tbps"] {
             assert!(serde_yaml::from_str::<Bandwidth>(text).is_err(), "{text}");
         }
+
+        Ok(())
     }
 }

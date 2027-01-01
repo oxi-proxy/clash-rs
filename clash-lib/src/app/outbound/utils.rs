@@ -98,7 +98,9 @@ mod tests {
     };
 
     #[test]
-    fn test_proxy_groups_dag_sort_ok() {
+    fn test_proxy_groups_dag_sort_ok() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let g1 = OutboundGroupRelay {
             name: "relay".to_owned(),
             proxies: Some(vec![
@@ -151,9 +153,14 @@ mod tests {
             OutboundGroupProtocol::Select(g6),
         ];
 
-        super::proxy_groups_dag_sort(&mut groups).unwrap();
+        super::proxy_groups_dag_sort(&mut groups)?;
 
-        assert_eq!(groups.last().unwrap().name(), "relay");
+        assert_eq!(
+            groups.last().context("expected a nonempty list")?.name(),
+            "relay"
+        );
+
+        Ok(())
     }
 
     #[test]
@@ -192,7 +199,7 @@ mod tests {
             OutboundGroupProtocol::Fallback(g3),
         ];
 
-        let e = super::proxy_groups_dag_sort(&mut groups).unwrap_err();
+        let e = tokio_test::assert_err!(super::proxy_groups_dag_sort(&mut groups));
         assert!(e.to_string().contains("loop detected in proxy groups"));
     }
 }

@@ -96,7 +96,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_records_are_hidden_only_for_fake_ip_names() {
+    async fn service_records_are_hidden_only_for_fake_ip_names() -> anyhow::Result<()>
+    {
         for (kind, name) in [
             (RecordType::HTTPS, "example.test."),
             (RecordType::HTTPS, "_8443._https.example.test."),
@@ -104,16 +105,14 @@ mod tests {
         ] {
             for fake in [true, false] {
                 let mut request = Message::query();
-                let name = Name::from_ascii(name).unwrap();
+                let name = Name::from_ascii(name)?;
                 request.add_query(Query::query(name.clone(), kind));
                 // The record type doesn't matter for passing it through.
                 let mut upstream = build_dns_response_message(&request, true);
                 upstream.add_answer(Record::from_rdata(
                     name,
                     60,
-                    RData::TXT(
-                        TXT::try_new(std::iter::once(b"answer".as_slice())).unwrap(),
-                    ),
+                    RData::TXT(TXT::try_new(std::iter::once(b"answer".as_slice()))?),
                 ));
                 let expected = if fake {
                     build_dns_response_message(&request, true)
@@ -131,24 +130,23 @@ mod tests {
                     .times(usize::from(!fake))
                     .returning(move |_| Ok(upstream.clone()));
                 let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-                let response =
-                    exchange_with_resolver(&resolver, &request).await.unwrap();
+                let response = exchange_with_resolver(&resolver, &request).await?;
                 assert_eq!(response, expected);
             }
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn fake_ip_preserves_upstream_txt_answer() {
+    async fn fake_ip_preserves_upstream_txt_answer() -> anyhow::Result<()> {
         let mut request = Message::query();
-        let name = Name::from_ascii("example.test.").unwrap();
+        let name = Name::from_ascii("example.test.")?;
         request.add_query(Query::query(name.clone(), RecordType::TXT));
         let answer = Record::from_rdata(
             name,
             60,
-            RData::TXT(
-                TXT::try_new(std::iter::once(b"example".as_slice())).unwrap(),
-            ),
+            RData::TXT(TXT::try_new(std::iter::once(b"example".as_slice()))?),
         );
         let mut upstream = build_dns_response_message(&request, true);
         upstream.add_answer(answer);
@@ -161,7 +159,9 @@ mod tests {
             .once()
             .return_once(move |_| Ok(upstream));
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
-        let response = exchange_with_resolver(&resolver, &request).await.unwrap();
+        let response = exchange_with_resolver(&resolver, &request).await?;
         assert_eq!(response, expected);
+
+        Ok(())
     }
 }

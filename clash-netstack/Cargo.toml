@@ -33,6 +33,8 @@ etherparse = "0.21"
 
 
 [dev-dependencies]
+anyhow = "1"
+tokio-test = "0.4.5"
 log = "0.4"
 tun-rs = { version = "2", features = ["async", "async_framed"] }
 ipnet = "2"

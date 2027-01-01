@@ -294,37 +294,47 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use std::{process::Command, time::Duration};
+        use tokio_test::assert_ok;
 
         use super::*;
         use crate::app::net::sys::LinkEventKind;
 
         fn ip(args: &[&str]) -> String {
-            let out = Command::new("ip").args(args).output().unwrap();
+            let out = assert_ok!(Command::new("ip").args(args).output());
             assert!(
                 out.status.success(),
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            String::from_utf8(out.stdout).unwrap()
+            assert_ok!(String::from_utf8(out.stdout))
         }
 
         #[test]
-        fn finds_the_interface_of_the_default_route() {
+        fn finds_the_interface_of_the_default_route() -> anyhow::Result<()> {
+            use anyhow::Context as _;
+
             let Ok(out) = Command::new("ip")
                 .args(["-4", "route", "show", "default", "table", "main"])
                 .output()
             else {
-                return; // no iproute2 here
+                return Ok(()); // no iproute2 here
             };
-            let route = String::from_utf8(out.stdout).unwrap();
+            let route = String::from_utf8(out.stdout)?;
             let Some(dev) = route
                 .split_whitespace()
                 .skip_while(|word| *word != "dev")
                 .nth(1)
             else {
-                return; // no IPv4 default route here
+                return Ok(()); // no IPv4 default route here
             };
-            assert_eq!(default_interface().unwrap().name, dev);
+            assert_eq!(
+                default_interface()
+                    .context("missing default interface")?
+                    .name,
+                dev
+            );
+
+            Ok(())
         }
 
         #[tokio::test]
@@ -358,7 +368,11 @@ mod imp {
                     .map(Result::unwrap)
             };
             ip(&["link", "add", "crs-test0", "type", "dummy"]);
-            let index = find_interface(|i| i.name == "crs-test0").unwrap().index;
+            let index = assert_ok!(
+                find_interface(|i| i.name == "crs-test0")
+                    .ok_or("missing crs-test0 interface")
+            )
+            .index;
             let link = LinkEvent {
                 index,
                 kind: LinkEventKind::Link,
@@ -381,7 +395,7 @@ mod imp {
                 ])
             };
             lifetimes("3600");
-            let event = next().await.unwrap();
+            let event = assert_ok!(next().await.ok_or("event stream ended"));
             assert_eq!((event.index, event.kind), (index, LinkEventKind::Address));
             while next().await.is_some() {}
 

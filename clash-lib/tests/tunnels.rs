@@ -2,6 +2,7 @@
 
 mod common;
 
+use anyhow::Context as _;
 use clash_lib::{ClashConfigDef, Config, InboundOpts, Options};
 use common::{ClashInstance, send_http_request, wait_port_ready};
 use http_body_util::BodyExt;
@@ -11,9 +12,10 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
 };
+use tokio_test::assert_ok;
 
 #[test]
-fn desugar_tunnels_once_before_runtime_conversion() {
+fn desugar_tunnels_once_before_runtime_conversion() -> anyhow::Result<()> {
     let mut config = r#"
 routing-mark: 2097152
 mixed-port: 8000
@@ -23,12 +25,15 @@ tunnels:
   - "udp/tcp/udp,localhost:8002,example.org:80,DIRECT"
   - {network: [tcp], address: "[::1]:8003", target: "[::1]:53"}
 "#
-    .parse::<ClashConfigDef>()
-    .unwrap();
-    let native = config.listeners.as_ref().unwrap()[0].clone();
-    config.desugar().unwrap();
+    .parse::<ClashConfigDef>()?;
+    let native = config
+        .listeners
+        .as_ref()
+        .context("missing config.listeners")?[0]
+        .clone();
+    config.desugar()?;
     assert!(config.tunnels.is_none());
-    let listeners = config.listeners.clone().unwrap();
+    let listeners = config.listeners.clone().context("missing listeners")?;
     assert_eq!(listeners.len(), 4);
     assert_eq!(listeners[0], native);
     let InboundOpts::Tunnel {
@@ -46,36 +51,39 @@ tunnels:
     assert_eq!(target, "example.org:80");
     assert_eq!(proxy.as_deref(), Some("DIRECT"));
 
-    config.desugar().unwrap();
+    config.desugar()?;
     assert_eq!(config.listeners.as_ref(), Some(&listeners));
     assert!(config.mixed_port.is_none());
     assert!(matches!(
         &listeners[3],
         InboundOpts::Mixed { common_opts, .. } if common_opts.port == 8000
     ));
-    let runtime = Config::Def(config).try_parse().unwrap();
+    let runtime = Config::Def(config).try_parse()?;
     assert_eq!(runtime.listeners.len(), 4);
+
+    Ok(())
 }
 
 #[test]
-fn conflicting_tunnels_leave_the_definition_unchanged() {
+fn conflicting_tunnels_leave_the_definition_unchanged() -> anyhow::Result<()> {
     let mut config = r#"
 port: 8000
 tunnels:
   - "tcp/udp,localhost:8002,example.org:80"
   - "udp,127.0.0.1:8002,example.org:53"
 "#
-    .parse::<ClashConfigDef>()
-    .unwrap();
-    let error = config.desugar().unwrap_err();
+    .parse::<ClashConfigDef>()?;
+    let error = tokio_test::assert_err!(config.desugar());
     assert!(error.to_string().contains("duplicate tunnel listener: udp"));
     assert!(config.listeners.is_none());
     assert_eq!(config.port.map(u16::from), Some(8000));
-    assert_eq!(config.tunnels.unwrap().len(), 2);
+    assert_eq!(config.tunnels.context("missing config.tunnels")?.len(), 2);
+
+    Ok(())
 }
 
 #[test]
-fn parse_tunnels_alongside_native_listeners() {
+fn parse_tunnels_alongside_native_listeners() -> anyhow::Result<()> {
     let config = Config::Str(r#"
 listeners:
   - {name: native, type: tunnel, listen: 127.0.0.1, port: 8001, network: [tcp], target: localhost:80}
@@ -83,8 +91,10 @@ tunnels:
   - {network: [udp, tcp], address: "[::1]:8002", target: "[::1]:53", proxy: DIRECT}
   - "tcp,localhost:8003,example.org:443"
   - "udp,localhost:8003,example.org:53,REJECT"
-"#.into()).try_parse_strict().unwrap();
+"#.into()).try_parse_strict()?;
     assert_eq!(config.listeners.len(), 4);
+
+    Ok(())
 }
 
 #[test]
@@ -125,8 +135,8 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 // Reserve the same port on both transports before passing it to the core.
 async fn reserve() -> (TcpListener, UdpSocket, u16) {
     loop {
-        let tcp = TcpListener::bind((LOCAL, 0)).await.unwrap();
-        let port = tcp.local_addr().unwrap().port();
+        let tcp = assert_ok!(TcpListener::bind((LOCAL, 0)).await);
+        let port = assert_ok!(tcp.local_addr()).port();
         if let Ok(udp) = UdpSocket::bind((LOCAL, port)).await {
             return (tcp, udp, port);
         }
@@ -153,18 +163,19 @@ async fn udp_echo(port: u16, message: &[u8]) -> std::io::Result<()> {
 }
 
 async fn forwards(port: u16) {
-    timeout(Duration::from_secs(5), async {
-        tcp_echo(port, b"TCP forwarded").await.unwrap();
-        udp_echo(port, b"UDP forwarded").await.unwrap();
-    })
-    .await
-    .unwrap();
+    assert_ok!(
+        timeout(Duration::from_secs(5), async {
+            assert_ok!(tcp_echo(port, b"TCP forwarded").await);
+            assert_ok!(udp_echo(port, b"UDP forwarded").await);
+        })
+        .await
+    );
 }
 
 async fn rejects(port: u16) {
     // The inbound must still accept connections, even when its outbound rejects
     // them.
-    wait_port_ready(port).unwrap();
+    assert_ok!(wait_port_ready(port));
     assert!(matches!(
         timeout(Duration::from_secs(3), tcp_echo(port, b"rejected")).await,
         Ok(Err(_))
@@ -176,18 +187,19 @@ async fn rejects(port: u16) {
 
 async fn reload(api: u16, config: &str) {
     let uri = format!("http://{LOCAL}:{api}/configs");
-    let req = hyper::Request::put(&uri)
-        .header("content-type", "application/json")
-        .body(serde_json::json!({"payload": config}).to_string())
-        .unwrap();
-    let res = send_http_request(uri.parse().unwrap(), req).await.unwrap();
+    let req = assert_ok!(
+        hyper::Request::put(&uri)
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"payload": config}).to_string())
+    );
+    let res = assert_ok!(send_http_request(assert_ok!(uri.parse()), req).await);
     let status = res.status();
-    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let body = assert_ok!(res.into_body().collect().await).to_bytes();
     assert_eq!(status, http::StatusCode::NO_CONTENT, "{body:?}");
 }
 
 #[tokio::test]
-async fn forward_and_reload_tcp_and_udp() {
+async fn forward_and_reload_tcp_and_udp() -> anyhow::Result<()> {
     let (tcp, udp, target) = reserve().await;
     let (_tcp_echo, _udp_echo) = (
         tokio::spawn(async move {
@@ -201,7 +213,7 @@ async fn forward_and_reload_tcp_and_udp() {
         tokio::spawn(async move {
             let mut buf = [0; 256];
             while let Ok((len, peer)) = udp.recv_from(&mut buf).await {
-                udp.send_to(&buf[..len], peer).await.unwrap();
+                assert_ok!(udp.send_to(&buf[..len], peer).await);
             }
         }),
     );
@@ -223,12 +235,11 @@ tunnels:
 "#
         )
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join("nodes.yaml"),
         "proxies: [{name: provider-node, type: direct}]",
-    )
-    .unwrap();
+    )?;
     drop((
         api_tcp, api_udp, pinned_tcp, pinned_udp, routed_tcp, routed_udp,
     ));
@@ -241,8 +252,7 @@ tunnels:
             config_path: None,
         },
         vec![api, pinned, routed],
-    )
-    .unwrap();
+    )?;
 
     forwards(pinned).await;
     rejects(routed).await;
@@ -259,25 +269,21 @@ tunnels:
     reload(api, &with_provider("rule", "provider-node")).await;
     forwards(pinned).await;
     // Keep the source port and tunnel alive across a provider-only update.
-    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
-    client.connect((LOCAL, pinned)).await.unwrap();
+    let client = UdpSocket::bind((LOCAL, 0)).await?;
+    client.connect((LOCAL, pinned)).await?;
     let mut reply = [0; 32];
-    client.send(b"before").await.unwrap();
-    let n = timeout(Duration::from_secs(3), client.recv(&mut reply))
-        .await
-        .unwrap()
-        .unwrap();
+    client.send(b"before").await?;
+    let n = timeout(Duration::from_secs(3), client.recv(&mut reply)).await??;
     assert_eq!(&reply[..n], b"before");
     std::fs::write(
         dir.path().join("nodes.yaml"),
         "proxies: [{name: provider-node, type: reject}]",
-    )
-    .unwrap();
+    )?;
     let uri = format!("http://{LOCAL}:{api}/providers/proxies/nodes");
-    let req = hyper::Request::put(&uri).body(String::new()).unwrap();
-    let res = send_http_request(uri.parse().unwrap(), req).await.unwrap();
+    let req = hyper::Request::put(&uri).body(String::new())?;
+    let res = send_http_request(uri.parse()?, req).await?;
     assert_eq!(res.status(), http::StatusCode::ACCEPTED);
-    client.send(b"after").await.unwrap();
+    client.send(b"after").await?;
     assert!(
         timeout(Duration::from_millis(400), client.recv(&mut reply))
             .await
@@ -288,7 +294,9 @@ tunnels:
     rejects(pinned).await;
     reload(api, &base).await;
     for port in [pinned, routed] {
-        TcpListener::bind((LOCAL, port)).await.unwrap();
-        UdpSocket::bind((LOCAL, port)).await.unwrap();
+        TcpListener::bind((LOCAL, port)).await?;
+        UdpSocket::bind((LOCAL, port)).await?;
     }
+
+    Ok(())
 }

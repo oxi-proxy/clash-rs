@@ -37,7 +37,7 @@ mod tests {
     use std::net::SocketAddr;
 
     #[test]
-    fn test_in_type_matcher() {
+    fn test_in_type_matcher() -> anyhow::Result<()> {
         let matcher = InType {
             in_type: Type::Tun,
             target: "DIRECT".to_string(),
@@ -46,7 +46,7 @@ mod tests {
         let sess_tun = Session {
             network: Network::Tcp,
             typ: Type::Tun,
-            source: "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+            source: "127.0.0.1:1234".parse::<SocketAddr>()?,
             destination: SocksAddr::Domain("example.com".to_string(), 80),
             inbound_user: None,
             ..Default::default()
@@ -56,11 +56,13 @@ mod tests {
         let sess_http = Session {
             network: Network::Tcp,
             typ: Type::Http,
-            source: "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+            source: "127.0.0.1:1234".parse::<SocketAddr>()?,
             destination: SocksAddr::Domain("example.com".to_string(), 80),
             inbound_user: None,
             ..Default::default()
         };
         assert!(!matcher.apply(&sess_http));
+
+        Ok(())
     }
 }

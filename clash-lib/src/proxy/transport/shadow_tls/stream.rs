@@ -240,20 +240,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_writes_split_into_tls_records() {
+    async fn large_writes_split_into_tls_records() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let data: Vec<u8> = (0..70_000u32).map(|i| i as u8).collect();
         let (a, b) = tokio::io::duplex(1 << 20);
         let mut w = verified_stream(a, BytesMut::new(), cert(), cert(), None);
-        w.write_all(&data).await.unwrap();
-        w.shutdown().await.unwrap();
+        w.write_all(&data).await?;
+        w.shutdown().await?;
 
         let (mut raw, _) = w.into_parts();
         drop(raw.shutdown().await);
         let mut wire = Vec::new();
         let mut b = b;
-        b.read_to_end(&mut wire).await.unwrap();
+        b.read_to_end(&mut wire).await?;
         let mut off = 0;
         while off < wire.len() {
             let len = u16::from_be_bytes([wire[off + 3], wire[off + 4]]) as usize;
@@ -273,12 +273,14 @@ mod tests {
             None,
         );
         let mut out = Vec::new();
-        r.read_to_end(&mut out).await.unwrap();
+        r.read_to_end(&mut out).await?;
         assert_eq!(out, data);
+
+        Ok(())
     }
 
     #[test]
-    fn handshake_codec_unwraps_signed_record() {
+    fn handshake_codec_unwraps_signed_record() -> anyhow::Result<()> {
         let server_random = [5u8; TLS_RANDOM_SIZE];
         let mut codec = HandshakeCodec {
             password: "password".into(),
@@ -299,7 +301,7 @@ mod tests {
         frame.extend_from_slice(&hmac.finalize());
         frame.extend_from_slice(&body);
 
-        let Frame::Data(r) = codec.decode(&mut frame).unwrap() else {
+        let Frame::Data(r) = codec.decode(&mut frame)? else {
             panic!("expected data");
         };
         assert!(codec.authorized);
@@ -307,6 +309,8 @@ mod tests {
         assert_eq!(out[0], APPLICATION_DATA);
         assert_eq!(u16::from_be_bytes([out[3], out[4]]) as usize, plain.len());
         assert_eq!(&out[TLS_HEADER_SIZE..], plain);
+
+        Ok(())
     }
 
     /// A ServerHello record, then one record signed by the shadow-tls server.
@@ -330,7 +334,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bytes_read_past_handshake_reach_verified_stream() {
+    async fn bytes_read_past_handshake_reach_verified_stream() -> anyhow::Result<()>
+    {
         use crate::common::io::chunked::tests::{Scripted, Step};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -344,9 +349,9 @@ mod tests {
             cert(),
             None,
         );
-        enc.write_all(b"first").await.unwrap();
-        enc.write_all(b"second").await.unwrap();
-        enc.flush().await.unwrap();
+        enc.write_all(b"first").await?;
+        enc.write_all(b"second").await?;
+        enc.flush().await?;
         wire.extend_from_slice(&enc.get_mut().written);
 
         let mut hs = ChunkedStream::new(
@@ -354,22 +359,24 @@ mod tests {
             HandshakeCodec::new("password"),
         );
         let mut mem = [0u8; 1024];
-        let n = hs.read(&mut mem).await.unwrap();
+        let n = hs.read(&mut mem).await?;
         assert_eq!(mem[0], HANDSHAKE);
         assert!(hs.codec().certs.is_some());
-        let n2 = hs.read(&mut mem[n..]).await.unwrap();
+        let n2 = hs.read(&mut mem[n..]).await?;
         assert!(hs.codec().authorized);
         assert_eq!(&mem[n + TLS_HEADER_SIZE..n + n2], b"finished");
 
         let (raw, leftover) = hs.into_parts();
         let mut data = verified_stream(raw, leftover, cert(), cert(), None);
         let mut out = Vec::new();
-        data.read_to_end(&mut out).await.unwrap();
+        data.read_to_end(&mut out).await?;
         assert_eq!(out, b"firstsecond");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn fake_request_returns_buffered_bytes_raw() {
+    async fn fake_request_returns_buffered_bytes_raw() -> anyhow::Result<()> {
         use crate::common::io::chunked::tests::{Scripted, Step};
         use tokio::io::AsyncReadExt;
 
@@ -382,10 +389,12 @@ mod tests {
             HandshakeCodec::new("password"),
         );
         let mut mem = [0u8; 1024];
-        assert_eq!(hs.read(&mut mem).await.unwrap(), hello_len);
+        assert_eq!(hs.read(&mut mem).await?, hello_len);
         hs.set_passthrough();
         let mut out = Vec::new();
-        hs.read_to_end(&mut out).await.unwrap();
+        hs.read_to_end(&mut out).await?;
         assert_eq!(out, &wire[hello_len..]);
+
+        Ok(())
     }
 }

@@ -277,6 +277,7 @@ mod tests {
     use crate::proxy::datagram::PacketDatagram;
     use futures::{Sink, Stream};
     use std::{pin::Pin, sync::Arc};
+    use tokio_test::{assert_err, assert_ok};
 
     /// A datagram whose first flush returns Pending, recording what it sends.
     struct SlowFlushDatagram {
@@ -288,7 +289,7 @@ mod tests {
     impl SlowFlushDatagram {
         fn push_staged(&mut self) {
             if let Some(p) = self.staged.take() {
-                self.sent.lock().unwrap().push(p);
+                assert_ok!(self.sent.lock()).push(p);
             }
         }
     }
@@ -344,7 +345,7 @@ mod tests {
     /// ProxySocket retries `poll_send_to` after `Pending`. The retry must
     /// finish the pending flush, not queue the datagram a second time.
     #[test]
-    fn send_retry_after_pending_flush_sends_once() {
+    fn send_retry_after_pending_flush_sends_once() -> anyhow::Result<()> {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let io = ShadowsocksUdpIo::new(Box::new(SlowFlushDatagram {
             sent: sent.clone(),
@@ -353,7 +354,7 @@ mod tests {
         }));
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
-        let target: SocketAddr = "1.2.3.4:8388".parse().unwrap();
+        let target: SocketAddr = "1.2.3.4:8388".parse()?;
 
         assert!(io.poll_send_to(&mut cx, b"payload", target).is_pending());
         // The retry carries a freshly encrypted copy of the same datagram.
@@ -362,14 +363,16 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        let sent = sent.lock().unwrap();
+        let sent = assert_ok!(sent.lock());
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].data, b"payload");
+
+        Ok(())
     }
     /// Once packet ids are used up the sink stays closed: a caller that
     /// retries after the error must not get the last id sent again.
     #[tokio::test]
-    async fn sink_stays_closed_after_packet_id_overflow() {
+    async fn sink_stays_closed_after_packet_id_overflow() -> anyhow::Result<()> {
         use futures::SinkExt;
         use shadowsocks::{
             config::{ServerConfig, ServerType},
@@ -384,9 +387,8 @@ mod tests {
             staged: None,
             pending_once: false,
         }));
-        let server: SocketAddr = "127.0.0.1:8388".parse().unwrap();
-        let cfg =
-            ServerConfig::new(server, "password", CipherKind::AES_256_GCM).unwrap();
+        let server: SocketAddr = "127.0.0.1:8388".parse()?;
+        let cfg = ServerConfig::new(server, "password", CipherKind::AES_256_GCM)?;
         let socket = ProxySocket::from_socket(
             UdpSocketType::Client,
             SsContext::new_shared(ServerType::Local),
@@ -400,21 +402,23 @@ mod tests {
         let pkt = || UdpPacket {
             data: b"x".to_vec(),
             src_addr: SocksAddr::any_ipv4(),
-            dst_addr: "1.2.3.4:53".parse::<SocketAddr>().unwrap().into(),
+            dst_addr: assert_ok!("1.2.3.4:53".parse::<SocketAddr>()).into(),
             inbound_user: None,
         };
         // The packet carrying the last id goes out, then the sink closes.
-        let err = datagram.send(pkt()).await.unwrap_err();
+        let err = assert_err!(datagram.send(pkt()).await);
         assert!(crate::proxy::datagram::is_sink_closed(&err));
         // Later sends fail before anything is encrypted or sent.
-        let err = datagram.send(pkt()).await.unwrap_err();
+        let err = assert_err!(datagram.send(pkt()).await);
         assert!(crate::proxy::datagram::is_sink_closed(&err));
-        let err = futures::future::poll_fn(|cx| datagram.poll_ready_unpin(cx))
-            .await
-            .unwrap_err();
+        let err = assert_err!(
+            futures::future::poll_fn(|cx| datagram.poll_ready_unpin(cx)).await
+        );
         assert!(crate::proxy::datagram::is_sink_closed(&err));
         assert_eq!(datagram.io.ss_control.packet_id, u64::MAX);
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(assert_ok!(sent.lock()).len(), 1);
+
+        Ok(())
     }
 
     #[test]

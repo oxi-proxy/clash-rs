@@ -200,6 +200,7 @@ impl crate::proxy::ProxyStream for SplicableTlsStream {}
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_test::{assert_err, assert_ok};
 
     fn tls_record(payload: &[u8]) -> Vec<u8> {
         let mut v = vec![0x17, 0x03, 0x03];
@@ -223,7 +224,7 @@ mod tests {
         while out.len() < n {
             let mut piece = [0u8; 7];
             let want = (n - out.len()).min(7);
-            let got = io.read(&mut piece[..want]).await.unwrap();
+            let got = assert_ok!(io.read(&mut piece[..want]).await);
             assert!(got > 0, "reader stalled after {} bytes", out.len());
             out.extend_from_slice(&piece[..got]);
         }
@@ -231,25 +232,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_reads_yields_one_record_per_read() {
+    async fn test_record_reads_yields_one_record_per_read() -> anyhow::Result<()> {
         let (mut io, mut server) = make_io();
 
         // Two records land in the socket at once.
         server
             .write_all(&[tls_record(b"aaaa"), tls_record(b"bb")].concat())
-            .await
-            .unwrap();
+            .await?;
 
         let mut out = vec![0u8; 65536];
-        let n = io.read(&mut out).await.unwrap();
+        let n = io.read(&mut out).await?;
         assert_eq!(
             &out[..n],
             &tls_record(b"aaaa"),
             "first read = record 1 only"
         );
 
-        let n = io.read(&mut out).await.unwrap();
+        let n = io.read(&mut out).await?;
         assert_eq!(&out[..n], &tls_record(b"bb"), "second read = record 2 only");
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -292,38 +294,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_reads_truncated_record_is_error() {
+    async fn test_record_reads_truncated_record_is_error() -> anyhow::Result<()> {
         let (mut io, mut server) = make_io();
-        server.write_all(&tls_record(b"hello")[..7]).await.unwrap();
+        server.write_all(&tls_record(b"hello")[..7]).await?;
         drop(server);
 
         let mut out = vec![0u8; 64];
-        let err = io.read(&mut out).await.unwrap_err();
+        let err = assert_err!(io.read(&mut out).await);
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_record_reads_oversized_record_is_error() {
+    async fn test_record_reads_oversized_record_is_error() -> anyhow::Result<()> {
         let (mut io, mut server) = make_io();
-        server
-            .write_all(&[0x17, 0x03, 0x03, 0xff, 0xff])
-            .await
-            .unwrap();
+        server.write_all(&[0x17, 0x03, 0x03, 0xff, 0xff]).await?;
 
         let mut out = vec![0u8; 64];
-        let err = io.read(&mut out).await.unwrap_err();
+        let err = assert_err!(io.read(&mut out).await);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_record_reads_write_passthrough() {
+    async fn test_record_reads_write_passthrough() -> anyhow::Result<()> {
         let (mut io, mut server) = make_io();
-        io.write_all(b"outbound").await.unwrap();
-        io.flush().await.unwrap();
+        io.write_all(b"outbound").await?;
+        io.flush().await?;
 
         let mut out = vec![0u8; 64];
-        let n = server.read(&mut out).await.unwrap();
+        let n = server.read(&mut out).await?;
         assert_eq!(&out[..n], b"outbound");
+
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -345,14 +350,15 @@ mod tests {
             "vision-test",
         )?;
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(certs[0].clone()).unwrap();
+        assert_ok!(roots.add(certs[0].clone()));
         let client_cfg = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server_cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
+        let server_cfg = assert_ok!(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+        );
 
         let (a, b) = tokio::io::duplex(65536);
         let mut client_io = record_reads(Box::new(a));
@@ -381,12 +387,12 @@ mod tests {
             Ok::<(), io::Error>(())
         });
 
-        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let name = assert_ok!(rustls::pki_types::ServerName::try_from("localhost"));
         let tls = tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
             .connect(name, client_io)
             .await?;
         let (mut client, opts) = SplicableTlsStream::new(tls);
-        server.await.unwrap()?;
+        assert_ok!(server.await)?;
 
         let mut framed = vec![0u8; "continue-frame".len() + "direct-frame".len()];
         client.read_exact(&mut framed).await?;
@@ -402,16 +408,21 @@ mod tests {
     /// DIRECT record is the last thing rustls buffers and the raw bytes that
     /// follow it are handed over untouched.
     #[tokio::test]
-    async fn test_server_direct_then_raw_with_record_chunking() {
+    async fn test_server_direct_then_raw_with_record_chunking() -> anyhow::Result<()>
+    {
+        use anyhow::Context as _;
+
         let rest = server_direct_then_raw(true)
             .await
-            .expect("spliced read must succeed");
+            .context("spliced read must succeed")?;
         let expected = [
             tls_record(b"inner-app-data-0001"),
             tls_record(b"inner-app-data-0002"),
         ]
         .concat();
         assert_eq!(rest, expected);
+
+        Ok(())
     }
 
     /// Negative arm (the pre-fix shape: the socket goes to rustls directly).
@@ -421,9 +432,10 @@ mod tests {
     /// (`cannot decrypt peer's message`).
     #[tokio::test]
     async fn test_server_direct_then_raw_without_record_chunking_fails() {
-        let err = server_direct_then_raw(false)
-            .await
-            .expect_err("rustls must choke on the raw records");
+        let err = assert_err!(
+            server_direct_then_raw(false).await,
+            "rustls must choke on the raw records"
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("cannot decrypt peer's message"),

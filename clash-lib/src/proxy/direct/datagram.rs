@@ -364,11 +364,12 @@ mod tests {
         time::Duration,
     };
     use tokio::net::UdpSocket;
+    use tokio_test::assert_ok;
 
     /// Spawn a loopback UDP echo server; returns its port.
     async fn spawn_echo_server() -> u16 {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = sock.local_addr().unwrap().port();
+        let sock = assert_ok!(UdpSocket::bind("127.0.0.1:0").await);
+        let port = assert_ok!(sock.local_addr()).port();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
@@ -388,12 +389,12 @@ mod tests {
         resolver
             .expect_resolve_v4()
             .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = assert_ok!(UdpSocket::bind("127.0.0.1:0").await);
         PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)))
     }
 
     #[tokio::test]
-    async fn test_single_dest_domain_src_addr_restored() {
+    async fn test_single_dest_domain_src_addr_restored() -> anyhow::Result<()> {
         let echo_port = spawn_echo_server().await;
         let mut datagram = make_datagram().await;
 
@@ -404,22 +405,23 @@ mod tests {
                 dst_addr: dst.clone(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await
-            .expect("timed out")
-            .expect("stream ended");
+            .context("timed out")?
+            .context("stream ended")?;
 
         assert_eq!(pkt.src_addr, dst, "src_addr must be restored to the domain");
         assert_eq!(pkt.data, b"hello");
+
+        Ok(())
     }
 
     /// A single outbound socket sends to **two** different domain destinations
     /// (1→N); each response must carry the correct logical src_addr.
     #[tokio::test]
-    async fn test_multi_dest_1_to_n_src_addr_restored() {
+    async fn test_multi_dest_1_to_n_src_addr_restored() -> anyhow::Result<()> {
         let port_a = spawn_echo_server().await;
         let port_b = spawn_echo_server().await;
         let mut datagram = make_datagram().await;
@@ -434,42 +436,42 @@ mod tests {
                 dst_addr: dst_a.clone(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
         datagram
             .send(UdpPacket {
                 data: b"to-b".to_vec(),
                 dst_addr: dst_b.clone(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
 
         // Responses may arrive in any order.
         let timeout = Duration::from_secs(2);
         let pkt1 = tokio::time::timeout(timeout, datagram.next())
             .await
-            .expect("timed out waiting for first response")
-            .expect("stream ended");
+            .context("timed out waiting for first response")?
+            .context("stream ended")?;
         let pkt2 = tokio::time::timeout(timeout, datagram.next())
             .await
-            .expect("timed out waiting for second response")
-            .expect("stream ended");
+            .context("timed out waiting for second response")?
+            .context("stream ended")?;
 
         let got: HashSet<SocksAddr> =
             [pkt1.src_addr, pkt2.src_addr].into_iter().collect();
         assert!(got.contains(&dst_a), "missing echo1.test src_addr");
         assert!(got.contains(&dst_b), "missing echo2.test src_addr");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn domain_is_resolved_once_per_ttl() {
+    async fn domain_is_resolved_once_per_ttl() -> anyhow::Result<()> {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve_v4()
             .times(1)
             .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
         let echo_port = spawn_echo_server().await;
@@ -482,14 +484,15 @@ mod tests {
                     dst_addr: dst.clone(),
                     ..Default::default()
                 })
-                .await
-                .unwrap();
+                .await?;
             let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
                 .await
-                .expect("timed out")
-                .expect("stream ended");
+                .context("timed out")?
+                .context("stream ended")?;
             assert_eq!(pkt.src_addr, dst);
         }
+
+        Ok(())
     }
 
     fn packet(dst: &SocksAddr) -> UdpPacket {
@@ -865,12 +868,12 @@ mod tests {
     /// A packet whose domain never resolves must be dropped, not retried on
     /// every subsequent `poll_ready`, so later packets still go out.
     #[tokio::test]
-    async fn test_unresolvable_domain_does_not_block_sink() {
+    async fn test_unresolvable_domain_does_not_block_sink() -> anyhow::Result<()> {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve_v4()
             .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
         let echo_port = spawn_echo_server().await;
@@ -900,21 +903,23 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect("send to an IP must not be blocked by the failed domain");
+            .context("send to an IP must not be blocked by the failed domain")?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await
-            .expect("echo timed out")
-            .expect("stream ended");
+            .context("echo timed out")?
+            .context("stream ended")?;
         assert_eq!(pkt.data, b"ok");
         assert_eq!(pkt.src_addr, good);
+
+        Ok(())
     }
 
     /// When DNS resolution fails, `poll_flush` must return an error and leave
     /// `Resolving` so that a subsequent `send` can start a fresh DNS query
     /// without panicking with "JoinHandle polled after completion".
     #[tokio::test]
-    async fn test_dns_failure_does_not_panic_on_retry() {
+    async fn test_dns_failure_does_not_panic_on_retry() -> anyhow::Result<()> {
         let mut resolver = MockClashResolver::new();
         // First call: resolution fails.
         // Second call (after retry): resolution succeeds.
@@ -927,7 +932,7 @@ mod tests {
                 Ok(vec![Ipv4Addr::LOCALHOST])
             }
         });
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
 
@@ -952,12 +957,14 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect("second send must succeed after DNS recovers");
+            .context("second send must succeed after DNS recovers")?;
+
+        Ok(())
     }
     /// inbound packets to the outbound socket and they are forwarded.
     /// The src_addr of an unsolicited packet falls back to the raw IP.
     #[tokio::test]
-    async fn test_full_cone_unsolicited_inbound_accepted() {
+    async fn test_full_cone_unsolicited_inbound_accepted() -> anyhow::Result<()> {
         let echo_port = spawn_echo_server().await;
         let mut datagram = make_datagram().await;
 
@@ -967,7 +974,7 @@ mod tests {
                 .io
                 .socket
                 .local_addr()
-                .expect("local_addr must be available");
+                .context("local_addr must be available")?;
             addr.port()
         };
 
@@ -979,59 +986,61 @@ mod tests {
                 dst_addr: dst.clone(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await
-            .expect("timed out")
-            .expect("stream ended");
+            .context("timed out")?
+            .context("stream ended")?;
         assert_eq!(
             pkt.src_addr, dst,
             "echo response must restore domain src_addr"
         );
 
         // A third-party socket (absent from ip_to_logical) sends unsolicited.
-        let third_party = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let third_party_addr = third_party.local_addr().unwrap();
+        let third_party = UdpSocket::bind("127.0.0.1:0").await?;
+        let third_party_addr = third_party.local_addr()?;
         third_party
             .send_to(b"unsolicited", ("127.0.0.1", outbound_port))
-            .await
-            .unwrap();
+            .await?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await
-            .expect("timed out waiting for unsolicited packet")
-            .expect("stream ended");
+            .context("timed out waiting for unsolicited packet")?
+            .context("stream ended")?;
 
         // Full-cone: the packet is delivered (not dropped).
         assert_eq!(pkt.data, b"unsolicited");
         // src_addr is the raw IP because the sender is not in ip_to_logical.
         assert_eq!(pkt.src_addr, SocksAddr::Ip(third_party_addr));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn expired_mapping_is_not_used_before_sweep() {
+    async fn expired_mapping_is_not_used_before_sweep() -> anyhow::Result<()> {
         let mut datagram = make_datagram().await;
-        let outbound = datagram.io.socket.local_addr().unwrap();
-        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = peer.local_addr().unwrap();
+        let outbound = datagram.io.socket.local_addr()?;
+        let peer = UdpSocket::bind("127.0.0.1:0").await?;
+        let peer_addr = peer.local_addr()?;
         // `Instant` can't go below boot time on some platforms (Windows).
         let Some(stale) =
             Instant::now().checked_sub(UDP_DOMAIN_MAP_TTL + Duration::from_secs(1))
         else {
-            return;
+            return Ok(());
         };
         datagram.io.ip_to_logical.insert(
             peer_addr,
             (SocksAddr::Domain("old.test".to_owned(), 53), stale),
         );
 
-        peer.send_to(b"late", outbound).await.unwrap();
+        peer.send_to(b"late", outbound).await?;
         let pkt = tokio::time::timeout(Duration::from_secs(2), datagram.next())
             .await
-            .expect("timed out")
-            .expect("stream ended");
+            .context("timed out")?
+            .context("stream ended")?;
         assert_eq!(pkt.src_addr, SocksAddr::Ip(peer_addr));
+
+        Ok(())
     }
 }

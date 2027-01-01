@@ -31,12 +31,14 @@ pub fn test_config_base_dir() -> PathBuf {
 // load the config from test dir
 // and return the dns resolver for the proxy
 pub async fn build_dns_resolver() -> anyhow::Result<Arc<dyn ClashResolver>> {
+    use anyhow::Context as _;
+
     let root = root_dir();
     let test_base_dir = test_config_base_dir();
     let config_path = test_base_dir
         .join("empty.yaml")
         .to_str()
-        .unwrap()
+        .context("path is not UTF-8")?
         .to_owned();
     let config = Config::File(config_path).try_parse()?;
     let mmdb_path = test_base_dir.join("Country.mmdb");
@@ -59,7 +61,10 @@ pub async fn build_dns_resolver() -> anyhow::Result<Arc<dyn ClashResolver>> {
 
     debug!("initializing cache store");
     let cache_store = profile::ThreadSafeCacheFile::new(
-        root.join("cache.db").as_path().to_str().unwrap(),
+        root.join("cache.db")
+            .as_path()
+            .to_str()
+            .context("path is not UTF-8")?,
         config.profile.store_selected,
     );
 

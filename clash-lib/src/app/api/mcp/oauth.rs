@@ -832,12 +832,13 @@ fn consent_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_test::assert_ok;
 
     #[test]
     fn base_url_needs_loopback_host_and_valid_port() {
         let base = |host: &str| {
             let mut h = HeaderMap::new();
-            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            h.insert(header::HOST, assert_ok!(HeaderValue::from_str(host)));
             base_url(&h)
         };
         for ok in ["localhost", "127.0.0.1:9090", "[::1]", "[::1]:9090"] {
@@ -858,7 +859,7 @@ mod tests {
         let check = |origin: Option<&str>| {
             let mut h = HeaderMap::new();
             if let Some(o) = origin {
-                h.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+                h.insert(header::ORIGIN, assert_ok!(HeaderValue::from_str(o)));
             }
             loopback_origin(&h)
         };

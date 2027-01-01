@@ -469,54 +469,62 @@ mod tests {
         assert!(matches!(parsed, Ok(Err(_))));
     }
     #[test]
-    fn test_range_to_cidrs_single_ip_v4() {
+    fn test_range_to_cidrs_single_ip_v4() -> anyhow::Result<()> {
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "192.168.1.1/32");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_aligned_block_v4() {
+    fn test_range_to_cidrs_aligned_block_v4() -> anyhow::Result<()> {
         // 192.168.1.0 - 192.168.1.255 is a perfect /24
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 255));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "192.168.1.0/24");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_unaligned_v4() {
+    fn test_range_to_cidrs_unaligned_v4() -> anyhow::Result<()> {
         // 192.168.1.1 - 192.168.1.5 should split into multiple CIDRs
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         // Expected: 192.168.1.1/32, 192.168.1.2/31, 192.168.1.4/31
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].to_string(), "192.168.1.1/32");
         assert_eq!(result[1].to_string(), "192.168.1.2/31");
         assert_eq!(result[2].to_string(), "192.168.1.4/31");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_large_range_v4() {
+    fn test_range_to_cidrs_large_range_v4() -> anyhow::Result<()> {
         // 10.0.0.0 - 10.255.255.255 is a perfect /8
         let start = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
         let end = IpAddr::V4(Ipv4Addr::new(10, 255, 255, 255));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "10.0.0.0/8");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_cross_boundary_v4() {
+    fn test_range_to_cidrs_cross_boundary_v4() -> anyhow::Result<()> {
         // 192.168.0.255 - 192.168.2.1
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 255));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 2, 1));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         // Should produce multiple CIDRs
         assert!(!result.is_empty());
@@ -532,55 +540,65 @@ mod tests {
         // Check first and last are covered
         assert!(covered_ips.contains(&start));
         assert!(covered_ips.contains(&end));
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_empty_range() {
+    fn test_range_to_cidrs_empty_range() -> anyhow::Result<()> {
         // end < start should return empty
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 0);
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_ipv4_mapped_ipv6() {
+    fn test_range_to_cidrs_ipv4_mapped_ipv6() -> anyhow::Result<()> {
         // IPv4-mapped IPv6 addresses should be normalized to IPv4
         let start = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x0100));
         let end = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x01ff));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         // Should be normalized to 192.168.1.0/24
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "192.168.1.0/24");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_single_ip_v6() {
+    fn test_range_to_cidrs_single_ip_v6() -> anyhow::Result<()> {
         let start = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let end = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "2001:db8::1/128");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_aligned_block_v6() {
+    fn test_range_to_cidrs_aligned_block_v6() -> anyhow::Result<()> {
         // 2001:db8::/32 block
         let start = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0));
         let end = IpAddr::V6(Ipv6Addr::new(
             0x2001, 0xdb8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
         ));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "2001:db8::/32");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_small_range_v6() {
+    fn test_range_to_cidrs_small_range_v6() -> anyhow::Result<()> {
         let start = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
         let end = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         // Expected: 2001:db8::1/128, 2001:db8::2/127, 2001:db8::4/127
         assert_eq!(result.len(), 3);
@@ -594,6 +612,8 @@ mod tests {
             .map(|cidr| 1u128 << (128 - cidr.prefix_len()))
             .sum();
         assert_eq!(total_ips, 5u128); // IPs 1-5 inclusive
+
+        Ok(())
     }
 
     #[test]
@@ -605,14 +625,14 @@ mod tests {
     }
 
     #[test]
-    fn test_range_to_cidrs_single_remaining_ip_v4() {
+    fn test_range_to_cidrs_single_remaining_ip_v4() -> anyhow::Result<()> {
         // Test the edge case mentioned in Copilot comment: remaining_ips = 1
         // When we have exactly 1 IP left, leading_zeros() = 31
         // max_block_size_bits should be 31 - 31 = 0, giving block_size = 2^0 =
         // 1 IP
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)); // Same IP
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "192.168.1.100/32"); // Single IP
@@ -623,17 +643,19 @@ mod tests {
             .map(|cidr| 1u64 << (32 - cidr.prefix_len()))
             .sum();
         assert_eq!(total_ips, 1);
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_single_remaining_ip_v6() {
+    fn test_range_to_cidrs_single_remaining_ip_v6() -> anyhow::Result<()> {
         // Test the edge case for IPv6: remaining_ips = 1
         // When we have exactly 1 IP left, leading_zeros() = 127
         // max_block_size_bits should be 127 - 127 = 0, giving block_size = 2^0
         // = 1 IP
         let start = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 100));
         let end = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 100)); // Same IP
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "2001:db8::64/128"); // Single IP
@@ -644,16 +666,18 @@ mod tests {
             .map(|cidr| 1u128 << (128 - cidr.prefix_len()))
             .sum();
         assert_eq!(total_ips, 1u128);
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_two_remaining_ips_v4() {
+    fn test_range_to_cidrs_two_remaining_ips_v4() -> anyhow::Result<()> {
         // Test remaining_ips = 2: leading_zeros() = 30
         // max_block_size_bits should be 31 - 30 = 1, giving block_size = 2^1 =
         // 2 IPs
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101)); // 2 IPs
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "192.168.1.100/31"); // 2 IPs
@@ -664,17 +688,19 @@ mod tests {
             .map(|cidr| 1u64 << (32 - cidr.prefix_len()))
             .sum();
         assert_eq!(total_ips, 2);
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_small_ipv6_prefix_shift_overflow() {
+    fn test_range_to_cidrs_small_ipv6_prefix_shift_overflow() -> anyhow::Result<()> {
         // Test the potential shift overflow issue mentioned in Copilot comments
         // Create a large IPv6 range that would cause overflow with u64 shifts
         let start = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0));
         let end = IpAddr::V6(Ipv6Addr::new(
             0x2001, 0xdb8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
         ));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         // This should produce a /32 CIDR covering 2^96 IPs
         assert_eq!(result.len(), 1);
@@ -690,6 +716,8 @@ mod tests {
         // Demonstrate that u64 would overflow for this case
         // (This is just a comment to show why we need u128)
         // let would_overflow: u64 = 1u64 << (128 - 32); // This would panic!
+
+        Ok(())
     }
 
     #[test]
@@ -714,31 +742,35 @@ mod tests {
     }
 
     #[test]
-    fn test_range_to_cidrs_max_ip_v4() {
+    fn test_range_to_cidrs_max_ip_v4() -> anyhow::Result<()> {
         // Test range ending at maximum IPv4 address
         let start = IpAddr::V4(Ipv4Addr::new(255, 255, 255, 254));
         let end = IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "255.255.255.254/31");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_power_of_two_v4() {
+    fn test_range_to_cidrs_power_of_two_v4() -> anyhow::Result<()> {
         // Range of exactly 256 IPs starting at aligned address
         let start = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
         let end = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 255));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].to_string(), "10.0.0.0/24");
+
+        Ok(())
     }
 
     #[test]
-    fn test_range_to_cidrs_coverage_v4() {
+    fn test_range_to_cidrs_coverage_v4() -> anyhow::Result<()> {
         // Comprehensive test: verify all IPs in range are covered exactly once
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 200));
-        let result = range_to_cidrs(start, end).unwrap();
+        let result = range_to_cidrs(start, end)?;
 
         // Just verify the result is non-empty and contains some expected CIDRs
         assert!(!result.is_empty());
@@ -749,5 +781,7 @@ mod tests {
             .map(|cidr| 1u64 << (32 - cidr.prefix_len()))
             .sum();
         assert_eq!(total_ips, 101); // 100 to 200 inclusive
+
+        Ok(())
     }
 }

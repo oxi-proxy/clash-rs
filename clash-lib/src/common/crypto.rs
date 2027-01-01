@@ -301,7 +301,10 @@ pub trait AeadCipherHelper {
 #[cfg(test)]
 impl AeadCipherHelper for aes_gcm::Aes128Gcm {
     fn new_with_slice(key: &[u8]) -> Self {
-        aes_gcm::Aes128Gcm::new_from_slice(key).expect("invalid key length")
+        tokio_test::assert_ok!(
+            aes_gcm::Aes128Gcm::new_from_slice(key),
+            "invalid key length"
+        )
     }
 
     fn encrypt_in_place_with_slice(
@@ -310,13 +313,16 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
         aad: &[u8],
         buffer: &mut [u8],
     ) {
-        let nonce = aes_gcm::aead::Nonce::<Self>::try_from(nonce)
-            .expect("invalid nonce length");
+        let nonce = tokio_test::assert_ok!(
+            aes_gcm::aead::Nonce::<Self>::try_from(nonce),
+            "invalid nonce length"
+        );
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
-        let x = self
-            .encrypt_inout_detached(&nonce, aad, msg.into())
-            .expect("encryption failure!");
+        let x = tokio_test::assert_ok!(
+            self.encrypt_inout_detached(&nonce, aad, msg.into()),
+            "encryption failure!"
+        );
         tag.copy_from_slice(x.as_slice());
     }
 
@@ -326,8 +332,10 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<(), aes_gcm::Error> {
-        let nonce = aes_gcm::aead::Nonce::<Self>::try_from(nonce)
-            .expect("invalid nonce length");
+        let nonce = tokio_test::assert_ok!(
+            aes_gcm::aead::Nonce::<Self>::try_from(nonce),
+            "invalid nonce length"
+        );
         // The buffer length comes from the peer; a ciphertext shorter than
         // the tag must be rejected rather than underflow the subtraction.
         if buffer.len() < AEAD_TAG_SIZE {
@@ -335,8 +343,10 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
         }
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
-        let tag =
-            aes_gcm::aead::Tag::<Self>::try_from(&*tag).expect("invalid tag length");
+        let tag = tokio_test::assert_ok!(
+            aes_gcm::aead::Tag::<Self>::try_from(&*tag),
+            "invalid tag length"
+        );
         self.decrypt_inout_detached(&nonce, aad, msg.into(), &tag)
     }
 }
@@ -344,7 +354,10 @@ impl AeadCipherHelper for aes_gcm::Aes128Gcm {
 #[cfg(test)]
 impl AeadCipherHelper for aes_gcm::Aes256Gcm {
     fn new_with_slice(key: &[u8]) -> Self {
-        aes_gcm::Aes256Gcm::new_from_slice(key).expect("invalid key length")
+        tokio_test::assert_ok!(
+            aes_gcm::Aes256Gcm::new_from_slice(key),
+            "invalid key length"
+        )
     }
 
     fn encrypt_in_place_with_slice(
@@ -353,13 +366,16 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
         aad: &[u8],
         buffer: &mut [u8],
     ) {
-        let nonce = aes_gcm::aead::Nonce::<Self>::try_from(nonce)
-            .expect("invalid nonce length");
+        let nonce = tokio_test::assert_ok!(
+            aes_gcm::aead::Nonce::<Self>::try_from(nonce),
+            "invalid nonce length"
+        );
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
-        let x = self
-            .encrypt_inout_detached(&nonce, aad, msg.into())
-            .expect("encryption failure!");
+        let x = tokio_test::assert_ok!(
+            self.encrypt_inout_detached(&nonce, aad, msg.into()),
+            "encryption failure!"
+        );
         tag.copy_from_slice(x.as_slice());
     }
 
@@ -369,8 +385,10 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<(), aes_gcm::Error> {
-        let nonce = aes_gcm::aead::Nonce::<Self>::try_from(nonce)
-            .expect("invalid nonce length");
+        let nonce = tokio_test::assert_ok!(
+            aes_gcm::aead::Nonce::<Self>::try_from(nonce),
+            "invalid nonce length"
+        );
         // The buffer length comes from the peer; a ciphertext shorter than
         // the tag must be rejected rather than underflow the subtraction.
         if buffer.len() < AEAD_TAG_SIZE {
@@ -378,8 +396,10 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
         }
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
-        let tag =
-            aes_gcm::aead::Tag::<Self>::try_from(&*tag).expect("invalid tag length");
+        let tag = tokio_test::assert_ok!(
+            aes_gcm::aead::Tag::<Self>::try_from(&*tag),
+            "invalid tag length"
+        );
         self.decrypt_inout_detached(&nonce, aad, msg.into(), &tag)
     }
 }
@@ -388,8 +408,10 @@ impl AeadCipherHelper for aes_gcm::Aes256Gcm {
 impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
     fn new_with_slice(key: &[u8]) -> Self {
         use chacha20poly1305::KeyInit as _;
-        chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
-            .expect("invalid key length")
+        tokio_test::assert_ok!(
+            chacha20poly1305::ChaCha20Poly1305::new_from_slice(key),
+            "invalid key length"
+        )
     }
 
     fn encrypt_in_place_with_slice(
@@ -399,13 +421,16 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
         buffer: &mut [u8],
     ) {
         use chacha20poly1305::aead::AeadInOut as _;
-        let nonce = chacha20poly1305::aead::Nonce::<Self>::try_from(nonce)
-            .expect("invalid nonce length");
+        let nonce = tokio_test::assert_ok!(
+            chacha20poly1305::aead::Nonce::<Self>::try_from(nonce),
+            "invalid nonce length"
+        );
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
-        let x = self
-            .encrypt_inout_detached(&nonce, aad, msg.into())
-            .expect("encryption failure!");
+        let x = tokio_test::assert_ok!(
+            self.encrypt_inout_detached(&nonce, aad, msg.into()),
+            "encryption failure!"
+        );
         tag.copy_from_slice(x.as_slice());
     }
 
@@ -416,8 +441,10 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
         buffer: &mut [u8],
     ) -> Result<(), aes_gcm::Error> {
         use chacha20poly1305::aead::AeadInOut as _;
-        let nonce = chacha20poly1305::aead::Nonce::<Self>::try_from(nonce)
-            .expect("invalid nonce length");
+        let nonce = tokio_test::assert_ok!(
+            chacha20poly1305::aead::Nonce::<Self>::try_from(nonce),
+            "invalid nonce length"
+        );
         // The buffer length comes from the peer; a ciphertext shorter than
         // the tag must be rejected rather than underflow the subtraction.
         if buffer.len() < AEAD_TAG_SIZE {
@@ -425,8 +452,10 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
         }
         let tag_pos = buffer.len() - AEAD_TAG_SIZE;
         let (msg, tag) = buffer.split_at_mut(tag_pos);
-        let tag = chacha20poly1305::aead::Tag::<Self>::try_from(&*tag)
-            .expect("invalid tag length");
+        let tag = tokio_test::assert_ok!(
+            chacha20poly1305::aead::Tag::<Self>::try_from(&*tag),
+            "invalid tag length"
+        );
         self.decrypt_inout_detached(&nonce, aad, msg.into(), &tag)
             .map_err(|_| aes_gcm::Error)
     }
@@ -434,57 +463,66 @@ impl AeadCipherHelper for chacha20poly1305::ChaCha20Poly1305 {
 #[cfg(test)]
 mod tests {
     use crate::common::errors::FailureReason;
+    use anyhow::Context as _;
 
     use crate::common::crypto::aes_gcm_decrypt;
 
     use super::{aes_cfb_encrypt, aes_gcm_encrypt};
 
     #[test]
-    fn test_aes_cfb_256() {
+    fn test_aes_cfb_256() -> anyhow::Result<()> {
         let key = "2b7e151628aed2a6abf7158809cf4f3c";
         let iv = "000102030405060708090a0b0c0d0e0f";
 
         let plain = "6bc1bee22e409f96e93d7e117393172a";
         let expect = "3b3fd92eb72dad20333449f8e83cfb4a";
 
-        let mut binding = hex::decode(plain).expect("plain");
+        let mut binding = hex::decode(plain).context("plain")?;
         let data = binding.as_mut();
 
         aes_cfb_encrypt(
-            hex::decode(key).expect("key").as_slice(),
-            hex::decode(iv).expect("iv").as_slice(),
+            hex::decode(key).context("key")?.as_slice(),
+            hex::decode(iv).context("iv")?.as_slice(),
             data,
         )
-        .expect("encryption");
+        .context("encryption")?;
 
-        assert_eq!(data, &mut hex::decode(expect).expect("ciphered"));
+        assert_eq!(data, &mut hex::decode(expect).context("ciphered")?);
+
+        Ok(())
     }
 
     #[test]
-    fn test_aes_gcm_seal_ok() {
+    fn test_aes_gcm_seal_ok() -> anyhow::Result<()> {
         let key = "1234567890123456".as_bytes();
         let nonce = "456456456456".as_bytes(); // it has to be 12 bytes
         let data = "789".as_bytes();
         let ad = "abc".as_bytes();
-        let encrypted = aes_gcm_encrypt(key, nonce, data, Some(ad)).expect("sealed");
+        let encrypted =
+            aes_gcm_encrypt(key, nonce, data, Some(ad)).context("sealed")?;
 
         let decrypted =
-            aes_gcm_decrypt(key, nonce, &encrypted, Some(ad)).expect("opened");
+            aes_gcm_decrypt(key, nonce, &encrypted, Some(ad)).context("opened")?;
         assert_eq!(decrypted, data);
+
+        Ok(())
     }
 
     #[test]
-    fn test_aes_gcm_seal_fail() {
+    fn test_aes_gcm_seal_fail() -> anyhow::Result<()> {
         let key = "1234567890123456".as_bytes();
         let nonce = "456456456456".as_bytes(); // it has to be 12 bytes
         let data = "789".as_bytes();
         let ad = "abc".as_bytes();
-        let encrypted = aes_gcm_encrypt(key, nonce, data, Some(ad)).expect("sealed");
+        let encrypted =
+            aes_gcm_encrypt(key, nonce, data, Some(ad)).context("sealed")?;
 
         let key2 = "1234567890123457".as_bytes();
         let decrypted = aes_gcm_decrypt(key2, nonce, &encrypted, Some(ad));
 
         assert!(decrypted.is_err());
+
+        Ok(())
     }
 
     #[test]

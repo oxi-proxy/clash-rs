@@ -1,4 +1,6 @@
+use anyhow::Context as _;
 use std::sync::Arc;
+use tokio_test::assert_ok;
 
 use futures::{SinkExt, StreamExt};
 use smoltcp::phy::Device;
@@ -15,9 +17,9 @@ fn no_lookups() -> ThreadSafeDNSResolver {
 }
 
 #[tokio::test]
-async fn a_closed_tunnel_ends_its_sockets() {
+async fn a_closed_tunnel_ends_its_sockets() -> anyhow::Result<()> {
     let manager = DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]);
-    let remote = "192.0.2.1:80".parse().unwrap();
+    let remote = "192.0.2.1:80".parse()?;
     let mut before = manager.new_tcp_socket(remote).await;
     manager.close().await;
     let mut after = manager.new_tcp_socket(remote).await;
@@ -27,12 +29,14 @@ async fn a_closed_tunnel_ends_its_sockets() {
             std::time::Duration::from_secs(1),
             socket.read(&mut buf),
         );
-        assert_eq!(read.await.expect("EOF, not a hang").unwrap(), 0);
+        assert_eq!(read.await.context("EOF, not a hang")??, 0);
     }
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn a_closed_tunnel_ends_its_udp_sockets() {
+async fn a_closed_tunnel_ends_its_udp_sockets() -> anyhow::Result<()> {
     let manager = DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]);
     let mut before = manager.new_udp_socket(no_lookups()).await;
     manager.close().await;
@@ -40,10 +44,12 @@ async fn a_closed_tunnel_ends_its_udp_sockets() {
     for socket in [&mut before, &mut after] {
         let next =
             tokio::time::timeout(std::time::Duration::from_secs(1), socket.next());
-        assert!(next.await.expect("end, not a hang").is_none());
-        let err = socket.send(UdpPacket::default()).await.unwrap_err();
+        assert!(next.await.context("end, not a hang")?.is_none());
+        let err = tokio_test::assert_err!(socket.send(UdpPacket::default()).await);
         assert!(crate::proxy::datagram::is_sink_closed(&err));
     }
+
+    Ok(())
 }
 
 use smoltcp::{
@@ -74,22 +80,18 @@ impl Net {
             Instant::now(),
         );
         iface.update_ip_addrs(|addrs| {
-            addrs
-                .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
-                .unwrap();
+            assert_ok!(addrs.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24)));
         });
         let mut sockets = SocketSet::new(Vec::new());
         let mut server = DeviceManager::new_client_socket();
-        server.listen(80).unwrap();
+        assert_ok!(server.listen(80));
         let server = sockets.add(server);
         let mut client = DeviceManager::new_client_socket();
-        client
-            .connect(
-                iface.context(),
-                (IpAddress::v4(10, 0, 0, 1), 80),
-                (IpAddress::v4(10, 0, 0, 1), 4000),
-            )
-            .unwrap();
+        assert_ok!(client.connect(
+            iface.context(),
+            (IpAddress::v4(10, 0, 0, 1), 80),
+            (IpAddress::v4(10, 0, 0, 1), 4000),
+        ));
         let client = sockets.add(client);
         let (to_local, reader) = tokio::sync::mpsc::channel(1);
         let (writer, from_local) = tokio::sync::mpsc::channel(1);
@@ -144,13 +146,13 @@ impl Net {
 }
 
 #[test]
-fn data_left_in_time_wait_still_reaches_the_reader() {
+fn data_left_in_time_wait_still_reaches_the_reader() -> anyhow::Result<()> {
     let mut net = Net::established();
     drop(net.writer.take());
-    net.server().send_slice(b"hello").unwrap();
+    net.server().send_slice(b"hello")?;
     net.step();
     // The channel is full: the rest stays in the socket.
-    net.server().send_slice(b"world").unwrap();
+    net.server().send_slice(b"world")?;
     net.server().close();
     net.step();
     assert_eq!(net.client().state(), State::TimeWait);
@@ -162,11 +164,13 @@ fn data_left_in_time_wait_still_reaches_the_reader() {
     assert_eq!(net.client().state(), State::Closed);
     assert!(!net.finished(), "unread data outlives TIME-WAIT");
 
-    let mut reader = net.reader.take().unwrap();
-    assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
+    let mut reader = net.reader.take().context("missing reader")?;
+    assert_eq!(reader.try_recv()?, &b"hello"[..]);
     net.pump(Instant::now());
-    assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
+    assert_eq!(reader.try_recv()?, &b"world"[..]);
     assert!(net.finished());
+
+    Ok(())
 }
 
 #[test]
@@ -230,10 +234,13 @@ fn abort_in_fin_wait_2_resets_the_peer() {
 }
 
 #[test]
-fn orphan_facing_a_closed_window_is_aborted() {
+fn orphan_facing_a_closed_window_is_aborted() -> anyhow::Result<()> {
     let mut net = Net::established();
     let big = Bytes::from(vec![0u8; 200_000]);
-    net.writer.as_ref().unwrap().try_send(big).unwrap();
+    net.writer
+        .as_ref()
+        .context("missing net.writer")?
+        .try_send(big)?;
     let start = Instant::now();
     net.step_at(start);
     drop(net.writer.take());
@@ -251,23 +258,30 @@ fn orphan_facing_a_closed_window_is_aborted() {
     }
     assert!(secs >= 60, "aborted only after {secs}s without progress");
     assert_eq!(net.server().state(), State::Closed, "the peer saw the RST");
+
+    Ok(())
 }
 
 #[test]
-fn slow_orphan_is_not_aborted() {
+fn slow_orphan_is_not_aborted() -> anyhow::Result<()> {
     let mut net = Net::established();
     let big = Bytes::from(vec![0u8; 200_000]);
-    net.writer.as_ref().unwrap().try_send(big).unwrap();
+    net.writer
+        .as_ref()
+        .context("missing net.writer")?
+        .try_send(big)?;
     let start = Instant::now();
     net.step_at(start);
     drop(net.writer.take());
     drop(net.reader.take());
     for secs in 1..90 {
         let mut buf = [0u8; 1000];
-        net.server().recv_slice(&mut buf).unwrap();
+        net.server().recv_slice(&mut buf)?;
         net.step_at(start + smoltcp::time::Duration::from_secs(secs));
         assert!(net.client().is_active(), "aborted after {secs}s");
     }
+
+    Ok(())
 }
 
 #[test]
@@ -285,36 +299,40 @@ fn closing_after_a_long_idle_sends_a_fin() {
 }
 
 #[test]
-fn writes_fail_after_a_reset_with_unread_data() {
+fn writes_fail_after_a_reset_with_unread_data() -> anyhow::Result<()> {
     let mut net = Net::established();
     net.server().set_nagle_enabled(false);
-    net.server().send_slice(b"hello").unwrap();
+    net.server().send_slice(b"hello")?;
     net.step();
-    net.server().send_slice(b"world").unwrap();
+    net.server().send_slice(b"world")?;
     net.step();
     net.server().abort();
     net.step();
     assert_eq!(net.client().state(), State::Closed);
     assert!(!net.finished(), "unread data is kept for the reader");
-    let writer = net.writer.take().unwrap();
+    let writer = net.writer.take().context("missing writer")?;
     assert!(writer.try_send(Bytes::from_static(b"x")).is_err());
 
-    let mut reader = net.reader.take().unwrap();
-    assert_eq!(reader.try_recv().unwrap(), &b"hello"[..]);
+    let mut reader = net.reader.take().context("missing reader")?;
+    assert_eq!(reader.try_recv()?, &b"hello"[..]);
     net.pump(Instant::now());
-    assert_eq!(reader.try_recv().unwrap(), &b"world"[..]);
+    assert_eq!(reader.try_recv()?, &b"world"[..]);
+
+    Ok(())
 }
 
 #[test]
-fn a_write_kicks_the_device_through_the_pipe() {
+fn a_write_kicks_the_device_through_the_pipe() -> anyhow::Result<()> {
     use futures::FutureExt;
 
     let mut net = Net::established();
     while net.kick.notified().now_or_never().is_some() {}
     net.pump(Instant::now());
-    let writer = net.writer.as_ref().unwrap();
-    writer.try_send(Bytes::from_static(b"x")).unwrap();
+    let writer = net.writer.as_ref().context("missing net.writer")?;
+    writer.try_send(Bytes::from_static(b"x"))?;
     assert!(net.kick.notified().now_or_never().is_some());
+
+    Ok(())
 }
 
 /// The far end of a `VirtualIpDevice`, for a peer stack in the test.
@@ -413,7 +431,7 @@ fn dns_reply(data: &[u8]) -> DnsReply {
         60,
         RData::A(A::new(10, 0, 0, 9)),
     ));
-    DnsReply::Spoofed(msg.to_vec().unwrap(), answer)
+    DnsReply::Spoofed(assert_ok!(msg.to_vec()), answer)
 }
 
 const PEER_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
@@ -434,17 +452,15 @@ async fn echo_peer(
         Instant::now(),
     );
     iface.update_ip_addrs(|addrs| {
-        addrs
-            .push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24))
-            .unwrap();
+        assert_ok!(addrs.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24)));
         let _ = addrs.push(IpCidr::new(PEER_V6.into(), 64));
     });
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp = DeviceManager::new_client_socket();
-    tcp.listen(80).unwrap();
+    assert_ok!(tcp.listen(80));
     let tcp = sockets.add(tcp);
     let mut udp = DeviceManager::new_client_datagram();
-    udp.bind(53).unwrap();
+    assert_ok!(udp.bind(53));
     let udp = sockets.add(udp);
     loop {
         tokio::select! {
@@ -460,8 +476,8 @@ async fn echo_peer(
         iface.poll(Instant::now(), &mut device, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(tcp);
         if socket.can_recv() {
-            let data = socket.recv(|d| (d.len(), d.to_vec())).unwrap();
-            socket.send_slice(&data).unwrap();
+            let data = assert_ok!(socket.recv(|d| (d.len(), d.to_vec())));
+            assert_ok!(socket.send_slice(&data));
         }
         let socket = sockets.get_mut::<udp::Socket>(udp);
         while let Ok((data, meta)) = socket.recv() {
@@ -470,18 +486,18 @@ async fn echo_peer(
                 DnsReply::Silent => continue,
                 DnsReply::Answer(answer) => answer,
                 DnsReply::Spoofed(forged, answer) => {
-                    socket.send_slice(&forged, meta.endpoint).unwrap();
+                    assert_ok!(socket.send_slice(&forged, meta.endpoint));
                     answer
                 }
             };
-            socket.send_slice(&data, meta.endpoint).unwrap();
+            assert_ok!(socket.send_slice(&data, meta.endpoint));
         }
         iface.poll(Instant::now(), &mut device, &mut sockets);
     }
 }
 
 #[tokio::test]
-async fn an_idle_device_parks_and_wakes_for_new_data() {
+async fn an_idle_device_parks_and_wakes_for_new_data() -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt;
@@ -498,26 +514,26 @@ async fn an_idle_device_parks_and_wakes_for_new_data() {
     });
     let peer = tokio::spawn(echo_peer(from_device, to_device));
 
-    let mut tcp = manager.new_tcp_socket("10.0.0.1:80".parse().unwrap()).await;
+    let mut tcp = manager.new_tcp_socket("10.0.0.1:80".parse()?).await;
     let mut udp = manager.new_udp_socket(no_lookups()).await;
-    let peer_udp: SocketAddr = "10.0.0.1:53".parse().unwrap();
+    let peer_udp: SocketAddr = "10.0.0.1:53".parse()?;
     let wait = Duration::from_secs(2);
     let echo =
         async |tcp: &mut SocketPair, udp: &mut ChannelDatagram, msg: &[u8]| {
-            tcp.write_all(msg).await.unwrap();
+            assert_ok!(tcp.write_all(msg).await);
             let mut buf = vec![0; msg.len()];
-            tokio::time::timeout(wait, tcp.read_exact(&mut buf))
-                .await
-                .expect("tcp echo")
-                .unwrap();
+            assert_ok!(assert_ok!(
+                tokio::time::timeout(wait, tcp.read_exact(&mut buf)).await,
+                "tcp echo"
+            ));
             assert_eq!(buf, msg);
             let packet =
                 UdpPacket::new(msg.to_vec(), SocksAddr::any_ipv4(), peer_udp.into());
-            udp.send(packet).await.unwrap();
-            let reply = tokio::time::timeout(wait, udp.next())
-                .await
-                .expect("udp echo")
-                .unwrap();
+            assert_ok!(udp.send(packet).await);
+            let reply = assert_ok!(
+                assert_ok!(tokio::time::timeout(wait, udp.next()).await, "udp echo")
+                    .ok_or("stream ended early")
+            );
             assert_eq!(reply.data, msg);
         };
     echo(&mut tcp, &mut udp, b"ping").await;
@@ -532,10 +548,12 @@ async fn an_idle_device_parks_and_wakes_for_new_data() {
     echo(&mut tcp, &mut udp, b"after idle").await;
     poller.abort();
     peer.abort();
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn device_stops_when_the_transport_ends() {
+async fn device_stops_when_the_transport_ends() -> anyhow::Result<()> {
     let (to_peer, _from_device) = tokio::sync::mpsc::channel(1024);
     let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
     let (notifier, notified) = tokio::sync::mpsc::channel(1);
@@ -548,28 +566,32 @@ async fn device_stops_when_the_transport_ends() {
     drop(to_device);
     tokio::time::timeout(Duration::from_secs(5), poller)
         .await
-        .expect("device poller should stop")
-        .unwrap();
+        .context("device poller should stop")??;
+
+    Ok(())
 }
 
 #[test]
-fn a_full_udp_reader_drops_the_packet_and_keeps_the_socket() {
+fn a_full_udp_reader_drops_the_packet_and_keeps_the_socket() -> anyhow::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let pkt = |b: u8| {
         UdpPacket::new(vec![b], SocksAddr::any_ipv4(), SocksAddr::any_ipv4())
     };
     assert!(deliver_udp(&tx, pkt(1)));
     assert!(deliver_udp(&tx, pkt(2)), "full reader keeps the socket");
-    assert_eq!(rx.try_recv().unwrap().data, [1]);
+    assert_eq!(rx.try_recv()?.data, [1]);
     assert!(rx.try_recv().is_err(), "second packet was dropped");
     assert!(deliver_udp(&tx, pkt(3)), "delivers again once drained");
-    assert_eq!(rx.try_recv().unwrap().data, [3]);
+    assert_eq!(rx.try_recv()?.data, [3]);
     drop(rx);
     assert!(!deliver_udp(&tx, pkt(4)), "gone reader ends the socket");
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling() {
+async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling()
+-> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
 
     let (to_peer, from_device) = tokio::sync::mpsc::channel(1024);
@@ -579,7 +601,7 @@ async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling() {
     let manager = Arc::new(DeviceManager::new(
         Ipv4Addr::new(10, 0, 0, 2),
         None,
-        vec!["10.0.0.1:53".parse().unwrap()],
+        vec!["10.0.0.1:53".parse()?],
     ));
     let poller = tokio::spawn({
         let manager = manager.clone();
@@ -593,19 +615,18 @@ async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling() {
         SocksAddr::any_ipv4(),
         SocksAddr::Domain("echo.test".into(), 53),
     );
-    udp.send(packet).await.unwrap();
+    udp.send(packet).await?;
     // The lookup over the tunnel used to wait out its 5s timeout.
     let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
         .await
-        .expect("udp echo via a resolved domain")
-        .unwrap();
+        .context("udp echo via a resolved domain")?
+        .context("stream ended early")?;
     assert_eq!(reply.data, b"hello");
-    assert_eq!(
-        reply.src_addr,
-        SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
-    );
+    assert_eq!(reply.src_addr, SocksAddr::Ip("10.0.0.1:53".parse()?));
     poller.abort();
     peer.abort();
+
+    Ok(())
 }
 
 async fn tunnel_with_dns() -> (
@@ -613,7 +634,7 @@ async fn tunnel_with_dns() -> (
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    tunnel(None, vec!["10.0.0.1:53".parse().unwrap()]).await
+    tunnel(None, vec![assert_ok!("10.0.0.1:53".parse())]).await
 }
 
 async fn tunnel(
@@ -642,11 +663,12 @@ async fn tunnel(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
+async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone()
+-> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
 
     let (manager, poller, peer) = tunnel_with_dns().await;
-    let echo = SocksAddr::Ip("10.0.0.1:53".parse().unwrap());
+    let echo = SocksAddr::Ip("10.0.0.1:53".parse()?);
     let ping =
         |b: &[u8]| UdpPacket::new(b.to_vec(), SocksAddr::any_ipv4(), echo.clone());
 
@@ -656,7 +678,7 @@ async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
         SocksAddr::any_ipv4(),
         SocksAddr::Domain("slow.test".into(), 53),
     );
-    stale.send(slow).await.unwrap();
+    stale.send(slow).await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(stale);
     // Registering a socket runs a poll pass, which removes the dropped
@@ -664,27 +686,29 @@ async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
     let _spacer = manager.new_udp_socket(no_lookups()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut fresh = manager.new_udp_socket(no_lookups()).await;
-    fresh.send(ping(b"one")).await.unwrap();
+    fresh.send(ping(b"one")).await?;
     let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
         .await
-        .expect("first echo")
-        .unwrap();
+        .context("first echo")?
+        .context("stream ended early")?;
     assert_eq!(reply.data, b"one");
 
     // Past the stale lookup's 5s timeout and its close signal.
     tokio::time::sleep(Duration::from_secs(6)).await;
-    fresh.send(ping(b"two")).await.unwrap();
+    fresh.send(ping(b"two")).await?;
     let reply = tokio::time::timeout(Duration::from_secs(2), fresh.next())
         .await
-        .expect("socket still open after the stale lookup ended")
-        .unwrap();
+        .context("socket still open after the stale lookup ended")?
+        .context("stream ended early")?;
     assert_eq!(reply.data, b"two");
     poller.abort();
     peer.abort();
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn closing_an_unbound_socket_ends_its_reader() {
+async fn closing_an_unbound_socket_ends_its_reader() -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
 
     let (manager, poller, peer) = tunnel_with_dns().await;
@@ -694,18 +718,20 @@ async fn closing_an_unbound_socket_ends_its_reader() {
         SocksAddr::any_ipv4(),
         SocksAddr::Domain("fail.test".into(), 53),
     );
-    udp.send(unresolvable).await.unwrap();
-    udp.close().await.unwrap();
+    udp.send(unresolvable).await?;
+    udp.close().await?;
     let end = tokio::time::timeout(Duration::from_secs(2), udp.next())
         .await
-        .expect("reader ended");
+        .context("reader ended")?;
     assert!(end.is_none());
     poller.abort();
     peer.abort();
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn a_dns_reply_with_another_id_is_ignored() {
+async fn a_dns_reply_with_another_id_is_ignored() -> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
 
     let (manager, poller, peer) = tunnel_with_dns().await;
@@ -715,21 +741,21 @@ async fn a_dns_reply_with_another_id_is_ignored() {
         SocksAddr::any_ipv4(),
         SocksAddr::Domain("spoof.test".into(), 53),
     );
-    udp.send(packet).await.unwrap();
+    udp.send(packet).await?;
     let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
         .await
-        .expect("echo from the real answer, not the forged 10.0.0.9")
-        .unwrap();
-    assert_eq!(
-        reply.src_addr,
-        SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
-    );
+        .context("echo from the real answer, not the forged 10.0.0.9")?
+        .context("stream ended early")?;
+    assert_eq!(reply.src_addr, SocksAddr::Ip("10.0.0.1:53".parse()?));
     poller.abort();
     peer.abort();
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
+async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns()
+-> anyhow::Result<()> {
     use futures::{SinkExt, StreamExt};
 
     let mut resolver = MockClashResolver::new();
@@ -744,14 +770,16 @@ async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
         SocksAddr::any_ipv4(),
         SocksAddr::Domain("echo.test".into(), 53),
     );
-    udp.send(packet).await.unwrap();
+    udp.send(packet).await?;
     let reply = tokio::time::timeout(Duration::from_secs(2), udp.next())
         .await
-        .expect("echo via the local resolver")
-        .unwrap();
+        .context("echo via the local resolver")?
+        .context("stream ended early")?;
     assert_eq!(reply.data, b"local");
     poller.abort();
     peer.abort();
+
+    Ok(())
 }
 
 #[tokio::test]

@@ -535,30 +535,36 @@ impl Defragger {
 }
 
 #[test]
-fn hy2_resp_parse() {
+fn hy2_resp_parse() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let mut src = BytesMut::from(&[0x00, 0x03, 0x61, 0x62, 0x63, 0x00][..]);
-    let msg = Hy2TcpCodec.decode(&mut src).unwrap().unwrap();
+    let msg = Hy2TcpCodec.decode(&mut src)?.context("incomplete frame")?;
     assert!(msg.status == 0);
     assert!(msg.msg == "abc");
 
     let mut src = BytesMut::from(&[0x01, 0x00, 0x00][..]);
-    let msg = Hy2TcpCodec.decode(&mut src).unwrap().unwrap();
+    let msg = Hy2TcpCodec.decode(&mut src)?.context("incomplete frame")?;
     assert!(msg.status == 0x1);
     assert!(msg.msg.is_empty());
+
+    Ok(())
 }
 
 #[test]
-fn test_decode_addr() {
+fn test_decode_addr() -> anyhow::Result<()> {
     let socket_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 80));
     let addr = SocksAddr::Ip(socket_addr);
     let addr_bytes = addr.to_string().into_bytes();
-    let decoded_addr = to_socksaddr(&addr_bytes).unwrap();
+    let decoded_addr = to_socksaddr(&addr_bytes)?;
     assert_eq!(addr, decoded_addr);
 
     let addr = SocksAddr::Domain("example.com".to_string(), 80);
     let addr_bytes = addr.to_string().into_bytes();
-    let decoded_addr = to_socksaddr(&addr_bytes).unwrap();
+    let decoded_addr = to_socksaddr(&addr_bytes)?;
     assert_eq!(addr, decoded_addr);
+
+    Ok(())
 }
 
 #[test]
@@ -596,7 +602,7 @@ fn udp_decode_oversized_addr_len_does_not_panic() {
 }
 
 #[test]
-fn tcp_req_codec_waits_for_partial_frame() {
+fn tcp_req_codec_waits_for_partial_frame() -> anyhow::Result<()> {
     // A truncated request (only the first byte of the 2-byte request-ID varint)
     // must yield Ok(None) so the framed reader waits for more bytes, rather
     // than erroring and dropping the stream.
@@ -605,8 +611,10 @@ fn tcp_req_codec_waits_for_partial_frame() {
     REQ_ID.encode(&mut req);
     // keep only the first byte of the (2-byte) request-id varint
     let mut partial = BytesMut::from(&req[..1]);
-    let out = Hy2TcpReqCodec.decode(&mut partial).unwrap();
+    let out = Hy2TcpReqCodec.decode(&mut partial)?;
     assert!(out.is_none(), "partial frame should decode to None");
+
+    Ok(())
 }
 
 /// Encode a Hy2 TCP request frame (as the client does) for decoder tests.
@@ -622,14 +630,17 @@ fn encode_tcp_req(addr: &str, padding_len: usize) -> BytesMut {
 }
 
 #[test]
-fn tcp_req_codec_decodes_full_frame() {
+fn tcp_req_codec_decodes_full_frame() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let mut buf = encode_tcp_req("example.com:443", 16);
     let req = Hy2TcpReqCodec
-        .decode(&mut buf)
-        .unwrap()
-        .expect("a full frame should decode");
+        .decode(&mut buf)?
+        .context("a full frame should decode")?;
     assert_eq!(req.addr, SocksAddr::Domain("example.com".into(), 443));
     assert!(buf.is_empty(), "the whole frame should be consumed");
+
+    Ok(())
 }
 
 #[test]
@@ -651,7 +662,9 @@ fn tcp_req_codec_rejects_oversized_lengths() {
 }
 
 #[test]
-fn tcp_resp_codec_waits_for_partial_frame() {
+fn tcp_resp_codec_waits_for_partial_frame() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let mut full = BytesMut::new();
     full.put_u8(0x00);
     VarInt::from_u32(2).encode(&mut full);
@@ -665,21 +678,20 @@ fn tcp_resp_codec_waits_for_partial_frame() {
     // buffer untouched.
     for cut in 0..frame_len {
         let mut partial = BytesMut::from(&full[..cut]);
-        assert!(
-            Hy2TcpCodec.decode(&mut partial).unwrap().is_none(),
-            "cut={cut}"
-        );
+        assert!(Hy2TcpCodec.decode(&mut partial)?.is_none(), "cut={cut}");
         assert_eq!(partial.len(), cut);
     }
 
-    let resp = Hy2TcpCodec.decode(&mut full).unwrap().unwrap();
+    let resp = Hy2TcpCodec.decode(&mut full)?.context("incomplete frame")?;
     assert_eq!(resp.status, 0x00);
     assert_eq!(resp.msg, "ok");
     assert_eq!(&full[..], b"payload", "trailing payload must stay buffered");
+
+    Ok(())
 }
 
 #[test]
-fn tcp_resp_codec_rejects_oversized_lengths() {
+fn tcp_resp_codec_rejects_oversized_lengths() -> anyhow::Result<()> {
     let mut buf = BytesMut::new();
     buf.put_u8(0x00);
     VarInt::from_u32(1_000_000).encode(&mut buf);
@@ -694,34 +706,40 @@ fn tcp_resp_codec_rejects_oversized_lengths() {
     // 8-byte varints must not wrap to a small length on 32-bit targets.
     let mut buf = BytesMut::new();
     buf.put_u8(0x00);
-    VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
+    VarInt::from_u64(1 << 32)?.encode(&mut buf);
     VarInt::from_u32(0).encode(&mut buf);
     assert!(Hy2TcpCodec.decode(&mut buf).is_err());
 
     let mut buf = BytesMut::new();
     buf.put_u8(0x00);
     VarInt::from_u32(0).encode(&mut buf);
-    VarInt::from_u64(1 << 32).unwrap().encode(&mut buf);
+    VarInt::from_u64(1 << 32)?.encode(&mut buf);
     assert!(Hy2TcpCodec.decode(&mut buf).is_err());
+
+    Ok(())
 }
 
 #[test]
-fn tcp_resp_encode_decode_roundtrip() {
+fn tcp_resp_encode_decode_roundtrip() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let mut buf = BytesMut::new();
-    Hy2TcpRespEncoder
-        .encode(Hy2TcpResp::ok(), &mut buf)
-        .unwrap();
-    let resp = Hy2TcpCodec.decode(&mut buf).unwrap().unwrap();
+    Hy2TcpRespEncoder.encode(Hy2TcpResp::ok(), &mut buf)?;
+    let resp = Hy2TcpCodec.decode(&mut buf)?.context("incomplete frame")?;
     assert_eq!(resp.status, 0x00);
     assert!(resp.msg.is_empty());
+
+    Ok(())
 }
 
 #[test]
-fn hy2_udp_packet_rejects_overlong_domain() {
+fn hy2_udp_packet_rejects_overlong_domain() -> anyhow::Result<()> {
     let host = "a".repeat(300);
     assert!(to_socksaddr(format!("{host}:443").as_bytes()).is_err());
     assert_eq!(
-        to_socksaddr(b"example.com:443").unwrap(),
+        to_socksaddr(b"example.com:443")?,
         SocksAddr::Domain("example.com".into(), 443)
     );
+
+    Ok(())
 }

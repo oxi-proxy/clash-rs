@@ -1138,7 +1138,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proxy_health_alive() {
+    async fn test_proxy_health_alive() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         initialize();
 
         let server = MockServer::start();
@@ -1169,8 +1171,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let (delay, _) = manager
             .url_test(mock_handler.clone(), &server.url("/warm"), None)
-            .await
-            .unwrap();
+            .await?;
         assert!(delay >= Duration::from_millis(1));
         warm.assert_calls(2);
         manager
@@ -1180,7 +1181,7 @@ mod tests {
         manager
             .url_test(mock_handler.clone(), &url, None)
             .await
-            .expect("test failed");
+            .context("test failed")?;
 
         assert!(manager.alive(&mock_handler).await);
         assert!(
@@ -1198,7 +1199,7 @@ mod tests {
             manager
                 .url_test(mock_handler.clone(), &url, None)
                 .await
-                .expect("test failed");
+                .context("test failed")?;
         }
 
         assert!(manager.alive(&mock_handler).await);
@@ -1209,6 +1210,8 @@ mod tests {
                 .is_some_and(|x| x.as_nanos() > 0)
         );
         assert_eq!(manager.delay_history(&mock_handler).await.len(), 10);
+
+        Ok(())
     }
 
     #[tokio::test]

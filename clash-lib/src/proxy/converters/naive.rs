@@ -170,13 +170,15 @@ impl TryFrom<&OutboundNaive> for Handler {
 mod tests {
     use super::*;
     use crate::config::internal::proxy::OutboundProxyProtocol;
+    use anyhow::Context as _;
 
     fn config(extra: &str) -> OutboundNaive {
         let yaml = format!(
             "type: naive\nname: test\nserver: localhost\nport: 8443\nusername: \
              synthetic-user\npassword: synthetic-secret\n{extra}"
         );
-        let parsed: OutboundProxyProtocol = serde_yaml::from_str(&yaml).unwrap();
+        let parsed: OutboundProxyProtocol =
+            tokio_test::assert_ok!(serde_yaml::from_str(&yaml));
         assert_eq!(*parsed.name(), "test");
         assert_eq!(parsed.to_string(), "Naive");
         let OutboundProxyProtocol::Naive(config) = parsed else {
@@ -186,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn naive_config_validation() {
+    fn naive_config_validation() -> anyhow::Result<()> {
         assert!(Handler::try_from(config("")).is_ok());
         for extra in [
             "concurrency: 0",
@@ -199,8 +201,10 @@ mod tests {
         ] {
             assert!(Handler::try_from(config(extra)).is_err(), "{extra}");
         }
-        let handler = Handler::try_from(config("")).unwrap();
+        let handler = Handler::try_from(config(""))?;
         assert!(!format!("{handler:?}").contains("synthetic-secret"));
+
+        Ok(())
     }
 
     #[test]
@@ -214,14 +218,16 @@ mod tests {
     }
 
     #[test]
-    fn naive_server_name_is_the_bare_host_for_dns() {
+    fn naive_server_name_is_the_bare_host_for_dns() -> anyhow::Result<()> {
         use crate::proxy::OutboundHandler;
 
-        let handler = Handler::try_from(config("")).unwrap();
+        let handler = Handler::try_from(config(""))?;
         // The enhanced resolver matches this name against DNS queries to
         // keep proxy servers out of the fake-IP pool; a port or IPv6
         // brackets here would make that match fail.
         assert_eq!(handler.server_name(), Some("localhost"));
+
+        Ok(())
     }
 
     #[test]
@@ -243,18 +249,20 @@ mod tests {
     }
 
     #[test]
-    fn naive_bare_library_name_uses_system_search_path() {
+    fn naive_bare_library_name_uses_system_search_path() -> anyhow::Result<()> {
         let mut config = config("ca-cert: cert.pem\ncronet-lib-path: libcronet.so");
         config.resolve_paths(Path::new("config-root"));
         assert_eq!(
-            Path::new(config.ca_cert.as_ref().unwrap()),
+            Path::new(config.ca_cert.as_ref().context("missing config.ca_cert")?),
             Path::new("config-root/cert.pem")
         );
         assert_eq!(config.cronet_lib_path.as_deref(), Some("libcronet.so"));
+
+        Ok(())
     }
 
     #[test]
-    fn naive_explicit_library_paths() {
+    fn naive_explicit_library_paths() -> anyhow::Result<()> {
         let cwd = std::env::temp_dir();
         let absolute = cwd.join("other/libcronet.so");
         let mut proxy = config("");
@@ -263,14 +271,21 @@ mod tests {
             "lib/cronet.dll",
             #[cfg(windows)]
             r"lib\cronet.dll",
-            absolute.to_str().unwrap(),
+            absolute.to_str().context("path is not UTF-8")?,
         ] {
             proxy.cronet_lib_path = Some(path.into());
             proxy.resolve_paths(&cwd);
             assert_eq!(
-                Path::new(proxy.cronet_lib_path.as_ref().unwrap()),
+                Path::new(
+                    proxy
+                        .cronet_lib_path
+                        .as_ref()
+                        .context("missing proxy.cronet_lib_path")?
+                ),
                 cwd.join(path)
             );
         }
+
+        Ok(())
     }
 }

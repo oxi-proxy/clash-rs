@@ -113,7 +113,9 @@ mod tests {
     use bytes::{Buf, BufMut, BytesMut};
 
     #[test]
-    fn test_create_auth_id() {
+    fn test_create_auth_id() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let mut buf = BytesMut::new();
         buf.put_u64_ne(0);
 
@@ -131,14 +133,14 @@ mod tests {
             cmd_key,
             KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY,
         );
-        let pk: [u8; 16] = pk[..16].try_into().unwrap(); // That's wired
-        let cipher = aes::Aes128::new_from_slice(&pk).expect("valid key");
+        let pk: [u8; 16] = pk[..16].try_into()?; // That's wired
+        let cipher = aes::Aes128::new_from_slice(&pk).context("valid key")?;
         let mut block = [0u8; 16];
         buf.copy_to_slice(&mut block);
         let mut block_arr = aes::cipher::Block::<aes::Aes128>::default();
         block_arr.copy_from_slice(&block);
         cipher.encrypt_block(&mut block_arr);
-        let block: [u8; 16] = block_arr.as_slice()[..16].try_into().unwrap();
+        let block: [u8; 16] = block_arr.as_slice()[..16].try_into()?;
         assert_eq!(
             block.to_vec(),
             vec![
@@ -146,10 +148,12 @@ mod tests {
                 79
             ]
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_seal_vmess_header() {
+    fn test_seal_vmess_header() -> anyhow::Result<()> {
         let key = "1234567890123456".as_bytes();
         let auth_id = [0u8; 16];
         let connection_nonce = [0u8; 8];
@@ -173,8 +177,7 @@ mod tests {
             payload_header_length_aead_nonce,
             (data.len() as u16).to_be_bytes().as_ref(),
             Some(auth_id.as_ref()),
-        )
-        .unwrap();
+        )?;
 
         let payload_header_aead_key = &kdf::vmess_kdf_3_one_shot(
             key,
@@ -194,8 +197,7 @@ mod tests {
             payload_header_aead_nonce,
             &data,
             Some(auth_id.as_ref()),
-        )
-        .unwrap();
+        )?;
 
         let mut out = BytesMut::new();
         out.put_slice(&auth_id[..]);
@@ -213,5 +215,7 @@ mod tests {
                 17, 191, 39, 197, 163, 246
             ]
         );
+
+        Ok(())
     }
 }

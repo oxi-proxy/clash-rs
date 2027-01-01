@@ -653,6 +653,7 @@ impl SelectorControl for Handler {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{sync::Arc, time::Duration};
 
     use crate::{
@@ -665,6 +666,12 @@ mod tests {
         },
         session::Session,
     };
+
+    async fn active_proxy(
+        handler: &super::Handler,
+    ) -> anyhow::Result<AnyOutboundHandler> {
+        handler.get_active_proxy().await.context("no active proxy")
+    }
 
     #[tokio::test]
     async fn test_empty_provider_returns_none_active_proxy() {
@@ -688,7 +695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tolerance_and_liveness_select_proxy() {
+    async fn test_tolerance_and_liveness_select_proxy() -> anyhow::Result<()> {
         let proxies: Vec<AnyOutboundHandler> = vec![
             Arc::new(NoopOutboundHandler { name: "a".into() }),
             Arc::new(NoopOutboundHandler { name: "b".into() }),
@@ -717,33 +724,35 @@ mod tests {
             proxy_health.clone(),
         );
 
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
 
         proxy_health
             .report_delay(&proxies[0], true, Duration::from_millis(40))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
 
         proxy_health
             .report_delay(&proxies[0], true, Duration::from_millis(20))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         proxy_health
             .report_delay(&proxies[0], false, Duration::from_millis(20))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
 
         proxy_health
             .report_delay(&proxies[1], false, Duration::from_millis(50))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
+
+        Ok(())
     }
 
     /// A provider refresh that reorders proxies must keep the current node
     /// while it is within tolerance.
     #[tokio::test]
-    async fn test_current_node_survives_reorder() {
+    async fn test_current_node_survives_reorder() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let proxies: Vec<AnyOutboundHandler> = vec![
@@ -785,22 +794,24 @@ mod tests {
             None,
             proxy_health.clone(),
         );
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // b becomes faster, but not by more than the tolerance: keep a.
         proxy_health
             .report_delay(&proxies[1], true, Duration::from_millis(40))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // A refresh reorders the proxies to c, b, a. The current node is still
         // a; an index-based selection would now point at c and switch to b.
         reversed.store(true, Ordering::Relaxed);
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_force_fastest_ignores_tolerance() {
+    async fn test_force_fastest_ignores_tolerance() -> anyhow::Result<()> {
         let proxies: Vec<AnyOutboundHandler> = vec![
             Arc::new(NoopOutboundHandler { name: "a".into() }),
             Arc::new(NoopOutboundHandler { name: "b".into() }),
@@ -831,21 +842,23 @@ mod tests {
         );
 
         // Initially select a (lowest latency)
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // b becomes 95ms (diff 5ms < tolerance 50ms, normal: no switch)
         proxy_health
             .report_delay(&proxies[1], true, Duration::from_millis(95))
             .await;
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // Manual healthcheck triggers force switch -> choose b (now fastest)
         handler.force_fastest();
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_manual_lock_by_name_and_unlock() {
+    async fn test_manual_lock_by_name_and_unlock() -> anyhow::Result<()> {
         use crate::proxy::group::selector::SelectorControl;
 
         let proxies: Vec<AnyOutboundHandler> = vec![
@@ -878,7 +891,7 @@ mod tests {
         );
 
         // Initially b is chosen
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
 
         // A panic while the lock is held must not disable the manual choice.
         let poisoned =
@@ -889,20 +902,22 @@ mod tests {
         assert!(poisoned.is_err() && handler.manual_lock.is_poisoned());
 
         // Manually lock to "a"
-        handler.select("a").await.unwrap();
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        handler.select("a").await?;
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // force_fastest() should NOT clear manual_lock
         handler.force_fastest();
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // Unlock by selecting empty string or "auto"
-        handler.select("").await.unwrap();
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        handler.select("").await?;
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_circuit_breaker_bypasses_failing_node() {
+    async fn test_circuit_breaker_bypasses_failing_node() -> anyhow::Result<()> {
         let proxies: Vec<AnyOutboundHandler> = vec![
             Arc::new(NoopOutboundHandler { name: "a".into() }),
             Arc::new(NoopOutboundHandler { name: "b".into() }),
@@ -934,7 +949,7 @@ mod tests {
         );
 
         // Initially "a" is chosen because it has lower delay
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
         assert!(!handler.is_tripped("a"));
 
         // The members refuse all connections.
@@ -948,18 +963,18 @@ mod tests {
         // yet
         connect().await;
         assert!(!handler.is_tripped("a"));
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         connect().await;
         assert!(!handler.is_tripped("a"));
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
 
         // 3rd failure trips the circuit breaker on "a"
         connect().await;
         assert!(handler.is_tripped("a"));
 
         // Now "a" is tripped, so fastest() bypasses "a" and selects "b"!
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(active_proxy(&handler).await?.name(), "b");
 
         // If "b" also trips, circuit breaker falls back gracefully to fastest
         // available node
@@ -975,6 +990,8 @@ mod tests {
         // failures
         handler.record_success("a");
         assert!(!handler.is_tripped("a"));
-        assert_eq!(handler.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(active_proxy(&handler).await?.name(), "a");
+
+        Ok(())
     }
 }

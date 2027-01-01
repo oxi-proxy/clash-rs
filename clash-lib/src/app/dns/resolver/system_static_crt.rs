@@ -121,9 +121,11 @@ mod tests {
     use crate::app::dns::{ClashResolver, SystemResolver};
 
     #[tokio::test]
-    async fn test_system_resolver_default_config() {
-        let resolver = SystemResolver::new(false).unwrap();
-        let response = resolver.resolve("www.google.com", false).await.unwrap();
+    async fn test_system_resolver_default_config() -> anyhow::Result<()> {
+        let resolver = SystemResolver::new(false)?;
+        let response = resolver.resolve("www.google.com", false).await?;
         assert!(response.is_some());
+
+        Ok(())
     }
 }

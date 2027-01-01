@@ -75,6 +75,8 @@ mod tests {
     #[test]
     #[tracing_test::traced_test]
     fn bind_ipv6_socket_to_interface() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let iface: OutboundInterface = NetworkInterface::show()?
             .into_iter()
             .find(|iface| {
@@ -83,7 +85,7 @@ mod tests {
                     .iter()
                     .any(|addr| addr.ip() == Ipv6Addr::LOCALHOST)
             })
-            .expect("IPv6 loopback interface")
+            .context("IPv6 loopback interface")?
             .into();
         for only_v6 in [true, false] {
             let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;

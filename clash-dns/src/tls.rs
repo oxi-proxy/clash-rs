@@ -22,12 +22,10 @@ pub fn global_root_store() -> Arc<RootCertStore> {
 pub struct DummyTlsVerifier(Arc<WebPkiServerVerifier>);
 
 impl DummyTlsVerifier {
-    pub fn new() -> Self {
-        Self(
-            WebPkiServerVerifier::builder(global_root_store())
-                .build()
-                .unwrap(),
-        )
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self(
+            WebPkiServerVerifier::builder(global_root_store()).build()?,
+        ))
     }
 }
 

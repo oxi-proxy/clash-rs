@@ -218,13 +218,16 @@ pub fn valid_and_split_domain(domain: &str) -> (Option<Vec<&str>>, bool) {
 #[cfg(test)]
 mod tests {
     use std::{net::Ipv4Addr, sync::Arc};
+    use tokio_test::assert_ok;
 
     use crate::common::trie::StringTrie;
 
     static LOCAL_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 
     #[test]
-    fn test_basic() {
+    fn test_basic() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let mut tree = StringTrie::new();
 
         let domains = vec!["example.com", "google.com", "localhost"];
@@ -233,12 +236,14 @@ mod tests {
             tree.insert(d, Arc::new(LOCAL_IP));
         }
 
-        let node = tree.search("example.com").expect("should be not nil");
-        assert_eq!(node.data.as_ref().expect("data nil").as_ref(), &LOCAL_IP);
+        let node = tree.search("example.com").context("should be not nil")?;
+        assert_eq!(node.data.as_ref().context("data nil")?.as_ref(), &LOCAL_IP);
         assert!(!tree.insert("", Arc::new(LOCAL_IP)));
         assert!(tree.search("").is_none());
         assert!(tree.search("localhost").is_some());
         assert!(tree.search("www.google.com").is_none());
+
+        Ok(())
     }
 
     #[test]
@@ -287,7 +292,12 @@ mod tests {
         }
 
         let assert_fn = |k: &str| -> Arc<usize> {
-            tree.search(k).unwrap().data.clone().unwrap()
+            assert_ok!(
+                assert_ok!(tree.search(k).ok_or("missing trie entry"))
+                    .data
+                    .clone()
+                    .ok_or("missing trie entry")
+            )
         };
 
         assert_eq!(assert_fn("test.dev"), Arc::new(0));

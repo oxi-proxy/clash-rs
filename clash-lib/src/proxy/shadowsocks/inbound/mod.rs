@@ -376,7 +376,7 @@ mod tests {
     const VALID_KEY: &str = "3SYJ/f8nmVuzKvKglykRQDSgg10e/ADilkdRWrrY9HU=";
 
     fn addr() -> std::net::SocketAddr {
-        "127.0.0.1:8080".parse().unwrap()
+        tokio_test::assert_ok!("127.0.0.1:8080".parse())
     }
 
     #[test]

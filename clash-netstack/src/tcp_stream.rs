@@ -187,16 +187,17 @@ mod tests {
     use crate::tcp_listener::TcpStreamHandle;
     use futures::{FutureExt, task::noop_waker_ref};
     use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio_test::assert_ok;
 
     fn build_stream() -> (TcpStream, Arc<StackKick>) {
         let kick = Arc::new(StackKick::default());
         (
             TcpStream {
-                local_addr: "127.0.0.1:12345".parse().unwrap(),
-                remote_addr: "127.0.0.1:80".parse().unwrap(),
+                local_addr: assert_ok!("127.0.0.1:12345".parse()),
+                remote_addr: assert_ok!("127.0.0.1:80".parse()),
                 handle: Arc::new(TcpStreamHandle::new(
-                    "127.0.0.1:12345".parse().unwrap(),
-                    "127.0.0.1:80".parse().unwrap(),
+                    assert_ok!("127.0.0.1:12345".parse()),
+                    assert_ok!("127.0.0.1:80".parse()),
                     crate::tcp_listener::DEFAULT_TCP_BUFFER_SIZE,
                 )),
                 stack_kick: kick.clone(),
@@ -269,7 +270,7 @@ mod tests {
                     Poll::Pending => std::hint::spin_loop(),
                 }
             }
-            producer.join().unwrap();
+            assert_ok!(producer.join());
             assert_eq!(got, 1, "tail byte lost before EOF");
         }
     }

@@ -247,6 +247,7 @@ pub async fn zero_copy_bidirectional(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
+    use tokio_test::assert_ok;
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -267,14 +268,14 @@ mod tests {
     }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-        let (s, _) = l.accept().await.unwrap();
+        let l = assert_ok!(TcpListener::bind("127.0.0.1:0").await);
+        let c = assert_ok!(TcpStream::connect(assert_ok!(l.local_addr())).await);
+        let (s, _) = assert_ok!(l.accept().await);
         (c, s)
     }
 
     #[tokio::test]
-    async fn splice_counts_both_directions_on_error() {
+    async fn splice_counts_both_directions_on_error() -> anyhow::Result<()> {
         let (mut client, mut a) = tcp_pair().await;
         let (mut b, server) = tcp_pair().await;
         let tracker = tracker();
@@ -292,27 +293,29 @@ mod tests {
         });
 
         let mut server = server;
-        client.write_all(b"hello").await.unwrap();
+        client.write_all(b"hello").await?;
         let mut buf = [0u8; 5];
-        server.read_exact(&mut buf).await.unwrap();
-        server.write_all(b"goodbye").await.unwrap();
+        server.read_exact(&mut buf).await?;
+        server.write_all(b"goodbye").await?;
         let mut buf = [0u8; 7];
-        client.read_exact(&mut buf).await.unwrap();
+        client.read_exact(&mut buf).await?;
         // RST from the remote
-        server.set_zero_linger().unwrap();
+        server.set_zero_linger()?;
         drop(server);
 
-        let err = copy.await.unwrap().unwrap_err();
+        let err = tokio_test::assert_err!(copy.await?);
         assert!(
             matches!(err, CopyBidirectionalError::RightClosed(_)),
             "{err}"
         );
         assert_eq!(info.upload_total.load(Ordering::Relaxed), 5);
         assert_eq!(info.download_total.load(Ordering::Relaxed), 7);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn splice_closes_after_idle_timeout() {
+    async fn splice_closes_after_idle_timeout() -> anyhow::Result<()> {
         let (mut client, mut a) = tcp_pair().await;
         let (mut b, mut server) = tcp_pair().await;
         let start = tokio::time::Instant::now();
@@ -324,13 +327,14 @@ mod tests {
             Duration::from_secs(10),
             &tracker(),
         )
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(res, (0, 0));
         assert!(start.elapsed() >= DEFAULT_IDLE_TIMEOUT);
 
         let mut buf = [0u8; 1];
-        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
-        assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(client.read(&mut buf).await?, 0);
+        assert_eq!(server.read(&mut buf).await?, 0);
+
+        Ok(())
     }
 }

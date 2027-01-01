@@ -1,10 +1,12 @@
 #![cfg(test)]
 #![allow(unused_imports)]
 
+use anyhow::Context as _;
 use clash_lib::{Config, Options};
 use common::{ClashInstance, Socks5UdpSession, start_clash, wait_port_ready};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_test::assert_ok;
 
 mod common;
 
@@ -12,7 +14,7 @@ mod common;
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 /// Test Shadowsocks inbound and outbound functionality
-async fn integration_test() {
+async fn integration_test() -> anyhow::Result<()> {
     let wd_server =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/server");
     let wd_client =
@@ -32,25 +34,29 @@ async fn integration_test() {
     );
 
     std::thread::spawn(move || {
-        start_clash(Options {
-            config: Config::File(server_config.to_string_lossy().to_string()),
-            cwd: Some(wd_server.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
-            config_path: None,
-        })
-        .expect("Failed to start server");
+        assert_ok!(
+            start_clash(Options {
+                config: Config::File(server_config.to_string_lossy().to_string()),
+                cwd: Some(wd_server.to_string_lossy().to_string()),
+                rt: None,
+                log_file: None,
+                config_path: None,
+            }),
+            "Failed to start server"
+        );
     });
 
     std::thread::spawn(move || {
-        start_clash(Options {
-            config: Config::File(client_config.to_string_lossy().to_string()),
-            cwd: Some(wd_client.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
-            config_path: None,
-        })
-        .expect("Failed to start client");
+        assert_ok!(
+            start_clash(Options {
+                config: Config::File(client_config.to_string_lossy().to_string()),
+                cwd: Some(wd_client.to_string_lossy().to_string()),
+                rt: None,
+                log_file: None,
+                config_path: None,
+            }),
+            "Failed to start client"
+        );
     });
 
     let mock_server = httpmock::MockServer::start();
@@ -65,7 +71,7 @@ async fn integration_test() {
         .get(mock_server.url("/"))
         .send()
         .await
-        .expect("Failed to execute HTTP request");
+        .context("Failed to execute HTTP request")?;
 
     assert!(
         response.status().is_success(),
@@ -73,7 +79,10 @@ async fn integration_test() {
         response.status()
     );
 
-    let body_str = response.text().await.expect("Failed to read response body");
+    let body_str = response
+        .text()
+        .await
+        .context("Failed to read response body")?;
 
     assert_eq!(mock.calls(), 1, "Mock server was not hit exactly once");
     assert_eq!(
@@ -81,21 +90,21 @@ async fn integration_test() {
         "Unexpected response from mock server"
     );
 
-    wait_port_ready(8899).expect("Proxy port is not ready");
+    wait_port_ready(8899).context("Proxy port is not ready")?;
 
     let proxy = reqwest::Proxy::all("socks5://127.0.0.1:8899")
-        .expect("Failed to create proxy");
+        .context("Failed to create proxy")?;
 
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .build()
-        .expect("Failed to build client with proxy");
+        .context("Failed to build client with proxy")?;
 
     let response = client
         .get(mock_server.url("/"))
         .send()
         .await
-        .expect("Failed to send request through proxy");
+        .context("Failed to send request through proxy")?;
 
     assert!(
         response.status().is_success(),
@@ -103,19 +112,24 @@ async fn integration_test() {
         response.status()
     );
 
-    let body_str = response.text().await.expect("Failed to read response body");
+    let body_str = response
+        .text()
+        .await
+        .context("Failed to read response body")?;
 
     assert_eq!(mock.calls(), 2, "Mock server was not hit exactly twice");
     assert_eq!(
         body_str, "Mock response for testing",
         "Unexpected response from mock server"
     );
+
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 /// Test AnyTLS inbound and outbound functionality (ephemeral self-signed cert)
-async fn integration_test_anytls() {
+async fn integration_test_anytls() -> anyhow::Result<()> {
     let wd_server =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/server");
     let wd_client =
@@ -146,7 +160,7 @@ async fn integration_test_anytls() {
         },
         vec![8902, 9092],
     )
-    .expect("Failed to start AnyTLS server");
+    .context("Failed to start AnyTLS server")?;
 
     let _client = ClashInstance::start(
         Options {
@@ -158,7 +172,7 @@ async fn integration_test_anytls() {
         },
         vec![8998, 9095],
     )
-    .expect("Failed to start AnyTLS client");
+    .context("Failed to start AnyTLS client")?;
 
     let mock_server = httpmock::MockServer::start();
     let mock = mock_server.mock(|when, then| {
@@ -167,18 +181,18 @@ async fn integration_test_anytls() {
     });
 
     let proxy = reqwest::Proxy::all("socks5://127.0.0.1:8998")
-        .expect("Failed to create proxy");
+        .context("Failed to create proxy")?;
 
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .build()
-        .expect("Failed to build client with proxy");
+        .context("Failed to build client with proxy")?;
 
     let response = client
         .get(mock_server.url("/"))
         .send()
         .await
-        .expect("Failed to send request through AnyTLS proxy");
+        .context("Failed to send request through AnyTLS proxy")?;
 
     assert!(
         response.status().is_success(),
@@ -186,20 +200,25 @@ async fn integration_test_anytls() {
         response.status()
     );
 
-    let body_str = response.text().await.expect("Failed to read response body");
+    let body_str = response
+        .text()
+        .await
+        .context("Failed to read response body")?;
 
     assert_eq!(mock.calls(), 1, "Mock server was not hit exactly once");
     assert_eq!(
         body_str, "Mock response for AnyTLS testing",
         "Unexpected response from AnyTLS proxy"
     );
+
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 /// Test AnyTLS UDP-over-TCP v2: send a UDP datagram through SOCKS5 UDP
 /// ASSOCIATE → AnyTLS inbound → echo server, verify round-trip payload.
-async fn integration_test_anytls_udp() {
+async fn integration_test_anytls_udp() -> anyhow::Result<()> {
     use std::net::SocketAddr;
     use tokio::net::UdpSocket;
 
@@ -212,13 +231,13 @@ async fn integration_test_anytls_udp() {
 
     // ── UDP echo server
     // ───────────────────────────────────────────────────────
-    let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr: SocketAddr = echo_sock.local_addr().unwrap();
+    let echo_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    let echo_addr: SocketAddr = echo_sock.local_addr()?;
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         // echo one packet then exit
-        let (n, peer) = echo_sock.recv_from(&mut buf).await.unwrap();
-        echo_sock.send_to(&buf[..n], peer).await.unwrap();
+        let (n, peer) = assert_ok!(echo_sock.recv_from(&mut buf).await);
+        assert_ok!(echo_sock.send_to(&buf[..n], peer).await);
     });
 
     // ── Start clash server and client
@@ -235,7 +254,7 @@ async fn integration_test_anytls_udp() {
         },
         vec![8902, 9092],
     )
-    .expect("Failed to start AnyTLS server");
+    .context("Failed to start AnyTLS server")?;
 
     let _client = ClashInstance::start(
         Options {
@@ -247,28 +266,25 @@ async fn integration_test_anytls_udp() {
         },
         vec![8998, 9095],
     )
-    .expect("Failed to start AnyTLS client");
+    .context("Failed to start AnyTLS client")?;
 
     // ── SOCKS5 UDP ASSOCIATE handshake
     // ────────────────────────────────────────
-    let mut tcp = tokio::net::TcpStream::connect("127.0.0.1:8998")
-        .await
-        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect("127.0.0.1:8998").await?;
 
     // Auth negotiation: VER=5, NMETHODS=1, METHOD=0 (no auth)
-    tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    tcp.write_all(&[0x05, 0x01, 0x00]).await?;
     let mut resp = [0u8; 2];
-    tcp.read_exact(&mut resp).await.unwrap();
+    tcp.read_exact(&mut resp).await?;
     assert_eq!(resp, [0x05, 0x00], "SOCKS5 auth failed");
 
     // UDP ASSOCIATE request: VER=5, CMD=3, RSV=0, ATYP=1, ADDR=0.0.0.0, PORT=0
     tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-        .await
-        .unwrap();
+        .await?;
 
     // Server reply: VER=5, REP=0, RSV=0, then bound addr/port for relay
     let mut hdr = [0u8; 4];
-    tcp.read_exact(&mut hdr).await.unwrap();
+    tcp.read_exact(&mut hdr).await?;
     assert_eq!(hdr[1], 0x00, "SOCKS5 UDP ASSOCIATE rejected");
     let atyp = hdr[3];
 
@@ -276,8 +292,8 @@ async fn integration_test_anytls_udp() {
         0x01 => {
             let mut ip = [0u8; 4];
             let mut port = [0u8; 2];
-            tcp.read_exact(&mut ip).await.unwrap();
-            tcp.read_exact(&mut port).await.unwrap();
+            tcp.read_exact(&mut ip).await?;
+            tcp.read_exact(&mut port).await?;
             (std::net::Ipv4Addr::from(ip), u16::from_be_bytes(port)).into()
         }
         _ => panic!("unexpected ATYP {atyp} in UDP ASSOCIATE reply"),
@@ -299,8 +315,8 @@ async fn integration_test_anytls_udp() {
     dgram.extend_from_slice(&echo_port);
     dgram.extend_from_slice(payload);
 
-    let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    client_sock.send_to(&dgram, relay_addr).await.unwrap();
+    let client_sock = UdpSocket::bind("127.0.0.1:0").await?;
+    client_sock.send_to(&dgram, relay_addr).await?;
 
     // ── Receive the echoed datagram
     // ───────────────────────────────────────────
@@ -310,12 +326,13 @@ async fn integration_test_anytls_udp() {
         client_sock.recv_from(&mut recv_buf),
     )
     .await
-    .expect("UDP echo timed out")
-    .unwrap();
+    .context("UDP echo timed out")??;
 
     // Strip 10-byte SOCKS5 UDP header (RSV+FRAG+ATYP+IPv4+PORT)
     let echoed = &recv_buf[10..n];
     assert_eq!(echoed, payload, "UDP payload mismatch through AnyTLS");
+
+    Ok(())
 }
 
 // ── Direct UDP tests
@@ -326,22 +343,27 @@ fn start_direct_udp_clash() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
     let config = wd.join("direct_udp.yaml");
     std::thread::spawn(move || {
-        start_clash(Options {
-            config: Config::File(config.to_string_lossy().to_string()),
-            cwd: Some(wd.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
-            config_path: None,
-        })
-        .expect("Failed to start direct-UDP clash instance");
+        assert_ok!(
+            start_clash(Options {
+                config: Config::File(config.to_string_lossy().to_string()),
+                cwd: Some(wd.to_string_lossy().to_string()),
+                rt: None,
+                log_file: None,
+                config_path: None,
+            }),
+            "Failed to start direct-UDP clash instance"
+        );
     });
-    wait_port_ready(19901).expect("direct-UDP clash port 19901 not ready");
+    assert_ok!(
+        wait_port_ready(19901),
+        "direct-UDP clash port 19901 not ready"
+    );
 }
 
 /// Spin up a loopback UDP echo server; returns its port.
 async fn spawn_echo_server() -> u16 {
-    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let port = sock.local_addr().unwrap().port();
+    let sock = assert_ok!(tokio::net::UdpSocket::bind("127.0.0.1:0").await);
+    let port = assert_ok!(sock.local_addr()).port();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
         loop {
@@ -358,25 +380,25 @@ async fn spawn_echo_server() -> u16 {
 /// each response must carry the correct server as its SOCKS5 src address.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn integration_test_udp_multi_dest_1_to_n() {
+async fn integration_test_udp_multi_dest_1_to_n() -> anyhow::Result<()> {
     start_direct_udp_clash();
 
     let port_a = spawn_echo_server().await;
     let port_b = spawn_echo_server().await;
-    let client = Socks5UdpSession::connect(19901).await;
+    let client = Socks5UdpSession::connect(19901).await?;
 
     let ip = [127u8, 0, 0, 1];
-    client.send_ipv4(b"to-a", ip, port_a).await;
-    client.send_ipv4(b"to-b", ip, port_b).await;
+    client.send_ipv4(b"to-a", ip, port_a).await?;
+    client.send_ipv4(b"to-b", ip, port_b).await?;
 
     let timeout = std::time::Duration::from_secs(5);
 
     let (data1, src1) = tokio::time::timeout(timeout, client.recv())
         .await
-        .expect("timed out waiting for first UDP response");
+        .context("timed out waiting for first UDP response")??;
     let (data2, src2) = tokio::time::timeout(timeout, client.recv())
         .await
-        .expect("timed out waiting for second UDP response");
+        .context("timed out waiting for second UDP response")??;
 
     let expected_a = format!("127.0.0.1:{port_a}");
     let expected_b = format!("127.0.0.1:{port_b}");
@@ -406,6 +428,8 @@ async fn integration_test_udp_multi_dest_1_to_n() {
             assert_eq!(*data, b"to-b", "payload mismatch for echo server B");
         }
     }
+
+    Ok(())
 }
 
 /// Two independent SOCKS5 UDP clients send to the same echo server.
@@ -414,28 +438,30 @@ async fn integration_test_udp_multi_dest_1_to_n() {
 /// property.
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn integration_test_udp_session_isolation() {
+async fn integration_test_udp_session_isolation() -> anyhow::Result<()> {
     start_direct_udp_clash();
 
     let echo_port = spawn_echo_server().await;
-    let client_a = Socks5UdpSession::connect(19901).await;
-    let client_b = Socks5UdpSession::connect(19901).await;
+    let client_a = Socks5UdpSession::connect(19901).await?;
+    let client_b = Socks5UdpSession::connect(19901).await?;
 
     let ip = [127u8, 0, 0, 1];
-    client_a.send_ipv4(b"from-A", ip, echo_port).await;
-    client_b.send_ipv4(b"from-B", ip, echo_port).await;
+    client_a.send_ipv4(b"from-A", ip, echo_port).await?;
+    client_b.send_ipv4(b"from-B", ip, echo_port).await?;
 
     let timeout = std::time::Duration::from_secs(5);
 
     let (data_a, _) = tokio::time::timeout(timeout, client_a.recv())
         .await
-        .expect("client A timed out");
+        .context("client A timed out")??;
     let (data_b, _) = tokio::time::timeout(timeout, client_b.recv())
         .await
-        .expect("client B timed out");
+        .context("client B timed out")??;
 
     assert_eq!(data_a, b"from-A", "client A received wrong payload");
     assert_eq!(data_b, b"from-B", "client B received wrong payload");
+
+    Ok(())
 }
 
 /// `ws://` through the HTTP proxy: after `101` the connection is a tunnel.

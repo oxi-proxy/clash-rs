@@ -12578,6 +12578,7 @@ dependencies = [
 name = "watfaq-netstack"
 version = "0.5.1"
 dependencies = [
+ "anyhow",
  "bytes",
  "env_logger",
  "etherparse 0.21.2",
@@ -12591,6 +12592,7 @@ dependencies = [
  "smoltcp",
  "socket2",
  "tokio",
+ "tokio-test",
  "tracing",
  "tracing-subscriber",
  "tun-rs",

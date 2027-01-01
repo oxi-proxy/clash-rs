@@ -139,6 +139,7 @@ impl GroupProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::sync::Arc;
 
     use crate::proxy::{
@@ -147,7 +148,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn test_selector_control() {
+    async fn test_selector_control() -> anyhow::Result<()> {
         let mut mock_provider = MockDummyProxyProvider::new();
         mock_provider
             .expect_name()
@@ -177,25 +178,35 @@ mod tests {
 
         assert_eq!(selector_control.current().await, "provider1".to_owned());
         assert_eq!(
-            outbound_handler.selected_proxy(false).await.unwrap().name(),
+            outbound_handler
+                .selected_proxy(false)
+                .await
+                .context("no selected proxy")?
+                .name(),
             "provider1".to_owned()
         );
 
-        selector_control.select("provider2").await.unwrap();
+        selector_control.select("provider2").await?;
 
         assert_eq!(selector_control.current().await, "provider2".to_owned());
         assert_eq!(
-            outbound_handler.selected_proxy(false).await.unwrap().name(),
+            outbound_handler
+                .selected_proxy(false)
+                .await
+                .context("no selected proxy")?
+                .name(),
             "provider2".to_owned()
         );
 
         let fail = selector_control.select("provider3").await;
         assert!(fail.is_err());
+
+        Ok(())
     }
 
     /// A provider refresh that reorders proxies must not change the selection.
     #[tokio::test]
-    async fn test_selection_survives_reorder() {
+    async fn test_selection_survives_reorder() -> anyhow::Result<()> {
         use super::SelectorControl;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -232,13 +243,22 @@ mod tests {
         .await;
         assert_eq!(handler.current().await, "b");
 
-        handler.select("a").await.unwrap();
+        handler.select("a").await?;
         assert_eq!(handler.current().await, "a");
 
         // The refresh moves "a" from first to last place.
         reversed.store(true, Ordering::Relaxed);
         assert_eq!(handler.current().await, "a");
-        assert_eq!(handler.selected_proxy(false).await.unwrap().name(), "a");
+        assert_eq!(
+            handler
+                .selected_proxy(false)
+                .await
+                .context("no selected proxy")?
+                .name(),
+            "a"
+        );
+
+        Ok(())
     }
 
     /// A stored selection from a provider that has not loaded yet is kept,

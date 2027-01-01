@@ -1103,11 +1103,13 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProviderDef {
 #[cfg(feature = "tailscale")]
 mod tailscale_tests {
     use super::{OutboundProxyProtocol, OutboundTailscale};
+    use anyhow::Context as _;
     use serde_yaml::Value;
     use std::{collections::HashMap, path::Path};
+    use tokio_test::assert_ok;
 
     #[test]
-    fn parse_tailscale_outbound_proxy_protocol() {
+    fn parse_tailscale_outbound_proxy_protocol() -> anyhow::Result<()> {
         let mapping = HashMap::from([
             ("name".to_owned(), Value::String("ts-out".to_owned())),
             ("type".to_owned(), Value::String("tailscale".to_owned())),
@@ -1125,7 +1127,7 @@ mod tailscale_tests {
         ]);
 
         let protocol = OutboundProxyProtocol::try_from(mapping)
-            .expect("tailscale proxy should parse");
+            .context("tailscale proxy should parse")?;
         let OutboundProxyProtocol::Tailscale(OutboundTailscale {
             name,
             state_dir,
@@ -1148,11 +1150,13 @@ mod tailscale_tests {
             Some("https://controlplane.tailscale.com")
         );
         assert!(ephemeral);
+
+        Ok(())
     }
 
     fn parse_tailscale(yaml: &str) -> OutboundTailscale {
         let OutboundProxyProtocol::Tailscale(config) =
-            serde_yaml::from_str(yaml).expect("should parse tailscale")
+            assert_ok!(serde_yaml::from_str(yaml), "should parse tailscale")
         else {
             panic!("expected tailscale config");
         };
@@ -1160,12 +1164,12 @@ mod tailscale_tests {
     }
 
     fn resolved_state_dir(config: &OutboundTailscale) -> &Path {
-        Path::new(
+        Path::new(assert_ok!(
             config
                 .state_dir
                 .as_deref()
-                .expect("state_dir should be resolved"),
-        )
+                .ok_or("state_dir should be resolved")
+        ))
     }
 
     #[test]
@@ -1225,7 +1229,7 @@ mod tailscale_tests {
     }
 
     #[test]
-    fn test_tailscale_resolve_absolute_state_dir_unchanged() {
+    fn test_tailscale_resolve_absolute_state_dir_unchanged() -> anyhow::Result<()> {
         // Build the absolute path with the platform's own separator instead
         // of hard-coding a Unix-style path.
         let absolute = std::env::temp_dir().join("tailscale-state");
@@ -1240,13 +1244,15 @@ mod tailscale_tests {
 
         let OutboundProxyProtocol::Tailscale(mut config) =
             OutboundProxyProtocol::try_from(mapping)
-                .expect("should parse tailscale")
+                .context("should parse tailscale")?
         else {
             panic!("expected tailscale config");
         };
 
         config.resolve_state_dir(&std::env::temp_dir().join("clash-cwd"));
         assert_eq!(resolved_state_dir(&config), absolute.as_path());
+
+        Ok(())
     }
 
     #[test]
@@ -1263,7 +1269,7 @@ mod tailscale_tests {
     }
 
     #[test]
-    fn test_tailscale_resolve_relative_cwd_becomes_absolute() {
+    fn test_tailscale_resolve_relative_cwd_becomes_absolute() -> anyhow::Result<()> {
         let mut config = parse_tailscale(
             r#"
                 name: ts
@@ -1275,19 +1281,22 @@ mod tailscale_tests {
         config.resolve_state_dir(Path::new("."));
 
         let expected = std::env::current_dir()
-            .expect("process working directory")
+            .context("process working directory")?
             .join("state");
         assert_eq!(resolved_state_dir(&config), expected.as_path());
         assert!(resolved_state_dir(&config).is_absolute());
+
+        Ok(())
     }
 }
 
 #[cfg(all(test, feature = "wireguard"))]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
-    fn test_wireguard_pre_shared_key_field_name() {
+    fn test_wireguard_pre_shared_key_field_name() -> anyhow::Result<()> {
         // Test the new standard field name "pre-shared-key"
         let yaml_new = r#"
             name: wg-test
@@ -1301,16 +1310,20 @@ mod tests {
         "#;
 
         let config: OutboundWireguard = serde_yaml::from_str(yaml_new)
-            .expect("should parse with pre-shared-key");
+            .context("should parse with pre-shared-key")?;
         assert!(config.pre_shared_key.is_some());
         assert_eq!(
-            config.pre_shared_key.unwrap(),
+            config
+                .pre_shared_key
+                .context("missing config.pre_shared_key")?,
             "+JmZErvtDT4ZfQequxWhZSydBV+ItqUcPMHUWY1j2yc="
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_wireguard_preshared_key_legacy_alias() {
+    fn test_wireguard_preshared_key_legacy_alias() -> anyhow::Result<()> {
         // Test the legacy field name "preshared-key" for backward compatibility
         let yaml_legacy = r#"
             name: wg-test
@@ -1324,16 +1337,20 @@ mod tests {
         "#;
 
         let config: OutboundWireguard = serde_yaml::from_str(yaml_legacy)
-            .expect("should parse with preshared-key (legacy)");
+            .context("should parse with preshared-key (legacy)")?;
         assert!(config.pre_shared_key.is_some());
         assert_eq!(
-            config.pre_shared_key.unwrap(),
+            config
+                .pre_shared_key
+                .context("missing config.pre_shared_key")?,
             "+JmZErvtDT4ZfQequxWhZSydBV+ItqUcPMHUWY1j2yc="
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_wireguard_without_pre_shared_key() {
+    fn test_wireguard_without_pre_shared_key() -> anyhow::Result<()> {
         // Test config without pre-shared-key (should be optional)
         let yaml_no_psk = r#"
             name: wg-test
@@ -1346,8 +1363,10 @@ mod tests {
         "#;
 
         let config: OutboundWireguard = serde_yaml::from_str(yaml_no_psk)
-            .expect("should parse without pre-shared-key");
+            .context("should parse without pre-shared-key")?;
         assert!(config.pre_shared_key.is_none());
+
+        Ok(())
     }
 }
 
@@ -1435,7 +1454,9 @@ mod anytls_tests {
     }
 
     #[test]
-    fn test_anytls_deserialize() {
+    fn test_anytls_deserialize() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let yaml = r#"
             name: anytls-test
             type: anytls
@@ -1451,7 +1472,7 @@ mod anytls_tests {
         "#;
 
         let config: OutboundProxyProtocol =
-            serde_yaml::from_str(yaml).expect("should parse anytls");
+            serde_yaml::from_str(yaml).context("should parse anytls")?;
 
         let Anytls(config) = config else {
             panic!("expected anytls config");
@@ -1467,13 +1488,15 @@ mod anytls_tests {
         assert_eq!(config.idle_session_check_interval, Some(30));
         assert_eq!(config.idle_session_timeout, Some(300));
         assert_eq!(config.min_idle_session, Some(2));
+
+        Ok(())
     }
 
     #[test]
     fn test_map_serde_error_preserves_reason() {
         let err: Result<serde_yaml::Value, _> =
             serde_yaml::from_str("invalid: [unclosed");
-        let serde_err = err.unwrap_err();
+        let serde_err = tokio_test::assert_err!(err);
         let mapped = super::map_serde_error("test-proxy".to_string())(serde_err);
         let msg = mapped.to_string();
         assert!(

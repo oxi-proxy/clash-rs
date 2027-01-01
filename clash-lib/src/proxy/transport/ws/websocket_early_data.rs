@@ -380,8 +380,10 @@ impl crate::proxy::ProxyStream for WebsocketEarlyDataConn {}
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio_test::{assert_err, assert_ok};
     use tokio_tungstenite::{
         WebSocketStream, accept_hdr_async,
         tungstenite::{
@@ -396,20 +398,22 @@ mod tests {
     const HDR: &str = "Sec-WebSocket-Protocol";
 
     fn client_req() -> Request<()> {
-        Request::builder()
-            .method("GET")
-            .uri("ws://example.com/")
-            .header("Host", "example.com")
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header(
-                "Sec-WebSocket-Key",
-                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
-            )
-            .header(HDR, "placeholder")
-            .body(())
-            .unwrap()
+        assert_ok!(
+            Request::builder()
+                .method("GET")
+                .uri("ws://example.com/")
+                .header("Host", "example.com")
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header(
+                    "Sec-WebSocket-Key",
+                    tokio_tungstenite::tungstenite::handshake::client::generate_key(
+                    ),
+                )
+                .header(HDR, "placeholder")
+                .body(())
+        )
     }
 
     fn conn(early_len: usize) -> (WebsocketEarlyDataConn, DuplexStream) {
@@ -432,37 +436,41 @@ mod tests {
         server: DuplexStream,
     ) -> (WebSocketStream<DuplexStream>, Vec<u8>) {
         let mut early = None;
-        let ws = accept_hdr_async(server, |req: &SrvReq, mut resp: SrvResp| {
-            let v = req.headers().get(HDR).unwrap().clone();
-            early = Some(URL_SAFE_NO_PAD.decode(v.as_bytes()).unwrap());
-            resp.headers_mut().insert(HDR, v);
-            Ok(resp)
-        })
-        .await
-        .unwrap();
-        (ws, early.unwrap())
+        let ws = assert_ok!(
+            accept_hdr_async(server, |req: &SrvReq, mut resp: SrvResp| {
+                let v = assert_ok!(req.headers().get(HDR).ok_or("missing entry"))
+                    .clone();
+                early = Some(assert_ok!(URL_SAFE_NO_PAD.decode(v.as_bytes())));
+                resp.headers_mut().insert(HDR, v);
+                Ok(resp)
+            })
+            .await
+        );
+        (ws, assert_ok!(early.ok_or("missing early")))
     }
 
     #[tokio::test]
-    async fn test_first_write_carries_early_data() {
+    async fn test_first_write_carries_early_data() -> anyhow::Result<()> {
         let (mut c, server) = conn(4);
         let srv = tokio::spawn(async move {
             let (mut ws, early) = accept(server).await;
             assert_eq!(early, b"hell");
-            let msg = ws.next().await.unwrap().unwrap();
+            let msg = ws.next().await.context("WebSocket stream ended")??;
             assert_eq!(msg.into_data().as_ref(), b"o");
-            ws.send(Message::binary(b"pong".to_vec())).await.unwrap();
-            ws
+            ws.send(Message::binary(b"pong".to_vec())).await?;
+            anyhow::Ok(ws)
         });
 
         // Only the first 4 bytes fit in the header; the caller sees a short
         // write and sends the rest over the open stream.
-        c.write_all(b"hello").await.unwrap();
-        c.flush().await.unwrap();
+        c.write_all(b"hello").await?;
+        c.flush().await?;
         let mut out = [0u8; 4];
-        c.read_exact(&mut out).await.unwrap();
+        c.read_exact(&mut out).await?;
         assert_eq!(&out, b"pong");
-        srv.await.unwrap();
+        srv.await??;
+
+        Ok(())
     }
 
     /// Waker that records whether it was woken.
@@ -490,7 +498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reader_parked_until_handshake() {
+    async fn test_reader_parked_until_handshake() -> anyhow::Result<()> {
         let (mut c, server) = conn(16);
         let flag = park_reader(&mut c);
         assert!(!woken(&flag));
@@ -498,17 +506,19 @@ mod tests {
         let srv = tokio::spawn(async move {
             let (mut ws, early) = accept(server).await;
             assert_eq!(early, b"req");
-            ws.send(Message::binary(b"ok".to_vec())).await.unwrap();
+            assert_ok!(ws.send(Message::binary(b"ok".to_vec())).await);
             ws
         });
-        c.write_all(b"req").await.unwrap();
-        c.flush().await.unwrap();
+        c.write_all(b"req").await?;
+        c.flush().await?;
         assert!(woken(&flag), "parked reader must be woken on handshake");
 
         let mut out = [0u8; 2];
-        c.read_exact(&mut out).await.unwrap();
+        c.read_exact(&mut out).await?;
         assert_eq!(&out, b"ok");
-        srv.await.unwrap();
+        srv.await?;
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -528,9 +538,9 @@ mod tests {
 
         // Subsequent calls must error, not panic by re-polling the
         // finished handshake future.
-        let err = c.write(b"data").await.unwrap_err();
+        let err = assert_err!(c.write(b"data").await);
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
-        let err = c.read(&mut [0u8; 4]).await.unwrap_err();
+        let err = assert_err!(c.read(&mut [0u8; 4]).await);
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
     }
 
@@ -548,45 +558,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_drives_handshake_after_first_write() {
+    async fn test_read_drives_handshake_after_first_write() -> anyhow::Result<()> {
         let (mut c, server) = conn(16);
         start_write(&mut c, b"req").await;
 
         let srv = tokio::spawn(async move {
             let (mut ws, early) = accept(server).await;
             assert_eq!(early, b"req");
-            ws.send(Message::binary(b"ok".to_vec())).await.unwrap();
-            let next = ws.next().await.unwrap().unwrap();
-            next.into_data().to_vec()
+            ws.send(Message::binary(b"ok".to_vec())).await?;
+            let next = ws.next().await.context("WebSocket stream ended")??;
+            anyhow::Ok(next.into_data().to_vec())
         });
 
         // Only reads from here on: they must complete the handshake.
         let mut out = [0u8; 2];
         tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut out))
             .await
-            .expect("read hung: handshake not driven by poll_read")
-            .unwrap();
+            .context("read hung: handshake not driven by poll_read")??;
         assert_eq!(&out, b"ok");
 
         // A new write with the same bytes is new data and must be sent, not
         // mistaken for the early data.
-        c.write_all(b"req").await.unwrap();
-        c.flush().await.unwrap();
-        assert_eq!(srv.await.unwrap(), b"req");
+        c.write_all(b"req").await?;
+        c.flush().await?;
+        assert_eq!(srv.await??, b"req");
+
+        Ok(())
     }
 
     /// Split halves on different tasks: the reader parks before any write,
     /// the writer starts the handshake and stops polling. The handshake's
     /// progress must still reach the reader even though nobody else polls.
     #[tokio::test]
-    async fn test_reader_woken_when_writer_stops_polling() {
+    async fn test_reader_woken_when_writer_stops_polling() -> anyhow::Result<()> {
         let (mut c, server) = conn(16);
         let flag = park_reader(&mut c);
         start_write(&mut c, b"req").await;
 
         let srv = tokio::spawn(async move {
             let (mut ws, _) = accept(server).await;
-            ws.send(Message::binary(b"ok".to_vec())).await.unwrap();
+            assert_ok!(ws.send(Message::binary(b"ok".to_vec())).await);
             ws
         });
         // Nobody polls `c` here; only the reader's waker can bring it back.
@@ -596,73 +607,81 @@ mod tests {
             }
         })
         .await
-        .expect("reader never woken: handshake waker went to the writer");
+        .context("reader never woken: handshake waker went to the writer")?;
 
         let mut out = [0u8; 2];
-        c.read_exact(&mut out).await.unwrap();
+        c.read_exact(&mut out).await?;
         assert_eq!(&out, b"ok");
-        drop(srv.await.unwrap());
+        drop(srv.await?);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_flush_drives_handshake_after_first_write() {
+    async fn test_flush_drives_handshake_after_first_write() -> anyhow::Result<()> {
         let (mut c, server) = conn(16);
         start_write(&mut c, b"req").await;
         let srv = tokio::spawn(async move { accept(server).await });
         tokio::time::timeout(Duration::from_secs(2), c.flush())
             .await
-            .expect("flush hung: handshake not driven by poll_flush")
-            .unwrap();
+            .context("flush hung: handshake not driven by poll_flush")??;
         // Flush means the early data was delivered: the upgrade completed.
         assert_eq!(c.state.name(), "open");
-        let (_ws, early) = srv.await.unwrap();
+        let (_ws, early) = srv.await?;
         assert_eq!(early, b"req");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_shutdown_drives_handshake_after_first_write() {
+    async fn test_shutdown_drives_handshake_after_first_write() -> anyhow::Result<()>
+    {
         let (mut c, server) = conn(16);
         start_write(&mut c, b"req").await;
         let srv = tokio::spawn(async move {
             let (mut ws, early) = accept(server).await;
             assert_eq!(early, b"req");
-            ws.next().await.unwrap().unwrap()
+            anyhow::Ok(ws.next().await.context("WebSocket stream ended")??)
         });
         tokio::time::timeout(Duration::from_secs(2), c.shutdown())
             .await
-            .expect("shutdown hung: handshake not driven by poll_shutdown")
-            .unwrap();
+            .context("shutdown hung: handshake not driven by poll_shutdown")??;
         let msg = tokio::time::timeout(Duration::from_secs(2), srv)
             .await
-            .expect("no close frame")
-            .unwrap();
+            .context("no close frame")???;
         assert!(msg.is_close(), "expected a close frame, got {msg:?}");
+
+        Ok(())
     }
 
     /// The first write was accepted, then the server hangs up without
     /// answering the upgrade: the failure must reach a parked reader and
     /// every later operation.
     #[tokio::test]
-    async fn test_handshake_failure_after_accepted_first_write() {
+    async fn test_handshake_failure_after_accepted_first_write() -> anyhow::Result<()>
+    {
         let (mut c, mut server) = conn(16);
         let flag = park_reader(&mut c);
         start_write(&mut c, b"req").await;
 
         // Read the upgrade request, then hang up without a response.
         let mut req = vec![0u8; 4096];
-        let n = server.read(&mut req).await.unwrap();
+        let n = server.read(&mut req).await?;
         assert!(n > 0, "upgrade request not sent by the first write");
         drop(server);
 
-        tokio::time::timeout(Duration::from_secs(2), c.read(&mut [0u8; 4]))
-            .await
-            .expect("read hung after handshake failure")
-            .unwrap_err();
+        assert_err!(
+            tokio::time::timeout(Duration::from_secs(2), c.read(&mut [0u8; 4]))
+                .await
+                .context("read hung after handshake failure")?
+        );
         assert!(woken(&flag), "parked reader must be woken on failure");
-        let err = c.write(b"more").await.unwrap_err();
+        let err = assert_err!(c.write(b"more").await);
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
-        let err = c.flush().await.unwrap_err();
+        let err = assert_err!(c.flush().await);
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -678,7 +697,7 @@ mod tests {
     /// that does not echo a subprotocol accepts it, and the first write goes
     /// over the open stream.
     #[tokio::test]
-    async fn test_zero_early_data_leaves_request_unchanged() {
+    async fn test_zero_early_data_leaves_request_unchanged() -> anyhow::Result<()> {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let mut req = client_req();
         req.headers_mut().remove(HDR);
@@ -690,46 +709,59 @@ mod tests {
             0,
         );
         let srv = tokio::spawn(async move {
-            let mut ws = tokio_tungstenite::accept_async(server).await.unwrap();
-            ws.next().await.unwrap().unwrap().into_data().to_vec()
+            let mut ws = tokio_tungstenite::accept_async(server).await?;
+            anyhow::Ok(
+                ws.next()
+                    .await
+                    .context("WebSocket stream ended")??
+                    .into_data()
+                    .to_vec(),
+            )
         });
         tokio::time::timeout(Duration::from_secs(2), async {
-            c.write_all(b"hi").await.unwrap();
-            c.flush().await.unwrap();
+            c.write_all(b"hi").await?;
+            c.flush().await
         })
         .await
-        .expect("write with early data disabled hung");
-        assert_eq!(srv.await.unwrap(), b"hi");
+        .context("write with early data disabled hung")??;
+        assert_eq!(srv.await??, b"hi");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_empty_first_write_does_not_start_handshake() {
+    async fn test_empty_first_write_does_not_start_handshake() -> anyhow::Result<()>
+    {
         let (mut c, _server) = conn(16);
-        assert_eq!(c.write(b"").await.unwrap(), 0);
+        assert_eq!(c.write(b"").await?, 0);
         assert_eq!(c.state.name(), "idle");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_shutdown_before_any_write() {
+    async fn test_shutdown_before_any_write() -> anyhow::Result<()> {
         let (mut c, _server) = conn(16);
         let flag = park_reader(&mut c);
 
         tokio::time::timeout(Duration::from_secs(1), c.shutdown())
             .await
-            .expect("shutdown before write must not hang")
-            .unwrap();
+            .context("shutdown before write must not hang")??;
         assert!(woken(&flag), "parked reader must be woken");
-        assert_eq!(c.read(&mut [0u8; 4]).await.unwrap(), 0, "EOF");
-        let err = c.write(b"x").await.unwrap_err();
+        assert_eq!(c.read(&mut [0u8; 4]).await?, 0, "EOF");
+        let err = assert_err!(c.write(b"x").await);
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_flush_before_any_write_is_ready() {
+    async fn test_flush_before_any_write_is_ready() -> anyhow::Result<()> {
         let (mut c, _server) = conn(16);
         tokio::time::timeout(Duration::from_secs(1), c.flush())
             .await
-            .expect("flush with nothing written must not hang")
-            .unwrap();
+            .context("flush with nothing written must not hang")??;
+
+        Ok(())
     }
 }

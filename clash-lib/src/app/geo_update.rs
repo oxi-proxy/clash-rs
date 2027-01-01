@@ -509,9 +509,11 @@ fn persist_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_test::assert_ok;
 
     #[tokio::test]
-    async fn initial_geodata_load_times_out_during_mmdb_body() {
+    async fn initial_geodata_load_times_out_during_mmdb_body() -> anyhow::Result<()>
+    {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
@@ -519,35 +521,35 @@ mod tests {
         };
 
         crate::setup_default_crypto_provider();
-        let resolver =
-            Arc::new(crate::app::dns::SystemResolver::new(false).unwrap());
+        let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
         // Only the overall deadline may end the download.
         let client =
-            HttpClient::new(resolver, None, Some(GEODATA_DOWNLOAD_TIMEOUT * 2))
-                .unwrap();
-        let cwd = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            HttpClient::new(resolver, None, Some(GEODATA_DOWNLOAD_TIMEOUT * 2))?;
+        let cwd = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
         let config = crate::Config::Str(format!(
             "mmdb: missing.mmdb\nmmdb-download-url: 'http://{}/country'",
-            listener.local_addr().unwrap(),
+            listener.local_addr()?,
         ))
-        .try_parse()
-        .unwrap();
+        .try_parse()?;
         let mut load =
             std::pin::pin!(GeoDatabases::load(cwd.path(), &config.general, &client));
         let stall = async {
-            let (mut peer, _) = listener.accept().await.unwrap();
-            assert_ne!(peer.read(&mut [0; 1024]).await.unwrap(), 0);
-            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial")
+            let (mut peer, _) = assert_ok!(listener.accept().await);
+            assert_ne!(assert_ok!(peer.read(&mut [0; 1024]).await), 0);
+            assert_ok!(
+                peer.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\npartial"
+                )
                 .await
-                .unwrap();
-            while cwd.path().read_dir().unwrap().next().is_none() {
+            );
+            while assert_ok!(cwd.path().read_dir()).next().is_none() {
                 tokio::task::yield_now().await;
             }
             peer
         };
         let _peer = tokio::select! {
-            peer = timeout(Duration::from_secs(5), stall) => peer.unwrap(),
+            peer = timeout(Duration::from_secs(5), stall) => peer?,
             _ = &mut load => panic!("initial load finished before the body stalled"),
         };
 
@@ -555,11 +557,15 @@ mod tests {
         advance(GEODATA_DOWNLOAD_TIMEOUT).await;
         let result = timeout(Duration::from_secs(1), &mut load).await;
         assert!(matches!(result, Ok(Err(crate::Error::Timeout(..)))));
-        assert!(cwd.path().read_dir().unwrap().next().is_none());
+        assert!(cwd.path().read_dir()?.next().is_none());
+
+        Ok(())
     }
 
     #[test]
-    fn released_sites_keep_compiled_groups() {
+    fn released_sites_keep_compiled_groups() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         // GeoSiteList { GeoSite { "TEST", [Domain { Full, "a.test" }] } }
         let domain = b"\x08\x03\x12\x06a.test";
         let mut site = b"\x0a\x04TEST\x12".to_vec();
@@ -571,16 +577,20 @@ mod tests {
         let databases = GeoDatabases {
             sources: vec![],
             live: Arc::new(RwLock::new(Snapshot {
-                sites: Some(GeoData::decode(&list).unwrap()),
+                sites: Some(GeoData::decode(&list)?),
                 ..Default::default()
             })),
         };
-        let lookup = databases.sites().unwrap();
-        let group = lookup.matcher("test").unwrap();
+        let lookup = databases
+            .sites()
+            .context("country code missing from test database")?;
+        let group = lookup.matcher("test")?;
         databases.release_sites();
         assert!(group.apply("a.test"));
         assert!(!group.apply("b.test"));
         assert!(lookup.matcher("other").is_err());
+
+        Ok(())
     }
 
     #[test]

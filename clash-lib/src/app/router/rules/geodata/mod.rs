@@ -242,7 +242,7 @@ mod tests {
         ];
 
         for suite in suites.iter() {
-            let matcher_group = loader.compile(suite.country_code).unwrap();
+            let matcher_group = loader.compile(suite.country_code)?;
 
             for (domain, expected) in suite.expected_results.iter() {
                 assert_eq!(

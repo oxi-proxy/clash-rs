@@ -372,44 +372,51 @@ fn replace_by_rename(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_test::assert_ok;
 
     #[test]
-    fn compares_versions_numerically() {
-        assert!(is_newer("0.10.0", "0.9.9").unwrap());
-        assert!(!is_newer("0.11.0", "0.11.0").unwrap());
-        assert!(!is_newer("0.10.12", "0.11.0").unwrap());
+    fn compares_versions_numerically() -> anyhow::Result<()> {
+        assert!(is_newer("0.10.0", "0.9.9")?);
+        assert!(!is_newer("0.11.0", "0.11.0")?);
+        assert!(!is_newer("0.10.12", "0.11.0")?);
         assert!(is_newer("latest", "0.11.0").is_err());
+
+        Ok(())
     }
 
     #[test]
-    fn hashes_files() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        fs::write(file.path(), "abc").unwrap();
+    fn hashes_files() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), "abc")?;
         assert_eq!(
-            sha256(file.path()).unwrap(),
+            sha256(file.path())?,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+
+        Ok(())
     }
 
     #[test]
-    fn replace_keeps_a_backup_and_rolls_back() {
-        let dir = tempfile::tempdir().unwrap();
+    fn replace_keeps_a_backup_and_rolls_back() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let exe = dir.path().join("clash-rs");
         let new = |content: &str| {
-            let file = tempfile::NamedTempFile::new_in(&dir).unwrap();
-            fs::write(file.path(), content).unwrap();
+            let file = assert_ok!(tempfile::NamedTempFile::new_in(&dir));
+            assert_ok!(fs::write(file.path(), content));
             file.into_temp_path()
         };
         let old = dir.path().join("clash-rs.old");
-        fs::write(&exe, "1").unwrap();
+        fs::write(&exe, "1")?;
 
-        replace(&exe, new("2")).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"2");
-        assert_eq!(fs::read(&old).unwrap(), b"1");
+        replace(&exe, new("2"))?;
+        assert_eq!(fs::read(&exe)?, b"2");
+        assert_eq!(fs::read(&old)?, b"1");
 
         let missing = new("3");
-        fs::remove_file(&missing).unwrap();
+        fs::remove_file(&missing)?;
         assert!(replace(&exe, missing).is_err());
-        assert_eq!(fs::read(&exe).unwrap(), b"2");
+        assert_eq!(fs::read(&exe)?, b"2");
+
+        Ok(())
     }
 }

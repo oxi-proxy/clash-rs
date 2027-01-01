@@ -241,40 +241,48 @@ impl NotifySource {
 
 #[cfg(test)]
 mod tests {
+    use tokio_test::assert_ok;
     use windows::Win32::Networking::WinSock::AF_INET;
 
     use super::*;
 
     #[tokio::test]
-    async fn routine_interface_updates_are_ignored() {
+    async fn routine_interface_updates_are_ignored() -> anyhow::Result<()> {
         // The IPv4 loopback pseudo-interface.
         const LOOPBACK: u32 = 1;
-        let mut source = NotifySource::open().unwrap();
+        let mut source = NotifySource::open()?;
         assert!(!source.interface_changed(AF_INET, LOOPBACK));
         source.interfaces.clear();
         assert!(source.interface_changed(AF_INET, LOOPBACK));
         assert!(!source.interface_changed(AF_INET, LOOPBACK));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn windows_notifications_register_and_cancel() {
-        drop(NotifySource::open().unwrap());
+    async fn windows_notifications_register_and_cancel() -> anyhow::Result<()> {
+        drop(NotifySource::open()?);
+
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "adds a default route; run as administrator in a disposable Windows \
                 guest"]
-    async fn windows_route_change_reports_the_interface() {
+    async fn windows_route_change_reports_the_interface() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         fn powershell(command: &str) {
-            let status = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!("$ErrorActionPreference='Stop'; {command}"),
-                ])
-                .status()
-                .unwrap();
+            let status = assert_ok!(
+                std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &format!("$ErrorActionPreference='Stop'; {command}"),
+                    ])
+                    .status()
+            );
             assert!(status.success(), "{command}");
         }
         // The IPv4 loopback pseudo-interface; its index differs between
@@ -287,12 +295,11 @@ mod tests {
                 "(Get-NetRoute -DestinationPrefix 127.0.0.1/32 | Select-Object \
                  -First 1).ifIndex",
             ])
-            .output()
-            .unwrap();
+            .output()?;
         let loopback: u32 = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
-            .expect("loopback interface index");
+            .context("loopback interface index")?;
         let route = format!(
             "-DestinationPrefix 0.0.0.0/0 -InterfaceIndex {loopback} -RouteMetric \
              9999 -PolicyStore ActiveStore"
@@ -301,11 +308,11 @@ mod tests {
             index: loopback,
             kind: LinkEventKind::Route,
         };
-        let mut source = NotifySource::open().unwrap();
+        let mut source = NotifySource::open()?;
         powershell(&format!("New-NetRoute {route} | Out-Null"));
         let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let event = source.next().await.unwrap();
+                let event = assert_ok!(source.next().await);
                 if event == expected {
                     return;
                 }
@@ -313,6 +320,8 @@ mod tests {
         })
         .await;
         powershell(&format!("Remove-NetRoute {route} -Confirm:$false"));
-        seen.expect("no route event for the loopback interface");
+        seen.context("no route event for the loopback interface")?;
+
+        Ok(())
     }
 }

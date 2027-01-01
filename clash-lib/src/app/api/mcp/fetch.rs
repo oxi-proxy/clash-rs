@@ -185,7 +185,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_address_filter() {
+    fn public_address_filter() -> anyhow::Result<()> {
         for ip in [
             "127.0.0.1",
             "10.1.2.3",
@@ -207,7 +207,7 @@ mod tests {
             "3fff::1",
             "100::1",
         ] {
-            assert!(!is_public(ip.parse().unwrap()), "{ip} must be blocked");
+            assert!(!is_public(ip.parse()?), "{ip} must be blocked");
         }
         for ip in [
             "1.1.1.1",
@@ -216,7 +216,9 @@ mod tests {
             "2001:4860:4860::8888",
             "64:ff9b::101:101",
         ] {
-            assert!(is_public(ip.parse().unwrap()), "{ip} must be allowed");
+            assert!(is_public(ip.parse()?), "{ip} must be allowed");
         }
+
+        Ok(())
     }
 }

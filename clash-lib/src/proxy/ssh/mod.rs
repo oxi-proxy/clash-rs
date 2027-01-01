@@ -369,6 +369,7 @@ mod algorithm_tests {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{future::Future, path::PathBuf, pin::Pin};
 
     use rand_chacha::rand_core::SeedableRng;
@@ -429,7 +430,10 @@ mod tests {
                 "PASSWORD_ACCESS=true",
                 &password,
             ])
-            .mounts(&[(ssh_config_path.to_str().unwrap(), "/config")])
+            .mounts(&[(
+                ssh_config_path.to_str().context("path is not UTF-8")?,
+                "/config",
+            )])
             .host_port(host_port, 2222)
             .build()
             .await
@@ -515,8 +519,10 @@ mod tests {
         ]
         .into_iter()
         .map(|(name, algo)| {
-            let (private_key, public_key) =
-                gen_ssh_key_pair(algo).expect("Key generation failed");
+            let (private_key, public_key) = tokio_test::assert_ok!(
+                gen_ssh_key_pair(algo),
+                "Key generation failed"
+            );
             (name, private_key, public_key)
         })
         .collect::<Vec<_>>();
@@ -542,7 +548,8 @@ mod tests {
         } else {
             "test_ed25519"
         });
-        let ssh_private_key_path = ssh_private_key_path.to_str().unwrap();
+        let ssh_private_key_path =
+            ssh_private_key_path.to_str().context("path is not UTF-8")?;
 
         let password = if opt.password {
             Some(PASSWORD.to_owned())

@@ -261,9 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn token_roundtrip_and_tamper() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::load(&dir.path().join("mcp.yaml")).unwrap();
+    fn token_roundtrip_and_tamper() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::load(&dir.path().join("mcp.yaml"))?;
         let tok = store.sign(&claims(TokenKind::Access, now() + 60));
         assert!(store.verify(&tok, TokenKind::Access).is_some());
         assert!(store.verify(&tok, TokenKind::Refresh).is_none());
@@ -272,27 +272,27 @@ mod tests {
         let mut forged = tok;
         forged.insert(0, 'x');
         assert!(store.verify(&forged, TokenKind::Access).is_none());
+
+        Ok(())
     }
 
     #[test]
-    fn key_and_grants_persist_and_reuse_revokes() {
-        let dir = tempfile::tempdir().unwrap();
+    fn key_and_grants_persist_and_reuse_revokes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("mcp.yaml");
-        let store = Store::load(&path).unwrap();
+        let store = Store::load(&path)?;
         assert!(!path.exists());
-        let gid = store
-            .insert_grant(Grant {
-                client_id: "https://example.com/client.json".into(),
-                client_name: "Example".into(),
-                scope: SCOPE_READ.into(),
-                generation: 0,
-                created_at: now(),
-                last_used: None,
-            })
-            .unwrap();
+        let gid = store.insert_grant(Grant {
+            client_id: "https://example.com/client.json".into(),
+            client_name: "Example".into(),
+            scope: SCOPE_READ.into(),
+            generation: 0,
+            created_at: now(),
+            last_used: None,
+        })?;
         let tok = store.sign(&claims(TokenKind::Access, now() + 60));
 
-        let reloaded = Store::load(&path).unwrap();
+        let reloaded = Store::load(&path)?;
         assert!(reloaded.verify(&tok, TokenKind::Access).is_some());
         let rotated = |r| matches!(r, Ok(Rotation::Rotated(_)));
         // A wrong client changes nothing.
@@ -304,20 +304,21 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            let mode = std::fs::metadata(&path)?.permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+
+        Ok(())
     }
 
     #[test]
-    fn invalid_state_is_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
+    fn invalid_state_is_not_replaced() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("mcp.yaml");
-        std::fs::write(&path, "port: 7890\nrules: []\n").unwrap();
+        std::fs::write(&path, "port: 7890\nrules: []\n")?;
         assert!(Store::load(&path).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "port: 7890\nrules: []\n"
-        );
+        assert_eq!(std::fs::read_to_string(&path)?, "port: 7890\nrules: []\n");
+
+        Ok(())
     }
 }

@@ -235,6 +235,7 @@ impl Default for SmartState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
     fn test_smart_state_creation() {
@@ -263,28 +264,29 @@ mod tests {
     /// cleanup was under a second ago, or a following `add_penalty` resets
     /// the timestamp and the decay is lost.
     #[test]
-    fn cleanup_decays_after_a_second_boundary() {
+    fn cleanup_decays_after_a_second_boundary() -> anyhow::Result<()> {
         let mut state = SmartState::new();
         let now = current_timestamp_secs();
         state.penalty.insert(
             "p".into(),
             serde_json::from_value(
                 serde_json::json!({"value": 10.0, "last_update_secs": now - 1}),
-            )
-            .unwrap(),
+            )?,
         );
         // The previous cleanup ran in the previous second, possibly just
         // before the boundary.
         state.last_cleanup_secs = Some(now - 1);
         state.cleanup_stale_if_due();
-        let decayed = state.get_penalty("p").unwrap().value();
+        let decayed = state.get_penalty("p").context("missing penalty")?.value();
         assert!(decayed < 10.0, "decay skipped: {decayed}");
         state.get_penalty_mut("p").add_penalty();
-        assert!(state.get_penalty("p").unwrap().value() < 21.0);
+        assert!(state.get_penalty("p").context("missing penalty")?.value() < 21.0);
+
+        Ok(())
     }
 
     #[test]
-    fn test_penalty_tracking() {
+    fn test_penalty_tracking() -> anyhow::Result<()> {
         let mut state = SmartState::new();
 
         // Record a failure
@@ -292,6 +294,8 @@ mod tests {
 
         let penalty = state.get_penalty("proxy1");
         assert!(penalty.is_some());
-        assert!(penalty.unwrap().value() > 0.0);
+        assert!(penalty.context("missing penalty")?.value() > 0.0);
+
+        Ok(())
     }
 }

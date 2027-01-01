@@ -58,19 +58,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tcp_keepalive_defaults_and_overrides() {
+    fn tcp_keepalive_defaults_and_overrides() -> anyhow::Result<()> {
         for (yaml, disabled) in [
             ("{}", cfg!(any(target_os = "android", target_os = "ios"))),
             ("disable-keep-alive: false", false),
             ("disable-keep-alive: true", true),
         ] {
-            let config = def::check_unknown_fields(yaml).unwrap();
-            assert_eq!(
-                convert(&config).unwrap().disable_keep_alive,
-                disabled,
-                "{yaml}"
-            );
+            let config = def::check_unknown_fields(yaml)?;
+            assert_eq!(convert(&config)?.disable_keep_alive, disabled, "{yaml}");
         }
+
+        Ok(())
     }
 
     #[test]
@@ -116,15 +114,17 @@ mod tests {
     }
 
     #[test]
-    fn mcp_is_on_by_default() {
+    fn mcp_is_on_by_default() -> anyhow::Result<()> {
         for (yaml, enabled) in [
             ("", true),
             ("mcp: {}", true),
             ("mcp: {enable: true}", true),
             ("mcp: {enable: false}", false),
         ] {
-            let config = def::check_unknown_fields(yaml).unwrap();
-            assert_eq!(convert(&config).unwrap().controller.mcp, enabled, "{yaml}");
+            let config = def::check_unknown_fields(yaml)?;
+            assert_eq!(convert(&config)?.controller.mcp, enabled, "{yaml}");
         }
+
+        Ok(())
     }
 }

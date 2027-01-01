@@ -148,7 +148,9 @@ impl Sink<Bytes> for WsMessages {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::time::Duration;
+    use tokio_test::assert_ok;
 
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -159,54 +161,56 @@ mod tests {
     async fn pair() -> (WebsocketConn, WebSocketStream<AnyStream>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            tokio_tungstenite::accept_async(Box::new(server_io) as AnyStream)
-                .await
-                .unwrap()
+            assert_ok!(
+                tokio_tungstenite::accept_async(Box::new(server_io) as AnyStream)
+                    .await
+            )
         });
-        let (client, _) = tokio_tungstenite::client_async(
-            "ws://example.com/",
-            Box::new(client_io) as AnyStream,
+        let (client, _) = assert_ok!(
+            tokio_tungstenite::client_async(
+                "ws://example.com/",
+                Box::new(client_io) as AnyStream,
+            )
+            .await
+        );
+        (
+            WebsocketConn::from_websocket(client),
+            assert_ok!(server.await),
         )
-        .await
-        .unwrap();
-        (WebsocketConn::from_websocket(client), server.await.unwrap())
     }
 
     /// Ping/Pong and empty Binary frames carry no stream data and must not
     /// end the stream.
     #[tokio::test]
-    async fn control_and_empty_frames_are_skipped() {
+    async fn control_and_empty_frames_are_skipped() -> anyhow::Result<()> {
         let (mut conn, mut server) = pair().await;
-        server.send(Message::Ping(Bytes::new())).await.unwrap();
-        server.send(Message::Binary(Bytes::new())).await.unwrap();
-        server.send(Message::Pong(Bytes::new())).await.unwrap();
+        server.send(Message::Ping(Bytes::new())).await?;
+        server.send(Message::Binary(Bytes::new())).await?;
+        server.send(Message::Pong(Bytes::new())).await?;
         server
             .send(Message::Binary(Bytes::from_static(b"hi")))
-            .await
-            .unwrap();
-        server.close(None).await.unwrap();
+            .await?;
+        server.close(None).await?;
 
         let mut got = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), conn.read_to_end(&mut got))
-            .await
-            .unwrap()
-            .unwrap();
+            .await??;
         assert_eq!(got, b"hi");
+
+        Ok(())
     }
 
     /// When the peer closes, the reader replies before reporting EOF, so the
     /// peer's close handshake completes even if we never write again.
     #[tokio::test]
-    async fn peer_close_gets_a_reply() {
+    async fn peer_close_gets_a_reply() -> anyhow::Result<()> {
         let (mut conn, mut server) = pair().await;
-        server.send(Message::Ping(Bytes::new())).await.unwrap();
-        server.close(None).await.unwrap();
+        server.send(Message::Ping(Bytes::new())).await?;
+        server.close(None).await?;
 
         let mut got = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), conn.read_to_end(&mut got))
-            .await
-            .unwrap()
-            .unwrap();
+            .await??;
         assert!(got.is_empty());
 
         // `conn` stays alive and idle: the server only finishes if the
@@ -219,34 +223,38 @@ mod tests {
             msgs
         })
         .await
-        .expect("close reply must be sent");
+        .context("close reply must be sent")?;
         assert!(rest.iter().any(|m| matches!(m, Message::Close(_))));
         drop(conn);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn empty_write_sends_nothing() {
+    async fn empty_write_sends_nothing() -> anyhow::Result<()> {
         let (mut conn, mut server) = pair().await;
-        assert_eq!(conn.write(b"").await.unwrap(), 0);
-        conn.write_all(b"data").await.unwrap();
-        conn.flush().await.unwrap();
-        let msg = server.next().await.unwrap().unwrap();
+        assert_eq!(conn.write(b"").await?, 0);
+        conn.write_all(b"data").await?;
+        conn.flush().await?;
+        let msg = server.next().await.context("stream ended early")??;
         assert_eq!(msg, Message::Binary(Bytes::from_static(b"data")));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn large_write_and_shutdown_send_data_then_close() {
+    async fn large_write_and_shutdown_send_data_then_close() -> anyhow::Result<()> {
         let (mut conn, mut server) = pair().await;
         let data: Vec<u8> = (0..300 * 1024).map(|i| i as u8).collect();
         let writer = async {
-            conn.write_all(&data).await.unwrap();
-            conn.shutdown().await.unwrap();
+            assert_ok!(conn.write_all(&data).await);
+            assert_ok!(conn.shutdown().await);
         };
         let reader = async {
             let mut got = Vec::new();
             let mut closed = false;
             while let Some(msg) = server.next().await {
-                match msg.unwrap() {
+                match assert_ok!(msg) {
                     Message::Binary(b) => got.extend_from_slice(&b),
                     Message::Close(_) => closed = true,
                     m => panic!("unexpected {m:?}"),
@@ -258,10 +266,11 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(writer, reader)
             })
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(got, data);
         assert!(closed);
+
+        Ok(())
     }
 
     #[test]

@@ -391,7 +391,7 @@ async fn naive_e2e_authentication_and_certificate_rejection() -> Result<()> {
 async fn udp_roundtrip(quic: bool) -> Result<()> {
     Server::run(quic, move |server| async move {
         let client = Client::start(&server, quic, "e2e-password", true, true)?;
-        let udp = Socks5UdpSession::connect(client.socks_port).await;
+        let udp = Socks5UdpSession::connect(client.socks_port).await?;
         for sequence in 0..12 {
             let port = 10090 + sequence % 2;
             // WSL mirrored loopback can drop SOCKS5 payloads above 1462 bytes.
@@ -399,7 +399,7 @@ async fn udp_roundtrip(quic: bool) -> Result<()> {
             let payload =
                 vec![sequence as u8; [1, 2048, 4096][sequence as usize % 3]];
             udp.send_ipv4(&payload, Ipv4Addr::LOCALHOST.octets(), port)
-                .await;
+                .await?;
             let (reply, source) =
                 tokio::time::timeout(Duration::from_secs(10), udp.recv())
                     .await
@@ -409,7 +409,7 @@ async fn udp_roundtrip(quic: bool) -> Result<()> {
                              sequence={sequence}, port={port}, size={})",
                             payload.len()
                         )
-                    })?;
+                    })??;
             assert_eq!(reply, payload);
             assert_eq!(source, format!("127.0.0.1:{port}"));
         }

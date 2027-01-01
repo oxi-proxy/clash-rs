@@ -207,6 +207,7 @@ impl PlainProxyAPIResponse for Handler {
 #[cfg(docker_test)]
 mod tests {
     use crate::common::tls_fingerprint::ClientFingerprint;
+    use anyhow::Context as _;
     use std::{collections::HashMap, io::Write};
 
     use super::*;
@@ -308,15 +309,15 @@ mod tests {
 }"#;
 
     fn tls_client(alpn: Option<Vec<String>>) -> Option<TransportLayer> {
-        Some(TransportLayer::Tls(
+        Some(TransportLayer::Tls(tokio_test::assert_ok!(
             TlsClient::new(TLSOptions {
                 skip_cert_verify: true,
                 sni: "example.org".to_owned(),
                 alpn: alpn.unwrap_or_default(),
                 ..Default::default()
-            })
-            .expect("failed to create TLS client"),
-        ))
+            }),
+            "failed to create TLS client"
+        )))
     }
 
     async fn get_ws_runner(host_port: u16) -> anyhow::Result<DockerTestRunner> {
@@ -331,9 +332,18 @@ mod tests {
             .image(IMAGE_VLESS)
             .host_port(host_port, 8443)
             .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/v2ray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
+                (
+                    tmp.path().to_str().context("path is not UTF-8")?,
+                    "/etc/v2ray/config.json",
+                ),
+                (
+                    cert.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/fullchain.pem",
+                ),
+                (
+                    key.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/privkey.pem",
+                ),
             ])
             .build()
             .await;
@@ -439,9 +449,18 @@ mod tests {
             .image(IMAGE_XRAY)
             .host_port(host_port, 10002)
             .mounts(&[
-                (tmp.path().to_str().unwrap(), "/etc/xray/config.json"),
-                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
-                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
+                (
+                    tmp.path().to_str().context("path is not UTF-8")?,
+                    "/etc/xray/config.json",
+                ),
+                (
+                    cert.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/fullchain.pem",
+                ),
+                (
+                    key.to_str().context("path is not UTF-8")?,
+                    "/etc/ssl/v2ray/privkey.pem",
+                ),
             ])
             .build()
             .await;

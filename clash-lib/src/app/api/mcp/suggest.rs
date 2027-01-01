@@ -187,7 +187,9 @@ mod tests {
     }
 
     #[test]
-    fn clusters_by_suffix_and_outbound() {
+    fn clusters_by_suffix_and_outbound() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let f = vec![
             fail("a.example.com", "DIRECT"),
             fail("b.example.com", "DIRECT"),
@@ -204,11 +206,13 @@ mod tests {
         assert_eq!(rule_line(&c[0], "proxy"), "DOMAIN-SUFFIX,example.com,proxy");
 
         let c = cluster(&f, &[], &[], 1);
-        let ip = c.iter().find(|c| c.is_ip).unwrap();
+        let ip = c.iter().find(|c| c.is_ip).context("missing IP candidate")?;
         assert_eq!(
             rule_line(ip, "proxy"),
             "IP-CIDR,1.2.3.4/32,proxy,no-resolve"
         );
+
+        Ok(())
     }
 
     #[test]

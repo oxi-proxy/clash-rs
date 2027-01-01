@@ -227,7 +227,6 @@ impl PlainProxyAPIResponse for Handler {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
-
     use std::{io::Write, sync::Arc};
 
     use crate::{
@@ -307,6 +306,8 @@ mod tests {
         auth: bool,
         host_port: u16,
     ) -> anyhow::Result<DockerTestRunner> {
+        use anyhow::Context as _;
+
         let config = if auth {
             SOCKS5_AUTH_SERVER_CONFIG
         } else {
@@ -318,7 +319,10 @@ mod tests {
 
         let result = DockerTestRunnerBuilder::new()
             .image(IMAGE_SOCKS5)
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/v2ray/config.json")])
+            .mounts(&[(
+                tmp.path().to_str().context("path is not UTF-8")?,
+                "/etc/v2ray/config.json",
+            )])
             .host_port(host_port, 10002)
             .build()
             .await;

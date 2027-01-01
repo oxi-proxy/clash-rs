@@ -183,8 +183,9 @@ mod tests {
     #[test]
     fn geoip_filter_only_flags_known_foreign_public_ips() {
         let mmdb = mmdb();
-        let polluted =
-            |ip: &str| is_foreign_ip(ip.parse().unwrap(), "CN", mmdb.get());
+        let polluted = |ip: &str| {
+            is_foreign_ip(tokio_test::assert_ok!(ip.parse()), "CN", mmdb.get())
+        };
 
         assert!(polluted("8.8.8.8"));
         assert!(!polluted("1.2.4.8"));
@@ -206,9 +207,11 @@ mod tests {
     }
 
     #[test]
-    fn geoip_filter_without_mmdb_still_trusts_private_ips() {
-        assert!(is_foreign_ip("8.8.8.8".parse().unwrap(), "CN", None));
-        assert!(!is_foreign_ip("192.168.1.1".parse().unwrap(), "CN", None));
+    fn geoip_filter_without_mmdb_still_trusts_private_ips() -> anyhow::Result<()> {
+        assert!(is_foreign_ip("8.8.8.8".parse()?, "CN", None));
+        assert!(!is_foreign_ip("192.168.1.1".parse()?, "CN", None));
+
+        Ok(())
     }
 
     #[test]

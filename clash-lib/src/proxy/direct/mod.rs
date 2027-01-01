@@ -220,9 +220,11 @@ mod tests {
         proxy::datagram::UdpPacket,
         session::{Network, Session, SocksAddr, Type},
     };
+    use anyhow::Context as _;
     use futures::SinkExt;
     use std::{net::Ipv4Addr, sync::Arc};
     use tokio::net::UdpSocket;
+    use tokio_test::assert_ok;
 
     #[tokio::test(start_paused = true)]
     async fn first_addresses_waits_only_for_what_it_needs() -> anyhow::Result<()> {
@@ -281,8 +283,8 @@ mod tests {
     }
 
     async fn spawn_udp_echo(bind: &str) -> SocketAddr {
-        let sock = UdpSocket::bind(bind).await.unwrap();
-        let addr = sock.local_addr().unwrap();
+        let sock = assert_ok!(UdpSocket::bind(bind).await);
+        let addr = assert_ok!(sock.local_addr());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
@@ -305,7 +307,7 @@ mod tests {
     /// real socket-creation path (the source of the Windows WSAEINVAL
     /// regression in #1399).
     #[tokio::test]
-    async fn test_connect_datagram_ipv4_roundtrip() {
+    async fn test_connect_datagram_ipv4_roundtrip() -> anyhow::Result<()> {
         let echo = spawn_udp_echo("127.0.0.1:0").await;
         let handler = Handler::new("DIRECT");
         let sess = Session {
@@ -318,7 +320,7 @@ mod tests {
         let mut d = handler
             .connect_datagram(&sess, make_resolver())
             .await
-            .expect("connect_datagram failed")
+            .context("connect_datagram failed")?
             .io;
 
         d.send(UdpPacket {
@@ -327,20 +329,22 @@ mod tests {
             ..Default::default()
         })
         .await
-        .expect("send failed");
+        .context("send failed")?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), d.next())
             .await
-            .expect("timed out")
-            .expect("stream ended");
+            .context("timed out")?
+            .context("stream ended")?;
         assert_eq!(pkt.data, b"hello-v4");
+
+        Ok(())
     }
 
     /// Same path but sending to two different IPv4 destinations via the same
     /// socket — validates the 1→N multiplexing that requires a dual-stack
     /// socket in the first place.
     #[tokio::test]
-    async fn test_connect_datagram_ipv4_multi_dest() {
+    async fn test_connect_datagram_ipv4_multi_dest() -> anyhow::Result<()> {
         let echo_a = spawn_udp_echo("127.0.0.1:0").await;
         let echo_b = spawn_udp_echo("127.0.0.1:0").await;
         let handler = Handler::new("DIRECT");
@@ -354,7 +358,7 @@ mod tests {
         let mut d = handler
             .connect_datagram(&sess, make_resolver())
             .await
-            .expect("connect_datagram failed")
+            .context("connect_datagram failed")?
             .io;
 
         for (dst, payload) in [(echo_a, b"to-a" as &[u8]), (echo_b, b"to-b")] {
@@ -364,28 +368,30 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect("send failed");
+            .context("send failed")?;
         }
 
         let mut received = std::collections::HashSet::new();
         for _ in 0..2 {
             let pkt = tokio::time::timeout(Duration::from_secs(2), d.next())
                 .await
-                .expect("timed out")
-                .expect("stream ended");
+                .context("timed out")?
+                .context("stream ended")?;
             received.insert(pkt.data);
         }
         assert!(received.contains(b"to-a".as_ref()));
         assert!(received.contains(b"to-b".as_ref()));
+
+        Ok(())
     }
 
     /// IPv6 round-trip — skipped when the host has no IPv6 loopback.
     #[tokio::test]
-    async fn test_connect_datagram_ipv6_roundtrip() {
+    async fn test_connect_datagram_ipv6_roundtrip() -> anyhow::Result<()> {
         // Probe for IPv6 loopback availability.
         if UdpSocket::bind("[::1]:0").await.is_err() {
             eprintln!("skipping: no IPv6 loopback");
-            return;
+            return Ok(());
         }
         let echo = spawn_udp_echo("[::1]:0").await;
         let handler = Handler::new("DIRECT");
@@ -400,7 +406,7 @@ mod tests {
         let mut d = handler
             .connect_datagram(&sess, make_resolver())
             .await
-            .expect("connect_datagram failed")
+            .context("connect_datagram failed")?
             .io;
 
         d.send(UdpPacket {
@@ -409,12 +415,14 @@ mod tests {
             ..Default::default()
         })
         .await
-        .expect("send failed");
+        .context("send failed")?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(2), d.next())
             .await
-            .expect("timed out")
-            .expect("stream ended");
+            .context("timed out")?
+            .context("stream ended")?;
         assert_eq!(pkt.data, b"hello-v6");
+
+        Ok(())
     }
 }

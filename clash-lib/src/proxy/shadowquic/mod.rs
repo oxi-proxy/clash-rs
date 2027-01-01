@@ -372,7 +372,10 @@ async fn android_socket_factory_respects_mark_policy() -> anyhow::Result<()> {
     assert_eq!(ep.config.socket_opt.fw_mark, None);
     let socket = ep.socket_factory.create_socket().await;
     #[cfg(socket_mark)]
-    assert_eq!(socket.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        tokio_test::assert_err!(socket).kind(),
+        io::ErrorKind::InvalidInput
+    );
     #[cfg(not(socket_mark))]
     drop(socket?);
     Ok(())
@@ -381,7 +384,6 @@ async fn android_socket_factory_respects_mark_policy() -> anyhow::Result<()> {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
-
     use std::{io::Write, sync::Arc};
 
     use super::super::utils::test_utils::{
@@ -420,12 +422,17 @@ log-level: "trace"
     async fn get_shadowquic_runner(
         host_port: u16,
     ) -> anyhow::Result<DockerTestRunner> {
+        use anyhow::Context as _;
+
         let mut tmp = tempfile::NamedTempFile::new()?;
         tmp.write_all(SHADOWQUIC_SERVER_CONFIG.as_bytes())?;
 
         let result = DockerTestRunnerBuilder::new()
             .image(IMAGE_SHADOWQUIC)
-            .mounts(&[(tmp.path().to_str().unwrap(), "/etc/shadowquic/config.yaml")])
+            .mounts(&[(
+                tmp.path().to_str().context("path is not UTF-8")?,
+                "/etc/shadowquic/config.yaml",
+            )])
             .host_port(host_port, 10002)
             .build()
             .await;
@@ -441,7 +448,7 @@ log-level: "trace"
         let port = if opt_ip.is_some() { 10002 } else { host_port };
         Ok(HandlerOptions {
             addr: SocketAddr::new(
-                opt_ip.unwrap_or(LOCAL_ADDR.to_owned()).parse().unwrap(),
+                opt_ip.unwrap_or(LOCAL_ADDR.to_owned()).parse()?,
                 port,
             )
             .to_string(),
@@ -502,6 +509,7 @@ mod connection_tests {
     use shadowquic::{
         Inbound, error::SError, shadowquic::inbound::ShadowQuicServer,
     };
+    use tokio_test::assert_ok;
 
     #[test]
     fn shadowquic_failures_keep_their_reason() {
@@ -531,22 +539,23 @@ mod connection_tests {
             username: "test".into(),
             password: uuid::Uuid::new_v4().to_string(),
         };
-        let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            users: vec![user.clone()],
-            jls_upstream: config::JlsUpstream {
-                addr: "localhost:443".into(),
+        let server = assert_ok!(
+            ShadowQuicServer::new(config::ShadowQuicServerCfg {
+                bind_addr: assert_ok!("127.0.0.1:0".parse()),
+                users: vec![user.clone()],
+                jls_upstream: config::JlsUpstream {
+                    addr: "localhost:443".into(),
+                    ..Default::default()
+                },
+                alpn: vec!["h3".into()],
+                initial_mtu: 1200,
                 ..Default::default()
-            },
-            alpn: vec!["h3".into()],
-            initial_mtu: 1200,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        server.init().await.unwrap();
+            })
+            .await
+        );
+        assert_ok!(server.init().await);
         let opts = HandlerOptions {
-            addr: server.endpoint.local_addr().unwrap().to_string(),
+            addr: assert_ok!(server.endpoint.local_addr()).to_string(),
             username: user.username,
             password: user.password,
             server_name: "localhost".into(),
@@ -558,7 +567,7 @@ mod connection_tests {
     }
 
     #[tokio::test]
-    async fn concurrent_dials_share_one_connection() {
+    async fn concurrent_dials_share_one_connection() -> anyhow::Result<()> {
         let (_server, opts) = loopback_server().await;
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
@@ -574,10 +583,10 @@ mod connection_tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::try_join!(first, second)
             })
-            .await
-            .unwrap()
-            .unwrap();
+            .await??;
         assert_eq!(a.connection.stable_id(), b.connection.stable_id());
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -599,7 +608,8 @@ mod connection_tests {
     }
 
     #[tokio::test]
-    async fn reconnect_resolves_again_and_keeps_the_last_working_peer() {
+    async fn reconnect_resolves_again_and_keeps_the_last_working_peer()
+    -> anyhow::Result<()> {
         use std::net::{IpAddr, Ipv6Addr};
         fn answer(ip: Option<IpAddr>) -> ThreadSafeDNSResolver {
             let mut resolver = MockClashResolver::new();
@@ -612,7 +622,7 @@ mod connection_tests {
         }
 
         let (server, mut opts) = loopback_server().await;
-        let addr = server.endpoint.local_addr().unwrap();
+        let addr = server.endpoint.local_addr()?;
         opts.addr = format!("endpoint.test:{}", addr.port());
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
@@ -621,10 +631,7 @@ mod connection_tests {
             missing.as_ref().map_err(|e| FailureReason::of(e)),
             Err(FailureReason::DnsNoAnswer)
         ));
-        let conn = handler
-            .prepare_conn(&sess, answer(Some(addr.ip())))
-            .await
-            .unwrap();
+        let conn = handler.prepare_conn(&sess, answer(Some(addr.ip()))).await?;
         conn.connection.close(0u32.into(), b"reconnect");
         // An unspecified remote address fails immediately, without sending
         // traffic.
@@ -634,10 +641,12 @@ mod connection_tests {
                 .await
                 .is_err()
         );
-        let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
+        let conn = handler.prepare_conn(&sess, answer(None)).await?;
         assert_eq!(
             conn.connection.remote_address().ip().to_canonical(),
             addr.ip()
         );
+
+        Ok(())
     }
 }

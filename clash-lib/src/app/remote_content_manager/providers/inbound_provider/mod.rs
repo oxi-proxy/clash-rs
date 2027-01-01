@@ -85,21 +85,24 @@ mod tests {
     };
     use std::sync::Arc;
     use tokio::sync::Mutex;
+    use tokio_test::assert_ok;
 
     fn make_vehicle(content: &'static [u8]) -> Arc<MockProviderVehicle> {
         let tmp = std::env::temp_dir()
             .join(format!("inbound_provider_test_{}", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, content).unwrap();
+        assert_ok!(std::fs::write(&tmp, content));
         let mut mock = MockProviderVehicle::new();
-        mock.expect_path()
-            .return_const(tmp.to_str().unwrap().to_owned());
+        mock.expect_path().return_const(
+            assert_ok!(tmp.to_str().ok_or("path is not UTF-8")).to_owned(),
+        );
         mock.expect_read().returning(move || Ok(content.to_vec()));
         mock.expect_typ().return_const(ProviderVehicleType::File);
         Arc::new(mock)
     }
 
     #[tokio::test]
-    async fn test_initialize_parses_opts_and_calls_on_update() {
+    async fn test_initialize_parses_opts_and_calls_on_update() -> anyhow::Result<()>
+    {
         let yaml = b"\
 listeners:
   - name: socks-test
@@ -125,12 +128,14 @@ listeners:
             &CancellationToken::new(),
         );
 
-        provider.initialize().await.unwrap();
+        provider.initialize().await?;
 
         let called = received.lock().await;
         assert_eq!(called.len(), 1);
         assert_eq!(called[0].common_opts().name, "socks-test");
         assert_eq!(called[0].common_opts().port, 1080);
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -198,7 +203,8 @@ listeners:
     }
 
     #[tokio::test]
-    async fn test_empty_listeners_calls_on_update_with_empty_vec() {
+    async fn test_empty_listeners_calls_on_update_with_empty_vec()
+    -> anyhow::Result<()> {
         let yaml = b"listeners:\n";
         let vehicle = make_vehicle(yaml);
         let called = Arc::new(Mutex::new(false));
@@ -218,8 +224,10 @@ listeners:
             &CancellationToken::new(),
         );
 
-        provider.initialize().await.unwrap();
+        provider.initialize().await?;
         assert!(*called.lock().await);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

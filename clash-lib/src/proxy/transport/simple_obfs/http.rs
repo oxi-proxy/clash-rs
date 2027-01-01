@@ -267,26 +267,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn header_without_body_is_not_eof() {
+    async fn header_without_body_is_not_eof() -> anyhow::Result<()> {
         let (a, mut b) = tokio::io::duplex(4096);
         let mut obfs = HTTPObfs::new(Box::new(a), "example.com".into(), 80);
         b.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
-            .await
-            .unwrap();
+            .await?;
         let writer = tokio::spawn(async move {
             tokio::task::yield_now().await;
-            b.write_all(b"body").await.unwrap();
+            tokio_test::assert_ok!(b.write_all(b"body").await);
             b
         });
         let mut mem = [0u8; 16];
-        let n = obfs.read(&mut mem).await.unwrap();
+        let n = obfs.read(&mut mem).await?;
         assert_eq!(&mem[..n], b"body");
-        drop(writer.await.unwrap());
-        assert_eq!(obfs.read(&mut mem).await.unwrap(), 0);
+        drop(writer.await?);
+        assert_eq!(obfs.read(&mut mem).await?, 0);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn header_split_across_reads() {
+    async fn header_split_across_reads() -> anyhow::Result<()> {
         use crate::common::io::chunked::tests::{Scripted, Step};
 
         let wire = b"HTTP/1.1 101 OK\r\nA: b\r\n\r\ndata";
@@ -298,9 +299,11 @@ mod tests {
             ]);
             let mut obfs = HTTPObfs::new(Box::new(inner), "example.com".into(), 80);
             let mut out = Vec::new();
-            obfs.read_to_end(&mut out).await.unwrap();
+            obfs.read_to_end(&mut out).await?;
             assert_eq!(out, b"data", "cut at {cut}");
         }
+
+        Ok(())
     }
 
     /// An obfs stream over a pipe of `pipe` bytes, and the peer.

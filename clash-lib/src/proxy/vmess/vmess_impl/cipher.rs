@@ -66,6 +66,7 @@ impl AeadCipher {
 mod tests {
     use super::*;
     use crate::common::crypto::RustCryptoAead;
+    use tokio_test::assert_ok;
 
     #[test]
     fn a_forged_chunk_is_a_protocol_error() -> std::io::Result<()> {
@@ -93,9 +94,9 @@ mod tests {
     /// and vice versa.
     fn check_wire_compat(alg: AeadAlgorithm, key: &[u8]) {
         let iv: Vec<u8> = (0u8..16).map(|i| i.wrapping_mul(7)).collect();
-        let reference = RustCryptoAead::new(alg, key).unwrap();
-        let mut sealer = AeadCipher::new(alg, key, &iv).unwrap();
-        let mut opener = AeadCipher::new(alg, key, &iv).unwrap();
+        let reference = assert_ok!(RustCryptoAead::new(alg, key));
+        let mut sealer = assert_ok!(AeadCipher::new(alg, key, &iv));
+        let mut opener = assert_ok!(AeadCipher::new(alg, key, &iv));
 
         for (count, len) in [0usize, 1, 15, 16, 17, 1000, 16368].iter().enumerate() {
             let plain: Vec<u8> = (0..*len).map(|i| (i * 31 + count) as u8).collect();
@@ -104,22 +105,22 @@ mod tests {
             // new backend -> reference
             let mut buf = plain.clone();
             buf.resize(len + VMESS_AEAD_OVERHEAD, 0);
-            sealer.encrypt_inplace(&mut buf).unwrap();
+            assert_ok!(sealer.encrypt_inplace(&mut buf));
             let mut ref_buf = plain.clone();
             ref_buf.resize(len + VMESS_AEAD_OVERHEAD, 0);
-            reference.seal_in_place(&nonce, &[], &mut ref_buf).unwrap();
+            assert_ok!(reference.seal_in_place(&nonce, &[], &mut ref_buf));
             assert_eq!(buf, ref_buf, "ciphertext mismatch at chunk {count}");
-            let n = reference.open_in_place(&nonce, &[], &mut buf).unwrap();
+            let n = assert_ok!(reference.open_in_place(&nonce, &[], &mut buf));
             assert_eq!(&buf[..n], &plain[..]);
 
             // reference -> new backend
-            opener.decrypt_inplace(&mut ref_buf).unwrap();
+            assert_ok!(opener.decrypt_inplace(&mut ref_buf));
             assert_eq!(&ref_buf[..*len], &plain[..]);
         }
 
         // tampering is detected
         let mut buf = vec![0u8; 32];
-        sealer.encrypt_inplace(&mut buf).unwrap();
+        assert_ok!(sealer.encrypt_inplace(&mut buf));
         buf[3] ^= 1;
         assert!(opener.decrypt_inplace(&mut buf).is_err());
         // too short for a tag
@@ -140,24 +141,24 @@ mod tests {
     }
 
     #[test]
-    fn aes_256_gcm_helper_wire_compat() {
+    fn aes_256_gcm_helper_wire_compat() -> anyhow::Result<()> {
         let key = [9u8; 32];
         let nonce = [3u8; 12];
-        let reference = RustCryptoAead::new(AeadAlgorithm::Aes256Gcm, &key).unwrap();
+        let reference = RustCryptoAead::new(AeadAlgorithm::Aes256Gcm, &key)?;
         let ct = crate::common::crypto::aes_gcm_encrypt(
             &key,
             &nonce,
             b"hello vmess",
             Some(b"aad"),
-        )
-        .unwrap();
+        )?;
         let mut buf = ct.clone();
-        let n = reference.open_in_place(&nonce, b"aad", &mut buf).unwrap();
+        let n = reference.open_in_place(&nonce, b"aad", &mut buf)?;
         assert_eq!(&buf[..n], b"hello vmess");
         assert_eq!(
-            crate::common::crypto::aes_gcm_decrypt(&key, &nonce, &ct, Some(b"aad"))
-                .unwrap(),
+            crate::common::crypto::aes_gcm_decrypt(&key, &nonce, &ct, Some(b"aad"))?,
             b"hello vmess"
         );
+
+        Ok(())
     }
 }

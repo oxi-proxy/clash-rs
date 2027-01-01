@@ -215,6 +215,7 @@ pub struct ClientInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     fn setup() {
         crate::setup_default_crypto_provider();
@@ -240,21 +241,33 @@ mod tests {
 
     // short_id > 8 bytes → RealityConfig::new() fails → InvalidInput
     #[tokio::test]
-    async fn test_short_id_too_long() {
+    async fn test_short_id_too_long() -> anyhow::Result<()> {
         setup();
         let c =
             Client::new("example.com".to_string(), [0u8; 32], vec![0u8; 9], None);
-        let err = c.proxy_stream(make_stream()).await.err().unwrap();
+        let err = c
+            .proxy_stream(make_stream())
+            .await
+            .err()
+            .context("expected failure")?;
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        Ok(())
     }
 
     // Invalid SNI → ServerName::try_from fails → InvalidInput
     #[tokio::test]
-    async fn test_invalid_sni() {
+    async fn test_invalid_sni() -> anyhow::Result<()> {
         setup();
         let c = Client::new("".to_string(), [0u8; 32], vec![0u8; 4], None);
-        let err = c.proxy_stream(make_stream()).await.err().unwrap();
+        let err = c
+            .proxy_stream(make_stream())
+            .await
+            .err()
+            .context("expected failure")?;
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        Ok(())
     }
 
     // Reality authentication failed and the server answered as the cover
@@ -295,11 +308,17 @@ mod tests {
     // Valid params, server side dropped → TLS handshake error (not
     // InvalidInput)
     #[tokio::test]
-    async fn test_handshake_error_on_closed_peer() {
+    async fn test_handshake_error_on_closed_peer() -> anyhow::Result<()> {
         setup();
         let c =
             Client::new("example.com".to_string(), [0u8; 32], vec![0u8; 4], None);
-        let err = c.proxy_stream(make_stream()).await.err().unwrap();
+        let err = c
+            .proxy_stream(make_stream())
+            .await
+            .err()
+            .context("expected failure")?;
         assert_ne!(err.kind(), io::ErrorKind::InvalidInput);
+
+        Ok(())
     }
 }

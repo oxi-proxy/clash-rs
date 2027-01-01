@@ -125,6 +125,7 @@ impl Drop for ToDevice {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -146,72 +147,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_write_channel_wakes_when_drained() {
+    async fn full_write_channel_wakes_when_drained() -> anyhow::Result<()> {
         let (mut socket, _to_local, mut from_local, kick) = pair(1);
-        socket.write_all(b"one").await.unwrap();
+        socket.write_all(b"one").await?;
         tokio::time::timeout(Duration::from_secs(1), kick.notified())
             .await
-            .expect("a write kicks the device");
+            .context("a write kicks the device")?;
 
         let second = tokio::spawn(async move {
-            socket.write_all(b"two").await.unwrap();
+            tokio_test::assert_ok!(socket.write_all(b"two").await);
             socket
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!second.is_finished(), "channel is full");
-        assert_eq!(from_local.recv().await.unwrap(), &b"one"[..]);
+        assert_eq!(
+            from_local.recv().await.context("stream ended early")?,
+            &b"one"[..]
+        );
         let _socket = tokio::time::timeout(Duration::from_secs(1), second)
             .await
-            .expect("draining the channel wakes the writer")
-            .unwrap();
-        assert_eq!(from_local.recv().await.unwrap(), &b"two"[..]);
+            .context("draining the channel wakes the writer")??;
+        assert_eq!(
+            from_local.recv().await.context("stream ended early")?,
+            &b"two"[..]
+        );
+
+        Ok(())
     }
 
     #[tokio::test]
     async fn closed_device_is_an_error() {
         let (mut socket, _to_local, from_local, _kick) = pair(1);
         drop(from_local);
-        let err = socket.write_all(b"x").await.unwrap_err();
+        let err = tokio_test::assert_err!(socket.write_all(b"x").await);
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]
-    async fn shutdown_closes_the_write_channel() {
+    async fn shutdown_closes_the_write_channel() -> anyhow::Result<()> {
         let (mut socket, _to_local, mut from_local, kick) = pair(4);
-        socket.write_all(b"tail").await.unwrap();
+        socket.write_all(b"tail").await?;
         kick.notified().await;
-        socket.shutdown().await.unwrap();
+        socket.shutdown().await?;
         tokio::time::timeout(Duration::from_secs(1), kick.notified())
             .await
-            .expect("shutdown kicks the device");
-        assert_eq!(from_local.recv().await.unwrap(), &b"tail"[..]);
+            .context("shutdown kicks the device")?;
+        assert_eq!(
+            from_local.recv().await.context("stream ended early")?,
+            &b"tail"[..]
+        );
         assert!(from_local.recv().await.is_none(), "the device sees the FIN");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reading_from_a_full_channel_kicks_the_device() {
+    async fn reading_from_a_full_channel_kicks_the_device() -> anyhow::Result<()> {
         let (mut socket, to_local, _from_local, kick) = pair(1);
-        to_local.send(Bytes::from_static(b"ab")).await.unwrap();
+        to_local.send(Bytes::from_static(b"ab")).await?;
         let mut buf = [0u8; 1];
-        socket.read_exact(&mut buf).await.unwrap();
+        socket.read_exact(&mut buf).await?;
         tokio::time::timeout(Duration::from_secs(1), kick.notified())
             .await
-            .expect("room in the channel kicks the device");
-        socket.read_exact(&mut buf).await.unwrap();
+            .context("room in the channel kicks the device")?;
+        socket.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"b");
 
         drop(to_local);
-        assert_eq!(socket.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(socket.read(&mut buf).await?, 0);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dropping_the_socket_kicks_the_device() {
+    async fn dropping_the_socket_kicks_the_device() -> anyhow::Result<()> {
         let (socket, to_local, mut from_local, kick) = pair(1);
         drop(socket);
         tokio::time::timeout(Duration::from_secs(1), kick.notified())
             .await
-            .expect("a dropped socket kicks the device");
+            .context("a dropped socket kicks the device")?;
         assert!(to_local.is_closed());
         assert!(from_local.recv().await.is_none());
+
+        Ok(())
     }
 }

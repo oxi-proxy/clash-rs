@@ -234,6 +234,7 @@ fn is_loopback_host(host: &str) -> bool {
 mod tests {
     use super::*;
     use http::HeaderName;
+    use tokio_test::assert_ok;
 
     const EVIL: &str = "https://evil.example";
 
@@ -258,9 +259,9 @@ mod tests {
             configured.map(|c| c.iter().map(|s| s.to_string()).collect());
         let policy = OriginPolicy::new(configured.as_deref(), secret);
         let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, host.parse().unwrap());
+        headers.insert(header::HOST, assert_ok!(host.parse()));
         if let Some(o) = origin {
-            headers.insert(header::ORIGIN, o.parse().unwrap());
+            headers.insert(header::ORIGIN, assert_ok!(o.parse()));
         }
         RequestGuard::new(Arc::new(policy), loopback, secret)
             .check(&headers, &Uri::from_static("/"))

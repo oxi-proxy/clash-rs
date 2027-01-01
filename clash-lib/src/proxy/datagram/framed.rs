@@ -199,6 +199,7 @@ impl Encoder<UdpPacket> for LengthPacketCodec {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use anyhow::Context as _;
     use std::{
         sync::{
             Arc,
@@ -206,6 +207,7 @@ pub(crate) mod tests {
         },
         time::Duration,
     };
+    use tokio_test::{assert_err, assert_ok};
 
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -293,7 +295,7 @@ pub(crate) mod tests {
     impl crate::proxy::ProxyStream for SplitStream {}
 
     fn peer() -> SocksAddr {
-        "1.1.1.1:53".parse().unwrap()
+        assert_ok!("1.1.1.1:53".parse())
     }
 
     fn packet(data: Vec<u8>) -> UdpPacket {
@@ -319,10 +321,10 @@ pub(crate) mod tests {
 
     async fn collect(mut d: FramedDatagram<LengthPacketCodec>) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        while let Some(p) = tokio::time::timeout(Duration::from_secs(5), d.next())
-            .await
-            .expect("stream must not hang")
-        {
+        while let Some(p) = assert_ok!(
+            tokio::time::timeout(Duration::from_secs(5), d.next()).await,
+            "stream must not hang"
+        ) {
             assert_eq!(p.src_addr, peer());
             assert_eq!(p.dst_addr, peer());
             out.push(p.data);
@@ -352,61 +354,69 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn receives_frames_up_to_u16_max() {
+    async fn receives_frames_up_to_u16_max() -> anyhow::Result<()> {
         let (mut peer_io, io) = tokio::io::duplex(1 << 16);
         let max = vec![7u8; LengthPacketCodec::MAX_PAYLOAD];
         let mid = vec![9u8; 9000];
         let writer = tokio::spawn(async move {
-            peer_io.write_all(&wire(&max)).await.unwrap();
-            peer_io.write_all(&wire(&mid)).await.unwrap();
+            assert_ok!(peer_io.write_all(&wire(&max)).await);
+            assert_ok!(peer_io.write_all(&wire(&mid)).await);
         });
         let got = collect(datagram(io, EmptyPacket::Skip)).await;
-        writer.await.unwrap();
+        writer.await?;
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].len(), LengthPacketCodec::MAX_PAYLOAD);
         assert_eq!(got[1].len(), 9000);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn oversized_packet_is_dropped_not_truncated() {
+    async fn oversized_packet_is_dropped_not_truncated() -> anyhow::Result<()> {
         let (mut peer_io, io) = tokio::io::duplex(1 << 17);
         let mut d = datagram(io, EmptyPacket::Skip);
         d.send(packet(vec![1; LengthPacketCodec::MAX_PAYLOAD + 1]))
             .await
-            .expect("oversized packet is dropped, not an error");
+            .context("oversized packet is dropped, not an error")?;
         let big = vec![2u8; 9000];
-        d.send(packet(big.clone())).await.unwrap();
-        d.close().await.unwrap();
+        d.send(packet(big.clone())).await?;
+        d.close().await?;
         let mut out = Vec::new();
-        peer_io.read_to_end(&mut out).await.unwrap();
+        peer_io.read_to_end(&mut out).await?;
         assert_eq!(out, wire(&big));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn empty_packets_follow_policy() {
+    async fn empty_packets_follow_policy() -> anyhow::Result<()> {
         for (empty, expect) in [
             (EmptyPacket::Skip, wire(b"x")),
             (EmptyPacket::Deliver, [wire(b""), wire(b"x")].concat()),
         ] {
             let (mut peer_io, io) = tokio::io::duplex(1024);
             let mut d = datagram(io, empty);
-            d.send(packet(Vec::new())).await.unwrap();
-            d.send(packet(b"x".to_vec())).await.unwrap();
-            d.close().await.unwrap();
+            d.send(packet(Vec::new())).await?;
+            d.send(packet(b"x".to_vec())).await?;
+            d.close().await?;
             let mut out = Vec::new();
-            peer_io.read_to_end(&mut out).await.unwrap();
+            peer_io.read_to_end(&mut out).await?;
             assert_eq!(out, expect, "{empty:?}");
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn truncated_frame_ends_stream_once() {
+    async fn truncated_frame_ends_stream_once() -> anyhow::Result<()> {
         let mut data = wire(b"ok");
         data.extend(&wire(b"truncated")[..5]);
         let mut d = datagram(SplitStream::new(&data, &[]), EmptyPacket::Skip);
-        assert_eq!(d.next().await.unwrap().data, b"ok");
+        assert_eq!(d.next().await.context("stream ended early")?.data, b"ok");
         assert!(d.next().await.is_none());
         assert!(d.next().await.is_none());
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -429,15 +439,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn sends_u16_max_payload() {
+    async fn sends_u16_max_payload() -> anyhow::Result<()> {
         let (mut peer_io, io) = tokio::io::duplex(1 << 17);
         let mut d = datagram(io, EmptyPacket::Skip);
         let max = vec![3u8; LengthPacketCodec::MAX_PAYLOAD];
-        d.send(packet(max.clone())).await.unwrap();
-        d.close().await.unwrap();
+        d.send(packet(max.clone())).await?;
+        d.close().await?;
         let mut out = Vec::new();
-        peer_io.read_to_end(&mut out).await.unwrap();
+        peer_io.read_to_end(&mut out).await?;
         assert_eq!(out, wire(&max));
+
+        Ok(())
     }
 
     struct FailingStream {
@@ -499,11 +511,11 @@ pub(crate) mod tests {
     async fn broken_sink_refuses_dropped_packets() {
         let reads = Arc::new(AtomicUsize::new(0));
         let mut d = datagram(FailingStream { reads }, EmptyPacket::Skip);
-        let err = d.send(packet(b"x".to_vec())).await.unwrap_err();
+        let err = assert_err!(d.send(packet(b"x".to_vec())).await);
         assert!(crate::proxy::datagram::is_sink_closed(&err));
         // Packets the encoder would drop still report the broken sink.
         for data in [Vec::new(), vec![0; LengthPacketCodec::MAX_PAYLOAD + 1]] {
-            let err = Pin::new(&mut d).start_send(packet(data)).unwrap_err();
+            let err = assert_err!(Pin::new(&mut d).start_send(packet(data)));
             assert!(crate::proxy::datagram::is_sink_closed(&err));
         }
     }

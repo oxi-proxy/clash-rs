@@ -133,9 +133,10 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_test::assert_err;
 
     #[tokio::test]
-    async fn close_fails_a_pending_read() {
+    async fn close_fails_a_pending_read() -> anyhow::Result<()> {
         let (stream, _peer) = tokio::io::duplex(64);
         let closer = Arc::new(Closer::default());
         let mut s = Closable::new(stream, closer.clone());
@@ -149,16 +150,17 @@ mod tests {
         assert!(!reader.is_finished());
 
         closer.close();
-        let (res, mut s) = tokio::time::timeout(Duration::from_secs(5), reader)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let (res, mut s) =
+            tokio::time::timeout(Duration::from_secs(5), reader).await??;
+        assert_eq!(assert_err!(res).kind(), io::ErrorKind::TimedOut);
         assert!(s.write_all(b"x").await.is_err());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dropped_guard_closes_a_pending_read_unless_disarmed() {
+    async fn dropped_guard_closes_a_pending_read_unless_disarmed()
+    -> anyhow::Result<()> {
         let (stream, _peer) = tokio::io::duplex(64);
         let closer = Arc::new(Closer::default());
         let mut s = Closable::new(stream, closer.clone());
@@ -173,31 +175,32 @@ mod tests {
             s.read(&mut buf).await
         });
         let _ = tokio::time::timeout(Duration::from_millis(20), setup).await;
-        let res = tokio::time::timeout(Duration::from_secs(5), reader)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let res = tokio::time::timeout(Duration::from_secs(5), reader).await??;
+        assert_eq!(assert_err!(res).kind(), io::ErrorKind::TimedOut);
 
         let (stream, mut peer) = tokio::io::duplex(64);
         let closer = Arc::new(Closer::default());
         let mut s = Closable::new(stream, closer.clone());
         CloseGuard::new(closer).disarm();
-        peer.write_all(b"ok").await.unwrap();
+        peer.write_all(b"ok").await?;
         let mut buf = [0u8; 2];
-        s.read_exact(&mut buf).await.unwrap();
+        s.read_exact(&mut buf).await?;
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn passes_data_until_closed() {
+    async fn passes_data_until_closed() -> anyhow::Result<()> {
         let (stream, mut peer) = tokio::io::duplex(64);
         let mut s = Closable::new(stream, Arc::new(Closer::default()));
-        peer.write_all(b"hi").await.unwrap();
+        peer.write_all(b"hi").await?;
         let mut buf = [0u8; 2];
-        s.read_exact(&mut buf).await.unwrap();
+        s.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"hi");
-        s.write_all(b"yo").await.unwrap();
-        peer.read_exact(&mut buf).await.unwrap();
+        s.write_all(b"yo").await?;
+        peer.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"yo");
+
+        Ok(())
     }
 }

@@ -435,6 +435,8 @@ impl crate::proxy::ProxyStream for VlessStream {}
 mod tests {
     use super::*;
     use crate::session::SocksAddr;
+    use anyhow::Context as _;
+    use tokio_test::{assert_err, assert_ok};
 
     fn dummy_stream() -> AnyStream {
         let (client, _server) = tokio::io::duplex(1024);
@@ -442,7 +444,7 @@ mod tests {
     }
 
     fn tcp_dest() -> SocksAddr {
-        "1.2.3.4:80".parse().unwrap()
+        assert_ok!("1.2.3.4:80".parse())
     }
 
     // --- build_addon_bytes ---
@@ -467,22 +469,23 @@ mod tests {
     // --- build_handshake_header ---
 
     #[test]
-    fn test_handshake_header_no_flow() {
+    fn test_handshake_header_no_flow() -> anyhow::Result<()> {
         let s = VlessStream::new(
             dummy_stream(),
             "5415d8e0-df92-3655-afa4-b79de66413f5",
             &tcp_dest(),
             false,
             None,
-        )
-        .unwrap();
+        )?;
         let hdr = s.build_handshake_header();
         // byte 17 (0-indexed) is the addon-length byte
         assert_eq!(hdr[17], 0); // no addon
+
+        Ok(())
     }
 
     #[test]
-    fn test_handshake_header_with_flow() {
+    fn test_handshake_header_with_flow() -> anyhow::Result<()> {
         let flow = "xtls-rprx-vision";
         let s = VlessStream::new(
             dummy_stream(),
@@ -490,8 +493,7 @@ mod tests {
             &tcp_dest(),
             false,
             Some(flow.to_string()),
-        )
-        .unwrap();
+        )?;
         let hdr = s.build_handshake_header();
         let addon_len = hdr[17] as usize;
         assert_eq!(addon_len, 2 + flow.len()); // 18
@@ -499,6 +501,8 @@ mod tests {
         assert_eq!(addon[0], 0x0A);
         assert_eq!(addon[1], flow.len() as u8);
         assert_eq!(&addon[2..], flow.as_bytes());
+
+        Ok(())
     }
 
     // --- new() ---
@@ -515,14 +519,13 @@ mod tests {
     const TEST_UUID: &str = "5415d8e0-df92-3655-afa4-b79de66413f5";
 
     #[tokio::test]
-    async fn test_header_survives_partial_writes() {
+    async fn test_header_survives_partial_writes() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // An 8-byte pipe forces the header write to return Pending many
         // times; the bytes on the wire must still be exactly header+payload.
         let (client, mut server) = tokio::io::duplex(8);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         let expected = {
             let mut b = s.build_handshake_header();
             b.extend_from_slice(b"hello");
@@ -531,12 +534,14 @@ mod tests {
 
         let reader = tokio::spawn(async move {
             let mut got = vec![0u8; expected.len()];
-            server.read_exact(&mut got).await.unwrap();
+            assert_ok!(server.read_exact(&mut got).await);
             assert_eq!(got, expected);
             server
         });
-        s.write_all(b"hello").await.unwrap();
-        reader.await.unwrap();
+        s.write_all(b"hello").await?;
+        reader.await?;
+
+        Ok(())
     }
 
     /// `SendHeader` relies on this.
@@ -635,30 +640,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_large_first_write_coalesces_bounded_prefix() {
+    async fn test_large_first_write_coalesces_bounded_prefix() -> anyhow::Result<()>
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(1 << 20);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         let header = s.build_handshake_header();
         let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
 
-        let n = s.write(&payload).await.unwrap();
+        let n = s.write(&payload).await?;
         assert_eq!(n, MAX_COALESCED_PAYLOAD);
         assert!(matches!(s.write_state, WriteState::Open));
-        s.write_all(&payload[n..]).await.unwrap();
-        s.shutdown().await.unwrap();
+        s.write_all(&payload[n..]).await?;
+        s.shutdown().await?;
         drop(s);
 
         let mut got = Vec::new();
-        server.read_to_end(&mut got).await.unwrap();
+        server.read_to_end(&mut got).await?;
         assert_eq!(&got[..header.len()], &header[..]);
         assert!(got[header.len()..] == payload[..], "payload altered");
+
+        Ok(())
     }
 
     #[test]
-    fn test_longest_flow_is_encoded() {
+    fn test_longest_flow_is_encoded() -> anyhow::Result<()> {
         let flow = "x".repeat(MAX_FLOW_LEN);
         let s = VlessStream::new(
             dummy_stream(),
@@ -666,8 +673,7 @@ mod tests {
             &tcp_dest(),
             false,
             Some(flow),
-        )
-        .unwrap();
+        )?;
         let hdr = s.build_handshake_header();
         assert_eq!(hdr[17] as usize, 2 + MAX_FLOW_LEN);
         assert_eq!(hdr[18], 0x0A);
@@ -676,13 +682,14 @@ mod tests {
             &hdr[20..20 + MAX_FLOW_LEN],
             "x".repeat(MAX_FLOW_LEN).as_bytes()
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_domain_length_bound() {
+    fn test_domain_length_bound() -> anyhow::Result<()> {
         let longest = SocksAddr::Domain("a".repeat(u8::MAX as usize), 443);
-        let s = VlessStream::new(dummy_stream(), TEST_UUID, &longest, false, None)
-            .unwrap();
+        let s = VlessStream::new(dummy_stream(), TEST_UUID, &longest, false, None)?;
         let hdr = s.build_handshake_header();
         // version, uuid, addon_len, cmd, port(2), atyp, len
         assert_eq!(hdr[22] as usize, u8::MAX as usize);
@@ -692,17 +699,19 @@ mod tests {
         let err =
             VlessStream::new(dummy_stream(), TEST_UUID, &overlong, false, None)
                 .err()
-                .unwrap();
+                .context("expected failure")?;
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_stalled_large_first_write_keeps_header_bounded() {
+    async fn test_stalled_large_first_write_keeps_header_bounded()
+    -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(8);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         let expected = s.build_handshake_header().to_vec();
         let payload = vec![0xabu8; 4 * MAX_COALESCED_PAYLOAD];
 
@@ -725,7 +734,7 @@ mod tests {
 
         // Free the pipe and retry: progress is made, nothing grows.
         let mut chunk = [0u8; 8];
-        server.read_exact(&mut chunk).await.unwrap();
+        server.read_exact(&mut chunk).await?;
         assert_eq!(&chunk[..], &expected[..8]);
         assert!(Pin::new(&mut s).poll_write(&mut cx, &payload).is_pending());
         let (len2, cap2, pos2) = header_state(&s);
@@ -736,16 +745,18 @@ mod tests {
         // Abandon the write; shutdown sends the rest of the header only.
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
-            server.read_to_end(&mut got).await.unwrap();
+            assert_ok!(server.read_to_end(&mut got).await);
             got
         });
-        s.shutdown().await.unwrap();
+        s.shutdown().await?;
         drop(s);
-        assert_eq!(reader.await.unwrap(), expected[8..].to_vec());
+        assert_eq!(reader.await?, expected[8..].to_vec());
+
+        Ok(())
     }
 
     #[test]
-    fn test_overlong_flow_is_rejected() {
+    fn test_overlong_flow_is_rejected() -> anyhow::Result<()> {
         let err = VlessStream::new(
             dummy_stream(),
             TEST_UUID,
@@ -754,12 +765,14 @@ mod tests {
             Some("x".repeat(MAX_FLOW_LEN + 1)),
         )
         .err()
-        .unwrap();
+        .context("expected failure")?;
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_header_fills_pipe_exactly_no_zero_write() {
+    async fn test_header_fills_pipe_exactly_no_zero_write() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // A pipe with room for exactly the header: the first inner write
         // takes the header and none of the payload. That must not surface as
@@ -770,13 +783,11 @@ mod tests {
             &tcp_dest(),
             false,
             None,
-        )
-        .unwrap();
+        )?;
         let header = probe.build_handshake_header().to_vec();
         let (client, mut server) = tokio::io::duplex(header.len());
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
 
         {
             let fut = s.write(b"hello");
@@ -789,121 +800,126 @@ mod tests {
             }
         }
         let mut got = vec![0u8; header.len()];
-        server.read_exact(&mut got).await.unwrap();
+        server.read_exact(&mut got).await?;
         assert_eq!(got, header);
 
-        assert_eq!(s.write(b"hello").await.unwrap(), 5);
+        assert_eq!(s.write(b"hello").await?, 5);
         let mut payload = [0u8; 5];
-        server.read_exact(&mut payload).await.unwrap();
+        server.read_exact(&mut payload).await?;
         assert_eq!(&payload, b"hello");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_response_split_across_reads() {
+    async fn test_response_split_across_reads() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(1024);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
-        s.write_all(b"x").await.unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
+        s.write_all(b"x").await?;
 
         let writer = tokio::spawn(async move {
             // version, addon_len=3, addon, then payload — one byte at a time.
             for b in [0u8, 3, 0xaa, 0xbb, 0xcc, b'o', b'k'] {
-                server.write_all(&[b]).await.unwrap();
-                server.flush().await.unwrap();
+                assert_ok!(server.write_all(&[b]).await);
+                assert_ok!(server.flush().await);
                 tokio::task::yield_now().await;
             }
             server
         });
 
         let mut out = [0u8; 2];
-        s.read_exact(&mut out).await.unwrap();
+        s.read_exact(&mut out).await?;
         assert_eq!(&out, b"ok");
-        writer.await.unwrap();
+        writer.await?;
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_bad_response_version() {
+    async fn test_bad_response_version() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(1024);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
-        s.write_all(b"x").await.unwrap();
-        server.write_all(&[1, 0]).await.unwrap();
-        let err = s.read(&mut [0u8; 4]).await.unwrap_err();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
+        s.write_all(b"x").await?;
+        server.write_all(&[1, 0]).await?;
+        let err = assert_err!(s.read(&mut [0u8; 4]).await);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_read_before_write_parses_response() {
+    async fn test_read_before_write_parses_response() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(1024);
         let s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         let (mut rd, mut wr) = tokio::io::split(s);
 
         let read = tokio::spawn(async move {
             let mut out = [0u8; 2];
-            rd.read_exact(&mut out).await.unwrap();
+            assert_ok!(rd.read_exact(&mut out).await);
             out
         });
         tokio::task::yield_now().await;
         assert!(!read.is_finished());
 
-        wr.write_all(b"x").await.unwrap();
-        server.write_all(&[0, 0, b'h', b'i']).await.unwrap();
-        assert_eq!(&read.await.unwrap(), b"hi");
+        wr.write_all(b"x").await?;
+        server.write_all(&[0, 0, b'h', b'i']).await?;
+        assert_eq!(&read.await?, b"hi");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_shutdown_before_any_write_lets_reader_see_eof() {
+    async fn test_shutdown_before_any_write_lets_reader_see_eof()
+    -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(1024);
         let s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         let (mut rd, mut wr) = tokio::io::split(s);
         let read = tokio::spawn(async move { rd.read(&mut [0u8; 8]).await });
         tokio::task::yield_now().await;
 
         // Client half-closes without sending anything; the server sees EOF
         // and closes too. The parked reader must observe that EOF.
-        wr.shutdown().await.unwrap();
+        wr.shutdown().await?;
         let mut sink = Vec::new();
-        server.read_to_end(&mut sink).await.unwrap();
+        server.read_to_end(&mut sink).await?;
         assert!(sink.is_empty(), "no request may be sent");
         drop(server);
 
         let n = tokio::time::timeout(std::time::Duration::from_secs(1), read)
             .await
-            .expect("reader hung after shutdown")
-            .unwrap()
-            .unwrap();
+            .context("reader hung after shutdown")???;
         assert_eq!(n, 0);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_server_data_before_request_is_error() {
+    async fn test_server_data_before_request_is_error() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(1024);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
-        server.write_all(&[0, 0, b'x']).await.unwrap();
-        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
+        server.write_all(&[0, 0, b'x']).await?;
+        let err = assert_err!(s.read(&mut [0u8; 8]).await);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_shutdown_finishes_abandoned_header() {
+    async fn test_shutdown_finishes_abandoned_header() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(8);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         // Only the header: the abandoned payload must not be sent.
         let expected = s.build_handshake_header();
 
@@ -916,24 +932,25 @@ mod tests {
 
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
-            server.read_to_end(&mut got).await.unwrap();
+            assert_ok!(server.read_to_end(&mut got).await);
             got
         });
-        s.shutdown().await.unwrap();
+        s.shutdown().await?;
         drop(s);
-        assert_eq!(reader.await.unwrap(), expected.to_vec());
+        assert_eq!(reader.await?, expected.to_vec());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_cancelled_first_write_payload_is_not_sent() {
+    async fn test_cancelled_first_write_payload_is_not_sent() -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // A pipe too small for even the header: the first write makes partial
         // header progress and returns Pending, then the caller abandons it and
         // writes something else.
         let (client, mut server) = tokio::io::duplex(8);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         let mut expected = s.build_handshake_header();
         expected.extend_from_slice(b"x");
         let total = expected.len();
@@ -946,20 +963,22 @@ mod tests {
 
         let reader = tokio::spawn(async move {
             let mut got = vec![0u8; total];
-            server.read_exact(&mut got).await.unwrap();
+            assert_ok!(server.read_exact(&mut got).await);
             got
         });
-        s.write_all(b"x").await.unwrap();
-        assert_eq!(reader.await.unwrap(), expected.to_vec());
+        s.write_all(b"x").await?;
+        assert_eq!(reader.await?, expected.to_vec());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_server_data_while_header_partially_sent_is_error() {
+    async fn test_server_data_while_header_partially_sent_is_error()
+    -> anyhow::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, mut server) = tokio::io::duplex(8);
         let mut s =
-            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)
-                .unwrap();
+            VlessStream::new(Box::new(client), TEST_UUID, &tcp_dest(), false, None)?;
         // First write stalls with only part of the header on the wire.
         {
             let fut = s.write(b"hello");
@@ -968,8 +987,10 @@ mod tests {
         }
         // A server cannot answer an incomplete request; this must not be
         // parsed as the response header and handed out as data.
-        server.write_all(&[0, 0, b'x']).await.unwrap();
-        let err = s.read(&mut [0u8; 8]).await.unwrap_err();
+        server.write_all(&[0, 0, b'x']).await?;
+        let err = assert_err!(s.read(&mut [0u8; 8]).await);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        Ok(())
     }
 }

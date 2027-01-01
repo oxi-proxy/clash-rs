@@ -1440,6 +1440,8 @@ impl Drop for OutboundHandleMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+    use tokio_test::assert_ok;
 
     #[test]
     fn relay_buffer_size_defaults_per_target_and_keeps_explicit() {
@@ -1452,7 +1454,7 @@ mod tests {
     }
 
     fn src() -> SocketAddr {
-        "127.0.0.1:40000".parse().unwrap()
+        assert_ok!("127.0.0.1:40000".parse())
     }
 
     fn udp_key() -> OutboundHandleKey {
@@ -1565,7 +1567,7 @@ mod tests {
     }
 
     fn packet() -> (UdpPacket, SocksAddr) {
-        let dst: SocksAddr = "1.1.1.1:53".parse().unwrap();
+        let dst: SocksAddr = assert_ok!("1.1.1.1:53".parse());
         (
             UdpPacket::new(b"q".to_vec(), src().into(), dst.clone()),
             dst,
@@ -1612,13 +1614,12 @@ mod tests {
     /// for the flow reconnects instead of failing until the NAT entry times
     /// out.
     #[tokio::test]
-    async fn dead_outbound_sink_ends_udp_session() {
+    async fn dead_outbound_sink_ends_udp_session() -> anyhow::Result<()> {
         let (handle, fwd_tx, closes) = spawn_relay(true, tracker());
-        fwd_tx.send(packet()).await.unwrap();
+        fwd_tx.send(packet()).await?;
         tokio::time::timeout(std::time::Duration::from_secs(1), handle)
             .await
-            .expect("session must end once the outbound sink is dead")
-            .unwrap();
+            .context("session must end once the outbound sink is dead")??;
         assert!(
             fwd_tx.is_closed(),
             "dispatcher must see the session as dead"
@@ -1630,8 +1631,10 @@ mod tests {
             }
         })
         .await
-        .expect("outbound sink closed after the session ended");
+        .context("outbound sink closed after the session ended")?;
         assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        Ok(())
     }
 
     /// Closing through the manager ends the session at once, idle or with a
@@ -1705,23 +1708,25 @@ mod tests {
     /// Other send errors may be transient (one unreachable destination on a
     /// UDP socket); they must not tear the session down.
     #[tokio::test]
-    async fn transient_send_error_keeps_udp_session() {
+    async fn transient_send_error_keeps_udp_session() -> anyhow::Result<()> {
         let tracker = tracker();
         let info = tracker.info().clone();
         let (handle, fwd_tx, _closes) = spawn_relay(false, tracker);
-        fwd_tx.send(packet()).await.unwrap();
-        fwd_tx.send(packet()).await.unwrap();
+        fwd_tx.send(packet()).await?;
+        fwd_tx.send(packet()).await?;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!handle.is_finished(), "transient error ended the session");
         assert_eq!(info.upload_total.load(Ordering::Relaxed), 0);
         assert!(!fwd_tx.is_closed());
         handle.abort();
+
+        Ok(())
     }
 
     /// Replies count as activity: a flow where only the server talks (push,
     /// a download over QUIC) must outlive the idle timeout.
     #[tokio::test(start_paused = true)]
-    async fn reply_only_udp_session_stays_alive() {
+    async fn reply_only_udp_session_stays_alive() -> anyhow::Result<()> {
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
         let route = || UdpSessionHandlers::new(std::slice::from_ref(&handler));
@@ -1755,19 +1760,25 @@ mod tests {
 
         for _ in 0..10 {
             tokio::time::sleep(UDP_SESSION_TIMEOUT / 3).await;
-            reply_tx.send(packet().0).await.unwrap();
-            local_rx.recv().await.expect("reply relayed");
+            reply_tx.send(packet().0).await?;
+            local_rx.recv().await.context("reply relayed")?;
         }
 
         let map = mgr.map.read().await;
-        let val = map.0.get(&udp_key()).expect("reply-only session expired");
+        let val = map
+            .0
+            .get(&udp_key())
+            .context("reply-only session expired")?;
         assert!(!val.rw_handle.is_finished());
+
+        Ok(())
     }
 
     /// Replies the proxy does not attribute (real upstream IP as source) are
     /// mapped back to the fake IP only when the session has a single target.
     #[tokio::test]
-    async fn unmatched_reply_falls_back_only_for_single_target() {
+    async fn unmatched_reply_falls_back_only_for_single_target() -> anyhow::Result<()>
+    {
         async fn reply_src(targets: &[(&str, &str)], real: SocksAddr) -> SocksAddr {
             let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel(8);
             let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
@@ -1789,49 +1800,55 @@ mod tests {
                 tracker(),
             ));
             for (fake, domain) in targets {
-                let fake: SocksAddr = fake.parse().unwrap();
+                let fake: SocksAddr = assert_ok!(fake.parse());
                 let dest = if domain.is_empty() {
                     fake.clone()
                 } else {
                     SocksAddr::Domain(domain.to_string(), 443)
                 };
-                fwd_tx
-                    .send((UdpPacket::new(b"q".to_vec(), src().into(), fake), dest))
-                    .await
-                    .unwrap();
+                assert_ok!(
+                    fwd_tx
+                        .send((
+                            UdpPacket::new(b"q".to_vec(), src().into(), fake),
+                            dest
+                        ))
+                        .await
+                );
             }
             tokio::task::yield_now().await;
-            reply_tx
-                .send(UdpPacket::new(b"r".to_vec(), real, src().into()))
-                .await
-                .unwrap();
-            let reply = local_rx.recv().await.unwrap();
+            assert_ok!(
+                reply_tx
+                    .send(UdpPacket::new(b"r".to_vec(), real, src().into()))
+                    .await
+            );
+            let reply =
+                assert_ok!(local_rx.recv().await.ok_or("stream ended early"));
             handle.abort();
             reply.src_addr
         }
 
-        let real: SocksAddr = "9.9.9.9:443".parse().unwrap();
+        let real: SocksAddr = "9.9.9.9:443".parse()?;
         let two = [
             ("198.18.0.1:443", "a.example"),
             ("198.18.0.2:443", "b.example"),
         ];
         assert_eq!(
             reply_src(&[("198.18.0.1:443", "a.example")], real.clone()).await,
-            "198.18.0.1:443".parse().unwrap()
+            "198.18.0.1:443".parse()?
         );
         assert_eq!(reply_src(&two, real.clone()).await, real);
         // A plain target may have sent it too.
         let mixed = [("198.18.0.1:443", "a.example"), ("8.8.8.8:443", "")];
         assert_eq!(reply_src(&mixed, real.clone()).await, real);
         let plain = [("b.example:443", ""), ("198.18.0.1:443", "a.example")];
-        let domain: SocksAddr = "b.example:443".parse().unwrap();
+        let domain: SocksAddr = "b.example:443".parse()?;
         assert_eq!(reply_src(&plain, domain.clone()).await, domain);
         // A domain in another form is mapped back, but not a real address.
         let mixed_case = [("B.Example:443", "b.example")];
         assert_eq!(reply_src(&mixed_case, real.clone()).await, real);
         assert_eq!(
             reply_src(&mixed_case, domain).await,
-            "B.Example:443".parse().unwrap()
+            "B.Example:443".parse()?
         );
         let respelled = [mixed_case[0], ("b.example:443", "")];
         let domain = SocksAddr::Domain("b.example".into(), 443);
@@ -1840,13 +1857,15 @@ mod tests {
         assert_eq!(
             reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))
                 .await,
-            "8.8.8.8:443".parse().unwrap()
+            "8.8.8.8:443".parse()?
         );
         // A domain source can't be delivered to TUN: use the latest target.
         assert_eq!(
             reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
-            "198.18.0.2:443".parse().unwrap()
+            "198.18.0.2:443".parse()?
         );
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -2046,7 +2065,7 @@ mod tests {
     /// A connect that hangs must not hold up packets for other flows, and
     /// packets for the hanging flow are queued (then dropped), not waited on.
     #[tokio::test]
-    async fn pending_udp_connect_does_not_block_other_flows() {
+    async fn pending_udp_connect_does_not_block_other_flows() -> anyhow::Result<()> {
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
         let route = || UdpSessionHandlers::new(std::slice::from_ref(&handler));
@@ -2074,7 +2093,7 @@ mod tests {
                 ),
             )
             .await
-            .expect("dispatch waited on a pending connect");
+            .context("dispatch waited on a pending connect")?;
         }
 
         let (got_tx, mut got_rx) = tokio::sync::mpsc::channel(1);
@@ -2094,8 +2113,10 @@ mod tests {
         .await;
         tokio::time::timeout(Duration::from_secs(1), got_rx.recv())
             .await
-            .expect("other flow stalled behind the pending connect")
-            .expect("packet delivered");
+            .context("other flow stalled behind the pending connect")?
+            .context("packet delivered")?;
+
+        Ok(())
     }
 
     /// Rules that wait for DNS hold up the packets of their own flow only.
@@ -2502,12 +2523,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverse_lookup_drops_stale_fake_ip_instead_of_routing_as_real_ip() {
+    async fn reverse_lookup_drops_stale_fake_ip_instead_of_routing_as_real_ip()
+    -> anyhow::Result<()> {
         use crate::app::dns::MockClashResolver;
 
-        let active_fake: std::net::IpAddr = "198.18.0.10".parse().unwrap();
-        let stale_fake: std::net::IpAddr = "198.18.0.11".parse().unwrap();
-        let real_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
+        let active_fake: std::net::IpAddr = "198.18.0.10".parse()?;
+        let stale_fake: std::net::IpAddr = "198.18.0.11".parse()?;
+        let real_ip: std::net::IpAddr = "1.1.1.1".parse()?;
 
         let mut mock = MockClashResolver::new();
         mock.expect_fake_ip_enabled().return_const(true);
@@ -2525,7 +2547,7 @@ mod tests {
                 .await;
         assert_eq!(
             resolved,
-            Some(SocksAddr::try_from(("example.com".to_owned(), 443)).unwrap())
+            Some(SocksAddr::try_from(("example.com".to_owned(), 443))?)
         );
 
         // Evicted/flushed fake IP inside the lease range must be dropped
@@ -2539,6 +2561,8 @@ mod tests {
         let direct =
             reverse_lookup(&resolver, &SocketAddr::new(real_ip, 443).into()).await;
         assert_eq!(direct, Some(SocketAddr::new(real_ip, 443).into()));
+
+        Ok(())
     }
 
     #[tokio::test]

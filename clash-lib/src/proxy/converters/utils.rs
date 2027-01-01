@@ -396,7 +396,9 @@ mod tests {
     }
 
     #[test]
-    fn test_xhttp_client_path_normalization() {
+    fn test_xhttp_client_path_normalization() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let opt = XhttpOpt {
             path: Some("/xhttp".into()),
             host: Some("example.org".into()),
@@ -410,7 +412,7 @@ mod tests {
         };
 
         let client =
-            XhttpClient::try_from((&opt, &common)).expect("valid xhttp client");
+            XhttpClient::try_from((&opt, &common)).context("valid xhttp client")?;
         assert_eq!(client.path.as_str(), "/xhttp/");
 
         let opt_with_query = XhttpOpt {
@@ -418,7 +420,9 @@ mod tests {
             ..opt
         };
         let client_query = XhttpClient::try_from((&opt_with_query, &common))
-            .expect("valid xhttp client");
+            .context("valid xhttp client")?;
         assert_eq!(client_query.path.as_str(), "/xhttp/?k=v");
+
+        Ok(())
     }
 }

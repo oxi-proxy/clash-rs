@@ -88,6 +88,7 @@ mod tests {
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
+    use tokio_test::assert_err;
 
     use tokio::sync::Notify;
 
@@ -131,7 +132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_callers_share_one_dial() {
+    async fn concurrent_callers_share_one_dial() -> anyhow::Result<()> {
         let f = Fixture::new();
         let gate = Notify::new();
         let (a, b, c, _) = tokio::join!(
@@ -144,8 +145,14 @@ mod tests {
             }
         );
         assert_eq!(f.runs.load(SeqCst), 1);
-        let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+        let (a, b, c) = (
+            a.map_err(anyhow::Error::msg)?,
+            b.map_err(anyhow::Error::msg)?,
+            c.map_err(anyhow::Error::msg)?,
+        );
         assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&b, &c));
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -161,28 +168,35 @@ mod tests {
             }
         );
         assert_eq!(f.runs.load(SeqCst), 1);
-        assert_eq!(a.unwrap_err(), "boom");
-        assert_eq!(b.unwrap_err(), "boom");
+        assert_eq!(assert_err!(a), "boom");
+        assert_eq!(assert_err!(b), "boom");
     }
 
     #[tokio::test]
-    async fn live_cached_connection_skips_the_dial() {
+    async fn live_cached_connection_skips_the_dial() -> anyhow::Result<()> {
         let f = Fixture::new();
-        let first = f.get(None, Ok(())).await.unwrap();
+        let first = f.get(None, Ok(())).await.map_err(anyhow::Error::msg)?;
         // A pending dial would hang this call if it were joined.
         let gate = Notify::new();
-        let again = f.get(Some(&gate), Ok(())).await.unwrap();
+        let again = f
+            .get(Some(&gate), Ok(()))
+            .await
+            .map_err(anyhow::Error::msg)?;
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(f.runs.load(SeqCst), 1);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dead_cached_connection_is_redialed() {
+    async fn dead_cached_connection_is_redialed() -> anyhow::Result<()> {
         let f = Fixture::new();
-        let first = f.get(None, Ok(())).await.unwrap();
+        let first = f.get(None, Ok(())).await.map_err(anyhow::Error::msg)?;
         first.store(false, SeqCst);
-        let second = f.get(None, Ok(())).await.unwrap();
+        let second = f.get(None, Ok(())).await.map_err(anyhow::Error::msg)?;
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(f.runs.load(SeqCst), 2);
+
+        Ok(())
     }
 }

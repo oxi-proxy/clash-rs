@@ -180,91 +180,120 @@ impl Transport for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     #[test]
-    fn test_xhttp_client_req_creation() {
+    fn test_xhttp_client_req_creation() -> anyhow::Result<()> {
         let mut headers = HashMap::new();
         headers.insert("User-Agent".into(), "Mozilla/5.0".into());
         let client = Client::new(
             "example.com".into(),
-            "/xhttp-test".try_into().unwrap(),
+            "/xhttp-test".try_into()?,
             headers,
             Some("abcdef".into()),
         );
 
-        let req = client.req().expect("request build succeeds");
+        let req = client.req().context("request build succeeds")?;
         assert_eq!(req.method(), http::Method::POST);
         assert_eq!(req.uri().path(), "/xhttp-test");
         assert_eq!(
-            req.headers().get("content-type").unwrap(),
+            req.headers().get("content-type").context("missing entry")?,
             "application/octet-stream"
         );
-        assert_eq!(req.headers().get("user-agent").unwrap(), "Mozilla/5.0");
-        assert_eq!(req.headers().get("x-padding").unwrap(), "abcdef");
         assert_eq!(
-            req.headers().get("referer").unwrap(),
+            req.headers().get("user-agent").context("missing entry")?,
+            "Mozilla/5.0"
+        );
+        assert_eq!(
+            req.headers().get("x-padding").context("missing entry")?,
+            "abcdef"
+        );
+        assert_eq!(
+            req.headers().get("referer").context("missing entry")?,
             "https://example.com/xhttp-test?x_padding=abcdef"
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_xhttp_client_req_default_padding() {
+    fn test_xhttp_client_req_default_padding() -> anyhow::Result<()> {
         let client = Client::new(
             "example.com".into(),
-            "/xhttp-test".try_into().unwrap(),
+            "/xhttp-test".try_into()?,
             HashMap::new(),
             None,
         );
 
-        let req = client.req().expect("request build succeeds");
+        let req = client.req().context("request build succeeds")?;
         assert_eq!(req.method(), http::Method::POST);
         assert!(req.headers().get("x-padding").is_none());
 
-        let referer = req.headers().get("referer").unwrap().to_str().unwrap();
+        let referer = req
+            .headers()
+            .get("referer")
+            .context("missing entry")?
+            .to_str()?;
         assert!(referer.starts_with("https://example.com/xhttp-test?x_padding="));
         let padding = referer
             .strip_prefix("https://example.com/xhttp-test?x_padding=")
-            .unwrap();
+            .context("missing padding prefix")?;
         assert!(padding.len() >= 100 && padding.len() <= 1000);
         assert!(padding.chars().all(|c| c == 'X'));
+
+        Ok(())
     }
 
     #[test]
-    fn test_xhttp_client_req_range_padding() {
+    fn test_xhttp_client_req_range_padding() -> anyhow::Result<()> {
         let client = Client::new(
             "example.com".into(),
-            "/xhttp-test".try_into().unwrap(),
+            "/xhttp-test".try_into()?,
             HashMap::new(),
             Some("150-250".into()),
         );
 
-        let req = client.req().expect("request build succeeds");
-        assert_eq!(req.headers().get("x-padding").unwrap(), "150-250");
+        let req = client.req().context("request build succeeds")?;
+        assert_eq!(
+            req.headers().get("x-padding").context("missing entry")?,
+            "150-250"
+        );
 
-        let referer = req.headers().get("referer").unwrap().to_str().unwrap();
+        let referer = req
+            .headers()
+            .get("referer")
+            .context("missing entry")?
+            .to_str()?;
         let padding = referer
             .strip_prefix("https://example.com/xhttp-test?x_padding=")
-            .unwrap();
+            .context("missing padding prefix")?;
         assert!(padding.len() >= 150 && padding.len() <= 250);
         assert!(padding.chars().all(|c| c == 'X'));
+
+        Ok(())
     }
 
     #[test]
-    fn test_xhttp_client_req_zero_padding() {
+    fn test_xhttp_client_req_zero_padding() -> anyhow::Result<()> {
         let client = Client::new(
             "example.com".into(),
-            "/xhttp-test".try_into().unwrap(),
+            "/xhttp-test".try_into()?,
             HashMap::new(),
             Some("0-0".into()),
         );
 
-        let req = client.req().expect("request build succeeds");
+        let req = client.req().context("request build succeeds")?;
         assert!(req.headers().get("referer").is_none());
-        assert_eq!(req.headers().get("x-padding").unwrap(), "0-0");
+        assert_eq!(
+            req.headers().get("x-padding").context("missing entry")?,
+            "0-0"
+        );
+
+        Ok(())
     }
 
     #[test]
-    fn test_xhttp_client_req_existing_referer() {
+    fn test_xhttp_client_req_existing_referer() -> anyhow::Result<()> {
         let mut headers = HashMap::new();
         headers.insert(
             "Referer".into(),
@@ -272,20 +301,22 @@ mod tests {
         );
         let client = Client::new(
             "example.com".into(),
-            "/xhttp-test".try_into().unwrap(),
+            "/xhttp-test".try_into()?,
             headers,
             Some("abc".into()),
         );
 
-        let req = client.req().expect("request build succeeds");
+        let req = client.req().context("request build succeeds")?;
         assert_eq!(
-            req.headers().get("referer").unwrap(),
+            req.headers().get("referer").context("missing entry")?,
             "https://mycdn.net/prefix?existing=1&x_padding=abc"
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_xhttp_client_req_referer_with_fragment() {
+    fn test_xhttp_client_req_referer_with_fragment() -> anyhow::Result<()> {
         let mut headers = HashMap::new();
         headers.insert(
             "Referer".into(),
@@ -293,22 +324,26 @@ mod tests {
         );
         let client = Client::new(
             "example.com".into(),
-            "/xhttp-test".try_into().unwrap(),
+            "/xhttp-test".try_into()?,
             headers,
             Some("abc".into()),
         );
 
-        let req = client.req().expect("request build succeeds");
+        let req = client.req().context("request build succeeds")?;
         assert_eq!(
-            req.headers().get("referer").unwrap(),
+            req.headers().get("referer").context("missing entry")?,
             "https://mycdn.net/prefix?existing=1&x_padding=abc#my-frag"
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_xhttp_client_req_zero_one_range_padding() {
+    fn test_xhttp_client_req_zero_one_range_padding() -> anyhow::Result<()> {
         let pad = get_padding(Some("0-1"));
         assert!(pad.is_some());
-        assert_eq!(pad.unwrap().len(), 1);
+        assert_eq!(pad.context("missing pad")?.len(), 1);
+
+        Ok(())
     }
 }

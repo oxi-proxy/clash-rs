@@ -70,7 +70,8 @@ impl DnsRuntimeProvider {
         use std::sync::Arc;
 
         // SystemResolver::new us trivial,it always return Ok
-        let dns_resolver = Arc::new(dns::SystemResolver::new(false).unwrap());
+        let dns_resolver =
+            Arc::new(tokio_test::assert_ok!(dns::SystemResolver::new(false)));
         Self::new(
             PROXY_DIRECT.to_owned(),
             Default::default(),
@@ -349,7 +350,7 @@ mod tests {
     fn missing_interface() -> OutboundInterface {
         OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             name: "missing-clashrs-test-interface".into(),
-            addr_v4: Some("192.0.2.1".parse().unwrap()),
+            addr_v4: Some(tokio_test::assert_ok!("192.0.2.1".parse())),
             addr_v6: None,
             netmask_v4: None,
             broadcast_v4: None,
@@ -409,13 +410,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_to_a_local_server_is_not_bound_to_the_interface() {
+    async fn udp_to_a_local_server_is_not_bound_to_the_interface()
+    -> anyhow::Result<()> {
         let provider =
             DnsRuntimeProvider::new_direct(Some(missing_interface()), None);
-        let any = "0.0.0.0:0".parse().unwrap();
+        let any = "0.0.0.0:0".parse()?;
         assert!(
             provider
-                .bind_udp(any, "127.0.0.1:53".parse().unwrap())
+                .bind_udp(any, "127.0.0.1:53".parse()?)
                 .await
                 .is_ok()
         );
@@ -423,9 +425,11 @@ mod tests {
         #[cfg(not(any(target_os = "android", target_os = "freebsd")))]
         assert!(
             provider
-                .bind_udp(any, "192.0.2.53:53".parse().unwrap())
+                .bind_udp(any, "192.0.2.53:53".parse()?)
                 .await
                 .is_err()
         );
+
+        Ok(())
     }
 }

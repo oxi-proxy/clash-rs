@@ -429,7 +429,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_udp_interface_gets_local_port_before_io() -> io::Result<()> {
-        let iface = find_loopback_iface().expect("missing loopback interface");
+        let iface = find_loopback_iface()
+            .ok_or_else(|| io::Error::other("missing loopback interface"))?;
         for (hint, loopback) in [
             ("192.0.2.1:443", SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             (
@@ -442,7 +443,7 @@ mod tests {
                 None,
                 Some(&iface),
                 None,
-                Some(hint.parse().unwrap()),
+                Some(hint.parse().map_err(io::Error::other)?),
             )
             .await?;
             let local = socket.local_addr()?;
@@ -466,7 +467,8 @@ mod tests {
     #[cfg(target_os = "android")]
     #[tokio::test]
     async fn android_udp_binds_explicit_source() -> io::Result<()> {
-        let iface = find_loopback_iface().expect("missing loopback interface");
+        let iface = find_loopback_iface()
+            .ok_or_else(|| io::Error::other("missing loopback interface"))?;
         for src in [
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
@@ -485,8 +487,12 @@ mod tests {
                         .await??;
                 assert_eq!(&buf[..n], b"ping");
                 assert_eq!(from, peer.local_addr()?);
-                let err = new_udp_socket_blocking(Some(local), iface, None, None)
-                    .unwrap_err();
+                let err = tokio_test::assert_err!(new_udp_socket_blocking(
+                    Some(local),
+                    iface,
+                    None,
+                    None
+                ));
                 assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
             }
         }
@@ -496,51 +502,52 @@ mod tests {
     #[cfg(all(target_os = "android", socket_mark))]
     #[tokio::test]
     #[ignore = "requires SO_MARK, an active Android network and an available bit 29"]
-    async fn android_mark_preserves_netd_selection() {
+    async fn android_mark_preserves_netd_selection() -> anyhow::Result<()> {
         const MARK: u32 = 1 << 29;
         // Check the pre-connect merge on a socket that already has a netId.
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-                .unwrap();
-        socket.set_mark(100).unwrap();
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            None,
+        )?;
+        socket.set_mark(100)?;
         let reserved_bit = 1 << 28;
-        SocketMark::from(reserved_bit).apply_to(&socket).unwrap();
-        SocketMark::from(MARK).apply_to(&socket).unwrap();
-        assert_eq!(socket.mark().unwrap(), 100 | reserved_bit | MARK);
+        SocketMark::from(reserved_bit).apply_to(&socket)?;
+        SocketMark::from(MARK).apply_to(&socket)?;
+        assert_eq!(socket.mark()?, 100 | reserved_bit | MARK);
 
         for addr in ["127.0.0.1:0", "[::1]:0"] {
-            let listener = TcpListener::bind(addr).await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let control = new_tcp_stream(addr, None, None).await.unwrap();
-            let expected = socket2::SockRef::from(&control).mark().unwrap();
+            let listener = TcpListener::bind(addr).await?;
+            let addr = listener.local_addr()?;
+            let control = new_tcp_stream(addr, None, None).await?;
+            let expected = socket2::SockRef::from(&control).mark()?;
             assert_ne!(expected & 0xffff, 0, "netd must select a network");
             assert_eq!(expected & MARK, 0);
 
-            let marked =
-                new_tcp_stream(addr, None, Some(MARK.into())).await.unwrap();
-            assert_eq!(
-                socket2::SockRef::from(&marked).mark().unwrap(),
-                expected | MARK
-            );
+            let marked = new_tcp_stream(addr, None, Some(MARK.into())).await?;
+            assert_eq!(socket2::SockRef::from(&marked).mark()?, expected | MARK);
 
-            let err = new_tcp_stream(addr, None, Some(256.into()))
-                .await
-                .unwrap_err();
+            let err = tokio_test::assert_err!(
+                new_tcp_stream(addr, None, Some(256.into())).await
+            );
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+
+        Ok(())
     }
 
     #[test]
     #[cfg(feature = "tun")]
-    fn detected_interfaces_are_bound_only_where_the_tun_would_capture() {
-        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    fn detected_interfaces_are_bound_only_where_the_tun_would_capture()
+    -> anyhow::Result<()> {
+        let dst: SocketAddr = "1.1.1.1:443".parse()?;
         let tcp = socket2::Protocol::TCP;
         let Ok(index) = crate::app::net::sys::route_interface(dst, tcp, None) else {
-            return; // no route lookup or no route here
+            return Ok(()); // no route lookup or no route here
         };
         let uplink = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
             name: "uplink".into(),
-            addr_v4: Some("192.0.2.1".parse().unwrap()),
+            addr_v4: Some("192.0.2.1".parse()?),
             addr_v6: None,
             netmask_v4: None,
             broadcast_v4: None,
@@ -565,13 +572,8 @@ mod tests {
             !android
         );
         assert!(
-            binding_for(
-                Some(&uplink),
-                Some("127.0.0.1:443".parse().unwrap()),
-                tcp,
-                None
-            )
-            .is_none()
+            binding_for(Some(&uplink), Some("127.0.0.1:443".parse()?), tcp, None)
+                .is_none()
         );
 
         // Pretend the route's interface is our TUN.
@@ -582,6 +584,8 @@ mod tests {
             binding_for(Some(&detected), Some(dst), tcp, None).is_some(),
             !android
         );
+
+        Ok(())
     }
 
     /// Locate the loopback network interface on the current host.
@@ -680,7 +684,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn explicit_ipv4_udp_source_on_dual_stack_interface() -> io::Result<()> {
-        let iface = find_loopback_iface().expect("missing loopback interface");
+        let iface = find_loopback_iface()
+            .ok_or_else(|| io::Error::other("missing loopback interface"))?;
         let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let socket = new_udp_socket(Some(src), Some(&iface), None, None).await?;
         let local = socket.local_addr()?;
@@ -854,14 +859,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_happy_eyeballs_races_and_connects_to_working_address() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let working_addr = listener.local_addr().unwrap();
+    async fn test_happy_eyeballs_races_and_connects_to_working_address()
+    -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let working_addr = listener.local_addr()?;
 
         // First address is a port on localhost that is not listening
         let non_listening_port = working_addr.port().wrapping_add(100);
         let dummy_addr: SocketAddr =
-            format!("127.0.0.1:{non_listening_port}").parse().unwrap();
+            format!("127.0.0.1:{non_listening_port}").parse()?;
 
         let stream = super::new_tcp_stream_happy_eyeballs(
             stream::iter([dummy_addr, working_addr]),
@@ -874,31 +880,33 @@ mod tests {
             stream.is_ok(),
             "Happy Eyeballs should connect to the working address"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn tcp_keepalive_on_inbound_and_outbound_sockets() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    async fn tcp_keepalive_on_inbound_and_outbound_sockets() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
 
         let accept = tokio::spawn(async move { listener.accept().await });
-        let stream = super::new_tcp_stream(addr, None, None).await.unwrap();
-        let (peer, _) = accept.await.unwrap().unwrap();
-        apply_tcp_options(&peer).unwrap();
+        let stream = super::new_tcp_stream(addr, None, None).await?;
+        let (peer, _) = accept.await??;
+        apply_tcp_options(&peer)?;
 
         for (stream, side) in
             [(&stream, TcpSide::Outbound), (&peer, TcpSide::Inbound)]
         {
             let socket = socket2::SockRef::from(stream);
-            assert!(stream.nodelay().unwrap());
+            assert!(stream.nodelay()?);
             assert_eq!(
-                socket.keepalive().unwrap(),
+                socket.keepalive()?,
                 !crate::config::def::DEFAULT_DISABLE_KEEP_ALIVE
             );
 
             // Exercise both overrides without mutating process-wide settings.
-            side.apply_keepalive(&socket, false).unwrap();
-            assert!(socket.keepalive().unwrap());
+            side.apply_keepalive(&socket, false)?;
+            assert!(socket.keepalive()?);
             #[cfg(any(
                 target_os = "linux",
                 target_os = "macos",
@@ -911,13 +919,12 @@ mod tests {
                     TcpSide::Inbound => 10,
                     TcpSide::Outbound => 30,
                 };
-                assert_eq!(
-                    socket.tcp_keepalive_time().unwrap(),
-                    Duration::from_secs(idle)
-                );
+                assert_eq!(socket.tcp_keepalive_time()?, Duration::from_secs(idle));
             }
-            side.apply_keepalive(&socket, true).unwrap();
-            assert!(!socket.keepalive().unwrap());
+            side.apply_keepalive(&socket, true)?;
+            assert!(!socket.keepalive()?);
         }
+
+        Ok(())
     }
 }

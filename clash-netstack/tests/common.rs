@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use bytes::{BufMut, Bytes, BytesMut};
+use tokio_test::assert_ok;
 
 pub fn init() {
     let _ = env_logger::builder().is_test(false).try_init();
@@ -119,7 +120,7 @@ pub fn build_udp_packet() -> Bytes {
 /// Parse a SYN-ACK packet and return the server's initial sequence number.
 pub fn parse_server_isn(syn_ack: &[u8]) -> u32 {
     let ihl = (syn_ack[0] & 0x0F) as usize * 4;
-    u32::from_be_bytes(syn_ack[ihl + 4..ihl + 8].try_into().unwrap())
+    u32::from_be_bytes(assert_ok!(syn_ack[ihl + 4..ihl + 8].try_into()))
 }
 
 /// Extract (seq_num, payload_len) from a raw IPv4/TCP packet.
@@ -463,8 +464,8 @@ pub fn parse_tcp_header(pkt: &[u8]) -> Option<(u32, u32, u8, u16)> {
     let ihl = (pkt[0] & 0x0f) as usize * 4;
     let tcp = pkt.get(ihl..ihl + 20)?;
     Some((
-        u32::from_be_bytes(tcp[4..8].try_into().unwrap()),
-        u32::from_be_bytes(tcp[8..12].try_into().unwrap()),
+        u32::from_be_bytes(assert_ok!(tcp[4..8].try_into())),
+        u32::from_be_bytes(assert_ok!(tcp[8..12].try_into())),
         tcp[13],
         u16::from_be_bytes([tcp[14], tcp[15]]),
     ))

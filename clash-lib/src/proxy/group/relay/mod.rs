@@ -288,7 +288,9 @@ mod chain_tests {
     /// With one hop's provider still empty, the remaining hops must not be
     /// used on their own.
     #[tokio::test]
-    async fn unloaded_provider_does_not_shorten_the_chain() {
+    async fn unloaded_provider_does_not_shorten_the_chain() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let mut loaded = MockDummyProxyProvider::new();
         loaded.expect_touch().returning(|| ());
         loaded
@@ -306,18 +308,19 @@ mod chain_tests {
             .connect_stream(&Session::default(), Arc::new(NoopResolver))
             .await
             .err()
-            .unwrap();
+            .context("expected failure")?;
         assert!(matches!(
             error.get_ref().and_then(|e| e.downcast_ref::<ProxyError>()),
             Some(ProxyError::NoProxy(_))
         ));
+
+        Ok(())
     }
 }
 
 #[cfg(feature = "shadowsocks")]
 #[cfg(all(test, docker_test))]
 mod tests {
-
     use super::*;
     use crate::{
         proxy::{

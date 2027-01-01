@@ -355,6 +355,7 @@ impl ServerCertVerifier for NoHostnameTlsVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_test::assert_ok;
 
     #[test]
     fn pinned_certificate_needs_no_trusted_issuer() {
@@ -370,7 +371,7 @@ mod tests {
             DefaultTlsVerifier::new(Some(fingerprint), false).verify_server_cert(
                 &cert,
                 &[],
-                &"example.com".try_into().unwrap(),
+                &assert_ok!("example.com".try_into()),
                 &[],
                 rustls::pki_types::UnixTime::now(),
             )
@@ -381,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_server_must_hold_the_private_key() {
+    fn pinned_server_must_hold_the_private_key() -> anyhow::Result<()> {
         use rustls::{pki_types::PrivateKeyDer, sign::CertifiedKey};
 
         #[derive(Debug)]
@@ -397,7 +398,9 @@ mod tests {
 
         crate::setup_default_crypto_provider();
         let new_cert = || {
-            rcgen::generate_simple_self_signed(["example.com".to_owned()]).unwrap()
+            assert_ok!(rcgen::generate_simple_self_signed([
+                "example.com".to_owned()
+            ]))
         };
         let (pinned, other) = (new_cert(), new_cert());
         let der = pinned.cert.der().clone();
@@ -405,9 +408,12 @@ mod tests {
             crate::common::utils::encode_hex(&crate::common::utils::sha256(&der));
 
         let handshake = |key: Vec<u8>, pin: &str, skip: bool| {
-            let key = PrivateKeyDer::try_from(key).unwrap();
-            let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
-            let key = provider.key_provider.load_private_key(key).unwrap();
+            let key = assert_ok!(PrivateKeyDer::try_from(key));
+            let provider = assert_ok!(
+                rustls::crypto::CryptoProvider::get_default()
+                    .ok_or("missing default crypto provider")
+            );
+            let key = assert_ok!(provider.key_provider.load_private_key(key));
             let server = rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::new(Resolver(Arc::new(
@@ -421,20 +427,19 @@ mod tests {
                 )))
                 .with_no_client_auth();
             let mut server =
-                rustls::ServerConnection::new(Arc::new(server)).unwrap();
-            let mut client = rustls::ClientConnection::new(
+                assert_ok!(rustls::ServerConnection::new(Arc::new(server)));
+            let mut client = assert_ok!(rustls::ClientConnection::new(
                 Arc::new(client),
-                "example.com".try_into().unwrap(),
-            )
-            .unwrap();
+                assert_ok!("example.com".try_into()),
+            ));
             while client.is_handshaking() {
                 let mut buf = Vec::new();
-                client.write_tls(&mut buf).unwrap();
-                server.read_tls(&mut buf.as_slice()).unwrap();
-                server.process_new_packets().unwrap();
+                assert_ok!(client.write_tls(&mut buf));
+                assert_ok!(server.read_tls(&mut buf.as_slice()));
+                assert_ok!(server.process_new_packets());
                 let mut buf = Vec::new();
-                server.write_tls(&mut buf).unwrap();
-                client.read_tls(&mut buf.as_slice()).unwrap();
+                assert_ok!(server.write_tls(&mut buf));
+                assert_ok!(client.read_tls(&mut buf.as_slice()));
                 client.process_new_packets()?;
             }
             Ok::<_, rustls::Error>(())
@@ -444,13 +449,15 @@ mod tests {
             other.signing_key.serialize_der(),
         );
         for skip in [false, true] {
-            handshake(key.clone(), &pin, skip).unwrap();
+            handshake(key.clone(), &pin, skip)?;
             assert!(handshake(other_key.clone(), &pin, skip).is_err());
         }
         // A malformed pin never matches; an empty one is no pin.
         assert!(handshake(key.clone(), ":", true).is_err());
         assert!(handshake(key.clone(), " ", true).is_err());
-        handshake(key.clone(), "", true).unwrap();
+        handshake(key.clone(), "", true)?;
         assert!(handshake(key, "", false).is_err());
+
+        Ok(())
     }
 }

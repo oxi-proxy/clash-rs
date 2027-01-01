@@ -466,6 +466,7 @@ mod timeout_tests;
 mod tests {
     use super::*;
     use crate::app::net::OutboundInterface;
+    use anyhow::Context as _;
 
     fn interface(name: &str, index: u32) -> OutboundInterface {
         OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
@@ -483,52 +484,60 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_policy_carries_the_interface_and_mark() {
+    fn linux_policy_carries_the_interface_and_mark() -> anyhow::Result<()> {
         let session = Session {
             iface: Some(interface("eth0", 2)),
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        let policy = session_socket_policy(&session).unwrap().unwrap();
-        let iface = policy.interface.unwrap();
+        let policy =
+            session_socket_policy(&session)?.context("missing socket policy")?;
+        let iface = policy.interface.context("missing policy.interface")?;
         assert_eq!(iface.name, "eth0");
         assert_eq!(iface.index, 2);
         assert_eq!(policy.so_mark, Some(42));
+
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_policy_is_absent_without_socket_options() {
-        assert!(
-            session_socket_policy(&Session::default())
-                .unwrap()
-                .is_none()
-        );
+    fn linux_policy_is_absent_without_socket_options() -> anyhow::Result<()> {
+        assert!(session_socket_policy(&Session::default())?.is_none());
+
+        Ok(())
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
     #[test]
-    fn apple_and_windows_policy_use_the_interface_index_only() {
+    fn apple_and_windows_policy_use_the_interface_index_only() -> anyhow::Result<()>
+    {
         let session = Session {
             iface: Some(interface("en0", 4)),
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        let policy = session_socket_policy(&session).unwrap().unwrap();
-        let iface = policy.interface.unwrap();
+        let policy =
+            session_socket_policy(&session)?.context("missing socket policy")?;
+        let iface = policy.interface.context("missing policy.interface")?;
         assert_eq!(iface.name, "en0");
         assert_eq!(iface.index, 4);
         assert_eq!(policy.so_mark, None);
+
+        Ok(())
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
     #[test]
-    fn apple_and_windows_policy_ignore_a_mark_without_an_interface() {
+    fn apple_and_windows_policy_ignore_a_mark_without_an_interface()
+    -> anyhow::Result<()> {
         let session = Session {
             so_mark: Some(42.into()),
             ..Default::default()
         };
-        assert!(session_socket_policy(&session).unwrap().is_none());
+        assert!(session_socket_policy(&session)?.is_none());
+
+        Ok(())
     }
 
     #[cfg(any(target_vendor = "apple", windows))]
@@ -540,7 +549,7 @@ mod tests {
             typ: Type::Tun,
             ..Default::default()
         };
-        let error = session_socket_policy(&session).unwrap_err();
+        let error = tokio_test::assert_err!(session_socket_policy(&session));
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }
@@ -548,6 +557,8 @@ mod tests {
 #[cfg(test)]
 mod dns_tests {
     use super::*;
+    use anyhow::Context as _;
+    use tokio_test::assert_ok;
 
     #[test]
     fn engine_errors_keep_their_cause() {
@@ -584,7 +595,7 @@ mod dns_tests {
     async fn wind_opts_pins_the_resolved_address() {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
-            .returning(|_, _| Ok(vec!["203.0.113.7".parse().unwrap()]));
+            .returning(|_, _| Ok(vec![assert_ok!("203.0.113.7".parse())]));
         mock.expect_is_fake_ip().returning(|_| false);
 
         let opts = handler("proxy.example").wind_opts(&resolver(mock)).await;
@@ -639,15 +650,17 @@ mod dns_tests {
     }
 
     #[test]
-    fn rules_format_ipv4_and_ipv6() {
+    fn rules_format_ipv4_and_ipv6() -> anyhow::Result<()> {
         assert_eq!(
-            host_resolver_rule("Proxy.Example", "203.0.113.7".parse().unwrap()),
+            host_resolver_rule("Proxy.Example", "203.0.113.7".parse()?),
             "MAP proxy.example 203.0.113.7"
         );
         assert_eq!(
-            host_resolver_rule("proxy.example", "2001:db8::7".parse().unwrap()),
+            host_resolver_rule("proxy.example", "2001:db8::7".parse()?),
             "MAP proxy.example [2001:db8::7]"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -666,12 +679,12 @@ mod dns_tests {
     }
 
     #[tokio::test]
-    async fn ipv4_answer_is_pinned_over_ipv6() {
+    async fn ipv4_answer_is_pinned_over_ipv6() -> anyhow::Result<()> {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all().returning(|_, _| {
             Ok(vec![
-                "2001:db8::7".parse().unwrap(),
-                "203.0.113.7".parse().unwrap(),
+                assert_ok!("2001:db8::7".parse()),
+                assert_ok!("203.0.113.7".parse()),
             ])
         });
         mock.expect_is_fake_ip().returning(|_| false);
@@ -682,15 +695,17 @@ mod dns_tests {
             Duration::from_secs(1),
         )
         .await
-        .expect("real address must be pinned");
+        .context("real address must be pinned")?;
         assert_eq!(rule, "MAP proxy.example 203.0.113.7");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn ipv6_only_answer_is_pinned_in_brackets() {
+    async fn ipv6_only_answer_is_pinned_in_brackets() -> anyhow::Result<()> {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
-            .returning(|_, _| Ok(vec!["2001:db8::7".parse().unwrap()]));
+            .returning(|_, _| Ok(vec![assert_ok!("2001:db8::7".parse())]));
         mock.expect_is_fake_ip().returning(|_| false);
 
         let rule = resolve_server_rule(
@@ -699,15 +714,17 @@ mod dns_tests {
             Duration::from_secs(1),
         )
         .await
-        .expect("real address must be pinned");
+        .context("real address must be pinned")?;
         assert_eq!(rule, "MAP proxy.example [2001:db8::7]");
+
+        Ok(())
     }
 
     #[tokio::test]
     async fn fake_ip_is_not_pinned() {
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
-            .returning(|_, _| Ok(vec!["198.18.0.7".parse().unwrap()]));
+            .returning(|_, _| Ok(vec![assert_ok!("198.18.0.7".parse())]));
         mock.expect_is_fake_ip().returning(|_| true);
 
         assert!(
@@ -753,6 +770,7 @@ mod dns_tests {
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod cache_tests {
     use super::*;
+    use anyhow::Context as _;
 
     /// Synthetic policies: the cache compares keys and never dials, so no
     /// engine (and no Cronet library) is built by these tests.
@@ -777,18 +795,21 @@ mod cache_tests {
     }
 
     #[tokio::test]
-    async fn policy_engines_evict_the_least_recently_used_entry() {
+    async fn policy_engines_evict_the_least_recently_used_entry()
+    -> anyhow::Result<()> {
         let engines = PolicyEngines::default();
         let cells = fill(&engines).await;
 
         let (_, evicted) = engines.claim(&policy(MAX_POLICY_ENGINES as u32)).await;
-        let evicted = evicted.expect("one more policy must evict a stale entry");
+        let evicted = evicted.context("one more policy must evict a stale entry")?;
         assert!(Arc::ptr_eq(&evicted, &cells[0]));
         assert_eq!(engines.0.lock().await.len(), MAX_POLICY_ENGINES);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn policy_engines_refresh_a_reused_policy() {
+    async fn policy_engines_refresh_a_reused_policy() -> anyhow::Result<()> {
         let engines = PolicyEngines::default();
         let cells = fill(&engines).await;
 
@@ -799,8 +820,10 @@ mod cache_tests {
 
         // The policy it displaced is now the oldest and goes out first.
         let (_, evicted) = engines.claim(&policy(MAX_POLICY_ENGINES as u32)).await;
-        let evicted = evicted.expect("one more policy must evict a stale entry");
+        let evicted = evicted.context("one more policy must evict a stale entry")?;
         assert!(Arc::ptr_eq(&evicted, &cells[1]));
         assert_eq!(engines.0.lock().await.len(), MAX_POLICY_ENGINES);
+
+        Ok(())
     }
 }

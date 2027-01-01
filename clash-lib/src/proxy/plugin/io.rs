@@ -305,11 +305,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stuck_writer_is_dropped_after_the_app_closes() {
+    async fn stuck_writer_is_dropped_after_the_app_closes() -> anyhow::Result<()> {
         let dropped = Arc::new(AtomicBool::new(false));
         let closed = CancellationToken::new();
         let mut c = WriteConsumer::new(Stuck(dropped.clone()), closed.clone());
-        c.tx.send(Bytes::from_static(b"stuck")).await.unwrap();
+        c.tx.send(Bytes::from_static(b"stuck")).await?;
         tokio::time::sleep(DRAIN_GRACE * 3).await;
         assert!(
             !dropped.load(Ordering::SeqCst),
@@ -320,5 +320,7 @@ mod tests {
         assert!(!dropped.load(Ordering::SeqCst), "dropped before the grace");
         tokio::time::sleep(DRAIN_GRACE).await;
         assert!(dropped.load(Ordering::SeqCst), "kept after the grace");
+
+        Ok(())
     }
 }

@@ -246,6 +246,7 @@ mod tests {
         net::{TcpListener, TcpStream},
     };
     use tokio_rustls::TlsConnector;
+    use tokio_test::assert_ok;
 
     fn install_crypto_provider() {
         crate::setup_default_crypto_provider();
@@ -279,21 +280,24 @@ mod tests {
     /// so the 32-byte hash check fails and the stream is piped to a local
     /// mock server that mimics Google's generate_204 endpoint.
     #[tokio::test]
-    async fn test_anytls_fallback_to_mock_generate_204() {
+    async fn test_anytls_fallback_to_mock_generate_204() -> anyhow::Result<()> {
         install_crypto_provider();
 
         // ── Mock backend: returns HTTP 204 (like Google generate_204)
         // ─────────
-        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let backend_addr = backend_listener.local_addr()?;
 
         tokio::spawn(async move {
-            let (mut conn, _) = backend_listener.accept().await.unwrap();
+            let (mut conn, _) = assert_ok!(backend_listener.accept().await);
             let mut buf = vec![0u8; 4096];
             let _ = conn.read(&mut buf).await;
-            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            assert_ok!(
+                conn.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+                )
                 .await
-                .unwrap();
+            );
         });
 
         // ── AnyTLS inbound with fallback → mock backend
@@ -301,16 +305,16 @@ mod tests {
         let rcgen::CertifiedKey {
             cert,
             signing_key: key_pair,
-        } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        } = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
 
-        let anytls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let anytls_addr = anytls_listener.local_addr().unwrap();
-        let acceptor = build_tls_acceptor(Some(&cert_pem), Some(&key_pem)).unwrap();
+        let anytls_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let anytls_addr = anytls_listener.local_addr()?;
+        let acceptor = build_tls_acceptor(Some(&cert_pem), Some(&key_pem))?;
 
         tokio::spawn(async move {
-            let (stream, src) = anytls_listener.accept().await.unwrap();
+            let (stream, src) = assert_ok!(anytls_listener.accept().await);
             let mut map = std::collections::HashMap::new();
             let hash: [u8; 32] =
                 sha2::Sha256::digest("correct-password".as_bytes()).into();
@@ -331,30 +335,28 @@ mod tests {
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_config));
-        let tcp = TcpStream::connect(anytls_addr).await.unwrap();
+        let tcp = TcpStream::connect(anytls_addr).await?;
         let mut tls = connector
-            .connect(
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                tcp,
-            )
-            .await
-            .unwrap();
+            .connect(rustls::pki_types::ServerName::try_from("localhost")?, tcp)
+            .await?;
 
         tls.write_all(
             b"GET /generate_204 HTTP/1.1\r\nHost: clients3.google.com\r\nConnection: close\r\n\r\n",
         )
         .await
-        .unwrap();
-        tls.flush().await.unwrap();
+        ?;
+        tls.flush().await?;
 
         let mut resp = Vec::new();
-        tls.read_to_end(&mut resp).await.unwrap();
+        tls.read_to_end(&mut resp).await?;
         let resp_str = String::from_utf8_lossy(&resp);
 
         assert!(
             resp_str.contains("204"),
             "expected HTTP 204 from fallback, got: {resp_str}"
         );
+
+        Ok(())
     }
 
     /// Thin wrapper to exercise handle_fallback path without a full Dispatcher.
@@ -420,10 +422,12 @@ mod tests {
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::CryptoProvider::get_default()
-                .expect("no default crypto provider installed")
-                .signature_verification_algorithms
-                .supported_schemes()
+            assert_ok!(
+                rustls::crypto::CryptoProvider::get_default()
+                    .ok_or("no default crypto provider installed")
+            )
+            .signature_verification_algorithms
+            .supported_schemes()
         }
     }
 }

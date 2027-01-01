@@ -218,6 +218,7 @@ impl Pool {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{net, sync::Arc};
 
     use crate::{app::dns::fakeip::mem_store::InMemStore, common::trie};
@@ -225,25 +226,30 @@ mod tests {
     use super::{FakeDns, Pool};
 
     #[tokio::test]
-    async fn tun_broadcast_is_skipped_for_cached_new_and_recycled_leases() {
+    async fn tun_broadcast_is_skipped_for_cached_new_and_recycled_leases()
+    -> anyhow::Result<()> {
         use super::Store;
         for prefix in [29, 30] {
             let config = crate::Config::Str(format!(
                 "tun: {{enable: true, stack: mixed}}\ndns: {{fake-ip-range: \
                  198.19.0.1/{prefix}}}"
             ))
-            .try_parse_strict()
-            .unwrap();
+            .try_parse_strict()?;
             let broadcast = config.tun.gateway.broadcast();
             assert_eq!(broadcast, net::Ipv4Addr::new(198, 19, 0, 3));
             let mut store = InMemStore::new(16);
             store.put_by_ip(broadcast.into(), "old.test").await;
             let pool = Pool::new(
-                config.dns.fake_ip_range.0.unwrap().into(),
+                config
+                    .dns
+                    .fake_ip_range
+                    .0
+                    .context("missing config.dns.fake_ip_range.0")?
+                    .into(),
                 Box::new(store),
             )
             .with_reserved(&config.dns.tun_reserved_ips)
-            .unwrap();
+            .context("missing fake IP pool")?;
             assert_eq!(pool.reverse_lookup(broadcast.into()).await, None);
             assert!(!pool.is_fake_ip(broadcast.into()).await);
             assert_eq!(
@@ -254,24 +260,42 @@ mod tests {
                 assert_ne!(pool.lookup(&format!("{i}.test")).await, broadcast);
             }
         }
+
+        Ok(())
     }
 
     #[tokio::test]
     async fn adapter_dns_and_broadcast_are_excluded_from_cached_and_recycled_leases()
-    {
+    -> anyhow::Result<()> {
         use super::Store;
         let yaml = "ipv6: true\ndns: {enable: true, ipv6: true, enhanced-mode: \
                     fake-ip, fake-ip-range: '198.18.0.1/29', fake-ip-range6: \
                     'fd00::/125', nameserver: [192.0.2.53]}\ntun: {enable: true, \
                     stack: mixed, gateway-v6: 'fd00::3/125', dns-hijack: \
                     ['192.0.2.53:53']}";
-        let config = crate::Config::Str(yaml.into()).try_parse_strict().unwrap();
+        let config = crate::Config::Str(yaml.into()).try_parse_strict()?;
         let reserved = &config.dns.tun_reserved_ips;
         for (net, dns) in [
-            (config.dns.fake_ip_range.0.unwrap().into(), "198.18.0.2"),
-            (config.dns.fake_ip_range6.0.unwrap().into(), "fd00::4"),
+            (
+                config
+                    .dns
+                    .fake_ip_range
+                    .0
+                    .context("missing config.dns.fake_ip_range.0")?
+                    .into(),
+                "198.18.0.2",
+            ),
+            (
+                config
+                    .dns
+                    .fake_ip_range6
+                    .0
+                    .context("missing config.dns.fake_ip_range6.0")?
+                    .into(),
+                "fd00::4",
+            ),
         ] {
-            let dns = dns.parse::<net::IpAddr>().unwrap();
+            let dns = dns.parse::<net::IpAddr>()?;
             assert!(
                 config
                     .tun
@@ -282,7 +306,7 @@ mod tests {
             store.put_by_ip(dns, "cached.test").await;
             let pool = Pool::new(net, Box::new(store))
                 .with_reserved(reserved)
-                .unwrap();
+                .context("missing fake IP pool")?;
             assert_eq!(pool.reverse_lookup(dns).await, None);
             assert!(!pool.is_fake_ip(dns).await);
             assert!(!reserved.contains(&pool.lookup("cached.test").await));
@@ -297,34 +321,30 @@ mod tests {
             crate::Config::Str(yaml.replace("198.18.0.1/29", "198.18.0.1/30"))
                 .try_parse_strict()
                 .err()
-                .unwrap();
+                .context("expected failure")?;
         assert!(
             exhausted
                 .to_string()
                 .contains("no addresses available for fake IP leases")
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_ipv6_pool_recycles_at_prefix_boundary() {
-        let net = "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fff9/125"
-            .parse()
-            .unwrap();
+    async fn test_ipv6_pool_recycles_at_prefix_boundary() -> anyhow::Result<()> {
+        let net = "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fff9/125".parse()?;
         let pool = Pool::new(net, Box::new(InMemStore::new(8)));
         let first = pool.lookup("first.test").await;
         assert_eq!(
             first,
-            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffc"
-                .parse::<net::IpAddr>()
-                .unwrap()
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffc".parse::<net::IpAddr>()?
         );
         pool.lookup("second.test").await;
         let last = pool.lookup("third.test").await;
         assert_eq!(
             last,
-            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"
-                .parse::<net::IpAddr>()
-                .unwrap()
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffe".parse::<net::IpAddr>()?
         );
         assert_eq!(pool.lookup("fourth.test").await, first);
         assert_eq!(
@@ -332,11 +352,13 @@ mod tests {
             Some("fourth.test")
         );
         assert_ne!(pool.lookup("first.test").await, first);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_inmem_basic() {
-        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
+    async fn test_inmem_basic() -> anyhow::Result<()> {
+        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>()?;
         let store = Box::new(InMemStore::new(10));
         let pool = Pool::new(ipnet, store);
 
@@ -356,14 +378,16 @@ mod tests {
         assert_eq!(pool.ipnet.to_string(), ipnet.to_string());
         assert!(pool.is_fake_ip(net::IpAddr::from([192, 168, 0, 3])).await);
         assert!(!pool.is_fake_ip(net::IpAddr::from([192, 168, 0, 4])).await);
-        assert!(!pool.is_fake_ip("::1".parse().unwrap()).await);
+        assert!(!pool.is_fake_ip("::1".parse()?).await);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_inmem_cycle_used() {
+    async fn test_inmem_cycle_used() -> anyhow::Result<()> {
         let store = Box::new(InMemStore::new(10));
 
-        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>()?;
         let pool = Pool::new(ipnet, store);
 
         let foo = pool.lookup("foo.com").await;
@@ -382,11 +406,13 @@ mod tests {
         let next = pool.lookup("foo.com").await;
         assert_eq!(foo, baz);
         assert_eq!(next, bar);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn lookup_is_case_insensitive() {
-        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
+    async fn lookup_is_case_insensitive() -> anyhow::Result<()> {
+        let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>()?;
         let pool = Pool::new(ipnet, Box::new(InMemStore::new(10)));
         let ip = pool.lookup("Example.COM").await;
         assert_eq!(pool.lookup("example.com.").await, ip);
@@ -395,10 +421,12 @@ mod tests {
             pool.reverse_lookup(ip).await.as_deref(),
             Some("example.com")
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn full_pool_recycles_without_rescanning() {
+    async fn full_pool_recycles_without_rescanning() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use async_trait::async_trait;
@@ -431,7 +459,7 @@ mod tests {
         }
 
         let probes = Arc::new(AtomicUsize::new(0));
-        let ipnet = "192.168.0.0/28".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "192.168.0.0/28".parse::<ipnet::IpNet>()?;
         let store = Counting(InMemStore::new(64), probes.clone());
         let pool = Pool::new(ipnet, Box::new(store));
         // 14 leases: .2 through .15.
@@ -450,12 +478,14 @@ mod tests {
         pool.flush().await;
         assert_eq!(pool.lookup("after.test").await, first[0]);
         assert!(probes.load(Ordering::Relaxed) > before);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reverse_lookup_keeps_a_mapping_recent() {
+    async fn reverse_lookup_keeps_a_mapping_recent() -> anyhow::Result<()> {
         // A pool far larger than the store, as with IPv6 ranges.
-        let ipnet = "fd00::/64".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "fd00::/64".parse::<ipnet::IpNet>()?;
         let pool = Pool::new(ipnet, Box::new(InMemStore::new(3)));
         let used = pool.lookup("used.test").await;
         pool.lookup("a.test").await;
@@ -470,11 +500,14 @@ mod tests {
             pool.reverse_lookup(used).await.as_deref(),
             Some("used.test")
         );
+
+        Ok(())
     }
 
     #[test]
     fn inmem_store_covers_the_pool() {
-        let size = |net: &str| InMemStore::size_for(net.parse().unwrap());
+        let size =
+            |net: &str| InMemStore::size_for(tokio_test::assert_ok!(net.parse()));
         assert_eq!(size("198.18.0.1/16"), 65534);
         assert_eq!(size("192.168.0.0/29"), 6);
         assert_eq!(size("fd00::/64"), 1 << 18);
@@ -499,10 +532,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pool_max_cache_size() {
+    async fn test_pool_max_cache_size() -> anyhow::Result<()> {
         let store = Box::new(InMemStore::new(2));
 
-        let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>()?;
         let pool = Pool::new(ipnet, store);
 
         let first = pool.lookup("foo.com").await;
@@ -512,14 +545,16 @@ mod tests {
         let next = pool.lookup("foo.com").await;
 
         assert_ne!(first, next);
+
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "copy not implemented"]
-    async fn test_pool_clone() {
+    async fn test_pool_clone() -> anyhow::Result<()> {
         let store = Box::new(InMemStore::new(2));
 
-        let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>()?;
         let mut pool = Pool::new(ipnet, store);
 
         let first = pool.lookup("foo.com").await;
@@ -539,17 +574,20 @@ mod tests {
 
         assert!(new_pool.reverse_lookup(first).await.is_some());
         assert!(new_pool.reverse_lookup(last).await.is_some());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_is_fake_ip_excludes_broadcast_and_unallocated() {
+    async fn test_is_fake_ip_excludes_broadcast_and_unallocated()
+    -> anyhow::Result<()> {
         let store = Box::new(InMemStore::new(10));
 
         // Use 198.18.0.0/16 (the default fake-ip-range) to mirror the real
         // production setup described in the bug report, where the TUN gateway
         // is 198.18.0.1/24 and its subnet broadcast 198.18.0.255 fell inside
         // the wider /16 fake-ip range.
-        let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>()?;
         let pool = Pool::new(ipnet, store);
 
         // Allocate one real fake IP.
@@ -561,38 +599,40 @@ mod tests {
 
         // Directed broadcast for the /24 TUN subnet (198.18.0.0/24) – never
         // allocated, yet it falls inside the /16 range.
-        let directed_broadcast: net::IpAddr = "198.18.0.255".parse().unwrap();
+        let directed_broadcast: net::IpAddr = "198.18.0.255".parse()?;
         assert!(
             !pool.is_fake_ip(directed_broadcast).await,
             "directed broadcast must not be treated as a fake IP"
         );
 
         // Global broadcast must never be a fake IP.
-        let global_broadcast: net::IpAddr = "255.255.255.255".parse().unwrap();
+        let global_broadcast: net::IpAddr = "255.255.255.255".parse()?;
         assert!(
             !pool.is_fake_ip(global_broadcast).await,
             "255.255.255.255 must not be a fake IP"
         );
 
         // A multicast address must never be a fake IP.
-        let multicast: net::IpAddr = "224.0.0.1".parse().unwrap();
+        let multicast: net::IpAddr = "224.0.0.1".parse()?;
         assert!(
             !pool.is_fake_ip(multicast).await,
             "multicast must not be a fake IP"
         );
 
         // An IP in the range that was never allocated must not be fake.
-        let unallocated: net::IpAddr = "198.18.1.1".parse().unwrap();
+        let unallocated: net::IpAddr = "198.18.1.1".parse()?;
         assert!(
             !pool.is_fake_ip(unallocated).await,
             "unallocated in-range IP must not be treated as a fake IP"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_fake_ip_flush() {
+    async fn test_fake_ip_flush() -> anyhow::Result<()> {
         let store = Box::new(InMemStore::new(10));
-        let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>().unwrap();
+        let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>()?;
         let pool = Pool::new(ipnet, store);
 
         let ip1 = pool.lookup("foo.com").await;
@@ -608,10 +648,13 @@ mod tests {
         let ip2 = pool.lookup("bar.com").await;
         assert_eq!(ip1, ip2);
         assert_eq!(pool.reverse_lookup(ip2).await, Some("bar.com".to_string()));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_is_lease_ip_covers_evicted_leases_but_excludes_reserved() {
+    async fn test_is_lease_ip_covers_evicted_leases_but_excludes_reserved()
+    -> anyhow::Result<()> {
         let config = crate::Config::Str(
             "ipv6: true\ndns: {enable: true, ipv6: true, enhanced-mode: fake-ip, \
              fake-ip-range: '198.18.0.1/16', fake-ip-range6: 'fc00::/18', \
@@ -619,15 +662,19 @@ mod tests {
              '198.18.0.1/24'}"
                 .into(),
         )
-        .try_parse_strict()
-        .unwrap();
+        .try_parse_strict()?;
 
         let v4_pool = Pool::new(
-            config.dns.fake_ip_range.0.unwrap().into(),
+            config
+                .dns
+                .fake_ip_range
+                .0
+                .context("missing config.dns.fake_ip_range.0")?
+                .into(),
             Box::new(InMemStore::new(2)),
         )
         .with_reserved(&config.dns.tun_reserved_ips)
-        .unwrap();
+        .context("missing fake IP pool")?;
 
         let leased = v4_pool.lookup("evicted.example").await;
         assert!(v4_pool.is_fake_ip(leased).await);
@@ -645,20 +692,27 @@ mod tests {
 
         // Network/gateway (.0, .1) and reserved TUN subnet broadcast (.255) are
         // excluded.
-        assert!(!v4_pool.is_lease_ip("198.18.0.0".parse().unwrap()));
-        assert!(!v4_pool.is_lease_ip("198.18.0.1".parse().unwrap()));
-        assert!(!v4_pool.is_lease_ip("198.18.0.255".parse().unwrap()));
-        assert!(!v4_pool.is_lease_ip("224.0.0.1".parse().unwrap()));
-        assert!(!v4_pool.is_lease_ip("255.255.255.255".parse().unwrap()));
+        assert!(!v4_pool.is_lease_ip("198.18.0.0".parse()?));
+        assert!(!v4_pool.is_lease_ip("198.18.0.1".parse()?));
+        assert!(!v4_pool.is_lease_ip("198.18.0.255".parse()?));
+        assert!(!v4_pool.is_lease_ip("224.0.0.1".parse()?));
+        assert!(!v4_pool.is_lease_ip("255.255.255.255".parse()?));
 
         let v6_pool = Pool::new(
-            config.dns.fake_ip_range6.0.unwrap().into(),
+            config
+                .dns
+                .fake_ip_range6
+                .0
+                .context("missing config.dns.fake_ip_range6.0")?
+                .into(),
             Box::new(InMemStore::new(2)),
         );
         let leased_v6 = v6_pool.lookup("v6.example").await;
         v6_pool.flush().await;
         assert!(!v6_pool.is_fake_ip(leased_v6).await);
         assert!(v6_pool.is_lease_ip(leased_v6));
-        assert!(!v6_pool.is_lease_ip("fc00::1".parse().unwrap()));
+        assert!(!v6_pool.is_lease_ip("fc00::1".parse()?));
+
+        Ok(())
     }
 }

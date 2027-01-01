@@ -125,11 +125,12 @@ mod tests {
         rr::{Name, RData, Record, RecordType, rdata::TXT},
     };
     use std::sync::Arc;
+    use tokio_test::assert_ok;
 
     fn txt_query() -> Message {
         let mut req = Message::query();
         req.add_query(Query::query(
-            Name::from_ascii("example.test.").unwrap(),
+            assert_ok!(Name::from_ascii("example.test.")),
             RecordType::TXT,
         ));
         req
@@ -144,9 +145,9 @@ mod tests {
             reply.add_answer(Record::from_rdata(
                 req.queries[0].name().clone(),
                 60,
-                RData::TXT(
-                    TXT::try_new(std::iter::once(b"example".as_slice())).unwrap(),
-                ),
+                RData::TXT(assert_ok!(TXT::try_new(std::iter::once(
+                    b"example".as_slice()
+                )))),
             ));
             Ok(reply)
         });
@@ -154,18 +155,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_ip_preserves_txt_queries() {
+    async fn fake_ip_preserves_txt_queries() -> anyhow::Result<()> {
         let req = txt_query();
-        let wire = exchange(&txt_resolver(), &req.to_vec().unwrap())
-            .await
-            .unwrap();
-        let reply = Message::from_vec(&wire).unwrap();
+        let wire = exchange(&txt_resolver(), &req.to_vec()?).await?;
+        let reply = Message::from_vec(&wire)?;
         assert_eq!(reply.metadata.id, req.metadata.id);
         assert_eq!(reply.answers[0].record_type(), RecordType::TXT);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn resolver_failure_answers_servfail() {
+    async fn resolver_failure_answers_servfail() -> anyhow::Result<()> {
         let mut resolver = MockClashResolver::new();
         resolver.expect_local_response().return_const(None);
         resolver
@@ -174,12 +175,14 @@ mod tests {
             .returning(|_| Err(hickory_net::NetError::Timeout.into()));
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
         let req = txt_query();
-        let wire = exchange(&resolver, &req.to_vec().unwrap()).await.unwrap();
-        let reply = Message::from_vec(&wire).unwrap();
+        let wire = exchange(&resolver, &req.to_vec()?).await?;
+        let reply = Message::from_vec(&wire)?;
         assert_eq!(reply.metadata.id, req.metadata.id);
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(reply.queries, req.queries);
         assert!(reply.answers.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -188,16 +191,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_delivers_reply() {
+    async fn spawn_delivers_reply() -> anyhow::Result<()> {
         let mut hijacker = DnsHijacker::new(txt_resolver());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(
-            hijacker.spawn(txt_query().to_vec().unwrap(), |data| async move {
-                let _ = tx.send(data);
-            })
-        );
-        let reply = Message::from_vec(&rx.await.unwrap()).unwrap();
+        assert!(hijacker.spawn(txt_query().to_vec()?, |data| async move {
+            let _ = tx.send(data);
+        }));
+        let reply = Message::from_vec(&rx.await?)?;
         assert_eq!(reply.answers[0].record_type(), RecordType::TXT);
+
+        Ok(())
     }
 
     #[test]
@@ -225,9 +228,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_drops_queries_past_the_limit() {
+    async fn spawn_drops_queries_past_the_limit() -> anyhow::Result<()> {
         let mut hijacker = DnsHijacker::new(txt_resolver());
-        let query = txt_query().to_vec().unwrap();
+        let query = txt_query().to_vec()?;
         // Replies that never finish keep every query in flight. Yielding lets
         // each task resolve and park on its reply before the next spawn.
         for _ in 0..MAX_IN_FLIGHT {
@@ -235,30 +238,31 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!hijacker.spawn(query.clone(), |_| std::future::pending()));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn finished_queries_free_their_slots() {
+    async fn finished_queries_free_their_slots() -> anyhow::Result<()> {
         let mut hijacker = DnsHijacker::new(txt_resolver());
-        let query = txt_query().to_vec().unwrap();
+        let query = txt_query().to_vec()?;
         for _ in 0..MAX_IN_FLIGHT * 2 {
             assert!(hijacker.spawn(query.clone(), |_| async {}));
             tokio::task::yield_now().await;
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn dropping_hijacker_releases_in_flight_queries() {
+    async fn dropping_hijacker_releases_in_flight_queries() -> anyhow::Result<()> {
         let resolver = txt_resolver();
         let weak = Arc::downgrade(&resolver);
         let mut hijacker = DnsHijacker::new(resolver);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        assert!(hijacker.spawn(
-            txt_query().to_vec().unwrap(),
-            move |_| async move {
-                let _ = rx.await;
-            }
-        ));
+        assert!(hijacker.spawn(txt_query().to_vec()?, move |_| async move {
+            let _ = rx.await;
+        }));
         tokio::task::yield_now().await;
         drop(hijacker);
         // Aborted tasks drop their futures when the runtime next polls them.
@@ -270,5 +274,7 @@ mod tests {
         }
         assert!(weak.upgrade().is_none());
         assert!(tx.is_closed());
+
+        Ok(())
     }
 }

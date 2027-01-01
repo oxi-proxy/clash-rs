@@ -11,7 +11,9 @@ pub(crate) use runner::{TunReload, TunRunner};
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::thread;
+    use tokio_test::assert_ok;
 
     use crate::{Config, Options, shutdown, start_scaffold};
 
@@ -40,7 +42,7 @@ mod tests {
     #[test]
     #[ignore = "only run this test locally, to not deal with the tun device \
                 permission"]
-    fn test_individual_routes() {
+    fn test_individual_routes() -> anyhow::Result<()> {
         let conf = r#"
     socks-port: 7891
     bind-address: 127.0.0.1
@@ -57,11 +59,10 @@ mod tests {
       so-mark: 3389
     "#;
 
-        let cwd = tempfile::tempdir()
-            .unwrap()
+        let cwd = tempfile::tempdir()?
             .path()
             .to_str()
-            .unwrap()
+            .context("path is not UTF-8")?
             .to_string();
 
         let log_file = uuid::Uuid::new_v4().to_string() + ".log";
@@ -70,29 +71,25 @@ mod tests {
         let log_file_clone = log_file.clone();
 
         let handle = thread::spawn(|| {
-            start_scaffold(Options {
+            assert_ok!(start_scaffold(Options {
                 config: Config::Str(conf.to_string()),
                 cwd: Some(cwd_clone),
                 rt: None,
                 log_file: Some(log_file_clone),
                 config_path: None,
-            })
-            .unwrap()
+            }))
         });
 
         wait_port_open(7891);
 
-        let udp_socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let udp_socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let req = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05\x62\x61\x69\x64\x75\x03\x63\x6f\x6d\x00\x00\x01\x00\x01";
-        udp_socket
-            .send_to(req, "1.1.1.1:53")
-            .inspect_err(|x| {
-                panic!("failed to send udp packet: {x:?}");
-            })
-            .unwrap();
+        udp_socket.send_to(req, "1.1.1.1:53").inspect_err(|x| {
+            panic!("failed to send udp packet: {x:?}");
+        })?;
 
         let mut buf = [0u8; 1024];
-        udp_socket.recv_from(&mut buf).unwrap();
+        udp_socket.recv_from(&mut buf)?;
 
         assert_eq!(buf[0], req[0]);
 
@@ -109,13 +106,15 @@ mod tests {
 
         assert!(logs.contains("1.1.1.1:53 to MATCH"));
 
-        handle.join().unwrap();
+        assert_ok!(handle.join());
+
+        Ok(())
     }
 
     #[test]
     #[ignore = "it's hard to test as altering the routing table can cause ssh \
                 connection lost"]
-    fn test_route_all() {
+    fn test_route_all() -> anyhow::Result<()> {
         let conf = r#"
         socks-port: 7891
         bind-address: 127.0.0.1
@@ -129,11 +128,10 @@ mod tests {
           so-mark: 3389
         "#;
 
-        let cwd = tempfile::tempdir()
-            .unwrap()
+        let cwd = tempfile::tempdir()?
             .path()
             .to_str()
-            .unwrap()
+            .context("path is not UTF-8")?
             .to_string();
 
         let log_file = uuid::Uuid::new_v4().to_string() + ".log";
@@ -142,32 +140,31 @@ mod tests {
         let log_file_clone = log_file.clone();
 
         let handle = thread::spawn(|| {
-            start_scaffold(Options {
+            assert_ok!(start_scaffold(Options {
                 config: Config::Str(conf.to_string()),
                 cwd: Some(cwd_clone),
                 rt: None,
                 log_file: Some(log_file_clone),
                 config_path: None,
-            })
-            .unwrap()
+            }))
         });
 
         wait_port_open(7891);
 
-        let echo_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let echo_addr = echo_server.local_addr().unwrap();
+        let echo_server = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let echo_addr = echo_server.local_addr()?;
         thread::spawn(move || {
             let mut buf = [0u8; 1024];
             loop {
-                let (n, src) = echo_server.recv_from(&mut buf).unwrap();
-                echo_server.send_to(&buf[..n], src).unwrap();
+                let (n, src) = assert_ok!(echo_server.recv_from(&mut buf));
+                assert_ok!(echo_server.send_to(&buf[..n], src));
             }
         });
 
-        let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp_socket.send_to(b"hello", echo_addr).unwrap();
+        let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        udp_socket.send_to(b"hello", echo_addr)?;
         let mut buf = [0u8; 1024];
-        udp_socket.recv_from(&mut buf).unwrap();
+        udp_socket.recv_from(&mut buf)?;
 
         assert_eq!(b"hello", &buf[..5]);
 
@@ -185,6 +182,8 @@ mod tests {
         assert!(logs.contains("route_all is enabled"));
         assert!(logs.contains(format!("{} to MATCH", echo_addr).as_str()));
 
-        handle.join().unwrap();
+        assert_ok!(handle.join());
+
+        Ok(())
     }
 }

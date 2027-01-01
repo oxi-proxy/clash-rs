@@ -114,11 +114,13 @@ mod tests {
         relay::{Address, tcprelay::ProxyServerStream},
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_test::assert_ok;
 
     use super::ShadowSocksStream;
 
     async fn first_write_is_delivered_intact(method: CipherKind, password: &str) {
-        let cfg = ServerConfig::new(("127.0.0.1", 8388), password, method).unwrap();
+        let cfg =
+            assert_ok!(ServerConfig::new(("127.0.0.1", 8388), password, method));
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
 
         let client = ProxyClientStream::from_stream(
@@ -133,8 +135,8 @@ mod tests {
         // would produce.
         let payload: Vec<u8> = (0..64 * 1024).map(|i| i as u8).collect();
         let writer = async {
-            client.write_all(&payload).await.unwrap();
-            client.flush().await.unwrap();
+            assert_ok!(client.write_all(&payload).await);
+            assert_ok!(client.flush().await);
             client
         };
 
@@ -145,9 +147,9 @@ mod tests {
                 method,
                 cfg.key(),
             );
-            server.handshake().await.unwrap();
+            assert_ok!(server.handshake().await);
             let mut received = vec![0u8; payload.len()];
-            server.read_exact(&mut received).await.unwrap();
+            assert_ok!(server.read_exact(&mut received).await);
             received
         };
 

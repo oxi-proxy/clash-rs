@@ -1,6 +1,8 @@
 #![cfg(test)]
 
+use anyhow::Context as _;
 use futures::{Sink, SinkExt, StreamExt};
+use tokio_test::assert_ok;
 use watfaq_netstack::{NetStack, NetStackOptions, Packet};
 
 mod common;
@@ -16,7 +18,7 @@ use common::{
 use mock_tun::MockTun;
 
 #[tokio::test]
-async fn test_stack_with_mock_tun_real_tcp_udp() {
+async fn test_stack_with_mock_tun_real_tcp_udp() -> anyhow::Result<()> {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
@@ -27,13 +29,13 @@ async fn test_stack_with_mock_tun_real_tcp_udp() {
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
             let packet = Packet::new(pkt);
-            stack_sink.send(packet).await.unwrap();
+            assert_ok!(stack_sink.send(packet).await);
         }
     });
 
     // Send a TCP SYN packet
     let tcp_syn = build_tcp_syn_packet();
-    tun_in.send(tcp_syn.clone()).unwrap();
+    tun_in.send(tcp_syn.clone())?;
 
     log::info!("Sent TCP SYN and UDP packets to mock TUN");
 
@@ -44,22 +46,24 @@ async fn test_stack_with_mock_tun_real_tcp_udp() {
     assert!(is_syn_ack(reply.data()));
     log::info!("Received TCP SYN-ACK packet from stack");
 
-    let stream = tcp_listener.next().await.unwrap();
+    let stream = tcp_listener.next().await.context("stream ended early")?;
     log::info!("Accepted TCP stream: {:?}", stream);
-    assert_eq!(stream.local_addr(), "1.1.1.1:1024".parse().unwrap());
-    assert_eq!(stream.remote_addr(), "2.2.2.2:80".parse().unwrap());
+    assert_eq!(stream.local_addr(), "1.1.1.1:1024".parse()?);
+    assert_eq!(stream.remote_addr(), "2.2.2.2:80".parse()?);
 
     // Send a UDP packet
     let udp_pkt = build_udp_packet();
-    tun_in.send(udp_pkt.clone()).unwrap();
+    tun_in.send(udp_pkt.clone())?;
 
     log::info!("Sent UDP packet to mock TUN");
     let (mut udp_read, _) = udp_socket.split();
     let Some(udp_packet) = udp_read.recv().await else {
         panic!("No UDP packet received");
     };
-    assert_eq!(udp_packet.local_addr, "1.1.1.1:5000".parse().unwrap());
-    assert_eq!(udp_packet.remote_addr, "2.2.2.2:5001".parse().unwrap());
+    assert_eq!(udp_packet.local_addr, "1.1.1.1:5000".parse()?);
+    assert_eq!(udp_packet.remote_addr, "2.2.2.2:5001".parse()?);
+
+    Ok(())
 }
 
 /// Verifies that a relay can sustain a 16 MB bulk TCP transfer through the
@@ -72,7 +76,7 @@ async fn test_stack_with_mock_tun_real_tcp_udp() {
 /// starves StackSplitStream, blocking the consumer from draining the tx channel
 /// and sending ACKs — which fills smoltcp's send window and triggers RTO.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_speedtest_bulk_download() {
+async fn test_speedtest_bulk_download() -> anyhow::Result<()> {
     init();
 
     const TRANSFER_BYTES: usize = 16 * 1024 * 1024; // 16 MB
@@ -84,7 +88,7 @@ async fn test_speedtest_bulk_download() {
     // Forward packets from the mock TUN into the netstack.
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
-            stack_sink.send(Packet::new(pkt)).await.unwrap();
+            assert_ok!(stack_sink.send(Packet::new(pkt)).await);
         }
     });
 
@@ -94,14 +98,14 @@ async fn test_speedtest_bulk_download() {
     // while we wait.
     let client = tokio::spawn(async move {
         // --- TCP handshake: SYN → SYN-ACK → ACK ---
-        tun_in.send(build_tcp_syn_packet()).unwrap();
+        tun_in.send(build_tcp_syn_packet())?;
 
         let server_isn = loop {
             let pkt = stack_stream
                 .next()
                 .await
-                .expect("stack_stream closed")
-                .expect("stack_stream error");
+                .context("stack_stream closed")?
+                .context("stack_stream error")?;
             if is_syn_ack(pkt.data()) {
                 break parse_server_isn(pkt.data());
             }
@@ -113,9 +117,7 @@ async fn test_speedtest_bulk_download() {
         // the server, starting just past the SYN-ACK's sequence number.
         let mut cumulative_ack = server_isn.wrapping_add(1);
 
-        tun_in
-            .send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))
-            .unwrap();
+        tun_in.send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))?;
 
         // --- Receive bulk data and ACK each segment ---
         let mut received = 0usize;
@@ -129,9 +131,9 @@ async fn test_speedtest_bulk_download() {
                 stack_stream.next(),
             )
             .await
-            .expect("STALL: no TCP segment received for 5 s")
-            .expect("stack_stream closed")
-            .expect("stack_stream error");
+            .context("STALL: no TCP segment received for 5 s")?
+            .context("stack_stream closed")?
+            .context("stack_stream error")?;
 
             if let Some((seq, payload_len)) = parse_tcp_data(pkt.data()) {
                 if payload_len > 0 {
@@ -142,9 +144,11 @@ async fn test_speedtest_bulk_download() {
                         bytes_since_check += advance as usize;
                         cumulative_ack = end_seq;
                     }
-                    tun_in
-                        .send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))
-                        .unwrap();
+                    tun_in.send(build_tcp_ack(
+                        client_seq,
+                        cumulative_ack,
+                        u16::MAX,
+                    ))?;
                 }
             } else {
                 let _ = pkt;
@@ -172,7 +176,7 @@ async fn test_speedtest_bulk_download() {
             elapsed.as_secs_f64(),
             throughput,
         );
-        received
+        anyhow::Ok(received)
     });
 
     // Await the TcpStream HERE (in the main test body), NOT inside the relay
@@ -180,7 +184,7 @@ async fn test_speedtest_bulk_download() {
     // preventing TcpListener::Drop from aborting the netstack task while
     // data is still in-flight. The client task already sent the SYN
     // concurrently above, so next() returns quickly.
-    let stream = tcp_listener.next().await.expect("no TcpStream");
+    let stream = tcp_listener.next().await.context("no TcpStream")?;
 
     // Relay task: writes TRANSFER_BYTES into the TcpStream.
     // Owns only the TcpStream (not the TcpListener).
@@ -194,10 +198,10 @@ async fn test_speedtest_bulk_download() {
             stream
                 .write_all(&chunk[..n])
                 .await
-                .expect("write_all failed");
+                .context("write_all failed")?;
             written += n;
         }
-        written
+        anyhow::Ok(written)
     });
 
     let (relay_res, client_res) =
@@ -205,14 +209,16 @@ async fn test_speedtest_bulk_download() {
             tokio::join!(relay, client)
         })
         .await
-        .expect("Test timed out (30 s) — likely a stall in the netstack");
+        .context("Test timed out (30 s) — likely a stall in the netstack")?;
 
     // tcp_listener is dropped here, AFTER relay and client both complete.
     // This ensures the netstack task outlives all data delivery.
     drop(tcp_listener);
 
-    assert_eq!(relay_res.unwrap(), TRANSFER_BYTES);
-    assert_eq!(client_res.unwrap(), TRANSFER_BYTES);
+    assert_eq!(relay_res??, TRANSFER_BYTES);
+    assert_eq!(client_res??, TRANSFER_BYTES);
+
+    Ok(())
 }
 
 /// Verifies that a new TCP connection gets a SYN-ACK (not RST) while another
@@ -233,7 +239,7 @@ async fn test_speedtest_bulk_download() {
 /// 327).  The test will then either panic with "Got RST" or time out at the
 /// 5-second SYN-ACK deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_new_connection_during_active_transfer() {
+async fn test_new_connection_during_active_transfer() -> anyhow::Result<()> {
     init();
 
     use tokio::sync::mpsc;
@@ -247,7 +253,7 @@ async fn test_new_connection_during_active_transfer() {
     // Forward mock TUN packets into the netstack.
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
-            stack_sink.send(Packet::new(pkt)).await.unwrap();
+            assert_ok!(stack_sink.send(Packet::new(pkt)).await);
         }
     });
 
@@ -277,19 +283,17 @@ async fn test_new_connection_during_active_transfer() {
     // segment. Fires `ready_tx` as soon as the first data segment arrives
     // (smoltcp hot-path).
     let client1 = tokio::spawn(async move {
-        tun_in.send(build_tcp_syn_packet()).unwrap();
+        tun_in.send(build_tcp_syn_packet())?;
 
         let server_isn = loop {
-            let pkt = rx1.recv().await.expect("rx1 closed before SYN-ACK");
+            let pkt = rx1.recv().await.context("rx1 closed before SYN-ACK")?;
             if is_syn_ack(pkt.data()) {
                 break parse_server_isn(pkt.data());
             }
         };
         let client_seq: u32 = 1;
         let mut cumulative_ack = server_isn.wrapping_add(1);
-        tun_in
-            .send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))
-            .unwrap();
+        tun_in.send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))?;
 
         let mut received = 0usize;
         let mut signalled = false;
@@ -299,8 +303,8 @@ async fn test_new_connection_during_active_transfer() {
             let pkt =
                 tokio::time::timeout(std::time::Duration::from_secs(5), rx1.recv())
                     .await
-                    .expect("conn1 stalled for 5 s")
-                    .expect("rx1 closed");
+                    .context("conn1 stalled for 5 s")?
+                    .context("rx1 closed")?;
 
             if let Some((seq, payload_len)) = parse_tcp_data(pkt.data())
                 && payload_len > 0
@@ -311,9 +315,7 @@ async fn test_new_connection_during_active_transfer() {
                     received += advance as usize;
                     cumulative_ack = end_seq;
                 }
-                tun_in
-                    .send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))
-                    .unwrap();
+                tun_in.send(build_tcp_ack(client_seq, cumulative_ack, u16::MAX))?;
                 // Signal conn2 client on the first received data segment.
                 if !signalled {
                     signalled = true;
@@ -323,7 +325,7 @@ async fn test_new_connection_during_active_transfer() {
                 }
             }
         }
-        received
+        anyhow::Ok(received)
     });
 
     // Client 2 (port 1025): waits until conn1 is actively transferring, then
@@ -331,17 +333,17 @@ async fn test_new_connection_during_active_transfer() {
     let client2 = tokio::spawn(async move {
         ready_rx
             .await
-            .expect("ready signal lost — conn1 relay never started");
+            .context("ready signal lost — conn1 relay never started")?;
 
-        tun_in2.send(build_tcp_syn_packet_with_port(1025)).unwrap();
+        tun_in2.send(build_tcp_syn_packet_with_port(1025))?;
 
         // Expect SYN-ACK within 5 s.  Without the drain-loop fix smoltcp
         // responds with RST (or the packet is silently dropped) instead.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let pkt = rx2.recv().await.expect("rx2 closed before SYN-ACK");
+                let pkt = rx2.recv().await.context("rx2 closed before SYN-ACK")?;
                 if is_syn_ack(pkt.data()) {
-                    return;
+                    return anyhow::Ok(());
                 }
                 if is_rst(pkt.data()) {
                     panic!(
@@ -352,11 +354,11 @@ async fn test_new_connection_during_active_transfer() {
             }
         })
         .await
-        .expect("timed out waiting for SYN-ACK on connection 2 — Bug B not fixed");
+        .context("timed out waiting for SYN-ACK on connection 2 — Bug B not fixed")?
     });
 
     // Accept conn1 (SYN already in-flight from client1 task above).
-    let stream1 = tcp_listener.next().await.expect("no stream for conn1");
+    let stream1 = tcp_listener.next().await.context("no stream for conn1")?;
 
     // Relay 1: write CONN1_BYTES so smoltcp stays in the hot-path long enough
     // for conn2's SYN to arrive while poll_delay ≈ 0.
@@ -370,15 +372,15 @@ async fn test_new_connection_during_active_transfer() {
             stream
                 .write_all(&chunk[..n])
                 .await
-                .expect("relay1 write failed");
+                .context("relay1 write failed")?;
             written += n;
         }
-        written
+        anyhow::Ok(written)
     });
 
     // Accept conn2 (SYN sent by client2 after ready signal, which fires only
     // once relay1 has written at least one segment — so this blocks briefly).
-    let stream2 = tcp_listener.next().await.expect("no stream for conn2");
+    let stream2 = tcp_listener.next().await.context("no stream for conn2")?;
     drop(stream2); // conn2 handshake complete; no data transfer needed.
 
     let (relay1_res, client1_res, client2_res) =
@@ -386,18 +388,20 @@ async fn test_new_connection_during_active_transfer() {
             tokio::join!(relay1, client1, client2)
         })
         .await
-        .expect("test timed out (30 s)");
+        .context("test timed out (30 s)")?;
 
     drop(tcp_listener);
 
-    assert_eq!(relay1_res.unwrap(), CONN1_BYTES, "relay1 bytes mismatch");
-    assert_eq!(client1_res.unwrap(), CONN1_BYTES, "client1 bytes mismatch");
-    client2_res.unwrap(); // panics if client2 saw RST or timed out
+    assert_eq!(relay1_res??, CONN1_BYTES, "relay1 bytes mismatch");
+    assert_eq!(client1_res??, CONN1_BYTES, "client1 bytes mismatch");
+    client2_res??;
+
+    Ok(())
 }
 
 /// Accept must end, not hang, once the stack's inbound side is dropped.
 #[tokio::test]
-async fn test_listener_ends_when_stack_drops() {
+async fn test_listener_ends_when_stack_drops() -> anyhow::Result<()> {
     init();
 
     let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
@@ -410,15 +414,17 @@ async fn test_listener_ends_when_stack_drops() {
 
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), accept)
         .await
-        .expect("accept hung after the stack exited")
+        .context("accept hung after the stack exited")?
         .is_none();
     assert!(ended, "listener should report end-of-stream");
+
+    Ok(())
 }
 
 /// A buffered packet is flushed by `poll_ready`, and one for a dropped UDP
 /// socket is discarded instead of wedging the sink.
 #[tokio::test]
-async fn test_sink_poll_ready_flushes_pending_packet() {
+async fn test_sink_poll_ready_flushes_pending_packet() -> anyhow::Result<()> {
     init();
 
     let (stack, mut tcp_listener, udp_socket) = NetStack::new();
@@ -433,17 +439,14 @@ async fn test_sink_poll_ready_flushes_pending_packet() {
         sink.as_mut().poll_ready(&mut cx),
         std::task::Poll::Ready(Ok(()))
     ));
-    sink.as_mut()
-        .start_send(Packet::new(build_udp_packet()))
-        .unwrap();
+    sink.as_mut().start_send(Packet::new(build_udp_packet()))?;
     assert!(matches!(
         sink.as_mut().poll_ready(&mut cx),
         std::task::Poll::Ready(Ok(()))
     ));
 
     sink.as_mut()
-        .start_send(Packet::new(build_tcp_syn_packet()))
-        .unwrap();
+        .start_send(Packet::new(build_tcp_syn_packet()))?;
     assert!(matches!(
         sink.as_mut().poll_ready(&mut cx),
         std::task::Poll::Ready(Ok(()))
@@ -452,29 +455,30 @@ async fn test_sink_poll_ready_flushes_pending_packet() {
     let stream =
         tokio::time::timeout(std::time::Duration::from_secs(5), tcp_listener.next())
             .await
-            .expect("SYN flushed by poll_ready never reached the stack");
+            .context("SYN flushed by poll_ready never reached the stack")?;
     assert!(stream.is_some());
+
+    Ok(())
 }
 
 /// `close` flushes a packet buffered by `feed`.
 #[tokio::test]
-async fn test_sink_close_flushes_pending_packet() {
+async fn test_sink_close_flushes_pending_packet() -> anyhow::Result<()> {
     init();
 
     let (stack, mut tcp_listener, _udp_socket) = NetStack::new();
     let (mut stack_sink, _stack_stream) = stack.split();
 
-    stack_sink
-        .feed(Packet::new(build_tcp_syn_packet()))
-        .await
-        .unwrap();
-    stack_sink.close().await.unwrap();
+    stack_sink.feed(Packet::new(build_tcp_syn_packet())).await?;
+    stack_sink.close().await?;
 
     let stream =
         tokio::time::timeout(std::time::Duration::from_secs(5), tcp_listener.next())
             .await
-            .expect("SYN flushed by close never reached the stack");
+            .context("SYN flushed by close never reached the stack")?;
     assert!(stream.is_some());
+
+    Ok(())
 }
 
 /// The configured size, within its limits, is what a stream can buffer.
@@ -518,7 +522,7 @@ async fn test_tcp_buffer_size() -> std::io::Result<()> {
 /// A stray segment with no socket at all is answered with RST right away
 /// rather than left queued until the next SYN or ICMP packet.
 #[tokio::test]
-async fn test_stray_segment_without_sockets_gets_rst() {
+async fn test_stray_segment_without_sockets_gets_rst() -> anyhow::Result<()> {
     init();
 
     let (stack, _tcp_listener, _udp_socket) = NetStack::new();
@@ -526,20 +530,21 @@ async fn test_stray_segment_without_sockets_gets_rst() {
 
     stack_sink
         .send(Packet::new(build_tcp_ack(1000, 2000, 65535)))
-        .await
-        .unwrap();
+        .await?;
 
     let reply =
         tokio::time::timeout(std::time::Duration::from_secs(5), stack_stream.next())
             .await
-            .expect("no RST for a stray segment")
-            .expect("stack stream ended")
-            .expect("error receiving packet");
+            .context("no RST for a stray segment")?
+            .context("stack stream ended")?
+            .context("error receiving packet")?;
     assert!(is_rst(reply.data()), "expected RST");
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn test_stack_icmpv4_echo_reply() {
+async fn test_stack_icmpv4_echo_reply() -> anyhow::Result<()> {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
@@ -564,24 +569,26 @@ async fn test_stack_icmpv4_echo_reply() {
         0x0001,
         b"ping test payload 1234",
     );
-    tun_in.send(icmp_req).unwrap();
+    tun_in.send(icmp_req)?;
 
     let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         stack_stream.next().await
     })
     .await
-    .expect("timed out waiting for ICMPv4 Echo Reply")
-    .expect("no packet received from stack")
-    .expect("error receiving packet");
+    .context("timed out waiting for ICMPv4 Echo Reply")?
+    .context("no packet received from stack")?
+    .context("error receiving packet")?;
 
     assert!(
         is_icmpv4_echo_reply(reply.data(), 0x1234, 0x0001),
         "Expected ICMPv4 Echo Reply"
     );
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn test_stack_icmpv6_echo_reply() {
+async fn test_stack_icmpv6_echo_reply() -> anyhow::Result<()> {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
@@ -613,20 +620,22 @@ async fn test_stack_icmpv6_echo_reply() {
         0x0002,
         b"ping v6 test payload",
     );
-    tun_in.send(icmp_req).unwrap();
+    tun_in.send(icmp_req)?;
 
     let reply = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         stack_stream.next().await
     })
     .await
-    .expect("timed out waiting for ICMPv6 Echo Reply")
-    .expect("no packet received from stack")
-    .expect("error receiving packet");
+    .context("timed out waiting for ICMPv6 Echo Reply")?
+    .context("no packet received from stack")?
+    .context("error receiving packet")?;
 
     assert!(
         is_icmpv6_echo_reply(reply.data(), 0x5678, 0x0002),
         "Expected ICMPv6 Echo Reply"
     );
+
+    Ok(())
 }
 
 /// Data the peer sends after we half-closed must all reach the app, even when
@@ -637,21 +646,20 @@ async fn test_stack_icmpv6_echo_reply() {
 /// (TimeWait counts as inactive) and the bytes left in smoltcp were dropped:
 /// the app read exactly one ring's worth and then got EOF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_no_tail_loss_when_peer_fin_lands_in_time_wait() -> std::io::Result<()>
-{
+async fn test_no_tail_loss_when_peer_fin_lands_in_time_wait() -> anyhow::Result<()> {
     tail_loss_after_peer_fin(std::time::Duration::from_millis(200)).await
 }
 
 /// Same, but the app does not read until smoltcp's TimeWait timer (10 s)
 /// has expired, which resets the socket and clears its RX buffer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_no_tail_loss_when_reader_outlives_time_wait() -> std::io::Result<()> {
+async fn test_no_tail_loss_when_reader_outlives_time_wait() -> anyhow::Result<()> {
     tail_loss_after_peer_fin(std::time::Duration::from_secs(11)).await
 }
 
 async fn tail_loss_after_peer_fin(
     read_delay: std::time::Duration,
-) -> std::io::Result<()> {
+) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     init();
 
@@ -665,43 +673,38 @@ async fn tail_loss_after_peer_fin(
     let (mut stack_sink, mut stack_stream) = stack.split();
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
-            stack_sink.send(Packet::new(pkt)).await.unwrap();
+            assert_ok!(stack_sink.send(Packet::new(pkt)).await);
         }
     });
 
-    tun_in.send(build_tcp_syn_packet()).unwrap();
+    tun_in.send(build_tcp_syn_packet())?;
     let server_isn = loop {
-        let pkt = stack_stream.next().await.unwrap().unwrap();
+        let pkt = stack_stream.next().await.context("stream ended early")??;
         if is_syn_ack(pkt.data()) {
             break parse_server_isn(pkt.data());
         }
     };
     let mut seq: u32 = 1;
-    tun_in
-        .send(build_tcp_ack(seq, server_isn.wrapping_add(1), u16::MAX))
-        .unwrap();
-    let mut stream = tcp_listener.next().await.expect("no TcpStream");
+    tun_in.send(build_tcp_ack(seq, server_isn.wrapping_add(1), u16::MAX))?;
+    let mut stream = tcp_listener.next().await.context("no TcpStream")?;
 
     // Half-close our side, then acknowledge the FIN: socket -> FinWait2.
-    stream.shutdown().await.unwrap();
+    stream.shutdown().await?;
     let (our_fin_end, fin_window) = loop {
         let pkt = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             stack_stream.next(),
         )
         .await
-        .expect("no FIN from stack")
-        .unwrap()
-        .unwrap();
+        .context("no FIN from stack")?
+        .context("stream ended early")??;
         if let Some((s, _, flags, w)) = parse_tcp_header(pkt.data())
             && flags & FIN != 0
         {
             break (s.wrapping_add(1), w as u32);
         }
     };
-    tun_in
-        .send(build_tcp_segment(seq, our_fin_end, ACK, u16::MAX, &[]))
-        .unwrap();
+    tun_in.send(build_tcp_segment(seq, our_fin_end, ACK, u16::MAX, &[]))?;
 
     // Keep the full payload on smaller windows too. Read only when the peer
     // cannot advance, leaving a full ring and a tail in smoltcp at FIN.
@@ -718,15 +721,13 @@ async fn tail_loss_after_peer_fin(
             if n == 0 {
                 break;
             }
-            tun_in
-                .send(build_tcp_segment(
-                    seq,
-                    our_fin_end,
-                    ACK,
-                    u16::MAX,
-                    &payload[sent..sent + n],
-                ))
-                .unwrap();
+            tun_in.send(build_tcp_segment(
+                seq,
+                our_fin_end,
+                ACK,
+                u16::MAX,
+                &payload[sent..sent + n],
+            ))?;
             seq = seq.wrapping_add(n as u32);
             sent += n;
         }
@@ -744,9 +745,8 @@ async fn tail_loss_after_peer_fin(
             stack_stream.next(),
         )
         .await
-        .expect("stack stopped acknowledging data")
-        .unwrap()
-        .unwrap();
+        .context("stack stopped acknowledging data")?
+        .context("stream ended early")??;
         if let Some((_, a, flags, w)) = parse_tcp_header(pkt.data())
             && flags & ACK != 0
         {
@@ -759,15 +759,13 @@ async fn tail_loss_after_peer_fin(
     }
 
     // Peer FIN: FinWait2 -> TimeWait with the tail still inside smoltcp.
-    tun_in
-        .send(build_tcp_segment(
-            seq,
-            our_fin_end,
-            ACK | FIN,
-            u16::MAX,
-            &[],
-        ))
-        .unwrap();
+    tun_in.send(build_tcp_segment(
+        seq,
+        our_fin_end,
+        ACK | FIN,
+        u16::MAX,
+        &[],
+    ))?;
     let fin_acked = seq.wrapping_add(1);
     loop {
         let pkt = tokio::time::timeout(
@@ -775,9 +773,8 @@ async fn tail_loss_after_peer_fin(
             stack_stream.next(),
         )
         .await
-        .expect("peer FIN never acknowledged")
-        .unwrap()
-        .unwrap();
+        .context("peer FIN never acknowledged")?
+        .context("stream ended early")??;
         if parse_tcp_header(pkt.data()).is_some_and(|(_, a, ..)| a == fin_acked) {
             break;
         }
@@ -793,8 +790,7 @@ async fn tail_loss_after_peer_fin(
         stream.read_to_end(&mut got),
     )
     .await
-    .expect("read hung")
-    .unwrap();
+    .context("read hung")??;
     assert_eq!(got.len(), TOTAL, "bytes lost after FIN in TimeWait");
     assert!(got == payload, "data corrupted");
     drop(tcp_listener);
@@ -807,7 +803,7 @@ async fn tail_loss_after_peer_fin(
 /// TcpStream and would see EOF), and once the channel drains the SYN must be
 /// handled promptly rather than waiting for an unrelated socket timer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_syn_survives_full_tx_channel() {
+async fn test_syn_survives_full_tx_channel() -> anyhow::Result<()> {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     init();
@@ -820,18 +816,18 @@ async fn test_syn_survives_full_tx_channel() {
     let (mut stack_sink, mut stack_stream) = stack.split();
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
-            stack_sink.send(Packet::new(pkt)).await.unwrap();
+            assert_ok!(stack_sink.send(Packet::new(pkt)).await);
         }
     });
 
     // Connection A: its SYN-ACK fills the 1-slot channel; nobody drains it.
-    tun_in.send(build_tcp_syn_packet()).unwrap();
-    let _a = tcp_listener.next().await.unwrap();
+    tun_in.send(build_tcp_syn_packet())?;
+    let _a = tcp_listener.next().await.context("stream ended early")?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Connection B arrives while the channel is full.
-    tun_in.send(build_tcp_syn_packet_with_port(2000)).unwrap();
-    let mut b = tcp_listener.next().await.unwrap();
+    tun_in.send(build_tcp_syn_packet_with_port(2000))?;
+    let mut b = tcp_listener.next().await.context("stream ended early")?;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // B's stream must still be alive (no data yet), not at EOF.
@@ -845,25 +841,27 @@ async fn test_syn_survives_full_tx_channel() {
 
     // Drain A's SYN-ACK; B's SYN-ACK must follow without waiting ~1 s for
     // A's retransmit timer to poll the stack.
-    let first = stack_stream.next().await.unwrap().unwrap();
+    let first = stack_stream.next().await.context("stream ended early")??;
     assert_eq!(tcp_dst_port(first.data()), Some(1024));
     let syn_ack_b = tokio::time::timeout(Duration::from_millis(300), async {
         loop {
-            let pkt = stack_stream.next().await.unwrap().unwrap();
+            let pkt = stack_stream.next().await.context("stack stream ended")??;
             if tcp_dst_port(pkt.data()) == Some(2000) {
-                break pkt;
+                break anyhow::Ok(pkt);
             }
         }
     })
     .await
-    .expect("SYN for B not processed after the TX channel drained");
+    .context("SYN for B not processed after the TX channel drained")??;
     assert!(is_syn_ack(syn_ack_b.data()), "B got RST instead of SYN-ACK");
+
+    Ok(())
 }
 
 /// With no TCP sockets and a full outbound channel, a queued ICMP request
 /// must be answered once the channel drains.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_icmp_reply_after_full_tx_channel_drains() {
+async fn test_icmp_reply_after_full_tx_channel_drains() -> anyhow::Result<()> {
     use std::time::Duration;
     init();
 
@@ -882,15 +880,13 @@ async fn test_icmp_reply_after_full_tx_channel_drains() {
     });
 
     for seq in [1u16, 2] {
-        tun_in
-            .send(build_icmpv4_echo_request(
-                [192, 168, 1, 100],
-                [1, 1, 1, 1],
-                0x1234,
-                seq,
-                b"ping",
-            ))
-            .unwrap();
+        tun_in.send(build_icmpv4_echo_request(
+            [192, 168, 1, 100],
+            [1, 1, 1, 1],
+            0x1234,
+            seq,
+            b"ping",
+        ))?;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -901,10 +897,11 @@ async fn test_icmp_reply_after_full_tx_channel_drains() {
                 .unwrap_or_else(|_| {
                     panic!("no echo reply {seq} after channel drained")
                 })
-                .unwrap()
-                .unwrap();
+                .context("stream ended early")??;
         assert!(is_icmpv4_echo_reply(reply.data(), 0x1234, seq));
     }
+
+    Ok(())
 }
 
 /// A socket whose SYN smoltcp rejects (here: bad checksum) must be reaped
@@ -912,7 +909,7 @@ async fn test_icmp_reply_after_full_tx_channel_drains() {
 /// could accept another client's SYN to the same destination and cross-wire
 /// the streams. The app's stream has to see EOF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_rejected_syn_socket_is_reaped() {
+async fn test_rejected_syn_socket_is_reaped() -> anyhow::Result<()> {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     init();
@@ -932,15 +929,17 @@ async fn test_rejected_syn_socket_is_reaped() {
     let mut syn = build_tcp_syn_packet().to_vec();
     let tcp_checksum = 20 + 16;
     syn[tcp_checksum] ^= 0xff;
-    tun_in.send(syn.into()).unwrap();
+    tun_in.send(syn.into())?;
 
-    let mut s = tcp_listener.next().await.unwrap();
+    let mut s = tcp_listener.next().await.context("stream ended early")?;
     let mut byte = [0u8; 1];
     let n = tokio::time::timeout(Duration::from_secs(1), s.read(&mut byte))
         .await
-        .expect("listener for a rejected SYN was kept alive")
-        .expect("expected EOF, not an error");
+        .context("listener for a rejected SYN was kept alive")?
+        .context("expected EOF, not an error")?;
     assert_eq!(n, 0);
+
+    Ok(())
 }
 
 /// Sets up queued SYNs from A (1.1.1.1:1024) and B (1.1.1.1:2000) to the
@@ -980,20 +979,20 @@ async fn queued_syns_with_reversed_slots() -> (
     };
 
     // Slot 0: its SYN-ACK fills the 1-slot channel; nobody drains it.
-    tun_in.send(syn(3000, 80)).unwrap();
-    let l = tcp_listener.next().await.unwrap();
+    assert_ok!(tun_in.send(syn(3000, 80)));
+    let l = assert_ok!(tcp_listener.next().await.ok_or("stream ended early"));
     tokio::time::sleep(Duration::from_millis(100)).await;
     // Slot 1: P, to an unrelated destination; its SYN stays queued.
-    tun_in.send(syn(3001, 81)).unwrap();
-    let _p = tcp_listener.next().await.unwrap();
+    assert_ok!(tun_in.send(syn(3001, 81)));
+    let _p = assert_ok!(tcp_listener.next().await.ok_or("stream ended early"));
     tokio::time::sleep(Duration::from_secs(4)).await;
     // Slot 2: A. Its grace period ends ~4 s after P's.
-    tun_in.send(syn(1024, 80)).unwrap();
-    let a = tcp_listener.next().await.unwrap();
+    assert_ok!(tun_in.send(syn(1024, 80)));
+    let a = assert_ok!(tcp_listener.next().await.ok_or("stream ended early"));
     // P's grace period ends; its slot is freed and B takes it.
     tokio::time::sleep(Duration::from_millis(6300)).await;
-    tun_in.send(syn(2000, 80)).unwrap();
-    let b = tcp_listener.next().await.unwrap();
+    assert_ok!(tun_in.send(syn(2000, 80)));
+    let b = assert_ok!(tcp_listener.next().await.ok_or("stream ended early"));
     assert_eq!(a.local_addr().port(), 1024);
     assert_eq!(b.local_addr().port(), 2000);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1007,19 +1006,23 @@ async fn collect_syn_acks(
     ports: &[u16],
 ) -> std::collections::HashMap<u16, u32> {
     let mut isn = std::collections::HashMap::new();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while isn.len() < ports.len() {
-            let pkt = stack_stream.next().await.unwrap().unwrap();
-            if let Some(port) = tcp_dst_port(pkt.data())
-                && ports.contains(&port)
-            {
-                assert!(is_syn_ack(pkt.data()), "client {port} was not served");
-                isn.insert(port, parse_server_isn(pkt.data()));
+    assert_ok!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while isn.len() < ports.len() {
+                let pkt = assert_ok!(assert_ok!(
+                    stack_stream.next().await.ok_or("stream ended early")
+                ));
+                if let Some(port) = tcp_dst_port(pkt.data())
+                    && ports.contains(&port)
+                {
+                    assert!(is_syn_ack(pkt.data()), "client {port} was not served");
+                    isn.insert(port, parse_server_isn(pkt.data()));
+                }
             }
-        }
-    })
-    .await
-    .expect("SYN-ACKs for every client");
+        })
+        .await,
+        "SYN-ACKs for every client"
+    );
     isn
 }
 
@@ -1096,40 +1099,40 @@ fn client_sends(
     payload: &[u8],
 ) {
     let ack = isn.wrapping_add(1);
-    tun_in
-        .send(build_tcp_segment_ports(
-            port,
-            80,
-            1,
-            ack,
-            0x10,
-            u16::MAX,
-            &[],
-        ))
-        .unwrap();
-    tun_in
-        .send(build_tcp_segment_ports(
-            port,
-            80,
-            1,
-            ack,
-            0x18,
-            u16::MAX,
-            payload,
-        ))
-        .unwrap();
+    assert_ok!(tun_in.send(build_tcp_segment_ports(
+        port,
+        80,
+        1,
+        ack,
+        0x10,
+        u16::MAX,
+        &[],
+    )));
+    assert_ok!(tun_in.send(build_tcp_segment_ports(
+        port,
+        80,
+        1,
+        ack,
+        0x18,
+        u16::MAX,
+        payload,
+    )));
 }
 
 async fn expect_data(stream: &mut watfaq_netstack::TcpStream, want: &[u8]) {
     use tokio::io::AsyncReadExt;
     let mut got = vec![0u8; want.len()];
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        stream.read_exact(&mut got),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("no data on stream for {:?}", stream.local_addr()))
-    .unwrap();
+    assert_ok!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut got),
+        )
+        .await
+        .unwrap_or_else(|_| panic!(
+            "no data on stream for {:?}",
+            stream.local_addr()
+        ))
+    );
     assert_eq!(
         got,
         want,
@@ -1173,7 +1176,8 @@ async fn test_dropped_stream_with_queued_syn_does_not_steal_connection() {
 /// the valid one to the lower slot. The valid client's data must reach its
 /// own stream, and the rejected one must see EOF, not the other's data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_rejected_syn_listener_does_not_take_other_connection() {
+async fn test_rejected_syn_listener_does_not_take_other_connection()
+-> anyhow::Result<()> {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     const SYN: u8 = 0x02;
@@ -1195,16 +1199,16 @@ async fn test_rejected_syn_listener_does_not_take_other_connection() {
     let syn = |sport| build_tcp_segment_ports(sport, 80, 0, 0, SYN, u16::MAX, &[]);
 
     // Fill the 1-slot channel so later SYNs stay queued.
-    tun_in.send(syn(3000)).unwrap();
-    let _l = tcp_listener.next().await.unwrap();
+    tun_in.send(syn(3000))?;
+    let _l = tcp_listener.next().await.context("stream ended early")?;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let mut bad = syn(1024).to_vec();
     bad[20 + 16] ^= 0xff;
-    tun_in.send(bad.into()).unwrap();
-    let mut rejected = tcp_listener.next().await.unwrap();
-    tun_in.send(syn(2000)).unwrap();
-    let mut good = tcp_listener.next().await.unwrap();
+    tun_in.send(bad.into())?;
+    let mut rejected = tcp_listener.next().await.context("stream ended early")?;
+    tun_in.send(syn(2000))?;
+    let mut good = tcp_listener.next().await.context("stream ended early")?;
     assert_eq!(rejected.local_addr().port(), 1024);
     assert_eq!(good.local_addr().port(), 2000);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1217,9 +1221,11 @@ async fn test_rejected_syn_listener_does_not_take_other_connection() {
     let mut byte = [0u8; 1];
     let n = tokio::time::timeout(Duration::from_secs(2), rejected.read(&mut byte))
         .await
-        .expect("stream for the rejected SYN never closed")
-        .expect("expected EOF, not an error");
+        .context("stream for the rejected SYN never closed")?
+        .context("expected EOF, not an error")?;
     assert_eq!(n, 0, "rejected stream received another client's data");
+
+    Ok(())
 }
 
 /// CPU time used so far by the calling thread.
@@ -1242,7 +1248,7 @@ fn thread_cpu_time() -> std::time::Duration {
 /// for as long as the writer stalled.
 #[cfg(target_os = "linux")]
 #[test]
-fn test_full_tx_channel_does_not_spin() {
+fn test_full_tx_channel_does_not_spin() -> anyhow::Result<()> {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     init();
@@ -1251,8 +1257,7 @@ fn test_full_tx_channel_does_not_spin() {
     // so this thread's CPU time is the stack's.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-        .unwrap();
+        .build()?;
     let (busy, resumed) = rt.block_on(async {
         let (mut mock_tun, tun_in, _) = MockTun::new();
         let (stack, mut tcp_listener, _udp) =
@@ -1269,15 +1274,16 @@ fn test_full_tx_channel_does_not_spin() {
             }
         });
 
-        tun_in.send(build_tcp_syn_packet_with_port(2000)).unwrap();
-        let mut stream = tcp_listener.next().await.unwrap();
+        assert_ok!(tun_in.send(build_tcp_syn_packet_with_port(2000)));
+        let mut stream =
+            assert_ok!(tcp_listener.next().await.ok_or("stream ended early"));
         let isn = collect_syn_acks(&mut stack_stream, &[2000]).await[&2000];
         client_sends(&tun_in, 2000, isn, b"hi");
         expect_data(&mut stream, b"hi").await;
 
         // More than one segment: the first fills the 1-slot channel, the
         // rest stay queued in smoltcp with nobody draining the channel.
-        stream.write_all(&[7u8; 16 * 1024]).await.unwrap();
+        assert_ok!(stream.write_all(&[7u8; 16 * 1024]).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let start = thread_cpu_time();
@@ -1289,7 +1295,9 @@ fn test_full_tx_channel_does_not_spin() {
         let resumed = tokio::time::timeout(Duration::from_secs(2), async {
             let mut segments = 0;
             while segments < 2 {
-                let pkt = stack_stream.next().await.unwrap().unwrap();
+                let pkt = assert_ok!(assert_ok!(
+                    stack_stream.next().await.ok_or("stream ended early")
+                ));
                 if parse_tcp_data(pkt.data()).is_some_and(|(_, n)| n > 0) {
                     segments += 1;
                 }
@@ -1304,6 +1312,8 @@ fn test_full_tx_channel_does_not_spin() {
         busy < Duration::from_millis(100),
         "stack spun while the TX channel was full: {busy:?} CPU in 500 ms"
     );
+
+    Ok(())
 }
 
 /// Packets that cannot be parsed are dropped without ending the sink or the

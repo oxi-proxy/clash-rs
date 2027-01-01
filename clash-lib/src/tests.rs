@@ -1,16 +1,18 @@
 use crate::{
     Config, Options, StartupOverrides, runner::Runner, shutdown, start_scaffold,
 };
+use anyhow::Context as _;
 use std::{sync::Once, thread, time::Duration};
+use tokio_test::assert_ok;
 
 static INIT: Once = Once::new();
 
 /// `dns.respect-rules` makes the resolver and the router reference each
 /// other, so a replaced configuration is never dropped.
 #[tokio::test(start_paused = true)]
-async fn stopped_components_stop_rule_providers() {
+async fn stopped_components_stop_rule_providers() -> anyhow::Result<()> {
     crate::setup_default_crypto_provider();
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir()?;
     let config = Config::Str(
         serde_json::json!({
             "dns": {
@@ -32,18 +34,16 @@ async fn stopped_components_stop_rule_providers() {
         })
         .to_string(),
     )
-    .try_parse()
-    .unwrap();
+    .try_parse()?;
     let components =
         super::create_components(cwd.path().into(), "cache.db", config, None)
-            .await
-            .unwrap();
+            .await?;
     let provider = components.router.get_rule_providers()["late"].clone();
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     components.stop_listeners().await;
     drop(components);
-    std::fs::write(cwd.path().join("late.txt"), "+.example.com").unwrap();
+    std::fs::write(cwd.path().join("late.txt"), "+.example.com")?;
     tokio::time::sleep(Duration::from_secs(60)).await;
 
     let sess = crate::session::Session {
@@ -54,6 +54,8 @@ async fn stopped_components_stop_rule_providers() {
         ..Default::default()
     };
     assert!(!provider.search(&sess));
+
+    Ok(())
 }
 
 /// With DNS, the registry and the resolver hold each other, so dropping a
@@ -147,13 +149,14 @@ async fn stopped_components_do_not_listen_again() -> anyhow::Result<()> {
 
 #[cfg(feature = "tun")]
 #[tokio::test(start_paused = true)]
-async fn failed_tun_activation_preserves_settings_and_releases_resources() {
+async fn failed_tun_activation_preserves_settings_and_releases_resources()
+-> anyhow::Result<()> {
     use std::net::TcpListener;
 
     crate::setup_default_crypto_provider();
-    let cwd = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let cwd = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
     drop(listener);
     let provider_path = cwd.path().join("inbound-provider.yaml");
     std::fs::write(
@@ -163,8 +166,7 @@ async fn failed_tun_activation_preserves_settings_and_releases_resources() {
              127.0.0.1, port: {}}}\n",
             addr.port(),
         ),
-    )
-    .unwrap();
+    )?;
     let old = crate::proxy::anytls::duplex_buffer_size();
     let candidate = old + 19;
     let mut config = Config::Str(
@@ -177,14 +179,12 @@ async fn failed_tun_activation_preserves_settings_and_releases_resources() {
         })
         .to_string(),
     )
-    .try_parse()
-    .unwrap();
+    .try_parse()?;
     // Exercise activation after profile validation has completed.
     config.tun.enable = true;
     let components =
         super::create_components(cwd.path().into(), "cache.db", config, None)
-            .await
-            .unwrap();
+            .await?;
     let statistics = std::sync::Arc::downgrade(&components.statistics_manager);
     let activation = components.tun_runner.start().await;
     assert!(
@@ -207,13 +207,16 @@ async fn failed_tun_activation_preserves_settings_and_releases_resources() {
         }
     })
     .await
-    .expect("the discarded statistics manager still has an owner");
+    .context("the discarded statistics manager still has an owner")?;
+
+    Ok(())
 }
 
 /// A stuck inbound provider download holds up neither a reload nor the
 /// shutdown, which releases the listener another provider started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
+async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() -> anyhow::Result<()>
+{
     use std::net::TcpListener;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -227,7 +230,7 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
             .await
             .is_ok()
     };
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir()?;
     let (Some(api), Some(candidate)) = (free_ports.next(), free_ports.next()) else {
         panic!("no free ports");
     };
@@ -237,13 +240,13 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
         "listeners:\n  - {{name: candidate, type: socks, listen: 127.0.0.1, port: \
          {candidate}}}\n"
     );
-    let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stall_addr = stall.local_addr().unwrap();
+    let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let stall_addr = stall.local_addr()?;
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let released = release.clone();
     tokio::spawn(async move {
         for body in [listeners, "listeners: []\n".to_owned()] {
-            let (mut conn, _) = stall.accept().await.unwrap();
+            let (mut conn, _) = assert_ok!(stall.accept().await);
             let mut buf = [0; 4096];
             let _ = conn.read(&mut buf).await;
             if body.starts_with("listeners: []") {
@@ -266,8 +269,7 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
     let config = Config::Str(
         serde_json::json!({"external-controller": controller}).to_string(),
     )
-    .try_parse()
-    .unwrap();
+    .try_parse()?;
     let token = tokio_util::sync::CancellationToken::new();
     let (log_tx, _) = tokio::sync::broadcast::channel(16);
     let instance = tokio::spawn(super::start(
@@ -286,7 +288,7 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
         }
     })
     .await
-    .expect("the API never came up");
+    .context("the API never came up")?;
 
     let reload = serde_json::json!({
         "external-controller": controller,
@@ -318,13 +320,12 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
         }
     })
     .await
-    .expect("the reload never started the candidate listener");
+    .context("the reload never started the candidate listener")?;
 
     token.cancel();
     let result = tokio::time::timeout(Duration::from_secs(10), instance)
         .await
-        .expect("start did not return after its shutdown timeout")
-        .unwrap();
+        .context("start did not return after its shutdown timeout")??;
     assert!(result.is_ok(), "{result:?}");
     assert!(
         !listening(candidate).await,
@@ -337,13 +338,14 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
         !listening(candidate).await,
         "a listener started after the shutdown"
     );
+
+    Ok(())
 }
 
 #[test]
-fn tun_resolves_outbound_interface_by_name_and_address() {
+fn tun_resolves_outbound_interface_by_name_and_address() -> anyhow::Result<()> {
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-    let (name, address, index) = NetworkInterface::show()
-        .unwrap()
+    let (name, address, index) = NetworkInterface::show()?
         .into_iter()
         .find_map(|iface| {
             Some((
@@ -352,34 +354,41 @@ fn tun_resolves_outbound_interface_by_name_and_address() {
                 iface.index,
             ))
         })
-        .expect("local interface with an IP address");
+        .context("local interface with an IP address")?;
     for (key, value) in [("interface", name), ("interface-name", address)] {
         let profile = serde_json::json!({(key): value});
-        let cfg = Config::Str(profile.to_string()).try_parse().unwrap();
+        let cfg = Config::Str(profile.to_string()).try_parse()?;
         assert_eq!(
-            cfg.general.interface.unwrap().resolve().unwrap().index,
+            cfg.general
+                .interface
+                .context("missing cfg.general.interface")?
+                .resolve()
+                .context("interface did not resolve")?
+                .index,
             index
         );
     }
+
+    Ok(())
 }
 
 #[test]
-fn tun_outbound_interface_detection_respects_profile() {
+fn tun_outbound_interface_detection_respects_profile() -> anyhow::Result<()> {
     let selected = |yaml: &str| {
-        let config = Config::Str(yaml.into()).try_parse_strict().unwrap();
+        let config = assert_ok!(Config::Str(yaml.into()).try_parse_strict());
         crate::components::tun_outbound_interface(&config)
             .map(|iface| iface.map(|i| i.index))
     };
     let detected = crate::app::net::get_outbound_interface()
         .map(|i| i.index)
         .filter(|_| !cfg!(any(target_os = "ios", target_os = "tvos")));
-    assert_eq!(selected("tun: {enable: true}").unwrap(), detected);
+    assert_eq!(selected("tun: {enable: true}")?, detected);
     assert_eq!(
-        selected("tun: {enable: true, auto-detect-interface: true}").unwrap(),
+        selected("tun: {enable: true, auto-detect-interface: true}")?,
         detected
     );
     assert_eq!(
-        selected("tun: {enable: true, auto-detect-interface: false}").unwrap(),
+        selected("tun: {enable: true, auto-detect-interface: false}")?,
         None
     );
     assert!(
@@ -389,12 +398,14 @@ fn tun_outbound_interface_detection_respects_profile() {
         )
         .is_err()
     );
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn tun_rejects_invalid_outbound_interface_selection() {
+async fn tun_rejects_invalid_outbound_interface_selection() -> anyhow::Result<()> {
     crate::setup_default_crypto_provider();
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir()?;
     let (interface, expected) = if cfg!(target_os = "freebsd") {
         ("lo0", "unsupported on FreeBSD")
     } else {
@@ -402,8 +413,7 @@ async fn tun_rejects_invalid_outbound_interface_selection() {
     };
     let config =
         Config::Str(format!("tun: {{enable: true}}\ninterface: {interface}"))
-            .try_parse()
-            .unwrap();
+            .try_parse()?;
     let result =
         super::create_components(cwd.path().into(), "cache.db", config, None).await;
     assert!(matches!(
@@ -411,28 +421,28 @@ async fn tun_rejects_invalid_outbound_interface_selection() {
         Err(crate::Error::InvalidConfig(message))
             if message.contains(interface) && message.contains(expected)
     ));
+
+    Ok(())
 }
 
 #[tokio::test]
-async fn interface_name_binds_outbound_sockets_without_tun() {
+async fn interface_name_binds_outbound_sockets_without_tun() -> anyhow::Result<()> {
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
     crate::setup_default_crypto_provider();
-    let cwd = tempfile::tempdir().unwrap();
-    let name = NetworkInterface::show()
-        .unwrap()
+    let cwd = tempfile::tempdir()?;
+    let name = NetworkInterface::show()?
         .into_iter()
         .find(|iface| !iface.addr.is_empty())
-        .expect("an interface with an address")
+        .context("an interface with an address")?
         .name;
     let bound = |interface: String| {
-        let config = Config::Str(format!("interface: '{interface}'"))
-            .try_parse()
-            .unwrap();
+        let config =
+            assert_ok!(Config::Str(format!("interface: '{interface}'")).try_parse());
         let cwd = cwd.path().to_path_buf();
         async move {
-            let components = super::create_components(cwd, "cache.db", config, None)
-                .await
-                .unwrap();
+            let components = assert_ok!(
+                super::create_components(cwd, "cache.db", config, None).await
+            );
             components
                 .default_interface
                 .read()
@@ -443,6 +453,8 @@ async fn interface_name_binds_outbound_sockets_without_tun() {
     };
     assert_eq!(bound(name.clone()).await, Some(name));
     assert_eq!(bound("missing-clashrs-test-interface".into()).await, None);
+
+    Ok(())
 }
 
 #[test]
@@ -510,14 +522,13 @@ fn start_and_stop() {
         "#;
 
     let handle = thread::spawn(|| {
-        start_scaffold(Options {
+        assert_ok!(start_scaffold(Options {
             config: Config::Str(conf.to_string()),
             cwd: None,
             rt: None,
             log_file: None,
             config_path: None,
-        })
-        .unwrap()
+        }))
     });
 
     thread::spawn(|| {
@@ -525,7 +536,7 @@ fn start_and_stop() {
         assert!(shutdown());
     });
 
-    handle.join().unwrap();
+    assert_ok!(handle.join());
 }
 
 #[tokio::test]

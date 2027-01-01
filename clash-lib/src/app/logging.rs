@@ -630,18 +630,18 @@ mod tests {
     use tracing_subscriber::{layer::SubscriberExt, registry};
 
     #[test]
-    fn runtime_filter_keeps_unrelated_startup_directives() {
+    fn runtime_filter_keeps_unrelated_startup_directives() -> anyhow::Result<()> {
         let retained =
             "warn,hyper[request{active=true}]=trace,clash_lib_extra=debug";
         let directives = format!(
             "{retained},clash_lib,clash_lib[connect]=debug,\
              clash_lib::app::dispatcher=trace"
         );
-        let (startup, runtime_base) = parse_log_filters(&directives).unwrap();
-        let (expected, _) = parse_log_filters(retained).unwrap();
+        let (startup, runtime_base) = parse_log_filters(&directives)?;
+        let (expected, _) = parse_log_filters(retained)?;
         assert_ne!(startup.to_string(), expected.to_string());
         assert_eq!(runtime_base.to_string(), expected.to_string());
-        let filter = runtime_log_filter(&runtime_base, LogLevel::Info).unwrap();
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Info)?;
         tracing::subscriber::with_default(registry().with(filter), || {
             use tracing::{Level, event_enabled};
             assert!(!event_enabled!(target: "clash_lib_extra", Level::TRACE));
@@ -651,6 +651,8 @@ mod tests {
             assert!(event_enabled!(target: "clash_lib_extra", Level::TRACE));
             assert!(!event_enabled!(target: "clash_lib::app", Level::DEBUG));
         });
+
+        Ok(())
     }
 
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
@@ -674,9 +676,9 @@ mod tests {
 
     #[cfg(not(any(feature = "telemetry", target_os = "ios")))]
     #[test]
-    fn runtime_filter_drops_tokio_and_runtime_targets() {
-        let (_, runtime_base) = parse_log_filters("trace").unwrap();
-        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+    fn runtime_filter_drops_tokio_and_runtime_targets() -> anyhow::Result<()> {
+        let (_, runtime_base) = parse_log_filters("trace")?;
+        let filter = runtime_log_filter(&runtime_base, LogLevel::Debug)?;
         tracing::subscriber::with_default(registry().with(filter), || {
             use tracing::{Level, event_enabled};
             assert!(!event_enabled!(target: "tokio::task", Level::WARN));
@@ -692,6 +694,8 @@ mod tests {
                 Level::WARN
             ));
         });
+
+        Ok(())
     }
 
     /// Runs the global filter and the per-output filter together, so it covers
@@ -739,7 +743,7 @@ mod tests {
     /// Disabled callsites must get `Interest::never`, which tracing caches,
     /// both from the startup filter and after a runtime level change.
     #[test]
-    fn global_filter_caches_disabled_callsites() {
+    fn global_filter_caches_disabled_callsites() -> anyhow::Result<()> {
         use tracing::{
             Level, Metadata,
             callsite::{Callsite, Identifier},
@@ -769,18 +773,22 @@ mod tests {
             }
         }
 
-        let (startup, runtime_base) = parse_log_filters("warn,clash=info").unwrap();
+        let (startup, runtime_base) = parse_log_filters("warn,clash=info")?;
         assert!(
             super::global_filter(startup)
                 .register_callsite(&META)
                 .is_never()
         );
-        let runtime = runtime_log_filter(&runtime_base, LogLevel::Debug).unwrap();
+        let runtime = runtime_log_filter(&runtime_base, LogLevel::Debug)?;
         assert!(runtime.register_callsite(&META).is_never());
+
+        Ok(())
     }
 
     #[test]
-    fn collector_keeps_message_and_fields_inline() {
+    fn collector_keeps_message_and_fields_inline() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let (tx, mut rx) = broadcast::channel(1);
         let collector = EventCollector::new(vec![tx]);
         let subscriber = registry().with(collector);
@@ -789,12 +797,14 @@ mod tests {
             tracing::info!(answer = 42u64, kind = "demo", success = true, "hello");
         });
 
-        let event = rx.try_recv().expect("expected collected log event");
+        let event = rx.try_recv().context("expected collected log event")?;
 
         assert!(matches!(event.level, LogLevel::Info));
         assert!(event.msg.contains("hello"));
         assert!(event.msg.contains("answer=42"));
         assert!(event.msg.contains("kind=demo"));
         assert!(event.msg.contains("success=true"));
+
+        Ok(())
     }
 }

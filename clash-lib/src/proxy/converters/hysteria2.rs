@@ -169,9 +169,9 @@ impl TryFrom<OutboundHysteria2> for Handler {
 }
 
 #[test]
-fn test_port_gen() {
-    let p = PortGenerator::new(1000).parse_ports_str("").unwrap();
-    let p = p.parse_ports_str("1001,1002,1003, 5000-5001").unwrap();
+fn test_port_gen() -> anyhow::Result<()> {
+    let p = PortGenerator::new(1000).parse_ports_str("")?;
+    let p = p.parse_ports_str("1001,1002,1003, 5000-5001")?;
 
     let all = p.all_ports();
     assert_eq!(all, vec![1000, 1001, 1002, 1003, 5000, 5001]);
@@ -180,4 +180,6 @@ fn test_port_gen() {
         let port = p.get();
         assert!(all.contains(&port));
     }
+
+    Ok(())
 }

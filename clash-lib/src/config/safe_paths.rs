@@ -389,6 +389,7 @@ impl SafePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_test::assert_ok;
 
     fn compatibility_policy(directory: &Path) -> Result<SafePaths> {
         SafePaths::from_settings(directory, true, "".as_ref(), "")
@@ -404,8 +405,11 @@ mod tests {
         let other = temp.path().join("second");
         std::fs::create_dir(&shared)?;
         let excluded = temp.path().join("shared files sibling");
-        let list =
-            std::env::join_paths([shared.as_path(), Path::new(""), &other]).unwrap();
+        let list = assert_ok!(std::env::join_paths([
+            shared.as_path(),
+            Path::new(""),
+            &other
+        ]));
         for compatibility in [false, true] {
             let policy =
                 SafePaths::from_settings(&home, compatibility, &list, "invalid")?;
@@ -470,7 +474,7 @@ mod tests {
 
         let nested = alias.join("versions");
         for roots in [[&alias, &nested], [&nested, &alias]] {
-            let list = std::env::join_paths(roots).unwrap();
+            let list = assert_ok!(std::env::join_paths(roots));
             let policy = SafePaths::from_settings(&home, true, &list, "")?;
             assert_eq!(
                 policy.asset_path(&nested.join("nodes.yaml"))?,
@@ -530,7 +534,14 @@ mod tests {
             crate::Config::Str("external-ui: site/ui".into()).try_parse()?;
         root.validate(&mut config)?;
         assert_eq!(
-            Path::new(config.general.controller.external_ui.as_deref().unwrap()),
+            Path::new(assert_ok!(
+                config
+                    .general
+                    .controller
+                    .external_ui
+                    .as_deref()
+                    .ok_or("missing config.general.controller.external_ui")
+            )),
             root.home.canonical.join("site/ui")
         );
         Ok(())
@@ -611,7 +622,13 @@ mod tests {
             crate::Config::Str("mmdb: geo/data.mmdb".into()).try_parse()?;
         root.validate(&mut config)?;
         assert_eq!(
-            Path::new(config.general.mmdb.as_deref().unwrap()),
+            Path::new(assert_ok!(
+                config
+                    .general
+                    .mmdb
+                    .as_deref()
+                    .ok_or("missing config.general.mmdb")
+            )),
             root.home.canonical.join("geo/data.mmdb")
         );
         for yaml in [

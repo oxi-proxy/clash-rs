@@ -625,6 +625,7 @@ mod tests {
         common::errors::FailureReason,
         proxy::{OutboundHandler, PlainProxyAPIResponse},
     };
+    use tokio_test::assert_ok;
 
     #[test]
     fn tailscale_failures_keep_their_reason() {
@@ -741,7 +742,7 @@ mod tests {
     #[tokio::test]
     async fn status_reports_why_the_device_failed_to_start() {
         let h = handler();
-        *h.status.last_error.lock().unwrap() = Some("bad key file".to_owned());
+        *assert_ok!(h.status.last_error.lock()) = Some("bad key file".to_owned());
         assert_eq!(
             h.status(),
             serde_json::json!({ "state": "error", "error": "bad key file" })
@@ -749,14 +750,13 @@ mod tests {
     }
 
     #[test]
-    fn node_status_maps_identity_and_drops_zero_values() {
-        let expiry = chrono::DateTime::parse_from_rfc3339("2027-05-09T04:52:18Z")
-            .unwrap()
+    fn node_status_maps_identity_and_drops_zero_values() -> anyhow::Result<()> {
+        let expiry = chrono::DateTime::parse_from_rfc3339("2027-05-09T04:52:18Z")?
             .with_timezone(&chrono::Utc);
         let status = super::node_status(
             "phone",
             Some("tail1234.ts.net"),
-            "100.64.0.1".parse().unwrap(),
+            "100.64.0.1".parse()?,
             std::net::Ipv6Addr::UNSPECIFIED,
             Some(expiry),
             Some("12".to_owned()),
@@ -774,18 +774,19 @@ mod tests {
         );
 
         // Keys that never expire come with the zero time.
-        let never = chrono::DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z")
-            .unwrap()
+        let never = chrono::DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z")?
             .with_timezone(&chrono::Utc);
         let status = super::node_status(
             "phone",
             None,
-            "100.64.0.1".parse().unwrap(),
+            "100.64.0.1".parse()?,
             std::net::Ipv6Addr::UNSPECIFIED,
             Some(never),
             None,
         );
         assert!(status.get("key-expiry").is_none());
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -803,7 +804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tailscale_api_response_redacts_auth_key() {
+    async fn tailscale_api_response_redacts_auth_key() -> anyhow::Result<()> {
         let h = Handler::new(HandlerOptions {
             name: "ts".into(),
             state_dir: None,
@@ -814,7 +815,7 @@ mod tests {
             ephemeral: false,
         });
         assert_eq!(
-            serde_json::to_value(h.info()).unwrap(),
+            serde_json::to_value(h.info())?,
             serde_json::json!({
                 "client-name": super::TAILSCALE_CLIENT_NAME,
                 "ephemeral": false,
@@ -822,13 +823,18 @@ mod tests {
                 "status": { "state": "idle" },
             })
         );
+
+        Ok(())
     }
 
     // tailscale-rs's userspace runtime works on Linux only in CI; the macOS
     // GitHub Actions sandbox blocks the control-plane connections it needs.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn tailscale_live_auth_key_supports_real_tcp_and_udp_traffic() {
+    async fn tailscale_live_auth_key_supports_real_tcp_and_udp_traffic()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         crate::setup_default_crypto_provider();
 
         // Surface tailscale-rs internal logs so CI can show exactly why
@@ -837,19 +843,19 @@ mod tests {
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
                     .unwrap_or_else(|_| {
-                        "ts_control=debug,ts_runtime=debug".parse().unwrap()
+                        assert_ok!("ts_control=debug,ts_runtime=debug".parse())
                     }),
             )
             .try_init();
 
         let auth_key = match std::env::var("TS_AUTH_KEY") {
             Ok(v) if !v.is_empty() => v,
-            _ => return,
+            _ => return Ok(()),
         };
 
         // Homelab services reachable via tailnet subnet router.
-        let tcp_addr: SocketAddr = "10.1.0.5:5380".parse().unwrap();
-        let udp_addr: SocketAddr = "10.1.0.5:53".parse().unwrap();
+        let tcp_addr: SocketAddr = "10.1.0.5:5380".parse()?;
+        let udp_addr: SocketAddr = "10.1.0.5:53".parse()?;
 
         let h = Handler::new(HandlerOptions {
             name: "ts-live-auth".into(),
@@ -861,15 +867,18 @@ mod tests {
             ephemeral: true,
         });
 
-        let device = h.get_device().await.expect("tailscale device init failed");
+        let device = h
+            .get_device()
+            .await
+            .context("tailscale device init failed")?;
 
         let addr = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             device.ipv4_addr(),
         )
         .await
-        .expect("timed out waiting for tailscale IPv4 address")
-        .expect("tailscale device failed to acquire IPv4 address");
+        .context("timed out waiting for tailscale IPv4 address")?
+        .context("tailscale device failed to acquire IPv4 address")?;
 
         assert!(
             !addr.is_unspecified(),
@@ -889,8 +898,8 @@ mod tests {
             device.tcp_connect(tcp_addr),
         )
         .await
-        .expect("timed out connecting tcp over tailscale")
-        .expect("tcp connect over tailscale failed");
+        .context("timed out connecting tcp over tailscale")?
+        .context("tcp connect over tailscale failed")?;
 
         let req = "HEAD / HTTP/1.1\r\nHost: 10.1.0.5\r\nConnection: close\r\n\r\n";
         tokio::time::timeout(
@@ -898,8 +907,8 @@ mod tests {
             tcp_stream.write_all(req.as_bytes()),
         )
         .await
-        .expect("timed out writing tcp request over tailscale")
-        .expect("tcp write over tailscale failed");
+        .context("timed out writing tcp request over tailscale")?
+        .context("tcp write over tailscale failed")?;
 
         tcp_stream.flush().await.ok();
 
@@ -909,8 +918,8 @@ mod tests {
             tcp_stream.read(&mut tcp_resp),
         )
         .await
-        .expect("timed out reading tcp response over tailscale")
-        .expect("tcp read over tailscale failed");
+        .context("timed out reading tcp response over tailscale")?
+        .context("tcp read over tailscale failed")?;
 
         assert!(n > 0, "expected non-empty tcp response over tailscale");
 
@@ -921,7 +930,7 @@ mod tests {
         let ipv6 = device
             .ipv6_addr()
             .await
-            .expect("tailscale device failed to acquire IPv6 address");
+            .context("tailscale device failed to acquire IPv6 address")?;
         for opened_for in [udp_addr, SocketAddr::from((ipv6, 53))] {
             let resolver = std::sync::Arc::new(
                 crate::proxy::utils::test_utils::noop::NoopResolver,
@@ -935,8 +944,8 @@ mod tests {
                 h.connect_datagram(&sess, resolver),
             )
             .await
-            .expect("timed out creating tailscale datagram outbound")
-            .expect("connect_datagram over tailscale failed")
+            .context("timed out creating tailscale datagram outbound")?
+            .context("connect_datagram over tailscale failed")?
             .io;
 
             let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
@@ -951,16 +960,16 @@ mod tests {
                 dgram.send(pkt),
             )
             .await
-            .expect("timed out sending datagram over tailscale")
-            .expect("datagram send over tailscale failed");
+            .context("timed out sending datagram over tailscale")?
+            .context("datagram send over tailscale failed")?;
 
             let resp = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 dgram.next(),
             )
             .await
-            .expect("timed out receiving datagram over tailscale")
-            .expect("datagram stream ended without a response");
+            .context("timed out receiving datagram over tailscale")?
+            .context("datagram stream ended without a response")?;
 
             assert!(
                 resp.data.len() >= 2,
@@ -972,5 +981,7 @@ mod tests {
                 "unexpected DNS transaction id in datagram response"
             );
         }
+
+        Ok(())
     }
 }

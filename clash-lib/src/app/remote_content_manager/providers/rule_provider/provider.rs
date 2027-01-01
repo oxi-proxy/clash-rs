@@ -826,6 +826,8 @@ fn make_classical_rules(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
+
     #[cfg(target_os = "linux")]
     use crate::app::dns::MockClashResolver;
     use crate::{
@@ -914,7 +916,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_file_provider_with_inline_rules() {
+    async fn test_file_provider_with_inline_rules() -> anyhow::Result<()> {
         let mock_mmdb = MockMmdbLookupTrait::new();
         let mock_geodata = MockGeoDataLookupTrait::new();
         let mut mock_vehicle = MockProviderVehicle::new();
@@ -924,14 +926,14 @@ mod tests {
             "mock_provider_vehicle",
             uuid::Uuid::new_v4()
         ));
-        if Path::new(mock_file.to_str().unwrap()).exists() {
-            std::fs::remove_file(&mock_file).unwrap();
+        if Path::new(mock_file.to_str().context("path is not UTF-8")?).exists() {
+            std::fs::remove_file(&mock_file)?;
         }
-        std::fs::write(&mock_file, "twitter.com").unwrap();
+        std::fs::write(&mock_file, "twitter.com")?;
 
-        mock_vehicle
-            .expect_path()
-            .return_const(mock_file.to_str().unwrap().to_owned());
+        mock_vehicle.expect_path().return_const(
+            mock_file.to_str().context("path is not UTF-8")?.to_owned(),
+        );
         mock_vehicle
             .expect_read()
             .returning(|| Ok("twitter.com".into()));
@@ -950,21 +952,27 @@ mod tests {
         });
 
         assert_ok!(provider.initialize().await);
-        let metadata = serde_json::to_value(provider.info().await).unwrap();
+        let metadata = serde_json::to_value(provider.info().await)?;
         assert_eq!(metadata["ruleCount"], 2);
 
         assert!(provider.search(&Session {
             destination: SocksAddr::Domain("test.google.com".to_owned(), 443),
             ..Default::default()
         }));
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn failed_first_load_is_retried() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn failed_first_load_is_retried() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let mut mock_vehicle = MockProviderVehicle::new();
         mock_vehicle.expect_path().return_const(
-            dir.path().join("rule-set.txt").to_str().unwrap().to_owned(),
+            dir.path()
+                .join("rule-set.txt")
+                .to_str()
+                .context("path is not UTF-8")?
+                .to_owned(),
         );
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let r = reads.clone();
@@ -999,19 +1007,25 @@ mod tests {
         }
         assert!(provider.search(&sess));
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        Ok(())
     }
 
     /// A refresh must never make the rule set look empty: traffic would fall
     /// through to later rules (e.g. DIRECT) while it runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn search_matches_while_rule_set_refreshes() {
+    async fn search_matches_while_rule_set_refreshes() -> anyhow::Result<()> {
         let rules: Vec<String> =
             (0..2000).map(|i| format!("+.d{i}.example")).collect();
         let payload = rules.join("\n");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let mut mock_vehicle = MockProviderVehicle::new();
         mock_vehicle.expect_path().return_const(
-            dir.path().join("rule-set.txt").to_str().unwrap().to_owned(),
+            dir.path()
+                .join("rule-set.txt")
+                .to_str()
+                .context("path is not UTF-8")?
+                .to_owned(),
         );
         mock_vehicle
             .expect_read()
@@ -1031,20 +1045,19 @@ mod tests {
             .fetcher
             .as_ref()
             .and_then(|f| f.on_update.clone())
-            .unwrap();
+            .context("missing update callback")?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refresher = {
             let stop = stop.clone();
             let rules = rules.clone();
             tokio::spawn(async move {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let set = super::make_rules(
+                    let set = assert_ok!(super::make_rules(
                         RuleSetBehavior::Domain,
                         rules.clone(),
                         None,
                         None,
-                    )
-                    .unwrap();
+                    ));
                     updater(set).await;
                 }
             })
@@ -1063,8 +1076,10 @@ mod tests {
             tokio::task::yield_now().await;
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        refresher.await.unwrap();
+        refresher.await?;
         assert_eq!(misses, 0, "search missed while the rule set refreshed");
+
+        Ok(())
     }
 
     /// A local `type: file` provider is watched automatically (no config flag)
@@ -1076,26 +1091,26 @@ mod tests {
     /// The watcher code is platform-agnostic; only this timing check is gated.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn test_file_provider_watch() {
+    async fn test_file_provider_watch() -> anyhow::Result<()> {
         let mock_mmdb = MockMmdbLookupTrait::new();
         let mock_geodata = MockGeoDataLookupTrait::new();
         let (loaded, mut loads) = tokio::sync::mpsc::unbounded_channel();
         let mut resolver = MockClashResolver::new();
         resolver.expect_rule_set_loaded().returning(move |name| {
-            loaded.send(name.to_owned()).unwrap();
+            assert_ok!(loaded.send(name.to_owned()));
         });
 
         // Write initial content to a temporary file.  Using `NamedTempFile`
         // ensures the file is removed even if the test panics.
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut tmp = tempfile::NamedTempFile::new()?;
         use std::io::{Seek as _, Write as _};
-        write!(tmp, "payload:\n  - twitter.com\n").unwrap();
-        tmp.flush().unwrap();
+        write!(tmp, "payload:\n  - twitter.com\n")?;
+        tmp.flush()?;
 
         // Use the real file vehicle so that notify can watch the actual path.
         let vehicle = Arc::new(
             crate::app::remote_content_manager::providers::file_vehicle::Vehicle::new(
-                tmp.path().to_str().unwrap(),
+                tmp.path().to_str().context("path is not UTF-8")?,
             ),
         );
 
@@ -1110,7 +1125,7 @@ mod tests {
         }));
 
         assert_ok!(provider.initialize().await);
-        assert_eq!(loads.try_recv().unwrap(), "watch-test");
+        assert_eq!(loads.try_recv()?, "watch-test");
 
         // Initial content: twitter.com should match.
         let sess_twitter = Session {
@@ -1137,10 +1152,10 @@ mod tests {
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
-            tmp.as_file_mut().set_len(0).expect("truncate tmp file");
-            tmp.as_file_mut().seek(std::io::SeekFrom::Start(0)).unwrap();
-            write!(tmp.as_file_mut(), "payload:\n  - google.com\n").unwrap();
-            tmp.as_file_mut().sync_all().unwrap();
+            tmp.as_file_mut().set_len(0).context("truncate tmp file")?;
+            tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+            write!(tmp.as_file_mut(), "payload:\n  - google.com\n")?;
+            tmp.as_file_mut().sync_all()?;
 
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             if provider.search(&sess_google) {
@@ -1153,17 +1168,20 @@ mod tests {
 
         // The resolver hears about the reload too.
         let load = tokio::time::timeout(Duration::from_secs(5), loads.recv()).await;
-        assert_eq!(load.unwrap().unwrap(), "watch-test");
+        assert_eq!(load?.context("load channel closed")?, "watch-test");
 
         // And the old rule is gone after the reload.
         assert!(
             !provider.search(&sess_twitter),
             "twitter.com should NOT match after file update"
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_ipcidr_provider_matches_and_counts_valid_rules() {
+    async fn test_ipcidr_provider_matches_and_counts_valid_rules()
+    -> anyhow::Result<()> {
         let provider = RuleProviderImpl::new(RuleProviderOptions {
             format: RuleSetFormat::Text,
             mmdb: Some(Arc::new(MockMmdbLookupTrait::new())),
@@ -1178,18 +1196,18 @@ mod tests {
             ..RuleProviderOptions::for_test("ipcidr-test", RuleSetBehavior::Ipcidr)
         });
         assert_ok!(provider.initialize().await);
-        let metadata = serde_json::to_value(provider.info().await).unwrap();
+        let metadata = serde_json::to_value(provider.info().await)?;
         assert_eq!(metadata["ruleCount"], 4);
 
         // IP destination
         assert!(provider.search(&Session {
-            destination: SocksAddr::Ip("10.1.2.3:443".parse().unwrap()),
+            destination: SocksAddr::Ip("10.1.2.3:443".parse()?),
             ..Default::default()
         }));
         // domain destination matched via the router-resolved IP
         assert!(provider.search(&Session {
             destination: SocksAddr::Domain("internal.example".to_owned(), 443),
-            resolved_ip: Some("10.1.2.3".parse().unwrap()),
+            resolved_ip: Some("10.1.2.3".parse()?),
             ..Default::default()
         }));
         // unresolved domain must not fall back to 0.0.0.0 and hit 0.0.0.0/8
@@ -1197,10 +1215,12 @@ mod tests {
             destination: SocksAddr::Domain("internal.example".to_owned(), 443),
             ..Default::default()
         }));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_classical_rule_provider() {
+    async fn test_classical_rule_provider() -> anyhow::Result<()> {
         let mock_mmdb = MockMmdbLookupTrait::new();
         let mock_geodata = MockGeoDataLookupTrait::new();
 
@@ -1265,7 +1285,7 @@ mod tests {
         {
             assert_eq!(
                 provider.search(&Session {
-                    destination: SocksAddr::Ip("192.0.2.1:80".parse().unwrap()),
+                    destination: SocksAddr::Ip("192.0.2.1:80".parse()?),
                     asn_number,
                     ..Default::default()
                 }),
@@ -1275,17 +1295,19 @@ mod tests {
 
         // IP-CIDR match
         assert!(provider.search(&Session {
-            destination: SocksAddr::Ip("192.168.1.50:80".parse().unwrap()),
+            destination: SocksAddr::Ip("192.168.1.50:80".parse()?),
             ..Default::default()
         }));
         assert!(!provider.search(&Session {
-            destination: SocksAddr::Ip("192.168.2.1:80".parse().unwrap()),
+            destination: SocksAddr::Ip("192.168.2.1:80".parse()?),
             ..Default::default()
         }));
 
         // list_rules
         let listed = provider.list_rules(10).await;
         assert_eq!(listed.len(), 5);
+
+        Ok(())
     }
 
     #[test]

@@ -85,6 +85,8 @@ impl DockerTestRunner {
         image_conf: Option<CreateImageOptions>,
         mut container_conf: ContainerCreateBody,
     ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
         let docker: Docker = if let Ok(url) = std::env::var("DOCKER_HOST") {
             if url.starts_with("http://")
                 || url.starts_with("https://")
@@ -152,7 +154,11 @@ impl DockerTestRunner {
         } else {
             // Local Docker - keep mounts in config
             if let Some(mounts) = mounts {
-                container_conf.host_config.as_mut().unwrap().mounts = Some(mounts);
+                container_conf
+                    .host_config
+                    .as_mut()
+                    .context("missing Docker host config")?
+                    .mounts = Some(mounts);
             }
             None
         };

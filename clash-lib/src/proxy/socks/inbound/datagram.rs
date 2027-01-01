@@ -151,31 +151,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_skips_bad_packets_and_accepts_any_client_port() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = server.local_addr().unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let other_port = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    async fn inbound_skips_bad_packets_and_accepts_any_client_port()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
 
-        let client_ip = client.local_addr().unwrap().ip();
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let server_addr = server.local_addr()?;
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let other_port = UdpSocket::bind("127.0.0.1:0").await?;
+
+        let client_ip = client.local_addr()?.ip();
         let mut inbound =
             PacketDatagram::new(Socks5InboundIo::new(server, client_ip));
 
-        client.send_to(&[0, 0, 1, 0x01], server_addr).await.unwrap();
-        other_port
-            .send_to(&v4_packet(b"ok"), server_addr)
-            .await
-            .unwrap();
+        client.send_to(&[0, 0, 1, 0x01], server_addr).await?;
+        other_port.send_to(&v4_packet(b"ok"), server_addr).await?;
 
         let pkt = tokio::time::timeout(Duration::from_secs(5), inbound.next())
-            .await
-            .unwrap()
-            .unwrap();
+            .await?
+            .context("stream ended early")?;
         assert_eq!(pkt.data, b"ok");
-        assert_eq!(
-            pkt.src_addr,
-            SocksAddr::Ip(other_port.local_addr().unwrap())
-        );
+        assert_eq!(pkt.src_addr, SocksAddr::Ip(other_port.local_addr()?));
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -199,11 +197,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_accepts_only_the_client_ip() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let inbound = Socks5InboundIo::new(server, "10.0.0.1".parse().unwrap());
-        assert!(inbound.is_from_client("10.0.0.1:1234".parse().unwrap()));
-        assert!(inbound.is_from_client("[::ffff:10.0.0.1]:1".parse().unwrap()));
-        assert!(!inbound.is_from_client("10.0.0.2:1234".parse().unwrap()));
+    async fn inbound_accepts_only_the_client_ip() -> anyhow::Result<()> {
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let inbound = Socks5InboundIo::new(server, "10.0.0.1".parse()?);
+        assert!(inbound.is_from_client("10.0.0.1:1234".parse()?));
+        assert!(inbound.is_from_client("[::ffff:10.0.0.1]:1".parse()?));
+        assert!(!inbound.is_from_client("10.0.0.2:1234".parse()?));
+
+        Ok(())
     }
 }

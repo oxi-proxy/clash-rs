@@ -111,6 +111,7 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -175,15 +176,15 @@ mod tests {
     impl crate::proxy::ProxyStream for ChunkedStream {}
 
     #[tokio::test]
-    async fn test_trojan_datagram_sink_partial_writes() {
+    async fn test_trojan_datagram_sink_partial_writes() -> anyhow::Result<()> {
         let stream: AnyStream = Box::new(ChunkedStream {
             buf: Vec::new(),
             chunk_size: 3,
         });
-        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse()?;
         let mut sink = new_datagram(stream);
 
-        let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let dst_addr: SocksAddr = "8.8.8.8:53".parse()?;
         let payload = b"hello trojan udp payload with enough length";
         let packet = UdpPacket {
             data: payload.to_vec(),
@@ -192,7 +193,9 @@ mod tests {
             inbound_user: None,
         };
 
-        sink.send(packet).await.expect("send must succeed");
+        sink.send(packet).await.context("send must succeed")?;
+
+        Ok(())
     }
 
     fn frame(addr: &SocksAddr, data: &[u8]) -> Vec<u8> {
@@ -208,9 +211,10 @@ mod tests {
     /// must still decode. The old reader re-created its read futures on
     /// every poll and lost the bytes it had already consumed.
     #[tokio::test]
-    async fn test_trojan_datagram_reassembles_trickled_frames() {
-        let domain = SocksAddr::try_from(("example.com".to_owned(), 53)).unwrap();
-        let v6: SocksAddr = "[2001:db8::1]:443".parse().unwrap();
+    async fn test_trojan_datagram_reassembles_trickled_frames() -> anyhow::Result<()>
+    {
+        let domain = SocksAddr::try_from(("example.com".to_owned(), 53))?;
+        let v6: SocksAddr = "[2001:db8::1]:443".parse()?;
         let mut data = frame(&domain, b"first");
         data.extend(frame(&v6, b""));
         data.extend(frame(&domain, b"third packet"));
@@ -220,13 +224,15 @@ mod tests {
             &(1..data.len()).collect::<Vec<_>>(),
         )));
 
-        let p = stream.next().await.unwrap();
+        let p = stream.next().await.context("stream ended early")?;
         assert_eq!((p.src_addr, p.data), (domain.clone(), b"first".to_vec()));
-        let p = stream.next().await.unwrap();
+        let p = stream.next().await.context("stream ended early")?;
         assert_eq!((p.src_addr, p.data), (v6, Vec::new()));
-        let p = stream.next().await.unwrap();
+        let p = stream.next().await.context("stream ended early")?;
         assert_eq!((p.src_addr, p.data), (domain, b"third packet".to_vec()));
         assert!(stream.next().await.is_none());
+
+        Ok(())
     }
 
     #[test]
@@ -254,10 +260,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_trojan_datagram_drops_oversized_payload() {
+    async fn test_trojan_datagram_drops_oversized_payload() -> anyhow::Result<()> {
         let (client_io, mut server_io) = tokio::io::duplex(1 << 17);
-        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse()?;
+        let dst: SocksAddr = "8.8.8.8:53".parse()?;
         let mut client = new_datagram(Box::new(client_io));
         client
             .send(UdpPacket::new(
@@ -266,43 +272,55 @@ mod tests {
                 dst.clone(),
             ))
             .await
-            .expect("oversized packet is dropped, not an error");
+            .context("oversized packet is dropped, not an error")?;
         client
             .send(UdpPacket::new(b"next".to_vec(), remote_addr, dst.clone()))
-            .await
-            .unwrap();
-        client.close().await.unwrap();
+            .await?;
+        client.close().await?;
         let mut out = Vec::new();
-        server_io.read_to_end(&mut out).await.unwrap();
+        server_io.read_to_end(&mut out).await?;
         assert_eq!(out, frame(&dst, b"next"));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_trojan_datagram_split_at_every_offset() {
-        let domain = SocksAddr::try_from(("example.com".to_owned(), 53)).unwrap();
+    async fn test_trojan_datagram_split_at_every_offset() -> anyhow::Result<()> {
+        let domain = SocksAddr::try_from(("example.com".to_owned(), 53))?;
         let mut data = frame(&domain, b"first");
         data.extend(frame(&domain, b"second"));
         for split in 0..=data.len() {
             let mut d = new_datagram(Box::new(SplitStream::new(&data, &[split])));
-            assert_eq!(d.next().await.unwrap().data, b"first", "split {split}");
-            assert_eq!(d.next().await.unwrap().data, b"second", "split {split}");
+            assert_eq!(
+                d.next().await.context("stream ended early")?.data,
+                b"first",
+                "split {split}"
+            );
+            assert_eq!(
+                d.next().await.context("stream ended early")?.data,
+                b"second",
+                "split {split}"
+            );
             assert!(d.next().await.is_none());
         }
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_trojan_decode_error_ends_stream_without_spinning() {
-        let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+    async fn test_trojan_decode_error_ends_stream_without_spinning()
+    -> anyhow::Result<()> {
+        let addr: SocksAddr = "8.8.8.8:53".parse()?;
         let mut data = frame(&addr, b"ok");
         data.push(0xff); // invalid address type
         data.extend(frame(&addr, b"never"));
         let mut d = new_datagram(Box::new(SplitStream::new(&data, &[])));
-        assert_eq!(d.next().await.unwrap().data, b"ok");
+        assert_eq!(d.next().await.context("stream ended early")?.data, b"ok");
         for _ in 0..3 {
             let next =
                 tokio::time::timeout(std::time::Duration::from_secs(1), d.next())
                     .await
-                    .expect("must not hang");
+                    .context("must not hang")?;
             assert!(next.is_none());
         }
 
@@ -310,11 +328,13 @@ mod tests {
         let mut buf = BytesMut::from(&[0xffu8, 1, 2, 3][..]);
         assert!(codec.decode(&mut buf).is_err());
         assert!(buf.is_empty(), "bad bytes must be discarded");
+
+        Ok(())
     }
 
     #[test]
-    fn test_trojan_parse_frame_rejects_bad_crlf() {
-        let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+    fn test_trojan_parse_frame_rejects_bad_crlf() -> anyhow::Result<()> {
+        let addr: SocksAddr = "8.8.8.8:53".parse()?;
         let mut data = frame(&addr, b"x");
         let crlf = addr.size() + 2;
         data[crlf] = b'X';
@@ -323,31 +343,36 @@ mod tests {
         let ok = frame(&addr, b"xyz");
         let header_len = addr.size() + 4;
         for end in 0..header_len {
-            assert!(parse_frame(&ok[..end]).unwrap().is_none(), "prefix {end}");
+            assert!(parse_frame(&ok[..end])?.is_none(), "prefix {end}");
         }
-        assert!(parse_frame(&ok[..header_len]).unwrap().is_some());
+        assert!(parse_frame(&ok[..header_len])?.is_some());
+
+        Ok(())
     }
 
     #[test]
-    fn test_trojan_decode_reserves_rest_of_frame() {
-        let addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+    fn test_trojan_decode_reserves_rest_of_frame() -> anyhow::Result<()> {
+        let addr: SocksAddr = "8.8.8.8:53".parse()?;
         let full = frame(&addr, &vec![5u8; u16::MAX as usize]);
         let mut codec = TrojanUdpCodec;
         let mut buf = BytesMut::with_capacity(8192);
         buf.extend_from_slice(&full[..8192]);
-        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(codec.decode(&mut buf)?.is_none());
         assert!(buf.capacity() >= full.len());
         buf.extend_from_slice(&full[8192..]);
-        let p = codec.decode(&mut buf).unwrap().unwrap();
+        let p = codec.decode(&mut buf)?.context("incomplete frame")?;
         assert_eq!(p.data.len(), u16::MAX as usize);
         assert!(buf.is_empty());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_trojan_datagram_u16_max_roundtrip_in_two_reads() {
+    async fn test_trojan_datagram_u16_max_roundtrip_in_two_reads()
+    -> anyhow::Result<()> {
         let (client_io, server_io) = tokio::io::duplex(1 << 17);
-        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let dst: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse()?;
+        let dst: SocksAddr = "8.8.8.8:53".parse()?;
         let mut client = new_datagram(Box::new(client_io));
         let max = vec![6u8; u16::MAX as usize];
         client
@@ -356,30 +381,31 @@ mod tests {
                 remote_addr.clone(),
                 dst.clone(),
             ))
-            .await
-            .unwrap();
-        client.close().await.unwrap();
+            .await?;
+        client.close().await?;
         let mut server_io = server_io;
         let mut wire = Vec::new();
-        server_io.read_to_end(&mut wire).await.unwrap();
+        server_io.read_to_end(&mut wire).await?;
         assert_eq!(wire, frame(&dst, &max));
 
         let io = SplitStream::new(&wire, &[]);
         let reads = io.reads.clone();
         let mut server = new_datagram(Box::new(io));
-        let p = server.next().await.unwrap();
+        let p = server.next().await.context("stream ended early")?;
         assert_eq!((p.src_addr, p.data), (dst, max));
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_trojan_datagram_roundtrip() {
+    async fn test_trojan_datagram_roundtrip() -> anyhow::Result<()> {
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse()?;
         let mut client = new_datagram(Box::new(client_io));
         let mut server = new_datagram(Box::new(server_io));
 
-        let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let dst_addr: SocksAddr = "8.8.8.8:53".parse()?;
         let test_payload = b"roundtrip trojan udp packet data";
         let packet = UdpPacket {
             data: test_payload.to_vec(),
@@ -388,23 +414,25 @@ mod tests {
             inbound_user: None,
         };
 
-        client.send(packet).await.expect("send should succeed");
+        client.send(packet).await.context("send should succeed")?;
 
-        let received = server.next().await.expect("should receive packet");
+        let received = server.next().await.context("should receive packet")?;
         assert_eq!(received.data, test_payload);
         assert_eq!(received.src_addr, dst_addr);
+
+        Ok(())
     }
 
     /// Closing the sink must shut the stream down, so the server sees the
     /// association end rather than an idle connection.
     #[tokio::test]
-    async fn test_trojan_datagram_close_shuts_stream_down() {
+    async fn test_trojan_datagram_close_shuts_stream_down() -> anyhow::Result<()> {
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
+        let remote_addr: SocksAddr = "1.1.1.1:443".parse()?;
         let mut client = new_datagram(Box::new(client_io));
         let mut server = new_datagram(Box::new(server_io));
 
-        let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
+        let dst_addr: SocksAddr = "8.8.8.8:53".parse()?;
         client
             .send(UdpPacket {
                 data: b"last".to_vec(),
@@ -412,16 +440,17 @@ mod tests {
                 dst_addr,
                 inbound_user: None,
             })
-            .await
-            .unwrap();
-        client.close().await.expect("close must succeed");
+            .await?;
+        client.close().await.context("close must succeed")?;
 
-        let first = server.next().await.expect("packet sent before close");
+        let first = server.next().await.context("packet sent before close")?;
         assert_eq!(first.data, b"last");
         let end =
             tokio::time::timeout(std::time::Duration::from_secs(1), server.next())
                 .await
-                .expect("server must see EOF after the client closed the sink");
+                .context("server must see EOF after the client closed the sink")?;
         assert!(end.is_none());
+
+        Ok(())
     }
 }

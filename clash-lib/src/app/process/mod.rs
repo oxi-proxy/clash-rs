@@ -143,12 +143,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn executable_lock_is_exclusive() {
+    fn executable_lock_is_exclusive() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let control = ProcessControl::new(true, None);
-        let guard = control.try_lock_executable().unwrap();
+        let guard = control
+            .try_lock_executable()
+            .context("failed to lock executable")?;
         assert!(control.try_lock_executable().is_none());
         drop(guard);
         assert!(control.try_lock_executable().is_some());
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

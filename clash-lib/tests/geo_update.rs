@@ -6,6 +6,7 @@ use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use serde_json::{Value, json};
 use std::fs;
+use tokio_test::assert_ok;
 use tower_http::services::ServeDir;
 
 mod common;
@@ -15,16 +16,16 @@ const OLD: &[u8] = b"\x0a\x15\x0a\x03TST\x12\x0e\x08\x03\x12\x0aold.sample";
 const NEW: &[u8] = b"\x0a\x15\x0a\x03TST\x12\x0e\x08\x03\x12\x0anew.sample";
 
 async fn request(url: &str, method: Method, expected: StatusCode) -> Bytes {
-    let req = http::Request::builder()
-        .uri(url)
-        .method(method)
-        .body(Empty::<Bytes>::new())
-        .unwrap();
-    let response = common::send_http_request(url.parse().unwrap(), req)
-        .await
-        .unwrap();
+    let req = assert_ok!(
+        http::Request::builder()
+            .uri(url)
+            .method(method)
+            .body(Empty::<Bytes>::new())
+    );
+    let response =
+        assert_ok!(common::send_http_request(assert_ok!(url.parse()), req).await);
     let status = response.status();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = assert_ok!(response.into_body().collect().await).to_bytes();
     assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
     body
 }
@@ -32,30 +33,34 @@ async fn request(url: &str, method: Method, expected: StatusCode) -> Bytes {
 async fn matches(api: &str, target: &str) -> bool {
     let url = format!("{api}/providers/rules/geo/match?target={target}:443");
     let result = request(&url, Method::GET, StatusCode::OK).await;
-    serde_json::from_slice::<serde_json::Value>(&result).unwrap()["match"]
-        .as_bool()
-        .unwrap()
+    assert_ok!(
+        assert_ok!(serde_json::from_slice::<serde_json::Value>(&result))["match"]
+            .as_bool()
+            .ok_or("expected a boolean")
+    )
 }
 
 async fn configure(url: &str, method: Method, payload: Value, expected: StatusCode) {
-    let req = http::Request::builder()
-        .uri(url)
-        .method(method)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(payload.to_string())
-        .unwrap();
-    let response = common::send_http_request(url.parse().unwrap(), req)
-        .await
-        .unwrap();
+    let req = assert_ok!(
+        http::Request::builder()
+            .uri(url)
+            .method(method)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(payload.to_string())
+    );
+    let response =
+        assert_ok!(common::send_http_request(assert_ok!(url.parse()), req).await);
     assert_eq!(response.status(), expected);
 }
 
 async fn proxy_bytes(port: u16) -> u64 {
     let url = format!("http://127.0.0.1:{port}/connections");
     let body = request(&url, Method::GET, StatusCode::OK).await;
-    serde_json::from_slice::<Value>(&body).unwrap()["downloadTotal"]
-        .as_u64()
-        .unwrap()
+    assert_ok!(
+        assert_ok!(serde_json::from_slice::<Value>(&body))["downloadTotal"]
+            .as_u64()
+            .ok_or("expected an unsigned integer")
+    )
 }
 
 fn start_instance(
@@ -95,7 +100,7 @@ async fn geo_downloads_follow_live_routing_and_explicit_outbounds()
             }),
         )
         .route("/site", axum::routing::get(|| async { NEW }));
-    tokio::spawn(async move { axum::serve(origin, assets).await.unwrap() });
+    tokio::spawn(async move { assert_ok!(axum::serve(origin, assets).await) });
 
     let socks_cwd = tempfile::tempdir()?;
     let socks = common::alloc_ports(1);
@@ -199,7 +204,7 @@ async fn geosite_mirrors_follow_configured_order() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let assets = axum::Router::new().fallback_service(ServeDir::new(remote.path()));
-    tokio::spawn(async move { axum::serve(listener, assets).await.unwrap() });
+    tokio::spawn(async move { assert_ok!(axum::serve(listener, assets).await) });
 
     let primary = remote.path().join("primary");
     let fallback = remote.path().join("fallback");
@@ -235,17 +240,22 @@ rules: ['GEOSITE,TST,DIRECT', 'MATCH,DIRECT']"
 #[tokio::test]
 async fn geo_update_switches_live_rules_and_preserves_the_last_good_batch()
 -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     let cwd = tempfile::tempdir()?;
     let remote = tempfile::tempdir()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let source = format!("http://{}", listener.local_addr()?);
     let assets = axum::Router::new().fallback_service(ServeDir::new(remote.path()));
-    tokio::spawn(async move { axum::serve(listener, assets).await.unwrap() });
+    tokio::spawn(async move { assert_ok!(axum::serve(listener, assets).await) });
 
     // This one-node IPv4 database maps both halves of the address space to CN.
     let country = include_bytes!("data/geo-update.mmdb").as_slice();
     let mut updated_country = country.to_vec();
-    let pos = country.windows(3).position(|w| w == b"BCN").unwrap();
+    let pos = country
+        .windows(3)
+        .position(|w| w == b"BCN")
+        .context("country code missing from test database")?;
     updated_country[pos + 1..pos + 3].copy_from_slice(b"XX");
     let mmdb = cwd.path().join("custom.mmdb");
     let sites = cwd.path().join("custom.dat");
@@ -284,7 +294,7 @@ rules: ['IN-TYPE,INNER,DIRECT', 'RULE-SET,geo,DIRECT', 'MATCH,REJECT']"
     assert!(
         serde_json::from_slice::<serde_json::Value>(&error)?["message"]
             .as_str()
-            .unwrap()
+            .context("expected a string")?
             .contains("404")
     );
     assert_eq!(fs::read(&mmdb)?, country);
@@ -367,7 +377,7 @@ async fn geo_update_deduplicates_aliases_of_a_missing_mmdb() -> anyhow::Result<(
     });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let source = listener.local_addr()?;
-    tokio::spawn(async move { axum::serve(listener, assets).await.unwrap() });
+    tokio::spawn(async move { assert_ok!(axum::serve(listener, assets).await) });
 
     for asn_url in ["asn", "country"] {
         let cwd = tempfile::tempdir()?;

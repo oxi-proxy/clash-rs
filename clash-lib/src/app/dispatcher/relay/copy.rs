@@ -611,6 +611,7 @@ where
 mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio_test::{assert_err, assert_ok};
 
     use super::*;
 
@@ -1134,8 +1135,8 @@ mod tests {
         CopyBidirectional::new(
             a,
             b,
-            CopyBuffer::new(4096).unwrap(),
-            CopyBuffer::new(4096).unwrap(),
+            assert_ok!(CopyBuffer::new(4096)),
+            assert_ok!(CopyBuffer::new(4096)),
             Duration::from_secs(10),
             Duration::from_secs(10),
             None,
@@ -1143,42 +1144,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn counts_both_directions_on_error() {
+    async fn counts_both_directions_on_error() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, mut server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
         b.eof_is_reset = true;
 
         let peers = tokio::spawn(async move {
-            client.write_all(b"hello").await.unwrap();
+            assert_ok!(client.write_all(b"hello").await);
             let mut buf = [0u8; 5];
-            server.read_exact(&mut buf).await.unwrap();
-            server.write_all(b"goodbye").await.unwrap();
+            assert_ok!(server.read_exact(&mut buf).await);
+            assert_ok!(server.write_all(b"goodbye").await);
             let mut buf = [0u8; 7];
-            client.read_exact(&mut buf).await.unwrap();
+            assert_ok!(client.read_exact(&mut buf).await);
             drop(server);
             client
         });
 
         let mut copy = driver(&mut a, &mut b);
-        let err = (&mut copy).await.unwrap_err();
+        let err = assert_err!((&mut copy).await);
         assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
             if e.kind() == io::ErrorKind::ConnectionReset));
         assert_eq!(copy.amounts(), (5, 7));
-        peers.await.unwrap();
+        peers.await?;
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn write_error_on_remote_is_right_closed() {
+    async fn write_error_on_remote_is_right_closed() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, _server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
         b.write_err = true;
 
-        client.write_all(b"hello").await.unwrap();
-        let err = driver(&mut a, &mut b).await.unwrap_err();
+        client.write_all(b"hello").await?;
+        let err = assert_err!(driver(&mut a, &mut b).await);
         assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
             if e.kind() == io::ErrorKind::BrokenPipe));
+
+        Ok(())
     }
 
     fn is_timed_out(e: &io::Error) -> bool {
@@ -1194,7 +1199,7 @@ mod tests {
         let start = Instant::now();
 
         let mut copy = driver(&mut a, &mut b);
-        let err = (&mut copy).await.unwrap_err();
+        let err = assert_err!((&mut copy).await);
         assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
             if is_timed_out(e)));
         assert_eq!(copy.amounts(), (0, 0));
@@ -1202,48 +1207,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stuck_shutdown_after_eof_errors() {
+    async fn stuck_shutdown_after_eof_errors() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, _server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
         b.stuck_shutdown = true;
         let start = Instant::now();
 
-        client.write_all(b"hi").await.unwrap();
-        client.shutdown().await.unwrap();
+        client.write_all(b"hi").await?;
+        client.shutdown().await?;
         let mut copy = driver(&mut a, &mut b);
-        let err = (&mut copy).await.unwrap_err();
+        let err = assert_err!((&mut copy).await);
         assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
             if is_timed_out(e)));
         assert_eq!(copy.amounts(), (2, 0));
         // a close after EOF is bounded by idle, then the forced close
         assert_eq!(start.elapsed(), DEFAULT_IDLE_TIMEOUT + CLOSE_TIMEOUT);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stuck_shutdown_on_left_is_left_closed() {
+    async fn stuck_shutdown_on_left_is_left_closed() -> anyhow::Result<()> {
         let (a, mut client) = duplex(16 * 1024);
         let mut a = Faulty::new(a);
         a.stuck_shutdown = true;
         let (mut b, mut server) = duplex(16 * 1024);
 
-        server.write_all(b"hi").await.unwrap();
-        server.shutdown().await.unwrap();
+        server.write_all(b"hi").await?;
+        server.shutdown().await?;
         let peer = tokio::spawn(async move {
             let mut buf = [0u8; 2];
-            client.read_exact(&mut buf).await.unwrap();
+            assert_ok!(client.read_exact(&mut buf).await);
             (client, server)
         });
         let mut copy = driver(&mut a, &mut b);
-        let err = (&mut copy).await.unwrap_err();
+        let err = assert_err!((&mut copy).await);
         assert!(matches!(err, CopyBidirectionalError::LeftClosed(ref e)
             if is_timed_out(e)));
         assert_eq!(copy.amounts(), (0, 2));
-        drop(peer.await.unwrap());
+        drop(peer.await?);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn slow_close_after_eof_completes() {
+    async fn slow_close_after_eof_completes() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, mut server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
@@ -1251,16 +1260,18 @@ mod tests {
         b.slow_shutdown = Some(Box::pin(tokio::time::sleep(slow)));
         let start = Instant::now();
 
-        client.write_all(b"hi").await.unwrap();
-        client.shutdown().await.unwrap();
-        server.shutdown().await.unwrap();
-        let res = driver(&mut a, &mut b).await.unwrap();
+        client.write_all(b"hi").await?;
+        client.shutdown().await?;
+        server.shutdown().await?;
+        let res = driver(&mut a, &mut b).await?;
         assert_eq!(res, (2, 0));
         assert_eq!(start.elapsed(), slow);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn slow_close_error_is_reported() {
+    async fn slow_close_error_is_reported() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, mut server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
@@ -1268,34 +1279,36 @@ mod tests {
             Some(Box::pin(tokio::time::sleep(Duration::from_secs(300))));
         b.shutdown_err = true;
 
-        client.write_all(b"hi").await.unwrap();
-        client.shutdown().await.unwrap();
-        server.shutdown().await.unwrap();
+        client.write_all(b"hi").await?;
+        client.shutdown().await?;
+        server.shutdown().await?;
         let mut copy = driver(&mut a, &mut b);
-        let err = (&mut copy).await.unwrap_err();
+        let err = assert_err!((&mut copy).await);
         assert!(matches!(err, CopyBidirectionalError::RightClosed(ref e)
             if e.kind() == io::ErrorKind::BrokenPipe));
         assert_eq!(copy.amounts(), (2, 0));
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn grace_counts_partial_writes_as_progress() {
+    async fn grace_counts_partial_writes_as_progress() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(64 * 1024);
         // tiny pipe so one 4 KiB buffer drains in 1 KiB steps
         let (b, mut server) = duplex(1024);
         let mut b = Faulty::new(b);
 
         let peers = tokio::spawn(async move {
-            server.shutdown().await.unwrap();
-            client.write_all(&[9u8; 16 * 1024]).await.unwrap();
-            client.shutdown().await.unwrap();
+            assert_ok!(server.shutdown().await);
+            assert_ok!(client.write_all(&[9u8; 16 * 1024]).await);
+            assert_ok!(client.shutdown().await);
             let mut got = Vec::new();
             let mut buf = [0u8; 1024];
             loop {
                 // slower than one buffer per 10s grace, faster than 10s per
                 // step
                 tokio::time::sleep(Duration::from_secs(4)).await;
-                let n = server.read(&mut buf).await.unwrap();
+                let n = assert_ok!(server.read(&mut buf).await);
                 if n == 0 {
                     break;
                 }
@@ -1304,9 +1317,11 @@ mod tests {
             got.len()
         });
 
-        let res = driver(&mut a, &mut b).await.unwrap();
+        let res = driver(&mut a, &mut b).await?;
         assert_eq!(res, (16 * 1024, 0));
-        assert_eq!(peers.await.unwrap(), 16 * 1024);
+        assert_eq!(peers.await?, 16 * 1024);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -1336,7 +1351,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_timer_rearms_after_late_activity() {
+    async fn idle_timer_rearms_after_late_activity() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, mut server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
@@ -1344,48 +1359,52 @@ mod tests {
 
         let peers = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1000)).await;
-            client.write_all(b"ping").await.unwrap();
+            assert_ok!(client.write_all(b"ping").await);
             let mut buf = [0u8; 4];
-            server.read_exact(&mut buf).await.unwrap();
+            assert_ok!(server.read_exact(&mut buf).await);
             (client, server)
         });
 
-        let res = driver(&mut a, &mut b).await.unwrap();
+        let res = driver(&mut a, &mut b).await?;
         assert_eq!(res, (4, 0));
         assert_eq!(
             start.elapsed(),
             Duration::from_secs(1000) + DEFAULT_IDLE_TIMEOUT
         );
-        drop(peers.await.unwrap());
+        drop(peers.await?);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn grace_resets_on_progress() {
+    async fn grace_resets_on_progress() -> anyhow::Result<()> {
         let (mut client, mut a) = duplex(16 * 1024);
         let (b, mut server) = duplex(16 * 1024);
         let mut b = Faulty::new(b);
 
         let peers = tokio::spawn(async move {
-            client.shutdown().await.unwrap();
-            assert_eq!(server.read(&mut [0u8; 1]).await.unwrap(), 0);
+            assert_ok!(client.shutdown().await);
+            assert_eq!(assert_ok!(server.read(&mut [0u8; 1]).await), 0);
             // keep streaming well past the 10s grace, one chunk per 5s
             for _ in 0..12 {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                server.write_all(b"x").await.unwrap();
+                assert_ok!(server.write_all(b"x").await);
             }
-            server.shutdown().await.unwrap();
+            assert_ok!(server.shutdown().await);
             let mut got = Vec::new();
-            client.read_to_end(&mut got).await.unwrap();
+            assert_ok!(client.read_to_end(&mut got).await);
             got
         });
 
-        let res = driver(&mut a, &mut b).await.unwrap();
+        let res = driver(&mut a, &mut b).await?;
         assert_eq!(res, (0, 12));
-        assert_eq!(peers.await.unwrap(), vec![b'x'; 12]);
+        assert_eq!(peers.await?, vec![b'x'; 12]);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_copy_buf_bidirectional_small_buffer() {
+    async fn test_copy_buf_bidirectional_small_buffer() -> anyhow::Result<()> {
         let (mut client_io, mut server_io) = duplex(64 * 1024);
         let (mut proxy_client, mut proxy_server) = duplex(64 * 1024);
 
@@ -1402,21 +1421,23 @@ mod tests {
         });
 
         let client_msg = b"hello world";
-        client_io.write_all(client_msg).await.unwrap();
-        client_io.shutdown().await.unwrap();
+        client_io.write_all(client_msg).await?;
+        client_io.shutdown().await?;
 
         let mut buf = vec![0u8; client_msg.len()];
-        proxy_server.read_exact(&mut buf).await.unwrap();
+        proxy_server.read_exact(&mut buf).await?;
         assert_eq!(&buf, client_msg);
-        proxy_server.shutdown().await.unwrap();
+        proxy_server.shutdown().await?;
 
-        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        let (a_to_b, b_to_a) = copy_task.await??;
         assert_eq!(a_to_b, client_msg.len() as u64);
         assert_eq!(b_to_a, 0);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_copy_buf_bidirectional_oversized_buffer() {
+    async fn test_copy_buf_bidirectional_oversized_buffer() -> anyhow::Result<()> {
         // Test buffer larger than YIELD_EVERY_BYTES (256 KiB), e.g. 512 KiB
         let (mut client_io, mut server_io) = duplex(1024 * 1024);
         let (mut proxy_client, mut proxy_server) = duplex(1024 * 1024);
@@ -1437,23 +1458,26 @@ mod tests {
         let data_clone = data.clone();
 
         let client_task = tokio::spawn(async move {
-            client_io.write_all(&data_clone).await.unwrap();
-            client_io.shutdown().await.unwrap();
+            assert_ok!(client_io.write_all(&data_clone).await);
+            assert_ok!(client_io.shutdown().await);
         });
 
         let mut received = Vec::new();
-        proxy_server.read_to_end(&mut received).await.unwrap();
-        proxy_server.shutdown().await.unwrap();
+        proxy_server.read_to_end(&mut received).await?;
+        proxy_server.shutdown().await?;
 
-        client_task.await.unwrap();
-        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        client_task.await?;
+        let (a_to_b, b_to_a) = copy_task.await??;
         assert_eq!(a_to_b, data.len() as u64);
         assert_eq!(b_to_a, 0);
         assert_eq!(received, data);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_copy_buf_bidirectional_survives_multi_minute_idle_pause() {
+    async fn test_copy_buf_bidirectional_survives_multi_minute_idle_pause()
+    -> anyhow::Result<()> {
         let (mut client_io, mut server_io) = duplex(16 * 1024);
         let (mut proxy_client, mut proxy_server) = duplex(16 * 1024);
 
@@ -1469,9 +1493,9 @@ mod tests {
             .await
         });
 
-        client_io.write_all(b"POST /stream").await.unwrap();
+        client_io.write_all(b"POST /stream").await?;
         let mut req = [0u8; 12];
-        proxy_server.read_exact(&mut req).await.unwrap();
+        proxy_server.read_exact(&mut req).await?;
         assert_eq!(&req, b"POST /stream");
 
         // Simulate a 3-minute quiet pause (e.g. LLM prefill/thinking or SSH
@@ -1479,21 +1503,24 @@ mod tests {
         tokio::time::advance(Duration::from_secs(180)).await;
         tokio::task::yield_now().await;
 
-        proxy_server.write_all(b"data: ok\n").await.unwrap();
+        proxy_server.write_all(b"data: ok\n").await?;
         let mut resp = [0u8; 9];
-        client_io.read_exact(&mut resp).await.unwrap();
+        client_io.read_exact(&mut resp).await?;
         assert_eq!(&resp, b"data: ok\n");
 
-        client_io.shutdown().await.unwrap();
-        proxy_server.shutdown().await.unwrap();
+        client_io.shutdown().await?;
+        proxy_server.shutdown().await?;
 
-        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        let (a_to_b, b_to_a) = copy_task.await??;
         assert_eq!(a_to_b, 12);
         assert_eq!(b_to_a, 9);
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_copy_buf_bidirectional_closes_after_idle_timeout() {
+    async fn test_copy_buf_bidirectional_closes_after_idle_timeout()
+    -> anyhow::Result<()> {
         let (mut client_io, mut server_io) = duplex(16 * 1024);
         let (mut proxy_client, mut proxy_server) = duplex(16 * 1024);
         let start = tokio::time::Instant::now();
@@ -1522,15 +1549,17 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(copy_task.is_finished());
 
-        let (a_to_b, b_to_a) = copy_task.await.unwrap().unwrap();
+        let (a_to_b, b_to_a) = copy_task.await??;
         assert_eq!((a_to_b, b_to_a), (0, 0));
 
         let mut buf = [0u8; 16];
-        assert_eq!(client_io.read(&mut buf).await.unwrap(), 0);
-        assert_eq!(proxy_server.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(client_io.read(&mut buf).await?, 0);
+        assert_eq!(proxy_server.read(&mut buf).await?, 0);
         assert_eq!(
             start.elapsed(),
             DEFAULT_IDLE_TIMEOUT + Duration::from_secs(1)
         );
+
+        Ok(())
     }
 }

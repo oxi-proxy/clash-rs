@@ -417,6 +417,7 @@ impl RuleMatcher for CompositeRule {
 mod tests {
     use super::*;
     use crate::session::{Network, Session, SocksAddr};
+    use tokio_test::assert_err;
 
     fn create_test_session(domain: &str, port: u16, network: Network) -> Session {
         Session {
@@ -443,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_rule_no_resolve_option() {
+    fn test_sub_rule_no_resolve_option() -> anyhow::Result<()> {
         // no-resolve is parsed as an option, not as part of the payload
         let rule = CompositeRule::new(
             "AND",
@@ -452,12 +453,11 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         assert!(!rule.should_resolve_ip());
 
         let sess = Session {
-            destination: SocksAddr::Ip("10.1.2.3:53".parse().unwrap()),
+            destination: SocksAddr::Ip("10.1.2.3:53".parse()?),
             network: Network::Udp,
             ..Default::default()
         };
@@ -471,8 +471,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         assert!(rule.should_resolve_ip());
 
         // domain-only composites never resolve
@@ -483,13 +482,14 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         assert!(!rule.should_resolve_ip());
+
+        Ok(())
     }
 
     #[test]
-    fn test_sub_rule_whitespace() {
+    fn test_sub_rule_whitespace() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "AND",
             "(( IP-CIDR , 10.0.0.0/8 , no-resolve ),( NETWORK, UDP ))",
@@ -497,18 +497,19 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         assert!(!rule.should_resolve_ip());
         assert!(rule.apply(&Session {
-            destination: SocksAddr::Ip("10.1.2.3:53".parse().unwrap()),
+            destination: SocksAddr::Ip("10.1.2.3:53".parse()?),
             network: Network::Udp,
             ..Default::default()
         }));
+
+        Ok(())
     }
 
     #[test]
-    fn test_src_ip_cidr_does_not_resolve() {
+    fn test_src_ip_cidr_does_not_resolve() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "AND",
             "((DOMAIN,example.com),(SRC-IP-CIDR,192.168.0.0/16))",
@@ -516,13 +517,14 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         assert!(!rule.should_resolve_ip());
+
+        Ok(())
     }
 
     #[test]
-    fn test_sub_rule_options() {
+    fn test_sub_rule_options() -> anyhow::Result<()> {
         // payloads containing commas are kept whole
         let rule = CompositeRule::new(
             "AND",
@@ -531,8 +533,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         assert!(rule.apply(&create_test_session(
             "aa.example.com",
             443,
@@ -564,10 +565,12 @@ mod tests {
             )
             .is_err()
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_and_operator_both_match() {
+    fn test_and_operator_both_match() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "AND",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
@@ -575,17 +578,18 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         let sess = create_test_session("baidu.com", 53, Network::Udp);
         assert!(rule.apply(&sess));
         assert_eq!(rule.target(), "DIRECT");
         assert_eq!(rule.type_name(), "AND");
+
+        Ok(())
     }
 
     #[test]
-    fn test_and_operator_one_fails() {
+    fn test_and_operator_one_fails() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "AND",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
@@ -593,8 +597,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // Wrong network
         let sess = create_test_session("baidu.com", 53, Network::Tcp);
@@ -603,10 +606,12 @@ mod tests {
         // Wrong domain
         let sess = create_test_session("google.com", 53, Network::Udp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
-    fn test_or_operator_one_matches() {
+    fn test_or_operator_one_matches() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "OR",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
@@ -614,8 +619,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // Domain matches, network doesn't
         let sess = create_test_session("baidu.com", 443, Network::Tcp);
@@ -628,10 +632,12 @@ mod tests {
         // Both match
         let sess = create_test_session("baidu.com", 53, Network::Udp);
         assert!(rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
-    fn test_or_operator_none_match() {
+    fn test_or_operator_none_match() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "OR",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
@@ -639,15 +645,16 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         let sess = create_test_session("google.com", 443, Network::Tcp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
-    fn test_not_operator() {
+    fn test_not_operator() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "NOT",
             "((DOMAIN,baidu.com))",
@@ -655,8 +662,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // Should match everything except baidu.com
         let sess = create_test_session("google.com", 443, Network::Tcp);
@@ -664,6 +670,8 @@ mod tests {
 
         let sess = create_test_session("baidu.com", 443, Network::Tcp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
@@ -679,15 +687,14 @@ mod tests {
 
         assert!(result.is_err());
         assert!(
-            result
-                .unwrap_err()
+            assert_err!(result)
                 .to_string()
                 .contains("exactly one sub-expression")
         );
     }
 
     #[test]
-    fn test_nested_and_with_or() {
+    fn test_nested_and_with_or() -> anyhow::Result<()> {
         // AND with nested OR: domain=example.com AND (network=UDP OR
         // network=TCP)
         let rule = CompositeRule::new(
@@ -697,8 +704,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // Matches: correct domain + UDP
         let sess = create_test_session("example.com", 53, Network::Udp);
@@ -711,10 +717,12 @@ mod tests {
         // Doesn't match: wrong domain
         let sess = create_test_session("other.com", 53, Network::Udp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
-    fn test_nested_or_with_and() {
+    fn test_nested_or_with_and() -> anyhow::Result<()> {
         // OR with nested AND: (domain=a.com AND network=UDP) OR (domain=b.com
         // AND network=TCP)
         let rule = CompositeRule::new(
@@ -725,8 +733,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // First AND matches
         let sess = create_test_session("a.com", 53, Network::Udp);
@@ -742,10 +749,12 @@ mod tests {
 
         let sess = create_test_session("b.com", 53, Network::Udp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
-    fn test_nested_not_in_and() {
+    fn test_nested_not_in_and() -> anyhow::Result<()> {
         // domain=example.com AND NOT(network=TCP)
         let rule = CompositeRule::new(
             "AND",
@@ -754,8 +763,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // Matches: correct domain + UDP (not TCP)
         let sess = create_test_session("example.com", 53, Network::Udp);
@@ -764,10 +772,12 @@ mod tests {
         // Doesn't match: correct domain but TCP
         let sess = create_test_session("example.com", 443, Network::Tcp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
-    fn test_multiple_rules_in_or() {
+    fn test_multiple_rules_in_or() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "OR",
             "((DOMAIN,a.com),(DOMAIN,b.com),(DOMAIN,c.com))",
@@ -775,17 +785,18 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         assert!(rule.apply(&create_test_session("a.com", 443, Network::Tcp)));
         assert!(rule.apply(&create_test_session("b.com", 443, Network::Tcp)));
         assert!(rule.apply(&create_test_session("c.com", 443, Network::Tcp)));
         assert!(!rule.apply(&create_test_session("d.com", 443, Network::Tcp)));
+
+        Ok(())
     }
 
     #[test]
-    fn test_domain_suffix_in_composite() {
+    fn test_domain_suffix_in_composite() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "AND",
             "((DOMAIN-SUFFIX,example.com),(NETWORK,TCP))",
@@ -793,8 +804,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         assert!(rule.apply(&create_test_session(
             "test.example.com",
@@ -812,10 +822,12 @@ mod tests {
             Network::Udp
         )));
         assert!(!rule.apply(&create_test_session("other.com", 443, Network::Tcp)));
+
+        Ok(())
     }
 
     #[test]
-    fn test_domain_keyword_in_composite() {
+    fn test_domain_keyword_in_composite() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "OR",
             "((DOMAIN-KEYWORD,google),(DOMAIN-KEYWORD,youtube))",
@@ -823,8 +835,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         assert!(rule.apply(&create_test_session(
             "www.google.com",
@@ -842,10 +853,12 @@ mod tests {
             443,
             Network::Tcp
         )));
+
+        Ok(())
     }
 
     #[test]
-    fn test_port_rules_in_composite() {
+    fn test_port_rules_in_composite() -> anyhow::Result<()> {
         let rule = CompositeRule::new(
             "AND",
             "((DST-PORT,443),(NETWORK,TCP))",
@@ -853,12 +866,13 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         assert!(rule.apply(&create_test_session("example.com", 443, Network::Tcp)));
         assert!(!rule.apply(&create_test_session("example.com", 80, Network::Tcp)));
         assert!(!rule.apply(&create_test_session("example.com", 443, Network::Udp)));
+
+        Ok(())
     }
 
     #[test]
@@ -874,7 +888,7 @@ mod tests {
 
         assert!(result.is_err());
         // This will fail because it doesn't start with (( and end with ))
-        let err = result.unwrap_err().to_string();
+        let err = assert_err!(result).to_string();
         assert!(err.contains("parentheses") || err.contains("expected"));
     }
 
@@ -891,7 +905,7 @@ mod tests {
 
         assert!(result.is_err());
         // Extra closing paren at the end
-        let err = result.unwrap_err().to_string();
+        let err = assert_err!(result).to_string();
         assert!(err.contains("parentheses") || err.contains("expected"));
     }
 
@@ -908,8 +922,7 @@ mod tests {
 
         assert!(result.is_err());
         assert!(
-            result
-                .unwrap_err()
+            assert_err!(result)
                 .to_string()
                 .contains("unbalanced parentheses")
         );
@@ -928,8 +941,7 @@ mod tests {
 
         assert!(result.is_err());
         assert!(
-            result
-                .unwrap_err()
+            assert_err!(result)
                 .to_string()
                 .contains("unknown composite operator")
         );
@@ -943,18 +955,20 @@ mod tests {
     }
 
     #[test]
-    fn test_payload_and_display() {
+    fn test_payload_and_display() -> anyhow::Result<()> {
         let expression = "((DOMAIN,baidu.com),(NETWORK,UDP))";
-        let rule = CompositeRule::new("AND", expression, "DIRECT", None, None, None)
-            .unwrap();
+        let rule =
+            CompositeRule::new("AND", expression, "DIRECT", None, None, None)?;
 
         assert_eq!(rule.payload(), expression);
         assert!(rule.to_string().contains("DIRECT"));
         assert!(rule.to_string().contains("and"));
+
+        Ok(())
     }
 
     #[test]
-    fn test_deeply_nested_expression() {
+    fn test_deeply_nested_expression() -> anyhow::Result<()> {
         // (domain=a.com AND network=TCP) OR (domain=b.com AND network=UDP)
         let rule = CompositeRule::new(
             "OR",
@@ -964,8 +978,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
 
         // Matches: a.com + TCP (first AND is true)
         let sess = create_test_session("a.com", 443, Network::Tcp);
@@ -981,11 +994,13 @@ mod tests {
 
         let sess = create_test_session("b.com", 443, Network::Tcp);
         assert!(!rule.apply(&sess));
+
+        Ok(())
     }
 
     #[test]
     fn test_missing_geosite_disables_enclosing_not_rule_while_valid_geosite_negates()
-    {
+    -> anyhow::Result<()> {
         use crate::app::{
             geodata::{GeoDataLookup, MockGeoDataLookupTrait},
             router::rules::geodata::DomainGroupMatcher,
@@ -1007,8 +1022,7 @@ mod tests {
             None,
             None,
             None,
-        )
-        .unwrap();
+        )?;
         let sess = create_test_session("example.com", 443, Network::Tcp);
         assert!(!disabled.apply(&sess));
         assert!(!disabled.should_resolve_ip());
@@ -1032,8 +1046,7 @@ mod tests {
             None,
             Some(geo.clone()),
             None,
-        )
-        .unwrap();
+        )?;
         assert!(!active.apply(&create_test_session(
             "cn.example",
             443,
@@ -1055,5 +1068,7 @@ mod tests {
             None,
         );
         assert!(bad_arity.is_err());
+
+        Ok(())
     }
 }

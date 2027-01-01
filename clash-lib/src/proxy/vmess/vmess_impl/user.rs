@@ -45,10 +45,10 @@ fn next_id(i: &uuid::Uuid) -> uuid::Uuid {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn test_new_id() {
-        let id = super::new_id(
-            &uuid::Uuid::parse_str("b831381d-6324-4d53-ad4f-8cda48b30811").unwrap(),
-        );
+    fn test_new_id() -> anyhow::Result<()> {
+        let id = super::new_id(&uuid::Uuid::parse_str(
+            "b831381d-6324-4d53-ad4f-8cda48b30811",
+        )?);
         assert_eq!(id.uuid.to_string(), "b831381d-6324-4d53-ad4f-8cda48b30811");
         assert_eq!(
             id.cmd_key,
@@ -57,14 +57,18 @@ mod tests {
                 117, 143
             ]
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_next_id() {
-        let id = super::new_id(
-            &uuid::Uuid::parse_str("b831381d-6324-4d53-ad4f-8cda48b30811").unwrap(),
-        );
+    fn test_next_id() -> anyhow::Result<()> {
+        let id = super::new_id(&uuid::Uuid::parse_str(
+            "b831381d-6324-4d53-ad4f-8cda48b30811",
+        )?);
         let next_id = super::next_id(&id.uuid);
         assert_eq!(next_id.to_string(), "5a071834-12d5-980a-72ac-845d5568d17d");
+
+        Ok(())
     }
 }

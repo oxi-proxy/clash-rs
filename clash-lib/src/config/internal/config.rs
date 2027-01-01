@@ -519,16 +519,17 @@ impl Display for Interface {
 #[cfg(test)]
 mod tests {
     use crate::config::{def, internal::convert::convert, listener::InboundOpts};
+    use anyhow::Context as _;
     #[test]
-    fn from_def_config() {
+    fn from_def_config() -> anyhow::Result<()> {
         let cfg = r#"
         port: 9090
         mixed-port: "9091"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
         assert_eq!(c.port.map(|x| x.into()), Some(9090));
         assert_eq!(c.mixed_port.map(|x| x.into()), Some(9091));
-        let cc = convert(c).expect("should convert");
+        let cc = convert(c).context("should convert")?;
 
         assert!(cc.listeners.iter().any(|listener| match listener {
             InboundOpts::Http { common_opts, .. } => common_opts.port == 9090,
@@ -538,6 +539,8 @@ mod tests {
             InboundOpts::Mixed { common_opts, .. } => common_opts.port == 9091,
             _ => false,
         }));
+
+        Ok(())
     }
 
     #[test]
@@ -594,22 +597,26 @@ mod tests {
     }
 
     #[test]
-    fn dns_nameserver_rejects_unknown_proxy() {
+    fn dns_nameserver_rejects_unknown_proxy() -> anyhow::Result<()> {
         let cfg = r#"
         dns:
           enable: true
           nameserver:
             - "8.8.8.8#NO_SUCH_PROXY"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
-        let err = convert(c).err().expect("unknown proxy should be rejected");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
+        let err = convert(c)
+            .err()
+            .context("unknown proxy should be rejected")?;
         let msg = err.to_string();
         assert!(msg.contains("NO_SUCH_PROXY"), "{msg}");
         assert!(msg.contains("dns.nameserver"), "{msg}");
+
+        Ok(())
     }
 
     #[test]
-    fn dns_fallback_rejects_unknown_proxy() {
+    fn dns_fallback_rejects_unknown_proxy() -> anyhow::Result<()> {
         let cfg = r#"
         dns:
           enable: true
@@ -618,15 +625,19 @@ mod tests {
           fallback:
             - "8.8.8.8#MISSING_FALLBACK"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
-        let err = convert(c).err().expect("unknown proxy should be rejected");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
+        let err = convert(c)
+            .err()
+            .context("unknown proxy should be rejected")?;
         let msg = err.to_string();
         assert!(msg.contains("MISSING_FALLBACK"), "{msg}");
         assert!(msg.contains("dns.fallback"), "{msg}");
+
+        Ok(())
     }
 
     #[test]
-    fn dns_nameserver_policy_rejects_unknown_proxy() {
+    fn dns_nameserver_policy_rejects_unknown_proxy() -> anyhow::Result<()> {
         let cfg = r#"
         dns:
           enable: true
@@ -635,15 +646,20 @@ mod tests {
           nameserver-policy:
             "example.com": "8.8.8.8#MISSING_POLICY"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
-        let err = convert(c).err().expect("unknown proxy should be rejected");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
+        let err = convert(c)
+            .err()
+            .context("unknown proxy should be rejected")?;
         let msg = err.to_string();
         assert!(msg.contains("MISSING_POLICY"), "{msg}");
         assert!(msg.contains("dns.nameserver-policy"), "{msg}");
+
+        Ok(())
     }
 
     #[test]
-    fn dns_nameserver_accepts_known_proxy_group_and_builtins() {
+    fn dns_nameserver_accepts_known_proxy_group_and_builtins() -> anyhow::Result<()>
+    {
         let cfg = r#"
         proxies:
           - { name: s1, type: socks5, server: 127.0.0.1, port: 1080 }
@@ -662,13 +678,15 @@ mod tests {
           nameserver-policy:
             "example.com": "8.8.8.8#s1"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
         assert!(convert(c).is_ok());
+
+        Ok(())
     }
 
     #[tracing_test::traced_test]
     #[test]
-    fn dns_bootstrap_nameservers_warn_on_proxy() {
+    fn dns_bootstrap_nameservers_warn_on_proxy() -> anyhow::Result<()> {
         let cfg = r#"
         proxies:
           - { name: s1, type: socks5, server: 127.0.0.1, port: 1080 }
@@ -681,15 +699,17 @@ mod tests {
           nameserver:
             - "8.8.8.8"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
         assert!(convert(c).is_ok());
         assert!(logs_contain("dns.default-nameserver"));
         assert!(logs_contain("dns.proxy-server-nameserver"));
+
+        Ok(())
     }
 
     #[tracing_test::traced_test]
     #[test]
-    fn dns_bootstrap_nameservers_do_not_warn_on_direct() {
+    fn dns_bootstrap_nameservers_do_not_warn_on_direct() -> anyhow::Result<()> {
         let cfg = r#"
         dns:
           enable: true
@@ -700,21 +720,25 @@ mod tests {
           nameserver:
             - "8.8.8.8"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
         assert!(convert(c).is_ok());
         assert!(!logs_contain("dns.default-nameserver"));
         assert!(!logs_contain("dns.proxy-server-nameserver"));
+
+        Ok(())
     }
 
     #[test]
-    fn dns_disabled_skips_nameserver_proxy_validation() {
+    fn dns_disabled_skips_nameserver_proxy_validation() -> anyhow::Result<()> {
         let cfg = r#"
         dns:
           enable: false
           nameserver:
             - "8.8.8.8#NO_SUCH_PROXY"
         "#;
-        let c = cfg.parse::<def::Config>().expect("should parse");
+        let c = cfg.parse::<def::Config>().context("should parse")?;
         assert!(convert(c).is_ok());
+
+        Ok(())
     }
 }

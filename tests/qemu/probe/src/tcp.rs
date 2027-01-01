@@ -1,13 +1,17 @@
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddrV4, TcpStream};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddrV4, TcpStream},
+    thread,
+    time::{Duration, Instant},
+};
 
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{Socket, SocketBuffer};
-use smoltcp::time::Instant as StackInstant;
-use smoltcp::wire::{HardwareAddress, IpCidr};
+use smoltcp::{
+    iface::{Config, Interface, SocketSet},
+    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    socket::tcp::{Socket, SocketBuffer},
+    time::Instant as StackInstant,
+    wire::{HardwareAddress, IpCidr},
+};
 use tun_rs::SyncDevice;
 
 use super::PEER;
@@ -15,7 +19,8 @@ use super::PEER;
 const PORT: u16 = 41415;
 const SIZE: usize = 8192;
 
-// Each poll consumes at most one packet from Wintun and queues the peer's replies.
+// Each poll consumes at most one packet from Wintun and queues the peer's
+// replies.
 #[derive(Default)]
 struct Wire<'a> {
     incoming: Option<&'a [u8]>,
@@ -94,7 +99,9 @@ pub(super) fn test(device: &SyncDevice) -> io::Result<()> {
         &mut Wire::default(),
         StackInstant::ZERO,
     );
-    iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(PEER.into(), 24)).unwrap());
+    iface.update_ip_addrs(|addrs| {
+        assert!(addrs.push(IpCidr::new(PEER.into(), 24)).is_ok());
+    });
     let mut sockets = SocketSet::new(vec![]);
     let mut socket = Socket::new(
         SocketBuffer::new(vec![0; SIZE * 2]),
@@ -125,7 +132,9 @@ pub(super) fn test(device: &SyncDevice) -> io::Result<()> {
             iface.poll(now, &mut wire, &mut sockets);
             for packet in wire.outgoing {
                 if device.send(&packet)? != packet.len() {
-                    return Err(io::Error::other("short TCP packet write to Wintun"));
+                    return Err(io::Error::other(
+                        "short TCP packet write to Wintun",
+                    ));
                 }
             }
             let socket = sockets.get_mut::<Socket>(handle);
@@ -139,14 +148,18 @@ pub(super) fn test(device: &SyncDevice) -> io::Result<()> {
             }
             if !echoed && socket.can_send() && !socket.may_recv() {
                 if received != payload
-                    || socket.send_slice(&received).map_err(io::Error::other)? != SIZE
+                    || socket.send_slice(&received).map_err(io::Error::other)?
+                        != SIZE
                 {
                     return Err(io::Error::other(
                         "TCP peer payload mismatch or incomplete send",
                     ));
                 }
                 let interface = if cfg!(windows) { "Wintun" } else { "utun" };
-                println!("TCP peer verified {SIZE} bytes from {interface} and received client FIN");
+                println!(
+                    "TCP peer verified {SIZE} bytes from {interface} and received \
+                     client FIN"
+                );
                 socket.close();
                 echoed = true;
             }

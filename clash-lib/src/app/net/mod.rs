@@ -363,17 +363,19 @@ impl Interface {
 #[cfg(test)]
 mod tests {
     use network_interface::{Addr, NetworkInterface, V6IfAddr};
+    use tokio_test::assert_ok;
 
     use super::OutboundInterface;
 
     fn local_interface() -> OutboundInterface {
         use network_interface::NetworkInterfaceConfig;
-        NetworkInterface::show()
-            .unwrap()
-            .into_iter()
-            .next()
-            .expect("an interface")
-            .into()
+        assert_ok!(
+            assert_ok!(NetworkInterface::show())
+                .into_iter()
+                .next()
+                .ok_or("an interface")
+        )
+        .into()
     }
 
     #[test]
@@ -381,8 +383,8 @@ mod tests {
         let iface = |v4: &str, v6: Option<&str>| {
             OutboundInterface::Explicit(super::InterfaceInfo {
                 name: "eth0".into(),
-                addr_v4: Some(v4.parse().unwrap()),
-                addr_v6: v6.map(|ip| ip.parse().unwrap()),
+                addr_v4: Some(assert_ok!(v4.parse())),
+                addr_v6: v6.map(|ip| assert_ok!(ip.parse())),
                 netmask_v4: None,
                 broadcast_v4: None,
                 netmask_v6: None,
@@ -398,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_one_value_per_binding_and_retires_stale_ones() {
+    fn keeps_one_value_per_binding_and_retires_stale_ones() -> anyhow::Result<()> {
         use super::PerBinding;
         let lo = local_interface();
         let gone = OutboundInterface::Explicit(super::InterfaceInfo {
@@ -425,19 +427,21 @@ mod tests {
 
         // The interface gained an address family: same connection.
         let with_v6 = OutboundInterface::Explicit(super::InterfaceInfo {
-            addr_v6: Some("2001:db8::7".parse().unwrap()),
+            addr_v6: Some("2001:db8::7".parse()?),
             ..super::InterfaceInfo::clone(&lo)
         });
         assert_eq!(cache.get(Some(&with_v6)), Some(&"lo"));
         assert_eq!(cache.insert(None, "unbound once more"), ["unbound again"]);
         assert_eq!(cache.get(Some(&lo)), Some(&"lo"));
+
+        Ok(())
     }
 
     #[test]
     fn a_global_ipv6_address_beats_a_unique_local_one() {
         let v6 = |ip: &str| {
             Addr::V6(V6IfAddr {
-                ip: ip.parse().unwrap(),
+                ip: assert_ok!(ip.parse()),
                 broadcast: None,
                 netmask: None,
             })

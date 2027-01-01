@@ -119,6 +119,7 @@ mod tests {
     use super::{Client, Transport};
     use std::{collections::HashMap, sync::Arc};
     use tokio::io::duplex;
+    use tokio_test::assert_ok;
     use tokio_tungstenite::{
         accept_hdr_async,
         tungstenite::handshake::server::{Request, Response},
@@ -126,7 +127,10 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::result_large_err)]
-    async fn websocket_request_target_is_encoded_without_normalization() {
+    async fn websocket_request_target_is_encoded_without_normalization()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let client = Client::new(
             "example.com".to_owned(),
             443,
@@ -147,7 +151,7 @@ mod tests {
         let server_task = accept_hdr_async(
             server_stream,
             move |request: &Request, response: Response| {
-                *captured_target.lock().expect("request target lock") =
+                *assert_ok!(captured_target.lock(), "request target lock") =
                     request.uri().path_and_query().map(ToString::to_string);
                 Ok(response)
             },
@@ -156,30 +160,31 @@ mod tests {
         let (client_result, server_result) = tokio::join!(client_task, server_task);
 
         assert_eq!(
-            request_target
-                .lock()
-                .expect("request target lock")
-                .as_deref(),
+            assert_ok!(request_target.lock(), "request target lock").as_deref(),
             Some(
                 "/a/./b/../already%20encoded/%E4%B8%AD%E6%96%87%20path?ed=2048&\
                  name=%E4%B8%AD%E6%96%87%20value"
             )
         );
         client_result
-            .expect("WebSocket client task should not panic")
-            .expect("WebSocket client handshake should succeed");
-        server_result.expect("WebSocket server handshake should succeed");
+            .context("WebSocket client task should not panic")?
+            .context("WebSocket client handshake should succeed")?;
+        server_result.context("WebSocket server handshake should succeed")?;
+
+        Ok(())
     }
 
     async fn assert_invalid_input_without_panic(client: Client) {
         let (client_stream, server_stream) = duplex(1024);
         drop(server_stream);
 
-        let result = tokio::spawn(async move {
-            client.proxy_stream(Box::new(client_stream)).await
-        })
-        .await
-        .expect("WebSocket client task should not panic");
+        let result = assert_ok!(
+            tokio::spawn(async move {
+                client.proxy_stream(Box::new(client_stream)).await
+            })
+            .await,
+            "WebSocket client task should not panic"
+        );
 
         let error = match result {
             Ok(_) => panic!("invalid request should fail"),

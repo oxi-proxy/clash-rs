@@ -103,49 +103,53 @@ mod write_atomic_tests {
     use super::write_atomic;
 
     #[test]
-    fn replaces_a_symlink_target_and_keeps_the_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("store").join("cache.yaml");
-        std::fs::create_dir(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"old").unwrap();
-        let link = dir.path().join("cache.yaml");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+    fn replaces_a_symlink_target_and_keeps_the_link() -> anyhow::Result<()> {
+        use anyhow::Context as _;
 
-        write_atomic(&link, b"new").unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("store").join("cache.yaml");
+        std::fs::create_dir(target.parent().context("target has no parent")?)?;
+        std::fs::write(&target, b"old")?;
+        let link = dir.path().join("cache.yaml");
+        std::os::unix::fs::symlink(&target, &link)?;
+
+        write_atomic(&link, b"new")?;
+        assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+        assert_eq!(std::fs::read(&target)?, b"new");
+
+        Ok(())
     }
 
     #[test]
-    fn a_dangling_symlink_chain_gets_its_target_created() {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_dangling_symlink_chain_gets_its_target_created() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let link = dir.path().join("cache.yaml");
         let alias = dir.path().join("alias.yaml");
-        std::os::unix::fs::symlink("alias.yaml", &link).unwrap();
-        std::os::unix::fs::symlink("cache.real.yaml", &alias).unwrap();
+        std::os::unix::fs::symlink("alias.yaml", &link)?;
+        std::os::unix::fs::symlink("cache.real.yaml", &alias)?;
 
-        write_atomic(&link, b"new").unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
-        assert_eq!(
-            std::fs::read(dir.path().join("cache.real.yaml")).unwrap(),
-            b"new"
-        );
+        write_atomic(&link, b"new")?;
+        assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+        assert!(std::fs::symlink_metadata(&alias)?.is_symlink());
+        assert_eq!(std::fs::read(dir.path().join("cache.real.yaml"))?, b"new");
+
+        Ok(())
     }
 
     #[test]
-    fn a_read_only_file_is_not_replaced() {
+    fn a_read_only_file_is_not_replaced() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("cache.yaml");
-        std::fs::write(&path, b"old").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
-            .unwrap();
+        std::fs::write(&path, b"old")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))?;
         // root can open anything for writing; the check is moot there
         if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
-            return;
+            return Ok(());
         }
         assert!(write_atomic(&path, b"new").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read(&path)?, b"old");
+
+        Ok(())
     }
 }

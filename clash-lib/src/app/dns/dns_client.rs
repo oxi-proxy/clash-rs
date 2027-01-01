@@ -591,10 +591,12 @@ async fn dns_stream_builder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use hickory_proto::{
         op,
         rr::{Name, rdata::opt::EdnsOption},
     };
+    use tokio_test::assert_ok;
     fn client_with_ecs(ecs: Option<EdnsClientSubnet>) -> DnsClient {
         DnsClient::with_opts(Opts {
             father: None,
@@ -623,18 +625,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clients_follow_the_shared_interface_unless_pinned() {
+    async fn clients_follow_the_shared_interface_unless_pinned() -> anyhow::Result<()>
+    {
         let shared: SharedOutboundInterface =
             Arc::new(RwLock::new(Some(interface("en0", 4))));
         let mut client = client_with_ecs(None);
         client.opts.default_iface = Some(shared.clone());
-        assert_eq!(client.effective_iface().await.unwrap().name, "en0");
+        assert_eq!(
+            client
+                .effective_iface()
+                .await
+                .context("missing effective interface")?
+                .name,
+            "en0"
+        );
 
         *shared.write().await = Some(interface("en7", 9));
-        assert_eq!(client.effective_iface().await.unwrap().index, 9);
+        assert_eq!(
+            client
+                .effective_iface()
+                .await
+                .context("missing effective interface")?
+                .index,
+            9
+        );
 
         client.opts.iface = Some(interface("utun9", 30));
-        assert_eq!(client.effective_iface().await.unwrap().name, "utun9");
+        assert_eq!(
+            client
+                .effective_iface()
+                .await
+                .context("missing effective interface")?
+                .name,
+            "utun9"
+        );
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -665,10 +691,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_connection_overtaken_by_a_reset_is_not_kept() {
+    async fn a_connection_overtaken_by_a_reset_is_not_kept() -> anyhow::Result<()> {
         let client = client_with_ecs(None);
         let generation = client.inner.read().await.generation;
-        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        let (c, bg) = client.rebuild_with_retries().await?;
         client.reset().await;
         assert!(
             client
@@ -679,7 +705,7 @@ mod tests {
         assert!(client.live_client().await.is_none());
 
         let generation = client.inner.read().await.generation;
-        let (c, bg) = client.rebuild_with_retries().await.unwrap();
+        let (c, bg) = client.rebuild_with_retries().await?;
         assert!(
             client
                 .publish(generation, c, AbortOnDropHandle::new(bg))
@@ -687,6 +713,8 @@ mod tests {
                 .is_some()
         );
         assert!(client.live_client().await.is_some());
+
+        Ok(())
     }
 
     fn build_message(record_type: RecordType) -> Message {
@@ -696,48 +724,49 @@ mod tests {
             hickory_proto::op::OpCode::Query,
         );
         let mut query = op::Query::new();
-        query.set_name(Name::from_ascii("example.org").expect("valid name"));
+        query.set_name(assert_ok!(Name::from_ascii("example.org"), "valid name"));
         query.set_query_type(record_type);
         msg.add_query(query);
         msg
     }
 
     #[tokio::test]
-    async fn full_stream_batch_fits_while_old_queries_await_cleanup() {
+    async fn full_stream_batch_fits_while_old_queries_await_cleanup()
+    -> anyhow::Result<()> {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
         };
 
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) = assert_ok!(listener.accept().await);
             // Withhold replies until both batches have reached the upstream.
             let mut replies = Vec::new();
             for _ in 0..2 * STREAM_QUERY_LIMIT {
-                let len = socket.read_u16().await.unwrap();
+                let len = assert_ok!(socket.read_u16().await);
                 let mut bytes = vec![0; usize::from(len)];
-                socket.read_exact(&mut bytes).await.unwrap();
-                let mut msg = Message::from_vec(&bytes).unwrap();
+                assert_ok!(socket.read_exact(&mut bytes).await);
+                let mut msg = assert_ok!(Message::from_vec(&bytes));
                 msg.metadata.message_type = op::MessageType::Response;
-                let bytes = msg.to_vec().unwrap();
+                let bytes = assert_ok!(msg.to_vec());
                 replies.extend_from_slice(
-                    &u16::try_from(bytes.len()).unwrap().to_be_bytes(),
+                    &assert_ok!(u16::try_from(bytes.len())).to_be_bytes(),
                 );
                 replies.extend(bytes);
             }
-            socket.write_all(&replies).await.unwrap();
+            assert_ok!(socket.write_all(&replies).await);
         });
 
         let mut client = client_with_ecs(None);
         client.opts.port = addr.port();
         client.opts.net = DNSNetMode::Tcp;
         client.stream_slots = Some(Semaphore::new(STREAM_QUERY_LIMIT));
-        let handle = client.connect().await.unwrap();
+        let handle = client.connect().await?;
         let mut msg = Message::query();
         msg.add_query(op::Query::query(
-            Name::from_ascii("batch.test.").unwrap(),
+            Name::from_ascii("batch.test.")?,
             RecordType::A,
         ));
         // Keep the old response streams alive to make delayed cleanup
@@ -748,13 +777,14 @@ mod tests {
         let replies = futures::future::try_join_all(
             (0..STREAM_QUERY_LIMIT).map(|_| client.exchange(&msg)),
         )
-        .await
-        .unwrap();
+        .await?;
         for reply in replies {
             assert_eq!(reply.queries, msg.queries);
         }
         drop(old);
-        server.await.unwrap();
+        server.await?;
+
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -902,22 +932,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_exchange_queues_until_a_query_completes_or_is_cancelled() {
+    async fn tcp_exchange_queues_until_a_query_completes_or_is_cancelled()
+    -> anyhow::Result<()> {
         use futures::{SinkExt, StreamExt};
         use tokio::{net::TcpListener, task::JoinSet, time::timeout};
         use tokio_util::codec::LengthDelimitedCodec;
 
-        fn reply(bytes: &[u8]) -> bytes::Bytes {
-            let mut msg = Message::from_vec(bytes).unwrap();
+        fn reply(bytes: &[u8]) -> anyhow::Result<bytes::Bytes> {
+            let mut msg = Message::from_vec(bytes)?;
             msg.metadata.message_type = op::MessageType::Response;
-            msg.to_vec().unwrap().into()
+            Ok(msg.to_vec()?.into())
         }
 
         let check_queue = |cancel: bool| async move {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let client = DnsClient::new_client(Opts {
                 host: url::Host::Ipv4(net::Ipv4Addr::LOCALHOST),
-                port: listener.local_addr().unwrap().port(),
+                port: listener.local_addr()?.port(),
                 net: DNSNetMode::Tcp,
                 path: None,
                 proxy: PROXY_DIRECT.to_owned(),
@@ -929,8 +960,7 @@ mod tests {
                 fw_mark: None,
                 rule_dispatch: None,
             })
-            .await
-            .unwrap();
+            .await?;
             let exchange = || {
                 let client = client.clone();
                 async move { client.exchange(&build_message(RecordType::A)).await }
@@ -941,18 +971,18 @@ mod tests {
                 active.spawn(exchange());
             }
 
-            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, _) = listener.accept().await?;
             let mut wire = LengthDelimitedCodec::builder()
                 .length_field_length(2)
                 .new_framed(socket);
-            let first = wire.next().await.unwrap().unwrap();
+            let first = wire.next().await.context("DNS stream ended")??;
             for _ in 1..STREAM_QUERY_LIMIT {
-                wire.next().await.unwrap().unwrap();
+                wire.next().await.context("DNS stream ended")??;
             }
 
             let mut request = Message::query();
             request.add_query(op::Query::query(
-                Name::from_ascii("queued.test.").unwrap(),
+                Name::from_ascii("queued.test.")?,
                 RecordType::AAAA,
             ));
             let mut queued = Box::pin(client.exchange(&request));
@@ -966,34 +996,35 @@ mod tests {
             if cancel {
                 to_cancel.abort();
                 assert!(
-                    active
-                        .join_next()
-                        .await
-                        .unwrap()
-                        .unwrap_err()
-                        .is_cancelled()
+                    tokio_test::assert_err!(
+                        active.join_next().await.context("missing exchange task")?
+                    )
+                    .is_cancelled()
                 );
             } else {
-                wire.send(reply(&first)).await.unwrap();
-                active.join_next().await.unwrap().unwrap().unwrap();
+                wire.send(reply(&first)?).await?;
+                let completed =
+                    active.join_next().await.context("missing exchange task")?;
+                completed??;
             }
 
             let upstream = async {
-                let next = wire.next().await.unwrap().unwrap();
-                assert_eq!(
-                    Message::from_vec(&next).unwrap().queries,
-                    request.queries
-                );
-                wire.send(reply(&next)).await.unwrap();
+                let next = wire.next().await.context("DNS stream ended")??;
+                assert_eq!(Message::from_vec(&next)?.queries, request.queries);
+                wire.send(reply(&next)?).await?;
+                anyhow::Ok(())
             };
-            let (response, ()) = tokio::join!(queued, upstream);
-            assert_eq!(response.unwrap().queries, request.queries);
+            let (response, sent) = tokio::join!(queued, upstream);
+            sent?;
+            assert_eq!(response?.queries, request.queries);
+            anyhow::Ok(())
         };
         for cancel in [false, true] {
             timeout(Duration::from_secs(10), check_queue(cancel))
                 .await
-                .expect("TCP queue did not make progress");
+                .context("TCP queue did not make progress")??;
         }
+        Ok(())
     }
 
     #[test]
@@ -1010,9 +1041,9 @@ mod tests {
     }
 
     #[test]
-    fn apply_edns_client_subnet_adds_ipv4_option() {
+    fn apply_edns_client_subnet_adds_ipv4_option() -> anyhow::Result<()> {
         let ecs = EdnsClientSubnet {
-            ipv4: Some("1.2.3.4/24".parse().unwrap()),
+            ipv4: Some("1.2.3.4/24".parse()?),
             ipv6: None,
         };
         let client = client_with_ecs(Some(ecs));
@@ -1020,10 +1051,10 @@ mod tests {
 
         client.apply_edns_client_subnet(&mut msg);
 
-        let edns = msg.edns.as_ref().expect("edns should exist");
+        let edns = msg.edns.as_ref().context("edns should exist")?;
         let option = edns
             .option(EdnsCode::Subnet)
-            .expect("subnet option missing");
+            .context("subnet option missing")?;
         match option {
             EdnsOption::Subnet(subnet) => {
                 assert_eq!(subnet.addr(), net::IpAddr::from([1, 2, 3, 0]));
@@ -1032,22 +1063,24 @@ mod tests {
             }
             _ => panic!("unexpected edns option"),
         }
+
+        Ok(())
     }
 
     #[test]
-    fn apply_edns_client_subnet_prefers_ipv6_for_aaaa() {
+    fn apply_edns_client_subnet_prefers_ipv6_for_aaaa() -> anyhow::Result<()> {
         let ecs = EdnsClientSubnet {
-            ipv4: Some("1.2.3.4/24".parse().unwrap()),
-            ipv6: Some("2001:db8::/48".parse().unwrap()),
+            ipv4: Some("1.2.3.4/24".parse()?),
+            ipv6: Some("2001:db8::/48".parse()?),
         };
         let client = client_with_ecs(Some(ecs));
         let mut msg = build_message(RecordType::AAAA);
 
         client.apply_edns_client_subnet(&mut msg);
 
-        let _edns = msg.edns.as_ref().expect("edns should exist");
+        let _edns = msg.edns.as_ref().context("edns should exist")?;
         let ecs = EdnsClientSubnet {
-            ipv4: Some("1.2.3.4/24".parse().unwrap()),
+            ipv4: Some("1.2.3.4/24".parse()?),
             ipv6: None,
         };
         let client = client_with_ecs(Some(ecs));
@@ -1066,10 +1099,10 @@ mod tests {
 
         client.apply_edns_client_subnet(&mut msg);
 
-        let edns = msg.edns.as_ref().expect("edns should remain");
+        let edns = msg.edns.as_ref().context("edns should remain")?;
         let option = edns
             .option(EdnsCode::Subnet)
-            .expect("subnet option missing");
+            .context("subnet option missing")?;
         match option {
             EdnsOption::Subnet(subnet) => {
                 assert_eq!(subnet.addr(), net::IpAddr::from([9, 8, 7, 0]));
@@ -1078,6 +1111,8 @@ mod tests {
             }
             _ => panic!("unexpected edns option"),
         }
+
+        Ok(())
     }
 
     #[tokio::test]

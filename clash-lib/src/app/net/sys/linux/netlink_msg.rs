@@ -221,6 +221,7 @@ pub(crate) fn link_event(typ: u16, payload: &[u8]) -> Option<LinkEvent> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use anyhow::Context as _;
 
     fn attr(typ: u16, value: &[u8]) -> Vec<u8> {
         let mut a = ((4 + value.len()) as u16).to_ne_bytes().to_vec();
@@ -250,9 +251,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decodes_main_table_default_routes() {
+    fn decodes_main_table_default_routes() -> anyhow::Result<()> {
         let msg = route(0, 254, 3, 100);
-        let (typ, payload) = messages(&msg).next().unwrap();
+        let (typ, payload) = messages(&msg).next().context("missing item")?;
         assert_eq!(typ, RTM_NEWROUTE);
         assert_eq!(
             default_route(payload),
@@ -266,9 +267,11 @@ pub(crate) mod tests {
             route(0, 2468, 9, 0),
             route(0, 255, 1, 0),
         ] {
-            let (_, payload) = messages(&other).next().unwrap();
+            let (_, payload) = messages(&other).next().context("missing item")?;
             assert_eq!(default_route(payload), None);
         }
+
+        Ok(())
     }
 
     #[test]
@@ -294,7 +297,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reports_link_address_and_default_route_changes() {
+    fn reports_link_address_and_default_route_changes() -> anyhow::Result<()> {
         let mut ifinfo = vec![0u8; 16];
         ifinfo[4..8].copy_from_slice(&4i32.to_ne_bytes());
         assert_eq!(
@@ -314,7 +317,7 @@ pub(crate) mod tests {
             })
         );
         let msg = route(0, 254, 4, 0);
-        let (_, payload) = messages(&msg).next().unwrap();
+        let (_, payload) = messages(&msg).next().context("missing item")?;
         assert_eq!(
             link_event(RTM_DELROUTE, payload),
             Some(LinkEvent {
@@ -323,15 +326,17 @@ pub(crate) mod tests {
             })
         );
         let msg = route(24, 254, 4, 0);
-        let (_, payload) = messages(&msg).next().unwrap();
+        let (_, payload) = messages(&msg).next().context("missing item")?;
         assert_eq!(link_event(RTM_NEWROUTE, payload), None);
         assert_eq!(link_event(RTM_NEWLINK, &[0; 3]), None);
         ifinfo.extend(attr(11, &[0; 8]));
         assert_eq!(link_event(RTM_NEWLINK, &ifinfo), None);
+
+        Ok(())
     }
 
     #[test]
-    fn addresses_differ_by_value_prefix_and_flags() {
+    fn addresses_differ_by_value_prefix_and_flags() -> anyhow::Result<()> {
         let ifaddr = |prefix: u8, flags: u32, ip: [u8; 4]| {
             let mut payload = vec![2, prefix, 0, 0];
             payload.extend(3u32.to_ne_bytes());
@@ -340,19 +345,38 @@ pub(crate) mod tests {
             payload.extend(attr(8, &flags.to_ne_bytes()));
             payload
         };
-        let a = address(&ifaddr(24, 0x80, [192, 0, 2, 7])).unwrap();
+        let a = address(&ifaddr(24, 0x80, [192, 0, 2, 7]))
+            .context("invalid address message")?;
         assert_eq!(a.key.0, 3);
-        assert_eq!(a, address(&ifaddr(24, 0x80, [192, 0, 2, 7])).unwrap());
-        assert_ne!(a, address(&ifaddr(24, 0x80, [192, 0, 2, 8])).unwrap());
-        assert_ne!(a, address(&ifaddr(16, 0x80, [192, 0, 2, 7])).unwrap());
+        assert_eq!(
+            a,
+            address(&ifaddr(24, 0x80, [192, 0, 2, 7]))
+                .context("invalid address message")?
+        );
+        assert_ne!(
+            a,
+            address(&ifaddr(24, 0x80, [192, 0, 2, 8]))
+                .context("invalid address message")?
+        );
+        assert_ne!(
+            a,
+            address(&ifaddr(16, 0x80, [192, 0, 2, 7]))
+                .context("invalid address message")?
+        );
         // e.g. a tentative address passing duplicate address detection
-        assert_ne!(a, address(&ifaddr(24, 0xc0, [192, 0, 2, 7])).unwrap());
+        assert_ne!(
+            a,
+            address(&ifaddr(24, 0xc0, [192, 0, 2, 7]))
+                .context("invalid address message")?
+        );
+
+        Ok(())
     }
 
     #[test]
-    fn encodes_route_queries() {
-        let req = route_request("192.0.2.7:53".parse().unwrap(), 17, Some(2468));
-        let (typ, payload) = messages(&req).next().unwrap();
+    fn encodes_route_queries() -> anyhow::Result<()> {
+        let req = route_request("192.0.2.7:53".parse()?, 17, Some(2468));
+        let (typ, payload) = messages(&req).next().context("missing item")?;
         assert_eq!(typ, RTM_GETROUTE);
         assert_eq!(&payload[..2], &[2, 32]);
         let attrs: Vec<_> = attributes(payload, RTMSG_LEN).collect();
@@ -366,14 +390,16 @@ pub(crate) mod tests {
             ]
         );
 
-        let req = route_request("[2001:db8::1]:443".parse().unwrap(), 6, None);
-        let (_, payload) = messages(&req).next().unwrap();
+        let req = route_request("[2001:db8::1]:443".parse()?, 6, None);
+        let (_, payload) = messages(&req).next().context("missing item")?;
         assert_eq!(&payload[..2], &[10, 128]);
         assert_eq!(attributes(payload, RTMSG_LEN).count(), 3);
 
         let msg = route(24, 254, 6, 0);
-        let (_, payload) = messages(&msg).next().unwrap();
+        let (_, payload) = messages(&msg).next().context("missing item")?;
         assert_eq!(output_interface(payload), Some(6));
+
+        Ok(())
     }
 
     #[test]

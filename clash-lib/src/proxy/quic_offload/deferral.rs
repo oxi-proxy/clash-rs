@@ -215,6 +215,8 @@ fn is_short_header(datagram: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+    use tokio_test::assert_ok;
 
     /// Inverts the payload; enough to tell protected bytes from plaintext.
     struct FlipKey;
@@ -260,7 +262,8 @@ mod tests {
     }
 
     #[test]
-    fn protection_is_deferred_and_applied_after_buffer_moves() {
+    fn protection_is_deferred_and_applied_after_buffer_moves() -> anyhow::Result<()>
+    {
         let deferral = Arc::new(Deferral::default());
         let mut buf = packet(7, 40);
         protect(&deferral, 7, &mut buf);
@@ -269,38 +272,51 @@ mod tests {
         // quinn reallocated its buffer before handing it to the socket.
         let mut moved = buf.clone();
         drop(buf);
-        let jobs = deferral.take(&moved, None).unwrap();
+        let jobs = deferral
+            .take(&moved, None)
+            .context("missing deferred jobs")?;
         assert_eq!(jobs.len(), 1);
         apply(&mut moved, jobs);
         assert_eq!(moved, expected(7, 40));
-        assert!(deferral.jobs.lock().unwrap().is_empty());
+        assert!(assert_ok!(deferral.jobs.lock()).is_empty());
+
+        Ok(())
     }
 
     #[test]
-    fn other_transmits_leave_jobs_queued() {
+    fn other_transmits_leave_jobs_queued() -> anyhow::Result<()> {
         let deferral = Arc::new(Deferral::default());
         let mut buf = packet(1, 30);
         protect(&deferral, 1, &mut buf);
 
         // A long-header packet, e.g. a handshake retransmit.
         let long = [0xc0; 50];
-        assert!(deferral.take(&long, None).unwrap().is_empty());
-        assert_eq!(deferral.jobs.lock().unwrap().len(), 1);
+        assert!(
+            deferral
+                .take(&long, None)
+                .context("missing deferred jobs")?
+                .is_empty()
+        );
+        assert_eq!(assert_ok!(deferral.jobs.lock()).len(), 1);
 
         // A short-header datagram with no job is refused, not sent bare.
         let mut reset = vec![0x41; 30];
         reset[29] = 0;
         assert!(deferral.take(&reset, None).is_none());
-        assert_eq!(deferral.jobs.lock().unwrap().len(), 1);
+        assert_eq!(assert_ok!(deferral.jobs.lock()).len(), 1);
 
         let mut contents = buf.clone();
-        let jobs = deferral.take(&contents, None).unwrap();
+        let jobs = deferral
+            .take(&contents, None)
+            .context("missing deferred jobs")?;
         apply(&mut contents, jobs);
         assert_eq!(contents, expected(1, 30));
+
+        Ok(())
     }
 
     #[test]
-    fn gso_batches_map_each_segment() {
+    fn gso_batches_map_each_segment() -> anyhow::Result<()> {
         let deferral = Arc::new(Deferral::default());
         // Two full segments and a short last one; the first is coalesced
         // behind a long-header packet.
@@ -317,7 +333,9 @@ mod tests {
         protect(&deferral, 3, &mut third);
         contents.extend_from_slice(&third);
 
-        let jobs = deferral.take(&contents, Some(segment)).unwrap();
+        let jobs = deferral
+            .take(&contents, Some(segment))
+            .context("missing deferred jobs")?;
         let mut offsets: Vec<_> = jobs.iter().map(|(o, _)| *o).collect();
         offsets.sort();
         assert_eq!(offsets, [20, segment, 2 * segment]);
@@ -326,10 +344,12 @@ mod tests {
         assert_eq!(contents[20..segment], expected(1, segment - 20));
         assert_eq!(contents[segment..2 * segment], expected(2, segment));
         assert_eq!(contents[2 * segment..], expected(3, 30));
+
+        Ok(())
     }
 
     #[test]
-    fn stale_jobs_never_match_a_newer_packet() {
+    fn stale_jobs_never_match_a_newer_packet() -> anyhow::Result<()> {
         let deferral = Arc::new(Deferral::default());
         // quinn protected packet 1 but never sent it; packet 257 has the
         // same truncated number, header and length.
@@ -339,18 +359,20 @@ mod tests {
         assert!(deferral.defer_packet(257, &buf, 10, Arc::new(FlipKey)));
         assert!(deferral.defer_header(9, &buf, Arc::new(FlagsKey)));
 
-        let jobs = deferral.take(&buf, None).unwrap();
+        let jobs = deferral.take(&buf, None).context("missing deferred jobs")?;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].1.pn, 257);
         assert!(jobs[0].1.header.is_some());
         apply(&mut buf, jobs);
         assert_eq!(buf, expected(1, 30));
         // The stale job is gone rather than waiting to mis-match later.
-        assert!(deferral.jobs.lock().unwrap().is_empty());
+        assert!(assert_ok!(deferral.jobs.lock()).is_empty());
+
+        Ok(())
     }
 
     #[test]
-    fn header_pairs_with_its_packet_across_connections() {
+    fn header_pairs_with_its_packet_across_connections() -> anyhow::Result<()> {
         let deferral = Arc::new(Deferral::default());
         let mut ours = packet(5, 40);
         assert!(deferral.defer_packet(5, &ours, 10, Arc::new(FlipKey)));
@@ -361,11 +383,17 @@ mod tests {
         assert!(deferral.defer_header(9, &ours, Arc::new(FlagsKey)));
         assert!(deferral.defer_header(9, &theirs, Arc::new(FlagsKey)));
 
-        let jobs = deferral.take(&ours, None).unwrap();
+        let jobs = deferral
+            .take(&ours, None)
+            .context("missing deferred jobs")?;
         apply(&mut ours, jobs);
         assert_eq!(ours, expected(5, 40));
-        let jobs = deferral.take(&theirs, None).unwrap();
+        let jobs = deferral
+            .take(&theirs, None)
+            .context("missing deferred jobs")?;
         assert_eq!(jobs.len(), 1);
         assert!(jobs[0].1.header.is_some());
+
+        Ok(())
     }
 }

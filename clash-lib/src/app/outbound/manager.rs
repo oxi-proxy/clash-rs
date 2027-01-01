@@ -792,7 +792,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_groups_lists_registered_global_once_in_profile_order() {
+    async fn test_get_groups_lists_registered_global_once_in_profile_order()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let names = ["Zulu", PROXY_GLOBAL, "Alpha"];
         let groups = names
             .into_iter()
@@ -810,16 +813,23 @@ mod tests {
             proxy_names: names.map(str::to_owned).into(),
             ..options()
         })
-        .await
-        .unwrap();
+        .await?;
 
         let listed = mgr.get_groups().await;
         assert_eq!(
             listed.iter().map(|group| group.name()).collect::<Vec<_>>(),
             ["Zulu", "Alpha", PROXY_GLOBAL]
         );
-        let global = mgr.get_outbound(PROXY_GLOBAL).await.unwrap();
-        assert!(Arc::ptr_eq(listed.last().unwrap(), &global));
+        let global = mgr
+            .get_outbound(PROXY_GLOBAL)
+            .await
+            .context("missing outbound")?;
+        assert!(Arc::ptr_eq(
+            listed.last().context("expected a nonempty list")?,
+            &global
+        ));
+
+        Ok(())
     }
 
     /// WebSocket without its options cannot be built.
@@ -1128,12 +1138,17 @@ mod tests {
     /// A proxy provider whose first load fails must not fail the config. Its
     /// proxies, and the stored selection, appear once a retry succeeds.
     #[tokio::test(start_paused = true)]
-    async fn failed_proxy_provider_is_kept_and_retried() {
-        let cwd = tempfile::tempdir().unwrap();
+    async fn failed_proxy_provider_is_kept_and_retried() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let cwd = tempfile::tempdir()?;
         // Missing directory: the file can't be watched, only retried.
         let path = cwd.path().join("sub/provider.yaml");
         let cache_store = ThreadSafeCacheFile::new(
-            cwd.path().join("cache.db").to_str().unwrap(),
+            cwd.path()
+                .join("cache.db")
+                .to_str()
+                .context("path is not UTF-8")?,
             true,
         );
         cache_store.set_selected("group", "b").await;
@@ -1158,7 +1173,7 @@ mod tests {
                 "late".to_owned(),
                 OutboundProxyProviderDef::File(OutboundFileProvider {
                     name: "late".to_owned(),
-                    path: path.to_str().unwrap().to_owned(),
+                    path: path.to_str().context("path is not UTF-8")?.to_owned(),
                     interval: None,
                     health_check: Some(proxy::HealthCheck {
                         enable: Some(false),
@@ -1169,12 +1184,13 @@ mod tests {
                 }),
             )]),
             cache_store,
-            cwd: cwd.path().to_str().unwrap().to_owned(),
+            cwd: cwd.path().to_str().context("path is not UTF-8")?.to_owned(),
             ..options()
         })
-        .await
-        .unwrap();
-        let group = mgr.get_selector_control("group").unwrap();
+        .await?;
+        let group = mgr
+            .get_selector_control("group")
+            .context("missing selector control")?;
         assert_eq!(group.current().await, "<none>");
         let auto_uses = async || {
             let auto = mgr.get_outbound("auto").await?;
@@ -1183,25 +1199,26 @@ mod tests {
         };
         assert_eq!(auto_uses().await.as_deref(), Some(PROXY_DIRECT));
 
-        std::fs::create_dir(cwd.path().join("sub")).unwrap();
+        std::fs::create_dir(cwd.path().join("sub"))?;
         std::fs::write(
             &path,
             "proxies:\n  - {name: a, type: socks5, server: localhost, port: 1}\n  \
              - {name: b, type: socks5, server: localhost, port: 2}\n",
-        )
-        .unwrap();
+        )?;
         for _ in 0..60 {
             if group.current().await == "b" {
                 assert_eq!(auto_uses().await.as_deref(), Some("b"));
-                return;
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        panic!("the provider was not retried");
+        anyhow::bail!("the provider was not retried")
     }
 
     #[tokio::test]
-    async fn test_group_healthcheck_url() {
+    async fn test_group_healthcheck_url() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let mut node1 = MockDummyOutboundHandler::new();
         node1.expect_identity().return_const("node-1".into());
         let node1 = Arc::new(node1);
@@ -1238,12 +1255,12 @@ mod tests {
             ..options()
         })
         .await
-        .expect("build outbound manager");
+        .context("build outbound manager")?;
 
         let urltest_provider = mgr
             .proxy_providers
             .get("url-test-grp")
-            .expect("url-test provider");
+            .context("url-test provider")?;
         assert_eq!(
             urltest_provider.healthcheck_url(),
             Some("http://custom-url.test/generate_204")
@@ -1252,7 +1269,7 @@ mod tests {
         let fallback_provider = mgr
             .proxy_providers
             .get("fallback-grp")
-            .expect("fallback provider");
+            .context("fallback provider")?;
         assert_eq!(
             fallback_provider.healthcheck_url(),
             Some("http://fallback-url.test/generate_204")
@@ -1261,15 +1278,19 @@ mod tests {
         let select_provider = mgr
             .proxy_providers
             .get("select-grp")
-            .expect("select provider");
+            .context("select provider")?;
         assert_eq!(
             select_provider.healthcheck_url(),
             Some(DEFAULT_LATENCY_TEST_URL)
         );
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_get_outbound_finds_provider_proxy() {
+    async fn test_get_outbound_finds_provider_proxy() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let mut direct_node = MockDummyOutboundHandler::new();
         direct_node
             .expect_identity()
@@ -1282,7 +1303,7 @@ mod tests {
             ..options()
         })
         .await
-        .expect("build outbound manager");
+        .context("build outbound manager")?;
 
         let mut mock_provider = MockDummyProxyProvider::new();
         mock_provider
@@ -1299,10 +1320,12 @@ mod tests {
 
         let found = mgr.get_outbound("sub-node-1").await;
         assert!(found.is_some());
-        assert_eq!(found.unwrap().name(), "sub-node-1");
+        assert_eq!(found.context("missing found")?.name(), "sub-node-1");
 
         let not_found = mgr.get_outbound("non-existent-node").await;
         assert!(not_found.is_none());
+
+        Ok(())
     }
 
     #[tokio::test]

@@ -67,7 +67,11 @@ mod tests {
                 false,
                 ProxyHealth::for_test(Arc::new(NoopResolver)),
             );
-            Arc::new(PlainProvider::new(name.into(), proxies, hc).unwrap())
+            Arc::new(tokio_test::assert_ok!(PlainProvider::new(
+                name.into(),
+                proxies,
+                hc
+            )))
         };
         let a = proxy("a");
         let providers = vec![

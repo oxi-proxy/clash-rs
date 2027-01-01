@@ -215,6 +215,7 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
 mod tests {
     use super::*;
     use crate::session::SocksAddr;
+    use anyhow::Context as _;
     use futures::{SinkExt, StreamExt, task::noop_waker};
     use std::{
         collections::VecDeque,
@@ -277,21 +278,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_error_drops_packet_and_next_goes_through() {
+    async fn send_error_drops_packet_and_next_goes_through() -> anyhow::Result<()> {
         let mut io = MockIo::default();
         io.send_results
             .push_back(Poll::Ready(Err(io::Error::other("boom"))));
         let mut d = PacketDatagram::new(io);
 
         assert!(d.send(pkt(b"bad")).await.is_err());
-        d.send(pkt(b"good")).await.unwrap();
+        d.send(pkt(b"good")).await?;
 
         assert_eq!(d.io.sent, vec![b"good".to_vec()]);
         assert_eq!(d.io.attempts, 2, "the failed packet is not retried");
+
+        Ok(())
     }
 
     #[test]
-    fn pending_send_keeps_packet_until_sent() {
+    fn pending_send_keeps_packet_until_sent() -> anyhow::Result<()> {
         let mut io = MockIo::default();
         io.send_results.push_back(Poll::Pending);
         let mut d = PacketDatagram::new(io);
@@ -299,17 +302,19 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         assert!(d.poll_ready_unpin(&mut cx).is_ready());
-        d.start_send_unpin(pkt(b"x")).unwrap();
+        d.start_send_unpin(pkt(b"x"))?;
         assert!(d.poll_flush_unpin(&mut cx).is_pending());
         // poll_ready finishes the queued packet instead of taking a new one.
         assert!(matches!(d.poll_ready_unpin(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(d.io.sent, vec![b"x".to_vec()]);
         assert!(matches!(d.poll_flush_unpin(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(d.io.attempts, 2);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn recv_errors_are_skipped() {
+    async fn recv_errors_are_skipped() -> anyhow::Result<()> {
         let mut io = MockIo::default();
         io.recv
             .push_back(Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())));
@@ -320,7 +325,9 @@ mod tests {
         io.recv.push_back(Poll::Ready(Ok(pkt(b"ok"))));
         let mut d = PacketDatagram::new(io);
 
-        assert_eq!(d.next().await.unwrap().data, b"ok");
+        assert_eq!(d.next().await.context("stream ended early")?.data, b"ok");
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -363,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_recv_after_skipped_error_registers_waker() {
+    fn pending_recv_after_skipped_error_registers_waker() -> anyhow::Result<()> {
         let mut io = MockIo::default();
         io.recv
             .push_back(Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())));
@@ -373,33 +380,39 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         assert!(d.poll_next_unpin(&mut cx).is_pending());
-        d.io.recv_waker.take().expect("waker registered").wake();
+        d.io.recv_waker.take().context("waker registered")?.wake();
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn rejected_packet_leaves_slot_empty() {
+    async fn rejected_packet_leaves_slot_empty() -> anyhow::Result<()> {
         let mut d = PacketDatagram::new(MockIo::default());
 
         assert!(d.send(pkt(b"reject")).await.is_err());
-        d.send(pkt(b"good")).await.unwrap();
+        d.send(pkt(b"good")).await?;
 
         assert_eq!(d.io.sent, vec![b"good".to_vec()]);
+
+        Ok(())
     }
 
     #[test]
-    fn start_send_on_busy_slot_is_refused() {
+    fn start_send_on_busy_slot_is_refused() -> anyhow::Result<()> {
         let mut io = MockIo::default();
         io.send_results.push_back(Poll::Pending);
         let mut d = PacketDatagram::new(io);
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
 
-        d.start_send_unpin(pkt(b"first")).unwrap();
+        d.start_send_unpin(pkt(b"first"))?;
         assert!(d.poll_flush_unpin(&mut cx).is_pending());
         assert!(d.start_send_unpin(pkt(b"second")).is_err());
         assert!(matches!(d.poll_flush_unpin(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(d.io.sent, vec![b"first".to_vec()]);
+
+        Ok(())
     }
 
     #[test]

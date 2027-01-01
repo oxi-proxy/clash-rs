@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_websocket_uri_rewrite_adds_prefix() {
+    async fn test_websocket_uri_rewrite_adds_prefix() -> anyhow::Result<()> {
         let router = Router::new().route("/ws/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -88,23 +88,22 @@ mod tests {
             .uri("/api/messages")
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws/api/messages");
+
+        Ok(())
     }
 
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn test_websocket_uri_with_query_params() {
+    async fn test_websocket_uri_with_query_params() -> anyhow::Result<()> {
         let router = Router::new().route("/ws/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -112,45 +111,43 @@ mod tests {
             .uri("/api/messages?token=abc123&limit=10")
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws/api/messages?token=abc123&limit=10");
         assert!(logs_contain("/ws/api/messages"));
         assert!(!logs_contain("abc123"));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_non_websocket_request_unchanged() {
+    async fn test_non_websocket_request_unchanged() -> anyhow::Result<()> {
         let router = Router::new().route("/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
         let request = Request::builder()
             .uri("/api/messages")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/api/messages");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_already_has_ws_prefix() {
+    async fn test_already_has_ws_prefix() -> anyhow::Result<()> {
         let router = Router::new().route("/ws/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -158,22 +155,21 @@ mod tests {
             .uri("/ws/api/messages")
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws/api/messages");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_trailing_slash_removed() {
+    async fn test_trailing_slash_removed() -> anyhow::Result<()> {
         let router = Router::new().route("/ws/api/messages", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -181,22 +177,21 @@ mod tests {
             .uri("/api/messages/")
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws/api/messages");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_root_path() {
+    async fn test_root_path() -> anyhow::Result<()> {
         let router = Router::new().route("/ws", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -204,22 +199,21 @@ mod tests {
             .uri("/")
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_wssomething_path_gets_rewritten() {
+    async fn test_wssomething_path_gets_rewritten() -> anyhow::Result<()> {
         // Paths like /wssomething should be rewritten to /ws/wssomething
         // not treated as already having /ws prefix
         let router = Router::new().route("/ws/wssomething", get(test_handler));
@@ -229,22 +223,21 @@ mod tests {
             .uri("/wssomething")
             .header("upgrade", "websocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws/wssomething");
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_case_insensitive_websocket_header() {
+    async fn test_case_insensitive_websocket_header() -> anyhow::Result<()> {
         let router = Router::new().route("/ws/api/chat", get(test_handler));
         let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
@@ -252,17 +245,16 @@ mod tests {
             .uri("/api/chat")
             .header("upgrade", "WebSocket")
             .header("connection", "upgrade")
-            .body(Body::empty())
-            .unwrap();
+            .body(Body::empty())?;
 
-        let response = app.oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let uri = String::from_utf8(body.to_vec()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let uri = String::from_utf8(body.to_vec())?;
 
         assert_eq!(uri, "/ws/api/chat");
+
+        Ok(())
     }
 }

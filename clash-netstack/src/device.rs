@@ -155,7 +155,10 @@ mod tests {
     /// Without ACKs, smoltcp never advances its send window and the download
     /// stalls.
     #[tokio::test]
-    async fn test_receive_drops_inbound_packet_when_tx_channel_full() {
+    async fn test_receive_drops_inbound_packet_when_tx_channel_full()
+    -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let (tx_sender, mut tx_receiver) = tokio::sync::mpsc::channel::<Packet>(1);
         let mut device = NetstackDevice::new(tx_sender);
         let injector = device.create_injector();
@@ -164,13 +167,13 @@ mod tests {
         device
             .tx_sender
             .try_send(Packet::new(vec![0u8; 60]))
-            .expect("should fit in empty channel");
+            .context("should fit in empty channel")?;
         // tx channel: FULL (capacity = 1)
 
         // Simulate an inbound ACK entering rx_queue
         injector
             .send(Packet::new(vec![0u8; 60]))
-            .expect("unbounded, should not fail");
+            .context("unbounded, should not fail")?;
         // rx_queue: [ack_packet]
 
         // Call receive() while tx is full.
@@ -185,7 +188,7 @@ mod tests {
         } // result dropped here — releasing the borrow on device
 
         // Drain the tx channel to make space
-        tx_receiver.recv().await.expect("should have a packet");
+        tx_receiver.recv().await.context("should have a packet")?;
 
         // Now try to receive again — with the bug the ACK is gone forever.
         // After the fix (check try_reserve first), the packet stays in rx_queue
@@ -196,5 +199,7 @@ mod tests {
             "BUG: inbound ACK was silently dropped when tx channel was full; \
              smoltcp will never advance its send window → download stalls to 0"
         );
+
+        Ok(())
     }
 }

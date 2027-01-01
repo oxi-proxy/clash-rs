@@ -240,7 +240,9 @@ mod tests {
                 assert_eq!(&buf[..meta.len], b"ok");
                 assert_eq!(meta.addr.ip().to_canonical(), dst.ip());
                 assert_eq!(meta.addr.port(), sender.local_addr()?.port());
-                let orig_dst = meta.orig_dst.unwrap();
+                let orig_dst = tokio_test::assert_ok!(
+                    meta.orig_dst.ok_or("missing meta.orig_dst")
+                );
                 assert_eq!(orig_dst.ip().to_canonical(), dst.ip());
                 assert_eq!(orig_dst.port(), dst.port());
                 assert_eq!(meta.stride, 0);

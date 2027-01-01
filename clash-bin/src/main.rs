@@ -350,6 +350,8 @@ fn main() -> anyhow::Result<()> {
 #[cfg(all(windows, test))]
 #[test]
 fn controller_pipe_sddl_accepts_env_and_prefers_cli() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
     use clap::CommandFactory;
 
     let key = "LISTEN_NAMEDPIPE_SDDL";
@@ -357,7 +359,7 @@ fn controller_pipe_sddl_accepts_env_and_prefers_cli() -> anyhow::Result<()> {
     let option = cmd
         .get_arguments()
         .find(|arg| arg.get_id() == "controller_pipe_sddl")
-        .unwrap();
+        .context("missing controller_pipe_sddl argument")?;
     assert_eq!(option.get_env(), Some(std::ffi::OsStr::new(key)));
     assert_eq!(
         pipe_sddl_override(Cli::try_parse_from(["clash-rs"])?.controller_pipe_sddl),

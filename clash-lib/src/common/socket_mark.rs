@@ -85,7 +85,7 @@ mod tests {
     #[cfg(all(target_os = "android", socket_mark))]
     #[test]
     fn invalid_mark_reports_value_and_allowed_mask() {
-        let err = SocketMark::from(0x2000_0100).validate().unwrap_err();
+        let err = tokio_test::assert_err!(SocketMark::from(0x2000_0100).validate());
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let message = err.to_string();
         assert!(message.contains("0x20000100"));
@@ -93,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_marks_keep_their_numeric_representation() {
+    fn optional_marks_keep_their_numeric_representation() -> anyhow::Result<()> {
         for mark in [
             0,
             0x2000_0000,
@@ -103,17 +103,13 @@ mod tests {
             u32::MAX,
         ] {
             let value = Some(SocketMark::from(mark));
-            let encoded = serde_json::to_string(&value).unwrap();
+            let encoded = serde_json::to_string(&value)?;
             assert_eq!(encoded, mark.to_string());
-            assert_eq!(
-                serde_json::from_str::<Option<SocketMark>>(&encoded).unwrap(),
-                value
-            );
+            assert_eq!(serde_json::from_str::<Option<SocketMark>>(&encoded)?, value);
         }
-        assert_eq!(
-            serde_json::from_str::<Option<SocketMark>>("null").unwrap(),
-            None
-        );
+        assert_eq!(serde_json::from_str::<Option<SocketMark>>("null")?, None);
+
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

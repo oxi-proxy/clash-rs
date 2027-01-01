@@ -254,6 +254,7 @@ pub fn strategy_sticky_session(proxy_health: ProxyHealth) -> StrategyFn {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use std::{
         net::{Ipv4Addr, SocketAddr, SocketAddrV4},
         sync::Arc,
@@ -290,7 +291,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_robin_skips_dead_proxies() {
+    async fn round_robin_skips_dead_proxies() -> anyhow::Result<()> {
         let manager = ProxyHealth::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c"]);
         manager.report_alive(&proxies[1], false, None).await;
@@ -299,7 +300,7 @@ mod tests {
         for _ in 0..10 {
             let p = strategy_fn(proxies.clone(), &Session::default())
                 .await
-                .unwrap();
+                .context("no proxy selected")?;
             assert_ne!(p.name(), "b");
         }
 
@@ -312,10 +313,12 @@ mod tests {
                 .is_some()
         );
         assert!(strategy_fn(vec![], &Session::default()).await.is_none());
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn consistent_hashing_skips_dead_proxies() {
+    async fn consistent_hashing_skips_dead_proxies() -> anyhow::Result<()> {
         let manager = ProxyHealth::for_test(Arc::new(NoopResolver));
         let proxies = proxies(&["a", "b", "c", "d"]);
         let strategy_fn = strategy_consistent_hashring(manager.clone());
@@ -325,13 +328,19 @@ mod tests {
             for p in &proxies {
                 manager.report_alive(p, true, None).await;
             }
-            let first = strategy_fn(proxies.clone(), &sess).await.unwrap();
+            let first = strategy_fn(proxies.clone(), &sess)
+                .await
+                .context("no proxy selected")?;
             // Stable while alive.
-            let again = strategy_fn(proxies.clone(), &sess).await.unwrap();
+            let again = strategy_fn(proxies.clone(), &sess)
+                .await
+                .context("no proxy selected")?;
             assert_eq!(first.name(), again.name());
 
             manager.report_alive(&first, false, None).await;
-            let moved = strategy_fn(proxies.clone(), &sess).await.unwrap();
+            let moved = strategy_fn(proxies.clone(), &sess)
+                .await
+                .context("no proxy selected")?;
             assert_ne!(moved.name(), first.name());
             assert!(manager.alive(&moved).await);
         }
@@ -342,6 +351,8 @@ mod tests {
         }
         let sess = session_to(Ipv4Addr::new(1, 1, 1, 1));
         assert!(strategy_fn(proxies.clone(), &sess).await.is_some());
+
+        Ok(())
     }
 
     #[tokio::test]
@@ -365,7 +376,7 @@ mod tests {
         // Only "b" alive: retries end on the alive one.
         manager.report_alive(&proxies[1], true, None).await;
         let res = strategy_fn(proxies.clone(), &Session::default()).await;
-        assert_eq!(res.unwrap().name(), "b");
+        assert_eq!(res.context("missing res")?.name(), "b");
         assert_cache_state!(CACHE_UPDATE);
 
         manager.report_alive(&proxies[0], true, None).await;
@@ -381,15 +392,15 @@ mod tests {
         // 1.1 first time, cache miss & update
         let res = strategy_fn(proxies.clone(), &session1).await;
         assert_cache_state!(CACHE_UPDATE);
-        let session1_outbound_name_1 = res.unwrap().name().to_owned();
+        let session1_outbound_name_1 = res.context("missing res")?.name().to_owned();
 
         // 1.2 second time, cache hit
         let res = strategy_fn(proxies.clone(), &session1).await;
-        assert_eq!(res.unwrap().name(), session1_outbound_name_1);
+        assert_eq!(res.context("missing res")?.name(), session1_outbound_name_1);
         assert_cache_state!(CACHE_HIT);
         // 1.3 third time, cache hit
         let res = strategy_fn(proxies.clone(), &session1).await;
-        assert_eq!(res.unwrap().name(), session1_outbound_name_1);
+        assert_eq!(res.context("missing res")?.name(), session1_outbound_name_1);
         assert_cache_state!(CACHE_HIT);
 
         // 1.4 change the source address, cache miss & update
@@ -398,11 +409,11 @@ mod tests {
             SocksAddr::Ip(SocketAddr::V4(SocketAddrV4::new(dst1_2, 80)));
         let res = strategy_fn(proxies.clone(), &session1).await;
         assert_cache_state!(CACHE_UPDATE);
-        let session1_outbound_name_2 = res.unwrap().name().to_owned();
+        let session1_outbound_name_2 = res.context("missing res")?.name().to_owned();
 
         // 1.5 cache hit
         let res = strategy_fn(proxies.clone(), &session1).await;
-        assert_eq!(res.unwrap().name(), session1_outbound_name_2);
+        assert_eq!(res.context("missing res")?.name(), session1_outbound_name_2);
         assert_cache_state!(CACHE_HIT);
 
         // 1.5.1 a reordered list keeps the proxy
@@ -429,11 +440,15 @@ mod tests {
             session1.source = SocketAddr::V4(SocketAddrV4::new(src1_new, 8964));
             let res = strategy_fn(proxies.clone(), &session1).await;
             assert_cache_state!(CACHE_UPDATE);
-            let session1_outbound_name_new = res.unwrap().name().to_owned();
+            let session1_outbound_name_new =
+                res.context("missing res")?.name().to_owned();
 
             // 1.6 cache hit
             let res = strategy_fn(proxies.clone(), &session1).await;
-            assert_eq!(res.unwrap().name(), session1_outbound_name_new);
+            assert_eq!(
+                res.context("missing res")?.name(),
+                session1_outbound_name_new
+            );
             assert_cache_state!(CACHE_HIT);
         }
         Ok(())

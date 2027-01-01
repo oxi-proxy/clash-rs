@@ -763,7 +763,7 @@ impl Drop for HysteriaConnection {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
-
+    use anyhow::Context as _;
     use std::{
         io::Write,
         net::{IpAddr, Ipv4Addr},
@@ -821,9 +821,15 @@ mod tests {
         DockerTestRunnerBuilder::new()
             .image(IMAGE_HYSTERIA)
             .mounts(&[
-                (path.to_str().unwrap(), "/config.json"),
-                (cert.to_str().unwrap(), "/home/ubuntu/my.crt"),
-                (key.to_str().unwrap(), "/home/ubuntu/my.key"),
+                (path.to_str().context("path is not UTF-8")?, "/config.json"),
+                (
+                    cert.to_str().context("path is not UTF-8")?,
+                    "/home/ubuntu/my.crt",
+                ),
+                (
+                    key.to_str().context("path is not UTF-8")?,
+                    "/home/ubuntu/my.key",
+                ),
             ])
             .cmd(&["server", "-c", "/config.json"])
             .host_port(host_port, 10002)
@@ -874,7 +880,7 @@ mod tests {
         };
 
         let handler = Arc::new(
-            Handler::new(opts).expect("failed to create hysteria2 handler"),
+            Handler::new(opts).context("failed to create hysteria2 handler")?,
         );
         handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
@@ -909,20 +915,21 @@ mod resolve_tests {
     }
 
     #[test]
-    fn bandwidth_reaches_the_handler_in_bytes() {
+    fn bandwidth_reaches_the_handler_in_bytes() -> anyhow::Result<()> {
         crate::setup_default_crypto_provider();
         let config: crate::config::internal::proxy::OutboundHysteria2 =
             serde_yaml::from_str(
                 "{name: hy2, server: hy2.test, port: 443, password: p, \
                  skip-cert-verify: false, up: 50 Mbps, down: 300}",
-            )
-            .unwrap();
-        let handler = Handler::try_from(config).unwrap();
+            )?;
+        let handler = Handler::try_from(config)?;
         assert_eq!(handler.opts.up_down, (Some(6_250_000), Some(37_500_000)));
+
+        Ok(())
     }
 
     #[tokio::test]
-    async fn server_lookup_bypasses_fake_ip() {
+    async fn server_lookup_bypasses_fake_ip() -> anyhow::Result<()> {
         let handler = Handler::new(HystOption {
             name: "hy2".into(),
             addr: SocksAddr::Domain("hy2.test".to_owned(), 443),
@@ -939,8 +946,7 @@ mod resolve_tests {
             disable_mtu_discovery: false,
             tls_cert: None,
             tls_key: None,
-        })
-        .unwrap();
+        })?;
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve()
@@ -952,6 +958,8 @@ mod resolve_tests {
             .new_authed_connection_inner(&Session::default(), Arc::new(resolver))
             .await;
         assert!(result.is_err());
+
+        Ok(())
     }
 }
 

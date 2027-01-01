@@ -85,9 +85,12 @@ impl Serialize for HttpHeaders {
 #[cfg(test)]
 mod tests {
     use super::HttpHeaders;
+    use tokio_test::assert_err;
 
     #[test]
-    fn parses_list_and_single_values() {
+    fn parses_list_and_single_values() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         let yaml = r#"
 User-Agent:
   - clash.meta
@@ -96,36 +99,42 @@ X-Multi:
   - a
   - b
 "#;
-        let h: HttpHeaders = serde_yaml::from_str(yaml).unwrap();
+        let h: HttpHeaders = serde_yaml::from_str(yaml)?;
         let m = h.header_map();
-        assert_eq!(m.get("user-agent").unwrap(), "clash.meta");
-        assert_eq!(m.get("authorization").unwrap(), "token abc");
+        assert_eq!(m.get("user-agent").context("missing entry")?, "clash.meta");
+        assert_eq!(
+            m.get("authorization").context("missing entry")?,
+            "token abc"
+        );
         let multi: Vec<_> = m.get_all("x-multi").iter().collect();
         assert_eq!(multi, vec!["a", "b"]);
+
+        Ok(())
     }
 
     #[test]
     fn rejects_invalid_name() {
-        let err = serde_yaml::from_str::<HttpHeaders>("\"bad name\": x\n")
-            .unwrap_err()
-            .to_string();
+        let err =
+            assert_err!(serde_yaml::from_str::<HttpHeaders>("\"bad name\": x\n"))
+                .to_string();
         assert!(err.contains("invalid header name"), "{err}");
     }
 
     #[test]
     fn rejects_invalid_value() {
-        let err = serde_yaml::from_str::<HttpHeaders>("X-Foo: \"a\\nb\"\n")
-            .unwrap_err()
-            .to_string();
+        let err =
+            assert_err!(serde_yaml::from_str::<HttpHeaders>("X-Foo: \"a\\nb\"\n"))
+                .to_string();
         assert!(err.contains("invalid value for header"), "{err}");
     }
 
     #[test]
-    fn round_trips() {
-        let h: HttpHeaders =
-            serde_yaml::from_str("User-Agent: [clash.meta]\n").unwrap();
-        let s = serde_yaml::to_string(&h).unwrap();
-        let back: HttpHeaders = serde_yaml::from_str(&s).unwrap();
+    fn round_trips() -> anyhow::Result<()> {
+        let h: HttpHeaders = serde_yaml::from_str("User-Agent: [clash.meta]\n")?;
+        let s = serde_yaml::to_string(&h)?;
+        let back: HttpHeaders = serde_yaml::from_str(&s)?;
         assert_eq!(h, back);
+
+        Ok(())
     }
 }
