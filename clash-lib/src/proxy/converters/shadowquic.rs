@@ -6,7 +6,7 @@ use shadowquic::config::{
 
 use crate::{
     config::proxy::OutboundShadowQuic,
-    proxy::shadowquic::{Handler, HandlerOptions},
+    proxy::shadowquic::{Handler, HandlerOptions, to_sq_socks_addr},
     session::SocksAddr,
 };
 
@@ -25,11 +25,10 @@ impl TryFrom<&OutboundShadowQuic> for Handler {
         Ok(Handler::new(
             s.common_opts.name.clone(),
             HandlerOptions {
-                addr: SocksAddr::try_from((
+                addr: to_sq_socks_addr(SocksAddr::try_from((
                     s.common_opts.server.clone(),
                     s.common_opts.port,
-                ))?
-                .to_string(),
+                ))?),
                 password: s.password.clone(),
                 username: s.username.clone(),
                 server_name: s.server_name.clone(),

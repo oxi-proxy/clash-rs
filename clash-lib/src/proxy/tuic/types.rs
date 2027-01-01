@@ -3,8 +3,9 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
 };
-use wind_tuic::quinn::{
-    CongestionControl as WindCongestionControl, UdpRelayMode as WindUdpRelayMode,
+use wind_tuic::{
+    proto::UdpRelayMode as WindUdpRelayMode,
+    quinn::CongestionControl as WindCongestionControl,
 };
 
 use crate::{

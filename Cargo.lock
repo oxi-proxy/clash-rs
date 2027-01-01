@@ -1412,7 +1412,7 @@ dependencies = [
  "oxi-tun",
  "percent-encoding",
  "portable-atomic",
- "prost 0.14.6",
+ "prost",
  "prost-build",
  "protox",
  "public-suffix",
@@ -1472,11 +1472,12 @@ dependencies = [
  "watfaq-dns",
  "webpki-roots 1.0.12",
  "wind-base",
- "wind-core 0.5.0",
+ "wind-core",
  "wind-naive",
- "wind-quic 0.2.2",
+ "wind-quic",
  "wind-quinn",
  "wind-quinn-proto",
+ "wind-rustls",
  "wind-tuic",
  "windows 0.101.0",
  "yaml_serde",
@@ -1668,7 +1669,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8599749b6667e2f0c910c1d0dff6901163ff698a52d5a39720f61b5be4b20d3"
 dependencies = [
  "futures-core",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "tonic",
  "tonic-prost",
@@ -1688,7 +1689,7 @@ dependencies = [
  "hdrhistogram",
  "humantime",
  "hyper-util",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "serde",
  "serde_json",
@@ -3418,15 +3419,6 @@ checksum = "337d46834ee672ab3e48caca2cb0c78cc174fb12b3a68d0d88f99a0519a5e36e"
 dependencies = [
  "rustversion",
  "typenum",
-]
-
-[[package]]
-name = "geosite-rs"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edeab0dffc0ba459e54710cebd48533be38b23fce23cb636ae9f9a2c71acc795"
-dependencies = [
- "prost 0.13.5",
 ]
 
 [[package]]
@@ -5341,7 +5333,7 @@ dependencies = [
  "core-foundation",
  "ipnet",
  "libc",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-packet-route 0.33.0",
  "netlink-sys",
  "nix 0.30.1",
@@ -5359,12 +5351,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"
 
 [[package]]
-name = "netlink-packet-core"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed43a416493213560edf1239143c2c03aa61cb9e0dcbeacd5675057a37b69093"
-
-[[package]]
 name = "netlink-packet-route"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5373,7 +5359,7 @@ dependencies = [
  "bitflags 2.13.2",
  "libc",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "zerocopy",
 ]
 
@@ -5386,20 +5372,7 @@ dependencies = [
  "bitflags 2.13.2",
  "libc",
  "log",
- "netlink-packet-core 0.9.0",
- "zerocopy",
-]
-
-[[package]]
-name = "netlink-packet-route"
-version = "1.0.0-rc3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfb68adc1191cd560117cf07b67d7abbf54b4ec04b5b311c1750b6eea7941ff4"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
- "log",
- "netlink-packet-core 1.0.0",
+ "netlink-packet-core",
  "zerocopy",
 ]
 
@@ -5413,7 +5386,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-sys",
 ]
 
@@ -6087,7 +6060,7 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry-proto",
  "opentelemetry_sdk",
- "prost 0.14.6",
+ "prost",
  "reqwest",
  "thiserror 2.0.27",
 ]
@@ -6100,7 +6073,7 @@ checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
- "prost 0.14.6",
+ "prost",
 ]
 
 [[package]]
@@ -6177,7 +6150,7 @@ dependencies = [
  "futures",
  "ipnet",
  "libc",
- "netlink-packet-core 1.0.0",
+ "netlink-packet-core",
  "netlink-packet-route 0.34.0",
  "netlink-sys",
  "network-interface",
@@ -6935,22 +6908,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
-dependencies = [
- "bytes",
- "prost-derive 0.13.5",
-]
-
-[[package]]
-name = "prost"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
 dependencies = [
  "bytes",
- "prost-derive 0.14.6",
+ "prost-derive",
 ]
 
 [[package]]
@@ -6965,24 +6928,11 @@ dependencies = [
  "multimap",
  "petgraph",
  "prettyplease 0.3.0",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "regex",
  "syn 3.0.10",
  "tempfile",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
-dependencies = [
- "anyhow",
- "itertools 0.14.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -7006,7 +6956,7 @@ checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
 dependencies = [
  "logos",
  "miette",
- "prost 0.14.6",
+ "prost",
  "prost-types",
 ]
 
@@ -7016,7 +6966,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
- "prost 0.14.6",
+ "prost",
 ]
 
 [[package]]
@@ -7027,7 +6977,7 @@ checksum = "f43240d7f22cf77d1625885e547acf874dd63cd2790f29f4a38e86256f41996f"
 dependencies = [
  "bytes",
  "miette",
- "prost 0.14.6",
+ "prost",
  "prost-reflect",
  "prost-types",
  "protox-parse",
@@ -7139,9 +7089,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-congestions"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "912628c5a97b965e634a4dab600d8b94601224f67bb9c459555f7297ab5cb0a1"
+checksum = "f0c1e25e69e4602af918020972535c37892e791325d7e6f1062562a9d654d3f3"
 dependencies = [
  "rand 0.10.5",
  "rand_pcg",
@@ -7760,16 +7710,16 @@ dependencies = [
 
 [[package]]
 name = "route_manager"
-version = "0.2.19"
+version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30e6c310d958f5c3afa3f6280b3085918a91310eb2bf1360f65c53183ab88076"
+checksum = "c827d70e9d1546bbdc7fda189a1727f277d1a6ffdc05954a8350002d0d9bc15a"
 dependencies = [
  "flume",
  "libc",
- "netlink-packet-core 1.0.0",
- "netlink-packet-route 1.0.0-rc3",
+ "netlink-packet-core",
+ "netlink-packet-route 0.34.0",
  "netlink-sys",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7832,7 +7782,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-packet-route 0.34.0",
  "netlink-proto",
  "netlink-sys",
@@ -8118,13 +8068,19 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-native-certs",
- "rustls-platform-verifier-android",
+ "rustls-platform-verifier-android 0.2.0",
  "rustls-webpki",
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "rustls-platform-verifier-android"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-platform-verifier-android"
@@ -9950,7 +9906,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
 dependencies = [
  "bytes",
- "prost 0.14.6",
+ "prost",
  "tonic",
 ]
 
@@ -12723,31 +12679,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vstd",
- "wind-core 0.5.0",
-]
-
-[[package]]
-name = "wind-core"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e0f718c4a9cb26ce228c47f3c9ce1d8cc83d54986488d2703bfb6147ac5f8b3"
-dependencies = [
- "async-trait",
- "bytes",
- "bytesize",
- "dashmap",
- "eyre",
- "pin-project-lite",
- "portable-atomic",
- "serde",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
- "vstd",
- "wind-quinn",
- "wind-rule 0.2.2",
- "wind-sniff 0.2.2",
+ "wind-core",
 ]
 
 [[package]]
@@ -12769,21 +12701,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vstd",
- "wind-rule 0.5.0",
- "wind-sniff 0.5.0",
-]
-
-[[package]]
-name = "wind-geodata"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d839afe33e592ef9ea6810df2d2786e00e8cd4970608828e4fc146fa96aff04"
-dependencies = [
- "geosite-rs",
- "memmap2",
- "rkyv",
- "thiserror 2.0.27",
- "vstd",
+ "wind-rule",
+ "wind-sniff",
 ]
 
 [[package]]
@@ -12802,7 +12721,7 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.27",
  "vstd",
- "wind-rule 0.5.0",
+ "wind-rule",
 ]
 
 [[package]]
@@ -12818,33 +12737,10 @@ dependencies = [
  "tracing",
  "vest",
  "vstd",
- "wind-core 0.5.0",
- "wind-quic 0.5.0",
+ "wind-core",
+ "wind-quic",
  "wind-vest_lib",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "wind-quic"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da59a123af8efce0e4d658e7daaf95606617f89284f8e263c3ddbd33dd7a4642"
-dependencies = [
- "aws-lc-rs",
- "bytes",
- "bytesize",
- "eyre",
- "portable-atomic",
- "quinn-congestions",
- "rustls",
- "rustls-pemfile",
- "rustls-platform-verifier",
- "serde",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
- "wind-core 0.2.2",
- "wind-quinn",
 ]
 
 [[package]]
@@ -12853,27 +12749,32 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f6e6bba1ecbc9a84c97d10d935293d040865d4832622b692d8d4eb06081226a"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "bytesize",
  "eyre",
  "portable-atomic",
+ "quinn-congestions",
+ "rustls-pemfile",
  "serde",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
+ "wind-quinn",
+ "wind-rustls",
+ "wind-rustls-platform-verifier",
 ]
 
 [[package]]
 name = "wind-quinn"
-version = "0.1.0-0ebaf7e.1"
+version = "0.1.0-0ebaf7e.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "449f9dee081976459b2e4daddaf404614829abd62f5297b9b4bb1263876338cd"
+checksum = "49af983ce78ba588be065bb411b7759586df15f1fb420795d49298b877c20d13"
 dependencies = [
  "bytes",
  "cfg_aliases",
  "pin-project-lite",
  "rustc-hash 2.1.5",
- "rustls",
  "socket2",
  "thiserror 2.0.27",
  "tokio",
@@ -12881,13 +12782,14 @@ dependencies = [
  "web-time",
  "wind-quinn-proto",
  "wind-quinn-udp",
+ "wind-rustls",
 ]
 
 [[package]]
 name = "wind-quinn-proto"
-version = "0.1.0-0ebaf7e.1"
+version = "0.1.0-0ebaf7e.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fd0770e5d9559d01c811b99188d76761c2af518a685b46b02e3d7f400f7c041"
+checksum = "5a71aaa3e47e3dc206889188a1e4f9f62f360ff364af4f5e3a5a8032a3b342f4"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -12896,36 +12798,26 @@ dependencies = [
  "rand 0.10.5",
  "rand_pcg",
  "rustc-hash 2.1.5",
- "rustls",
  "rustls-pki-types",
  "slab",
  "thiserror 2.0.27",
  "tinyvec",
  "tracing",
  "web-time",
+ "wind-rustls",
 ]
 
 [[package]]
 name = "wind-quinn-udp"
-version = "0.1.0-0ebaf7e.1"
+version = "0.1.0-0ebaf7e.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b956d5bf999db22295d191e6ad6ff56f722c3e28e958854eed2d47acb802a08"
+checksum = "0006af2391f99a4620c15cc475aad29d95d1c23b745a36abf07a669f3bbaae54"
 dependencies = [
  "cfg_aliases",
  "libc",
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "wind-rule"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "628273d8c3c55cc5655174013107ed69b189ee3d33bc5dda694691a2d0f5f2e5"
-dependencies = [
- "ipnet",
- "regex",
 ]
 
 [[package]]
@@ -12939,20 +12831,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "wind-sniff"
-version = "0.2.2"
+name = "wind-rustls"
+version = "0.23.48-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcfafe86af6eaf1fb4fce93f0f88c16047639a80d710b3301a36f045f9924de7"
+checksum = "688d1f4dbfa30ac66a265bc6295410cd89e6c013aa747207c342561aa9bf38d1"
 dependencies = [
- "bytes",
- "eyre",
- "humantime-serde",
- "ipnet",
+ "aws-lc-rs",
+ "brotli",
+ "brotli-decompressor",
+ "log",
+ "once_cell",
  "rustls-pki-types",
- "serde",
- "tokio",
- "wind-geodata 0.2.2",
- "wind-rule 0.2.2",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "wind-rustls-platform-verifier"
+version = "0.7.0-1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7ff984f1f6d924dff68295934fccca9549f1cca668a805d2ea2b2c71a019966"
+dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
+ "jni",
+ "log",
+ "once_cell",
+ "rustls-native-certs",
+ "rustls-platform-verifier-android 0.1.1",
+ "rustls-webpki",
+ "security-framework",
+ "security-framework-sys",
+ "webpki-root-certs",
+ "wind-rustls",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12968,15 +12881,15 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "tokio",
- "wind-geodata 0.5.0",
- "wind-rule 0.5.0",
+ "wind-geodata",
+ "wind-rule",
 ]
 
 [[package]]
 name = "wind-tuic"
-version = "0.2.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4fadcc52f68980296be9dde0e5d8d7b9d2edc043def7f3b30736c8af64a0cf0"
+checksum = "316d419cc6713dd3700ca49c5fa6da6ce1ea40b35e71b8eed70e4ecc4ad5b8a4"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -12985,8 +12898,6 @@ dependencies = [
  "eyre",
  "moka",
  "quinn-congestions",
- "rustls",
- "rustls-platform-verifier",
  "serde",
  "socket2",
  "thiserror 2.0.27",
@@ -12996,9 +12907,11 @@ dependencies = [
  "uuid",
  "vest",
  "vstd",
- "wind-core 0.2.2",
- "wind-quic 0.2.2",
+ "wind-core",
+ "wind-quic",
  "wind-quinn",
+ "wind-rustls",
+ "wind-rustls-platform-verifier",
  "wind-vest_lib",
 ]
 

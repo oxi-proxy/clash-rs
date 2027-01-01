@@ -1,6 +1,4 @@
-use std::{
-    fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc, time::Duration,
-};
+use std::{fmt::Debug, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 
@@ -23,7 +21,7 @@ use futures::TryFutureExt;
 use shadowquic::{
     config,
     dns::ResolverManager,
-    msgs::socks5::SocksAddr as SQAddr,
+    msgs::socks5::{AddrOrDomain, SocksAddr as SQAddr},
     quic::QuicClient,
     shadowquic::{EndClient, outbound::ShadowQuicClient},
     utils::socket_opt::SocketFactory,
@@ -133,13 +131,11 @@ impl Handler {
         last_peer: Option<SocketAddr>,
     ) -> io::Result<SocketAddr> {
         let addr = &self.opts.addr;
-        let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
-            .or_else(|_| SocksAddr::from_str(addr))
-            .map_err(|_| {
-                ProxyError::InvalidConfig(format!(
-                    "invalid shadowquic server address: {addr}"
-                ))
-            })?;
+        let sock_addr = to_clash_socks_addr(addr.clone()).ok_or_else(|| {
+            ProxyError::InvalidConfig(format!(
+                "invalid shadowquic server address: {addr}"
+            ))
+        })?;
         tracing::info!("resolving host:{:?}", sock_addr);
         match sock_addr {
             SocksAddr::Domain(host, port) => {
@@ -168,7 +164,7 @@ impl Handler {
         // been bound and protected.
         cfg.socket_opt.fw_mark = None;
         cfg.socket_opt.bind_interface = None;
-        cfg.addr = addr.to_string();
+        cfg.addr = addr.into();
         let mut ep = ShadowQuicClient::new(cfg, Arc::new(ResolverManager::new()));
         if let Some(iface) = &sess.iface {
             ep.socket_factory = Arc::new(BoundSocketFactory {
@@ -252,7 +248,12 @@ impl OutboundHandler for Handler {
     }
 
     fn server_name(&self) -> Option<&str> {
-        Some(&self.opts.addr)
+        match &self.opts.addr.addr {
+            AddrOrDomain::Domain(domain) => {
+                std::str::from_utf8(&domain.contents).ok()
+            }
+            _ => None,
+        }
     }
 
     /// The protocol of the outbound handler
@@ -335,7 +336,7 @@ impl OutboundHandler for Handler {
 impl PlainProxyAPIResponse for Handler {
     fn info(&self) -> ProxyInfo {
         ProxyInfo {
-            server: Some(self.opts.addr.clone()),
+            server: Some(self.opts.addr.to_string()),
             server_name: Some(self.opts.server_name.clone()),
             username: Some(self.opts.username.clone()),
             alpn: self.opts.alpn.clone(),
@@ -344,7 +345,7 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-fn to_sq_socks_addr(x: SocksAddr) -> SQAddr {
+pub(crate) fn to_sq_socks_addr(x: SocksAddr) -> SQAddr {
     match x {
         SocksAddr::Ip(socket_addr) => SQAddr::from(socket_addr),
         SocksAddr::Domain(host, port) => SQAddr::from_domain(host, port),
@@ -354,13 +355,9 @@ fn to_sq_socks_addr(x: SocksAddr) -> SQAddr {
 /// would hand the client a different name than the peer sent.
 fn to_clash_socks_addr(x: SQAddr) -> Option<SocksAddr> {
     Some(match x.addr {
-        shadowquic::msgs::socks5::AddrOrDomain::V4(ip) => {
-            SocksAddr::Ip(SocketAddr::new(ip.into(), x.port))
-        }
-        shadowquic::msgs::socks5::AddrOrDomain::V6(ip) => {
-            SocksAddr::Ip(SocketAddr::new(ip.into(), x.port))
-        }
-        shadowquic::msgs::socks5::AddrOrDomain::Domain(domain) => {
+        AddrOrDomain::V4(ip) => SocksAddr::Ip(SocketAddr::new(ip.into(), x.port)),
+        AddrOrDomain::V6(ip) => SocksAddr::Ip(SocketAddr::new(ip.into(), x.port)),
+        AddrOrDomain::Domain(domain) => {
             SocksAddr::try_from((String::from_utf8(domain.contents).ok()?, x.port))
                 .ok()?
         }
@@ -373,7 +370,7 @@ async fn android_socket_factory_respects_mark_policy() -> anyhow::Result<()> {
     let handler = Handler::new(
         "test".into(),
         HandlerOptions {
-            addr: "127.0.0.1:443".into(),
+            addr: SocketAddr::from(([127, 0, 0, 1], 443)).into(),
             ..Default::default()
         },
     );
@@ -457,7 +454,7 @@ log-level: "trace"
                 opt_ip.unwrap_or(LOCAL_ADDR.to_owned()).parse().unwrap(),
                 port,
             )
-            .to_string(),
+            .into(),
             password: "12345678".into(),
             username: "87654321".into(),
             server_name: "echo.free.beeceptor.com".into(),
@@ -538,14 +535,15 @@ mod connection_tests {
         }
     }
 
-    async fn loopback_server() -> (ShadowQuicServer, HandlerOptions) {
+    async fn loopback_server() -> anyhow::Result<(ShadowQuicServer, HandlerOptions)>
+    {
         crate::setup_default_crypto_provider();
         let user = config::AuthUser {
             username: "test".into(),
             password: uuid::Uuid::new_v4().to_string(),
         };
         let server = ShadowQuicServer::new(config::ShadowQuicServerCfg {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            bind_addr: "127.0.0.1:0".parse()?,
             users: vec![user.clone()],
             jls_upstream: config::JlsUpstream {
                 addr: "localhost:443".into(),
@@ -555,11 +553,10 @@ mod connection_tests {
             initial_mtu: 1200,
             ..Default::default()
         })
-        .await
-        .unwrap();
-        server.init().await.unwrap();
+        .await?;
+        server.init().await?;
         let opts = HandlerOptions {
-            addr: server.endpoint.local_addr().unwrap().to_string(),
+            addr: server.endpoint.local_addr()?.into(),
             username: user.username,
             password: user.password,
             server_name: "localhost".into(),
@@ -567,12 +564,12 @@ mod connection_tests {
             initial_mtu: 1200,
             ..Default::default()
         };
-        (server, opts)
+        Ok((server, opts))
     }
 
     #[tokio::test]
-    async fn concurrent_dials_share_one_connection() {
-        let (_server, opts) = loopback_server().await;
+    async fn concurrent_dials_share_one_connection() -> anyhow::Result<()> {
+        let (_server, opts) = loopback_server().await?;
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
@@ -587,15 +584,14 @@ mod connection_tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::try_join!(first, second)
             })
-            .await
-            .unwrap()
-            .unwrap();
+            .await??;
         assert_eq!(a.connection.stable_id(), b.connection.stable_id());
+        Ok(())
     }
 
     #[tokio::test]
     async fn connection_closes_after_its_last_user() -> anyhow::Result<()> {
-        let (_server, mut opts) = loopback_server().await;
+        let (_server, mut opts) = loopback_server().await?;
         opts.keep_alive_interval = 1000.into();
         let handler = Handler::new("test".into(), opts);
         let resolver = Arc::new(MockClashResolver::new());
@@ -612,7 +608,8 @@ mod connection_tests {
     }
 
     #[tokio::test]
-    async fn reconnect_resolves_again_and_keeps_the_last_working_peer() {
+    async fn reconnect_resolves_again_and_keeps_the_last_working_peer()
+    -> anyhow::Result<()> {
         use std::net::{IpAddr, Ipv6Addr};
         fn answer(ip: Option<IpAddr>) -> ThreadSafeDNSResolver {
             let mut resolver = MockClashResolver::new();
@@ -624,9 +621,9 @@ mod connection_tests {
             Arc::new(resolver)
         }
 
-        let (server, mut opts) = loopback_server().await;
-        let addr = server.endpoint.local_addr().unwrap();
-        opts.addr = format!("endpoint.test:{}", addr.port());
+        let (server, mut opts) = loopback_server().await?;
+        let addr = server.endpoint.local_addr()?;
+        opts.addr = SQAddr::from_domain("endpoint.test".into(), addr.port());
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
         let missing = handler.prepare_conn(&sess, answer(None)).await;
@@ -634,10 +631,7 @@ mod connection_tests {
             missing.as_ref().map_err(|e| FailureReason::of(e)),
             Err(FailureReason::DnsNoAnswer)
         ));
-        let conn = handler
-            .prepare_conn(&sess, answer(Some(addr.ip())))
-            .await
-            .unwrap();
+        let conn = handler.prepare_conn(&sess, answer(Some(addr.ip()))).await?;
         conn.connection.close(0u32.into(), b"reconnect");
         // An unspecified remote address fails immediately, without sending
         // traffic.
@@ -647,10 +641,11 @@ mod connection_tests {
                 .await
                 .is_err()
         );
-        let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
+        let conn = handler.prepare_conn(&sess, answer(None)).await?;
         assert_eq!(
             conn.connection.remote_address().ip().to_canonical(),
             addr.ip()
         );
+        Ok(())
     }
 }

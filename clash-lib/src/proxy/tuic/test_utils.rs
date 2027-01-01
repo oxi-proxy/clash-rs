@@ -1,25 +1,27 @@
 //! In-process Wind server, assembled like tuic-server's plugin.
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 use wind_base::direct::{DirectOutbound, DirectOutboundOpts};
 use wind_core::{
-    App, FlowContext, RouteAction, Router, StaticTuicAuth, SystemResolver,
+    App, AppHandle, RouteDecision, RouteRequest, Router, SystemResolver,
     utils::StackPrefer,
 };
-use wind_tuic::quinn::inbound::{TlsProvider, TuicInbound, TuicInboundOpts};
+use wind_tuic::{
+    StaticTuicAuth,
+    quinn::inbound::{TlsProvider, TuicInbound, TuicInboundOpts},
+};
 
 struct DirectRouter;
 impl Router for DirectRouter {
-    async fn route(&self, _ctx: &FlowContext) -> eyre::Result<RouteAction> {
-        Ok(RouteAction::Forward("direct".into()))
+    async fn route(&self, _: RouteRequest<'_>) -> eyre::Result<RouteDecision<'_>> {
+        Ok(RouteDecision::forward_default())
     }
 }
 
 /// Cancels every server connection as well as the listener on drop.
 pub struct TuicServerProcess {
     handle: tokio::task::JoinHandle<eyre::Result<()>>,
-    cancel: CancellationToken,
+    app: AppHandle,
     port: u16,
 }
 
@@ -53,7 +55,6 @@ impl TuicServerProcess {
         let listen_addr = bind.parse()?;
         let app = App::new()
             .set_router(DirectRouter)
-            .set_tuic_authenticator(Arc::new(StaticTuicAuth::from_passwords(&users)))
             .add_outbound(
                 "direct",
                 Arc::new(DirectOutbound::new(
@@ -75,6 +76,9 @@ impl TuicServerProcess {
                 TuicInbound::new(
                     ctx,
                     TuicInboundOpts {
+                        authenticator: Arc::new(StaticTuicAuth::from_passwords(
+                            &users,
+                        )),
                         hooks,
                         listen_addr,
                         tls,
@@ -85,12 +89,12 @@ impl TuicServerProcess {
                     },
                 )
             });
-        let cancel = app.context().token.clone();
+        let app_handle = app.handle();
         let handle = tokio::spawn(app.run());
         // Construct the drop guard before waiting, so failed startup cleans up.
         let mut server = Self {
             handle,
-            cancel,
+            app: app_handle,
             port: 0,
         };
         server.port = tokio::time::timeout(Duration::from_secs(5), async {
@@ -111,7 +115,7 @@ impl TuicServerProcess {
 }
 impl Drop for TuicServerProcess {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.app.cancel();
         // App observes cancellation and drains its tracked connection tasks.
         // Dropping a JoinHandle detaches that orderly shutdown.
         let _ = &self.handle;
