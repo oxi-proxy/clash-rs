@@ -12,6 +12,7 @@
 
 [![CI](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/oxi-proxy/clash-rs/graph/badge.svg)](https://codecov.io/gh/oxi-proxy/clash-rs)
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/oxi-proxy/clash-rs?utm_source=badge)
 
 [English](README.md) | 简体中文
 

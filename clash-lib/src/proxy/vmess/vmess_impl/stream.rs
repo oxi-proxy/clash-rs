@@ -77,6 +77,20 @@ impl VmessCodec {
     fn overhead(&self, c: &Option<AeadCipher>) -> usize {
         c.as_ref().map_or(0, |c| c.overhead_len())
     }
+
+    /// A body codec that opens the chunks it seals, when encoding and
+    /// decoding alternate.
+    #[cfg(feature = "bench")]
+    pub fn loopback(alg: AeadAlgorithm, key: &[u8], iv: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            read_cipher: Some(AeadCipher::new(alg, key, iv)?),
+            write_cipher: Some(AeadCipher::new(alg, key, iv)?),
+            phase: ReadPhase::Body,
+            resp_body_key: vec![],
+            resp_body_iv: vec![],
+            resp_v: 0,
+        })
+    }
 }
 
 impl ChunkDecoder for VmessCodec {
