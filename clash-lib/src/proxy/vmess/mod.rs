@@ -14,6 +14,9 @@ use std::{io, sync::Arc};
 
 mod vmess_impl;
 
+#[cfg(feature = "bench")]
+pub use vmess_impl::VmessCodec;
+
 pub struct HandlerOptions {
     pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,

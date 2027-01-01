@@ -489,6 +489,10 @@ pub struct Session {
     pub iface: Option<OutboundInterface>,
     /// ISO 3166-1 alpha-2 country code from country mmdb. Only for display.
     pub country: Option<String>,
+    /// Country/service codes from country mmdb for the current IP, reused by
+    /// `GEOIP` rules to avoid redundant MMDB lookups per rule.
+    #[serde(skip)]
+    pub(crate) country_codes: Option<Arc<[String]>>,
     /// ASN org name from ASN mmdb. Only for display.
     pub asn: Option<String>,
     /// AS number from ASN mmdb, matched by `IP-ASN` rules.
@@ -946,6 +950,7 @@ impl Default for Session {
             so_mark: None,
             iface: None,
             country: None,
+            country_codes: None,
             asn: None,
             asn_number: None,
             inbound_user: None,
