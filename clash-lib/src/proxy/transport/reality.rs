@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     common::{
-        tls::{GLOBAL_ROOT_STORE, client_config_builder},
+        tls::{client_config_builder, global_pki_verifier},
         tls_fingerprint::ClientFingerprint,
     },
     proxy::{
@@ -22,6 +22,7 @@ use crate::{
         transport::{
             Transport, VisionOptions,
             splice_tls::{SplicableTlsStream, record_reads},
+            tls::LazyReadAhead,
         },
     },
 };
@@ -36,11 +37,10 @@ struct RejectNonRealityCert {
 }
 
 impl RejectNonRealityCert {
-    fn new() -> io::Result<Arc<Self>> {
-        let signatures = WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-            .build()
-            .map_err(io::Error::other)?;
-        Ok(Arc::new(Self { signatures }))
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            signatures: global_pki_verifier(),
+        })
     }
 }
 
@@ -84,6 +84,10 @@ impl ServerCertVerifier for RejectNonRealityCert {
     }
 }
 
+/// Sent in the handshake, where servers with `minClientVer` check it. Same
+/// value as mihomo.
+const CLIENT_VERSION: [u8; 3] = [1, 8, 2];
+
 #[derive(Clone)]
 pub struct Client(Arc<ClientInner>);
 
@@ -114,10 +118,11 @@ impl Deref for Client {
 impl Client {
     pub(crate) fn tls_config(&self) -> io::Result<ClientConfig> {
         let reality = RealityConfig::new(self.public_key, self.short_id.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .with_client_version(CLIENT_VERSION);
 
         let mut config = client_config_builder(
-            RejectNonRealityCert::new()?,
+            RejectNonRealityCert::new(),
             self.client_fingerprint,
         )?
         .with_reality(reality)
@@ -131,6 +136,11 @@ impl Client {
     /// Connect with Reality TLS and return the concrete `TlsStream` (not
     /// boxed).  Used by XTLS-Vision splice mode so VisionStream can later
     /// bypass the TLS layer for raw-copy.
+    ///
+    /// Note: `RealityConfig` carries per-handshake `auth_key_slot` state in
+    /// the patched rustls fork, so each handshake must build its own
+    /// `ClientConfig` (reusing `global_pki_verifier()` and the cached
+    /// fingerprint profile/provider).
     pub async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: S,
@@ -139,7 +149,7 @@ impl Client {
         let sni: ServerName<'_> = ServerName::try_from(self.sni.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        TlsConnector::from(std::sync::Arc::new(tls_config))
+        TlsConnector::from(Arc::new(tls_config))
             .connect(sni, stream)
             .await
             .map_err(io::Error::other)
@@ -149,7 +159,7 @@ impl Client {
 #[async_trait]
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        self.connect_tls(stream)
+        self.connect_tls(LazyReadAhead::new(stream))
             .await
             .map(|x| Box::new(x) as AnyStream)
     }

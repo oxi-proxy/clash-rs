@@ -26,7 +26,7 @@ impl watfaq_dns::DnsMessageExchanger for DnsMessageExchanger {
         self.resolver.ipv6() || self.resolver.fake_ip_enabled()
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip_all, level = "trace")]
     async fn exchange(
         &self,
         message: &Message,

@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_udp_hop_packet_rewrite_and_drain() {
+    async fn test_udp_hop_packet_rewrite_and_drain() -> io::Result<()> {
         let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let server_addr = server_sock.local_addr().unwrap();
 
@@ -588,7 +588,7 @@ mod tests {
             UdpHop::new(
                 server_addr,
                 port_gen,
-                Some(Duration::from_millis(300)),
+                Some(Duration::from_secs(10)),
                 None,
                 None,
             )
@@ -597,8 +597,13 @@ mod tests {
 
         let initial_local_addr = hop.local_addr().unwrap();
 
-        // 1. Hop to new socket
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        // 1. Hop to new socket without shrinking the drain window, so heavy
+        //    parallel test load cannot retire `prev_conn` before `poll_recv`
+        //    reads the packet.
+        hop.state
+            .lock()
+            .map_err(|_| io::Error::other("hop state lock poisoned"))?
+            .next_hop_at = Instant::now();
         hop.check_hop();
 
         let new_local_addr = hop.local_addr().unwrap();
@@ -687,6 +692,8 @@ mod tests {
             }
             other => panic!("expected Poll::Ready(Ok(1)), got {:?}", other),
         }
+
+        Ok(())
     }
 
     #[tokio::test]

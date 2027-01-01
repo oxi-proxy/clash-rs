@@ -58,9 +58,15 @@ pub fn maybe_socks_addr(r: &Uri) -> Option<SocksAddr> {
 }
 
 /// Takes the client's stream back from hyper, which may have read ahead.
+/// Returns the raw stream directly when no bytes were prefetched so Linux
+/// `splice()` remains available and `BiLock` splitting is avoided.
 fn into_stream(upgraded: Upgraded) -> Option<AnyStream> {
     let parts = upgraded.downcast::<TokioIo<AnyStream>>().ok()?;
-    let (r, w) = tokio::io::split(parts.io.into_inner());
+    let stream = parts.io.into_inner();
+    if parts.read_buf.is_empty() {
+        return Some(stream);
+    }
+    let (r, w) = tokio::io::split(stream);
     Some(join_prefixed(&parts.read_buf, r, w))
 }
 

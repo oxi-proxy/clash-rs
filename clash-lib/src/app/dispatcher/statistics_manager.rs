@@ -349,6 +349,25 @@ enum TickerState {
     Stopped,
 }
 
+/// Aligns hot atomic counters to separate 64-byte cache lines to avoid
+/// cross-core MESI false sharing between upload and download workers.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+struct TrafficCounters {
+    temp: AtomicU64,
+    total: AtomicU64,
+}
+
+impl TrafficCounters {
+    fn new() -> Self {
+        Self {
+            temp: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
+    }
+}
+
 pub struct Manager {
     events: std::sync::RwLock<Option<crate::app::events::EventPublisher>>,
     proxy_quality: ProxyQualityStats,
@@ -359,12 +378,10 @@ pub struct Manager {
     closed_flows: std::sync::Mutex<ClosedFlows>,
     recent_failures: std::sync::Mutex<VecDeque<FailedConnection>>,
     diagnostic_retention_secs: AtomicU64,
-    upload_temp: AtomicU64,
-    download_temp: AtomicU64,
+    upload: CachePadded<TrafficCounters>,
+    download: CachePadded<TrafficCounters>,
     upload_blip: AtomicU64,
     download_blip: AtomicU64,
-    upload_total: AtomicU64,
-    download_total: AtomicU64,
     /// Bytes accumulated from **closed** connections, keyed by inbound_user.
     /// Drained (and reset) by [`Manager::drain_user_stats`].
     user_period_stats: std::sync::Mutex<HashMap<String, UserTraffic>>,
@@ -552,12 +569,10 @@ impl Manager {
             }),
             recent_failures: Default::default(),
             diagnostic_retention_secs: AtomicU64::new(300),
-            upload_temp: AtomicU64::new(0),
-            download_temp: AtomicU64::new(0),
+            upload: CachePadded(TrafficCounters::new()),
+            download: CachePadded(TrafficCounters::new()),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
-            upload_total: AtomicU64::new(0),
-            download_total: AtomicU64::new(0),
             user_period_stats: Default::default(),
             mem_limit_bytes: AtomicU64::new(limit_bytes),
             mem_limit_mode: AtomicU8::new(mode as u8),
@@ -914,16 +929,24 @@ impl Manager {
     }
 
     pub fn push_uploaded(&self, n: usize) {
-        self.upload_temp
+        self.upload
+            .0
+            .temp
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.upload_total
+        self.upload
+            .0
+            .total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn push_downloaded(&self, n: usize) {
-        self.download_temp
+        self.download
+            .0
+            .temp
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.download_total
+        self.download
+            .0
+            .total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -973,10 +996,14 @@ impl Manager {
 
         Snapshot {
             download_total: self
-                .download_total
+                .download
+                .0
+                .total
                 .load(std::sync::atomic::Ordering::Relaxed),
             upload_total: self
-                .upload_total
+                .upload
+                .0
+                .total
                 .load(std::sync::atomic::Ordering::Relaxed),
             connections,
             memory: self.memory_usage(),
@@ -1035,11 +1062,11 @@ impl Manager {
                 manager.activity_tick.fetch_add(1, Ordering::Relaxed);
             }
             manager.upload_blip.store(
-                manager.upload_temp.swap(0, Ordering::Relaxed),
+                manager.upload.0.temp.swap(0, Ordering::Relaxed),
                 Ordering::Relaxed,
             );
             manager.download_blip.store(
-                manager.download_temp.swap(0, Ordering::Relaxed),
+                manager.download.0.temp.swap(0, Ordering::Relaxed),
                 Ordering::Relaxed,
             );
 

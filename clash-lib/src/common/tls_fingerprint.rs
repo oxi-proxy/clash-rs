@@ -1,6 +1,9 @@
 //! Makes our ClientHello look like a browser's, for `client-fingerprint`.
 
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{Arc, LazyLock, OnceLock},
+};
 
 use rustls::{
     ClientConfig, NamedGroup, RawExtension, SignatureScheme,
@@ -8,7 +11,33 @@ use rustls::{
 };
 use tracing::warn;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+static CHROME_CRYPTO_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+
+static CHROME_HELLO_PROFILE: LazyLock<Arc<ClientHelloProfile>> =
+    LazyLock::new(|| {
+        Arc::new(ClientHelloProfile {
+            grease: true,
+            grease_ech: true,
+            cipher_suites: Some(CHROME_CIPHER_SUITES.to_vec()),
+            signature_schemes: Some(CHROME_SIGNATURE_SCHEMES.to_vec()),
+            extensions: vec![
+                // signed_certificate_timestamp
+                RawExtension::empty(0x0012),
+                // application_settings, for h2
+                RawExtension {
+                    typ: 0x44cd,
+                    payload: b"\x00\x03\x02h2".to_vec(),
+                },
+                // renegotiation_info
+                RawExtension {
+                    typ: 0xff01,
+                    payload: vec![0],
+                },
+            ],
+        })
+    });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClientFingerprint {
     /// Chrome 160.
     Chrome,
@@ -71,6 +100,9 @@ impl ClientFingerprint {
 
     /// The default provider with the browser's key exchange groups.
     pub fn crypto_provider(self) -> io::Result<Arc<CryptoProvider>> {
+        if let Some(cached) = CHROME_CRYPTO_PROVIDER.get() {
+            return Ok(cached.clone());
+        }
         let base = CryptoProvider::get_default()
             .ok_or(super::tls::TlsConfigError::NoCryptoProvider)?;
         let kx_groups = CHROME_NAMED_GROUPS
@@ -80,34 +112,16 @@ impl ClientFingerprint {
             })
             .copied()
             .collect();
-        Ok(Arc::new(CryptoProvider {
+        let provider = Arc::new(CryptoProvider {
             kx_groups,
             ..CryptoProvider::clone(base)
-        }))
+        });
+        Ok(CHROME_CRYPTO_PROVIDER.get_or_init(|| provider).clone())
     }
 
     /// Sets the rest of the ClientHello, and the browser's ALPN.
     pub fn apply(self, config: &mut ClientConfig) {
-        config.client_hello_profile = Arc::new(ClientHelloProfile {
-            grease: true,
-            grease_ech: true,
-            cipher_suites: Some(CHROME_CIPHER_SUITES.to_vec()),
-            signature_schemes: Some(CHROME_SIGNATURE_SCHEMES.to_vec()),
-            extensions: vec![
-                // signed_certificate_timestamp
-                RawExtension::empty(0x0012),
-                // application_settings, for h2
-                RawExtension {
-                    typ: 0x44cd,
-                    payload: b"\x00\x03\x02h2".to_vec(),
-                },
-                // renegotiation_info
-                RawExtension {
-                    typ: 0xff01,
-                    payload: vec![0],
-                },
-            ],
-        });
+        config.client_hello_profile = CHROME_HELLO_PROFILE.clone();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     }
 }

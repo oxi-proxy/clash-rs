@@ -232,7 +232,7 @@ fn abort_in_fin_wait_2_resets_the_peer() {
 #[test]
 fn orphan_facing_a_closed_window_is_aborted() {
     let mut net = Net::established();
-    let big = Bytes::from(vec![0u8; 200_000]);
+    let big = Bytes::from(vec![0u8; WG_TCP_BUFFER_SIZE * 3]);
     net.writer.as_ref().unwrap().try_send(big).unwrap();
     let start = Instant::now();
     net.step_at(start);
@@ -256,7 +256,7 @@ fn orphan_facing_a_closed_window_is_aborted() {
 #[test]
 fn slow_orphan_is_not_aborted() {
     let mut net = Net::established();
-    let big = Bytes::from(vec![0u8; 200_000]);
+    let big = Bytes::from(vec![0u8; WG_TCP_BUFFER_SIZE * 3]);
     net.writer.as_ref().unwrap().try_send(big).unwrap();
     let start = Instant::now();
     net.step_at(start);

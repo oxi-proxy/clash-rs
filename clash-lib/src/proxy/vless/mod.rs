@@ -504,7 +504,8 @@ mod tests {
                     "dest": "127.0.0.1:8444",
                     "serverNames": ["example.org"],
                     "privateKey": "CLheGKiHHrFS7BmMTxgRvQsgD8Zow2wbFUjE384OL1k",
-                    "shortIds": ["0123456789abcdef"]
+                    "shortIds": ["0123456789abcdef"],
+                    "minClientVer": "1.0.0"
                 }
             }
         },

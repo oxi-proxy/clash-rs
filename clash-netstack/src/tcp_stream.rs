@@ -98,14 +98,7 @@ impl tokio::io::AsyncRead for TcpStream {
             }
         }
 
-        buf.initialize_unfilled();
-        let recv_buf = unsafe {
-            std::mem::transmute::<&mut [std::mem::MaybeUninit<u8>], &mut [u8]>(
-                buf.unfilled_mut(),
-            )
-        };
-        let n = read_buf.dequeue_slice(recv_buf);
-        buf.advance(n);
+        let n = read_buf.dequeue_to_read_buf(buf);
 
         self.notify_tcp_socket_ready();
         trace!("TcpStream::poll_read: (proxy)read {n} bytes from recv buffer");
