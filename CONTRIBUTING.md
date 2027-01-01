@@ -40,3 +40,10 @@ We may close PRs that nobody has read, tested, or properly disclosed. The coding
 ```
 CLASH_DOCKER_TEST=1 cargo test --workspace -F "plus"
 ```
+
+For 32-bit Windows MSVC and soft-float ARMv7 Linux (`gnueabi`), build and test without Naive because Cronet has no compatible static archive.
+
+```bash
+cargo build --workspace -F standard,onion,plugin
+cargo test --workspace -F standard,onion,plugin
+```
