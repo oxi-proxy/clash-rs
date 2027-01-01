@@ -1,0 +1,203 @@
+name: Policy
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: Check documentation links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --offline
+            --include-fragments
+            --root-dir "${{ github.workspace }}"
+            --no-progress
+            AGENTS.md
+            CONTRIBUTING.md
+            .github/PULL_REQUEST_TEMPLATE.md
+          fail: true
+
+  ai-disclosure:
+    name: Validate AI disclosure policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check commit trailers and PR header
+        uses: actions/github-script@v9
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        with:
+          script: |
+            const { execFileSync } = require('child_process');
+
+            const BARE_FAMILIES = new Set([
+              'ai', 'anthropic', 'claude', 'deepseek',
+              'gemini', 'google', 'gpt', 'llm', 'openai',
+            ]);
+            const MODEL_RE = /^[a-z0-9]+(?:[.-][a-z0-9]+)+$/;
+            const HARNESS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+            const TOOL_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+            const AI_COAUTHOR_RE = /(?:<\s*(?:(?:noreply|claude)@anthropic\.com|(?:noreply|codex)@openai\.com|copilot@github\.com|(?:\d+\+)?(?:copilot|claude|codex|gemini-code-assist|deepseek|coderabbit|antigravity)(?:\[bot\])?@users\.noreply\.github\.com)\s*>|^\s*(?:github\s+copilot|copilot\s*<[^>]*noreply@github\.com>|claude\s+(?:code|opus|sonnet|haiku)\b|openai\s+codex|gemini\s+code\s+assist|deepseek\s+(?:coder|r\d|v\d)\b|(?:copilot|claude|codex|gemini-code-assist|antigravity)\[bot\]))/i;
+
+            const errors = [];
+            function validateModel(where, model) {
+              if (!model) return errors.push(`${where}: model version is empty`);
+              if (model.includes('<') || model.includes('>'))
+                return errors.push(`${where}: placeholder model version '${model}' must be replaced`);
+              if (model.includes('/'))
+                return errors.push(`${where}: model version '${model}' must not include a provider prefix`);
+              if (BARE_FAMILIES.has(model.toLowerCase()))
+                return errors.push(`${where}: model version '${model}' must not be a bare model family name`);
+              if (!MODEL_RE.test(model) || !model.includes('-'))
+                return errors.push(`${where}: model version '${model}' must be a lowercase hyphenated identifier`);
+            }
+
+            // 1. Validate PR body AI-disclosure header (empty/exempt PR bodies are allowed).
+            const nonEmpty = (process.env.PR_BODY || '')
+              .split(/\r?\n/)
+              .map((line, i) => [i + 1, line])
+              .filter(([, line]) => line.trim().length > 0);
+            if (nonEmpty.length > 0) {
+              const [firstLineNo, firstLine] = nonEmpty[0];
+              for (const [lineNo, line] of nonEmpty.slice(1)) {
+                if (line.startsWith('AI-disclosure:')) {
+                  errors.push(`PR:${lineNo}: AI-disclosure must be the first non-empty line`);
+                }
+              }
+              if (firstLine.startsWith('AI-disclosure:')) {
+                const entries = firstLine.slice('AI-disclosure:'.length).split(',').map((s) => s.trim()).filter(Boolean);
+                if (entries.length === 0) errors.push(`PR:${firstLineNo}: empty AI-disclosure header`);
+                for (const entry of entries) {
+                  const parts = entry.split('/');
+                  if (parts.length !== 2) {
+                    errors.push(`PR:${firstLineNo}: entry '${entry}' must use '<harness>/<model-version>'`);
+                    continue;
+                  }
+                  const [harness, model] = parts;
+                  if (harness.includes('<') || harness.includes('>') || !HARNESS_RE.test(harness)) {
+                    errors.push(`PR:${firstLineNo}: invalid harness name '${harness}'`);
+                  }
+                  validateModel(`PR:${firstLineNo}`, model);
+                }
+              }
+            }
+
+            // 2. Validate commit trailers in HEAD^1..HEAD^2 using `git interpret-trailers --parse`.
+            const shas = execFileSync('git', ['rev-list', 'HEAD^1..HEAD^2'], { encoding: 'utf8' })
+              .split('\n').filter(Boolean);
+            for (const sha of shas) {
+              const short = sha.slice(0, 8);
+              const msg = execFileSync('git', ['show', '-s', '--format=%B', sha], { encoding: 'utf8' });
+              const rawTrailers = execFileSync('git', ['interpret-trailers', '--parse'], { input: msg, encoding: 'utf8' });
+              const trailers = rawTrailers.split('\n').filter(Boolean).map((line) => {
+                const idx = line.indexOf(':');
+                return idx === -1 ? null : [line.slice(0, idx).trim(), line.slice(idx + 1).trim()];
+              }).filter(Boolean);
+
+              const signedIdx = [];
+              const assistedIdx = [];
+              const aiCoauthorIdx = [];
+              trailers.forEach(([key, val], i) => {
+                const k = key.toLowerCase();
+                if (k === 'signed-off-by') signedIdx.push(i);
+                else if (k === 'co-authored-by' && AI_COAUTHOR_RE.test(val)) aiCoauthorIdx.push(i);
+                else if (k === 'assisted-by') {
+                  assistedIdx.push(i);
+                  const tokens = val.split(/\s+/).filter(Boolean);
+                  if (tokens.length === 0) {
+                    errors.push(`${short}: empty Assisted-by trailer`);
+                    return;
+                  }
+                  const colon = tokens[0].indexOf(':');
+                  if (colon === -1) {
+                    errors.push(`${short}: Assisted-by must start with '<harness>:<model-version>'`);
+                    return;
+                  }
+                  const harness = tokens[0].slice(0, colon);
+                  const model = tokens[0].slice(colon + 1);
+                  if (!HARNESS_RE.test(harness)) errors.push(`${short}: invalid harness '${harness}'`);
+                  validateModel(short, model);
+                  for (const tool of tokens.slice(1)) {
+                    if (!TOOL_RE.test(tool)) errors.push(`${short}: invalid tool token '${tool}'`);
+                  }
+                }
+              });
+
+              const lastSigned = signedIdx.length ? Math.max(...signedIdx) : -1;
+              if (assistedIdx.some((i) => i < lastSigned)) {
+                errors.push(`${short}: Assisted-by trailer must appear after Signed-off-by`);
+              }
+              if (aiCoauthorIdx.length > 0 && assistedIdx.length === 0) {
+                errors.push(`${short}: AI Co-authored-by does not satisfy the Assisted-by trailer requirement`);
+              }
+            }
+
+            if (errors.length > 0) {
+              for (const err of errors) core.error(err);
+              core.setFailed(`AI disclosure policy check failed (${errors.length} finding(s))`);
+            }
+
+  no-unwrap:
+    name: Reject newly added unwrap/expect
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check if Rust files changed
+        id: rust-changes
+        run: |
+          if git diff --quiet HEAD^1 -- '*.rs'; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.rust-changes.outputs.changed == 'true'
+        with:
+          toolchain: "1.101.0"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.rust-changes.outputs.changed == 'true'
+
+      - uses: reviewdog/action-setup@v1
+        if: steps.rust-changes.outputs.changed == 'true'
+
+      - name: Run clippy unwrap/expect check on added lines
+        if: steps.rust-changes.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --no-deps --message-format=short -F plus -- \
+            --cap-lints=warn -A clippy::all -W clippy::unwrap_used -W clippy::expect_used 2>&1 \
+            | reviewdog \
+                -efm="%f:%l:%c: %t%*[^:]: %m" \
+                -diff="git diff --no-color --no-ext-diff --no-textconv HEAD^1" \
+                -filter-mode=added \
+                -fail-level=any \
+                -reporter=local \
+                -name="no-unwrap"

@@ -44,6 +44,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docker_test)', 'cfg(tokio_
 [workspace.lints.clippy]
 redundant_clone = "deny"
 needless_collect = "deny"
+dbg_macro = "deny"
+todo = "deny"
+fn_params_excessive_bools = "deny"
 
 [patch.crates-io]
 rustls = { git = "https://github.com/oxi-proxy/rustls.git", branch = "watfaq/0.23.46" }
