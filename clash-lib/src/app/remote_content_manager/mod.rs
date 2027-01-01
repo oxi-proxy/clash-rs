@@ -2,8 +2,10 @@ use super::dns::ThreadSafeDNSResolver;
 use crate::{
     app::net::OutboundInterface,
     common::{
-        singleflight::SingleFlight, socket_mark::SocketMark,
-        timed_future::TimedFuture, utils::serialize_duration,
+        singleflight::SingleFlight,
+        socket_mark::SocketMark,
+        timed_future::TimedFuture,
+        utils::{LockResultExt, serialize_duration},
     },
     proxy::{AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType},
     session::Session,
@@ -19,7 +21,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -181,13 +183,11 @@ struct ProxyStates(HashMap<usize, (Weak<dyn OutboundHandler>, SharedProxyState)>
 impl ProxyStates {
     fn get(&self, proxy: &AnyOutboundHandler) -> Option<MutexGuard<'_, ProxyState>> {
         let (_, state) = self.0.get(&handler_id(proxy))?;
-        Some(state.lock().unwrap_or_else(PoisonError::into_inner))
+        Some(state.lock().ignore_poison())
     }
 
     fn entry(&mut self, proxy: &AnyOutboundHandler) -> MutexGuard<'_, ProxyState> {
-        self.shared(proxy)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.shared(proxy).lock().ignore_poison()
     }
 
     fn shared(&mut self, proxy: &AnyOutboundHandler) -> &mut SharedProxyState {
@@ -726,11 +726,8 @@ impl ProxyHealth {
         let _permit = semaphore.acquire().await.ok(); // Never closed.
         let timeout = timeout.unwrap_or(DEFAULT_URL_TEST_TIMEOUT);
         let key = (handler_id(&outbound), url.to_owned(), timeout);
-        if let Some((at, _, result)) = self
-            .finished_url_tests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
+        if let Some((at, _, result)) =
+            self.finished_url_tests.lock().ignore_poison().get(&key)
             && (*at > queued || at.elapsed() < max_age)
         {
             return result.clone();
@@ -747,10 +744,7 @@ impl ProxyHealth {
                     entry.consecutive_failures =
                         entry.consecutive_failures.saturating_add(1);
                 }
-                let mut finished = self
-                    .finished_url_tests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut finished = self.finished_url_tests.lock().ignore_poison();
                 finished.retain(|_, (at, proxy, _)| {
                     proxy.strong_count() > 0 && at.elapsed() < URL_TEST_RETENTION
                 });

@@ -5,6 +5,7 @@
 use crate::proxy::tun;
 use crate::{
     app::{dispatcher::Dispatcher, dns, logging},
+    common::utils::LockResultExt,
     config::{InternalConfig, def},
     runner::Runner,
 };
@@ -260,9 +261,7 @@ pub fn start_scaffold_with_overrides(
 
     let shutdown_token = tokio_util::sync::CancellationToken::new();
     {
-        let mut token_guard = SHUTDOWN_TOKEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut token_guard = SHUTDOWN_TOKEN.lock().ignore_poison();
         token_guard.push(shutdown_token.clone());
     }
     let result = rt.block_on(async {
@@ -351,9 +350,7 @@ static SHUTDOWN_TOKEN: std::sync::Mutex<Vec<tokio_util::sync::CancellationToken>
     std::sync::Mutex::new(Vec::new());
 
 pub fn shutdown() -> bool {
-    let mut token_guard = SHUTDOWN_TOKEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut token_guard = SHUTDOWN_TOKEN.lock().ignore_poison();
     if !token_guard.is_empty() {
         for token in token_guard.drain(..) {
             token.cancel();
@@ -441,10 +438,7 @@ pub async fn start(
     // Keep reloads queued until the initial activation finishes. If some API
     // servers failed to start, the next reload tries again.
     let mut controller_incomplete = {
-        let components = shared_components
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let components = shared_components.read().ignore_poison().clone();
         !start_controller_and_activate(&api_runner, &components)
             .await?
             .is_empty()
@@ -471,10 +465,8 @@ pub async fn start(
             let (config, done) = match command {
                 ConfigCommand::Reload(config, done) => (*config, done),
                 ConfigCommand::UpdateGeo(done) => {
-                    let components = shared_components
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
+                    let components =
+                        shared_components.read().ignore_poison().clone();
                     // May download for a while: do not hold up shutting down.
                     tokio::select! {
                         biased;
@@ -499,10 +491,7 @@ pub async fn start(
             overrides.apply(&mut config);
             let new_controller_cfg = config.general.controller.clone();
 
-            let old_components = shared_components
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let old_components = shared_components.read().ignore_poison().clone();
             let new_components = match prepare_reload(
                 &old_components,
                 cwd_clone.clone(),
@@ -533,10 +522,7 @@ pub async fn start(
                 api_runner.shutdown();
                 api_runner.join().await;
             }
-            *shared_components
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                new_components.clone();
+            *shared_components.write().ignore_poison() = new_components.clone();
             new_components
                 .statistics_manager
                 .set_event_publisher(new_components.events.clone());
@@ -603,10 +589,7 @@ pub async fn start(
     // once it sees the shutdown, then the components in use are stopped.
     let mut stop = Box::pin(async move {
         let _ = reload_task.await;
-        let components = final_components
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let components = final_components.read().ignore_poison().clone();
         #[cfg(feature = "tun")]
         components.tun_runner.stop().await;
         components.stop_listeners().await;

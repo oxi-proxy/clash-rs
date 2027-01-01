@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     app::router::rules::geodata::{DomainGroupMatcher, SuccinctMatcherGroup},
+    common::utils::LockResultExt,
     config::internal::config::General,
 };
 use std::{
@@ -209,7 +210,7 @@ impl GeoDatabases {
     pub fn mmdb(&self, kind: Database) -> Option<MmdbLookup> {
         self.live
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_poison()
             .mmdb
             .contains_key(&kind)
             .then(|| {
@@ -223,7 +224,7 @@ impl GeoDatabases {
     pub fn sites(&self) -> Option<GeoDataLookup> {
         self.live
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_poison()
             .sites
             .as_ref()
             .map(|_| Arc::new(LiveSites(self.live.clone())) as GeoDataLookup)
@@ -232,10 +233,7 @@ impl GeoDatabases {
     /// Frees the decoded GeoSite database and keeps the compiled groups. Only
     /// call this when no more groups will be compiled.
     pub fn release_sites(&self) {
-        self.live
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sites = None;
+        self.live.write().ignore_poison().sites = None;
     }
 
     pub fn is_configured(&self) -> bool {
@@ -276,18 +274,12 @@ impl GeoDatabases {
             }
             // Build the active rule groups while lookups can still read the old
             // snapshot.
-            next.compile_active_groups(
-                &live
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )?;
+            next.compile_active_groups(&live.read().ignore_poison())?;
             let backups = files
                 .iter()
                 .map(StagedFile::backup)
                 .collect::<io::Result<Vec<_>>>()?;
-            let mut current = live
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut current = live.write().ignore_poison();
             // A rule provider can register another selector during staging.
             next.compile_active_groups(&current)?;
             persist_batch(files, backups)?;
@@ -371,19 +363,11 @@ struct LiveMmdb {
 
 impl MmdbLookupTrait for LiveMmdb {
     fn lookup_country(&self, ip: IpAddr) -> io::Result<MmdbLookupCountry> {
-        self.live
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mmdb[&self.kind]
-            .lookup_country(ip)
+        self.live.read().ignore_poison().mmdb[&self.kind].lookup_country(ip)
     }
 
     fn lookup_asn(&self, ip: IpAddr) -> io::Result<MmdbLookupAsn> {
-        self.live
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mmdb[&self.kind]
-            .lookup_asn(ip)
+        self.live.read().ignore_poison().mmdb[&self.kind].lookup_asn(ip)
     }
 }
 
@@ -391,10 +375,7 @@ struct LiveSites(Shared);
 
 impl GeoDataLookupTrait for LiveSites {
     fn matcher(&self, code: &str) -> crate::Result<Box<dyn DomainGroupMatcher>> {
-        let mut snapshot = self
-            .0
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snapshot = self.0.write().ignore_poison();
         let key = if let Some((key, _)) = snapshot.groups.get_key_value(code) {
             key.clone()
         } else {
@@ -422,11 +403,7 @@ struct LiveGroup {
 
 impl DomainGroupMatcher for LiveGroup {
     fn apply(&self, domain: &str) -> bool {
-        self.live
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .groups[&self.key]
-            .apply(domain)
+        self.live.read().ignore_poison().groups[&self.key].apply(domain)
     }
 }
 

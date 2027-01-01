@@ -15,9 +15,12 @@ use tokio_tungstenite::{
     client_async_with_config, tungstenite::protocol::WebSocketConfig,
 };
 
-use crate::proxy::{
-    AnyStream,
-    transport::{handshake_deadline, http_status_error},
+use crate::{
+    common::utils::LockResultExt,
+    proxy::{
+        AnyStream,
+        transport::{handshake_deadline, http_status_error},
+    },
 };
 
 use super::websocket::{WebsocketConn, ws_io_error};
@@ -64,9 +67,7 @@ const FLUSH: usize = 2;
 
 impl Parked {
     fn park(&self, side: usize, waker: &Waker) {
-        let mut slot = self.0[side]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.0[side].lock().ignore_poison();
         match &*slot {
             Some(w) if w.will_wake(waker) => {}
             _ => *slot = Some(waker.clone()),
@@ -77,10 +78,7 @@ impl Parked {
         for slot in &self.0 {
             // Release the lock before waking: a waker that polls inline
             // would otherwise re-enter `park` on the same slot.
-            let w = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let w = slot.lock().ignore_poison().take();
             if let Some(w) = w {
                 w.wake();
             }

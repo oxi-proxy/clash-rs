@@ -18,7 +18,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
-use crate::app::api::middlewares::auth::constant_time_eq;
+use crate::{
+    app::api::middlewares::auth::constant_time_eq, common::utils::LockResultExt,
+};
 
 use super::{
     McpShared,
@@ -114,19 +116,13 @@ const BAD_SECRET_WINDOW: Duration = Duration::from_secs(60);
 
 impl Pending {
     fn secret_locked(&self) -> bool {
-        let mut bad = self
-            .bad_secrets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bad = self.bad_secrets.lock().ignore_poison();
         bad.retain(|t| t.elapsed() < BAD_SECRET_WINDOW);
         bad.len() >= MAX_BAD_SECRETS
     }
 
     fn record_bad_secret(&self) {
-        self.bad_secrets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Instant::now());
+        self.bad_secrets.lock().ignore_poison().push(Instant::now());
     }
 }
 
@@ -135,11 +131,11 @@ impl Pending {
         let now = Instant::now();
         self.requests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_poison()
             .retain(|_, r| r.expires > now);
         self.codes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ignore_poison()
             .retain(|_, c| c.expires > now);
     }
 }
@@ -391,11 +387,7 @@ pub async fn authorize_get(
         admin_requested,
         shared.secret.is_some(),
     );
-    let mut requests = shared
-        .pending
-        .requests
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut requests = shared.pending.requests.lock().ignore_poison();
     if requests.len() >= MAX_PENDING {
         return error_page("too many pending authorization requests, try later");
     }
@@ -442,7 +434,7 @@ pub async fn authorize_post(
         .pending
         .requests
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ignore_poison()
         .contains_key(&f.request_id)
     {
         return error_page("authorization request expired, start again");
@@ -473,7 +465,7 @@ pub async fn authorize_post(
         .pending
         .requests
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ignore_poison()
         .remove(&f.request_id)
     else {
         return error_page("authorization request expired, start again");
@@ -494,22 +486,17 @@ pub async fn authorize_post(
             if req.admin_requested && f.admin.is_some() {
                 scope = format!("{scope} {SCOPE_ADMIN}");
             }
-            shared
-                .pending
-                .codes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    code.clone(),
-                    AuthCode {
-                        client: req.client,
-                        redirect_uri: req.redirect_uri.clone(),
-                        code_challenge: req.code_challenge,
-                        scope,
-                        resource: req.resource,
-                        expires: Instant::now() + CODE_TTL,
-                    },
-                );
+            shared.pending.codes.lock().ignore_poison().insert(
+                code.clone(),
+                AuthCode {
+                    client: req.client,
+                    redirect_uri: req.redirect_uri.clone(),
+                    code_challenge: req.code_challenge,
+                    scope,
+                    resource: req.resource,
+                    expires: Instant::now() + CODE_TTL,
+                },
+            );
             qp.append_pair("code", &code);
         } else {
             qp.append_pair("error", "access_denied");
@@ -554,12 +541,7 @@ pub async fn token(
     let (gid, grant, aud) = match f.grant_type.as_str() {
         "authorization_code" => {
             let Some(code) = f.code.and_then(|c| {
-                shared
-                    .pending
-                    .codes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&c)
+                shared.pending.codes.lock().ignore_poison().remove(&c)
             }) else {
                 return token_error("invalid_grant");
             };
@@ -652,10 +634,7 @@ async fn fetch_client(
     let host = url.host_str().unwrap_or_default().to_owned();
 
     let (resolver, outbounds, dispatcher) = {
-        let c = shared
-            .components
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let c = shared.components.read().ignore_poison();
         (
             c.dns_resolver.clone(),
             c.outbound_manager.clone(),

@@ -29,6 +29,7 @@ use crate::{
         api::handlers::flows::build_flow_records,
         dispatcher::{DialFailure, Dispatcher},
     },
+    common::utils::LockResultExt,
     config::{
         def::RunMode,
         internal::{
@@ -411,10 +412,7 @@ impl ClashMcp {
     }
 
     fn comps(&self) -> Arc<RuntimeComponents> {
-        self.components
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.components.read().ignore_poison().clone()
     }
 
     #[tool(
@@ -1338,17 +1336,11 @@ fn egress_of_handler(
 ) -> futures::future::BoxFuture<'static, audit::Egress> {
     Box::pin(async move {
         let name = h.name().to_owned();
-        if let Some(e) = memo
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&name)
-        {
+        if let Some(e) = memo.lock().ignore_poison().get(&name) {
             return *e;
         }
         let e = egress_uncached(h, depth, memo.clone()).await;
-        memo.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name, e);
+        memo.lock().ignore_poison().insert(name, e);
         e
     })
 }

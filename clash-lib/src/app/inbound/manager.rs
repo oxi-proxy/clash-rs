@@ -12,7 +12,7 @@ use crate::{
             file_vehicle, http_vehicle, inbound_provider::InboundSetProvider,
         },
     },
-    common::auth::ThreadSafeAuthenticator,
+    common::{auth::ThreadSafeAuthenticator, utils::LockResultExt},
     config::internal::{
         config::BindAddress,
         listener::{
@@ -240,10 +240,7 @@ let v = match http_vehicle::Vehicle::new(
                 return Vec::new();
             }
             let stopped = {
-                let mut stopping = self
-                    .stopping
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut stopping = self.stopping.lock().ignore_poison();
                 stopping.retain(|(_, task)| task.is_running());
                 stopping.is_empty()
             };
@@ -274,12 +271,7 @@ let v = match http_vehicle::Vehicle::new(
                 tasks.extend(entry.task.take().map(|task| (opts.clone(), task)));
             }
         }
-        tasks.append(
-            &mut self
-                .stopping
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        tasks.append(&mut self.stopping.lock().ignore_poison());
         // Side by side: some wait for their connections to end.
         futures::future::join_all(tasks.into_iter().map(async |(opts, task)| {
             info!("shutting down inbound {}", opts.common_opts().name);
@@ -326,7 +318,7 @@ let v = match http_vehicle::Vehicle::new(
         out.extend(
             self.stopping
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ignore_poison()
                 .iter()
                 .filter(|(_, task)| task.is_running())
                 .map(|(o, _)| o.clone()),
@@ -397,10 +389,7 @@ let v = match http_vehicle::Vehicle::new(
     /// stopped, and `start` starts them again.
     async fn update_static(&self, mut f: impl FnMut(&mut InboundOpts) -> bool) {
         let mut guard = self.static_listeners.write().await;
-        let mut stopping = self
-            .stopping
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stopping = self.stopping.lock().ignore_poison();
         for (mut opts, mut entry) in std::mem::take(&mut *guard) {
             let before = opts.clone();
             if f(&mut opts)

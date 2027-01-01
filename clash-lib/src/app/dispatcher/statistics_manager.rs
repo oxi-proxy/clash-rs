@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, OnceLock, PoisonError, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -24,7 +24,7 @@ use super::proxy_quality::{
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::FailureReason,
+    common::{errors::FailureReason, utils::LockResultExt},
     session::{
         ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyName, Session,
         SessionMetadata,
@@ -478,7 +478,7 @@ fn failure_category(stage: ConnectStageName) -> FailureCategory {
 impl Manager {
     pub fn set_event_publisher(&self, events: crate::app::events::EventPublisher) {
         self.proxy_quality.start_run(events.run_id());
-        *self.events.write().unwrap_or_else(PoisonError::into_inner) = Some(events);
+        *self.events.write().ignore_poison() = Some(events);
     }
 
     pub(crate) fn proxy_quality(&self) -> &ProxyQualityStats {
@@ -505,9 +505,7 @@ impl Manager {
     }
 
     fn lock_connections(&self) -> std::sync::MutexGuard<'_, ConnectionMap> {
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.connections.lock().ignore_poison()
     }
 
     /// Traffic of open connections in `run`, for `only` if given.
@@ -542,12 +540,7 @@ impl Manager {
         severity: crate::app::events::EventSeverity,
         data: serde_json::Value,
     ) {
-        if let Some(events) = self
-            .events
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+        if let Some(events) = self.events.read().ignore_poison().as_ref() {
             events.publish(event_type, severity, "statistics", data);
         }
     }
@@ -616,10 +609,7 @@ impl Manager {
         diagnostic_retention_secs: Option<u64>,
     ) {
         *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
-        let mut closed_flows = self
-            .closed_flows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed_flows = self.closed_flows.lock().ignore_poison();
         closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
         let retention_secs = diagnostic_retention_secs.unwrap_or(300);
         self.diagnostic_retention_secs
@@ -667,10 +657,7 @@ impl Manager {
             connect_ms,
             true,
         );
-        let mut connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut connections = self.lock_connections();
         info.touch(self);
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
@@ -682,10 +669,7 @@ impl Manager {
         // Called in Drop, maybe while unwinding: recover poisoned locks. Hold
         // both locks across the handoff so ID lookup sees the connection in
         // either the active or closed collection.
-        let mut closed_flows = self
-            .closed_flows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut closed_flows = self.closed_flows.lock().ignore_poison();
         let mut connections = self.lock_connections();
         let Some((info, _)) = connections.remove(&id) else {
             return;
@@ -703,10 +687,7 @@ impl Manager {
         if let Some(user) = &info.session_holder.inbound_user
             && (upload > 0 || download > 0)
         {
-            let mut stats = self
-                .user_period_stats
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut stats = self.user_period_stats.lock().ignore_poison();
             let entry = stats.entry(user.clone()).or_default();
             entry.upload += upload;
             entry.download += download;
@@ -723,19 +704,13 @@ impl Manager {
     /// Unlike `snapshot()`, this preserves the full `session_holder` so
     /// callers can access destination, source, and network fields directly.
     pub fn active_connections_snapshot(&self) -> Vec<Arc<TrackerInfo>> {
-        let conns = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.lock_connections();
         conns.values().map(|(info, _)| info.clone()).collect()
     }
 
     /// Return a snapshot of recently closed connections.
     pub fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
-        let mut closed_flows = self
-            .closed_flows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut closed_flows = self.closed_flows.lock().ignore_poison();
         closed_flows.trim();
         closed_flows.ring.iter().cloned().collect()
     }
@@ -763,10 +738,7 @@ impl Manager {
             ConnectStageOutcome::Failure,
             Some(error),
         );
-        let mut failures = self
-            .recent_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut failures = self.recent_failures.lock().ignore_poison();
         let cutoff = diagnostic_cutoff(
             self.diagnostic_retention_secs.load(Ordering::Relaxed),
         );
@@ -799,10 +771,7 @@ impl Manager {
         let cutoff = diagnostic_cutoff(
             self.diagnostic_retention_secs.load(Ordering::Relaxed),
         );
-        let mut failures = self
-            .recent_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut failures = self.recent_failures.lock().ignore_poison();
         failures.retain(|entry| entry.recorded_at >= cutoff);
         failures.iter().cloned().collect()
     }
@@ -812,9 +781,7 @@ impl Manager {
         id: uuid::Uuid,
     ) -> Option<ConnectionDiagnosticDetail> {
         if let Some(info) = self
-            .connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .lock_connections()
             .get(&id)
             .map(|(info, _)| info.clone())
         {
@@ -833,7 +800,7 @@ impl Manager {
         let closed = self
             .closed_flows
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .ignore_poison()
             .ring
             .iter()
             .find(|flow| flow.uuid == id && flow.closed_at >= cutoff)
@@ -854,7 +821,7 @@ impl Manager {
 
         self.recent_failures
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .ignore_poison()
             .iter()
             .find(|failure| failure.id == id && failure.recorded_at >= cutoff)
             .map(|failure| ConnectionDiagnosticDetail {
@@ -873,20 +840,14 @@ impl Manager {
     pub fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
         // Drain the closed-connection accumulator.
         let mut result: HashMap<String, UserTraffic> = {
-            let mut stats = self
-                .user_period_stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stats = self.user_period_stats.lock().ignore_poison();
             std::mem::take(&mut *stats)
         };
 
         // Include bytes from still-active connections by atomically swapping
         // their user counters to 0. upload_total/download_total are untouched
         // so /connections keeps seeing the correct cumulative values.
-        let connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let connections = self.lock_connections();
         for (info, _) in connections.values() {
             if let Some(ref user) = info.session_holder.inbound_user {
                 let upload = info.user_upload.swap(0, Ordering::AcqRel);
@@ -905,9 +866,7 @@ impl Manager {
     pub fn close(&self, id: uuid::Uuid) {
         // Sent after unlocking: the woken connection locks this in `untrack`.
         let close_notify = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_connections()
             .get_mut(&id)
             .and_then(|(_, close_notify)| close_notify.take());
         if let Some(close_notify) = close_notify {
@@ -917,9 +876,7 @@ impl Manager {
 
     pub fn close_all(&self) {
         let close_notifies: Vec<_> = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_connections()
             .values_mut()
             .filter_map(|(_, close_notify)| close_notify.take())
             .collect();
@@ -968,10 +925,7 @@ impl Manager {
         recent_closed.drain(..keep_from);
         let mut connections = vec![];
         let infos: Vec<_> = {
-            let conns = self
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let conns = self.lock_connections();
             conns.values().map(|(info, _)| info.clone()).collect()
         };
         for t in infos {
@@ -1107,7 +1061,7 @@ mod tests {
         let proxy = ProxyName::from("p");
         sess.attempted_proxies
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .ignore_poison()
             .push((proxy.clone(), crate::proxy::OutboundType::Shadowsocks));
         mgr.proxy_quality().start_run("new");
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
@@ -1422,12 +1376,7 @@ mod tests {
         mgr.untrack(uuid);
         assert_eq!(mgr.snapshot().recent_closed.len(), 1);
 
-        for flow in &mut mgr
-            .closed_flows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ring
-        {
+        for flow in &mut mgr.closed_flows.lock().ignore_poison().ring {
             flow.closed_at -= chrono::Duration::seconds(301);
         }
         assert!(mgr.snapshot().recent_closed.is_empty());
