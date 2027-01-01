@@ -72,7 +72,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: LICENSE
@@ -116,7 +116,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@e6adb5658af3a7bf9df4d323a1de4e92ce600ee3 # main
+    uses: rust-proxy/workflows/.github/workflows/release-publish.yml@a0ffa46e298e8871be337d22d01090faf515f228 # main
     with:
       cliff-config: '.github/cliff.toml'
       create-latest-on-push: true
