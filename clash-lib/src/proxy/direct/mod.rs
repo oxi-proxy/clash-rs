@@ -193,7 +193,12 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<ConnectedDatagram> {
-        let Connected { io: d, chain, .. } = connector
+        let Connected {
+            io,
+            chain,
+            real_sources,
+            ..
+        } = connector
             .connect_datagram(
                 resolver,
                 sess.destination.clone(),
@@ -201,7 +206,10 @@ impl OutboundHandler for Handler {
                 sess.so_mark,
             )
             .await?;
-        Ok(Connected::via(d, self, chain))
+        Ok(Connected {
+            real_sources,
+            ..Connected::via(io, self, chain)
+        })
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -216,7 +224,7 @@ mod tests {
     use super::*;
     use crate::{
         app::dns::{DnsError, MockClashResolver},
-        proxy::datagram::UdpPacket,
+        proxy::{datagram::UdpPacket, utils::ProxyConnector},
         session::{Network, Session, SocksAddr, Type},
     };
     use futures::SinkExt;
@@ -297,6 +305,22 @@ mod tests {
     fn make_resolver() -> ThreadSafeDNSResolver {
         // IP destinations never touch the resolver; an empty mock is enough.
         Arc::new(MockClashResolver::new())
+    }
+
+    #[tokio::test]
+    async fn direct_hops_of_a_relay_keep_real_sources() -> anyhow::Result<()> {
+        let sess = Session {
+            network: Network::Udp,
+            destination: SocksAddr::Ip(([127, 0, 0, 1], 53).into()),
+            ..Default::default()
+        };
+        let first = Arc::new(Handler::new("first"));
+        let connector = ProxyConnector::new(first, None, &sess);
+        let connected = Handler::new("last")
+            .connect_datagram_with_connector(&sess, make_resolver(), &connector)
+            .await?;
+        assert!(connected.real_sources);
+        Ok(())
     }
 
     /// Full round-trip through Handler::connect_datagram →
