@@ -204,7 +204,7 @@ jobs:
                 | .message as $msg | .spans[] | select(.is_primary and .expansion == null)
                 | select(.text[-1]
                     | .text[.highlight_start-1:.highlight_end-1]
-                    | test("\\b(unwrap|expect)(_err)?$"))
+                    | test("\\b(unwrap|expect)(_err)?(\\s*::\\s*<\\s*>)?$"))
                 | "\(.file_name):\(.line_end): warning: \($msg)"
               ' \
             | sort -u \
