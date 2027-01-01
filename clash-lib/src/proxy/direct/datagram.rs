@@ -13,7 +13,7 @@ use crate::{
 use futures::{StreamExt, stream::FuturesUnordered, task::AtomicWaker};
 use hashlink::LinkedHashMap;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::Future,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
@@ -39,8 +39,9 @@ const MAX_WAITING_PER_NAME: usize = 32;
 
 /// Sockets one client may have for names that share a server.
 const MAX_SOCKETS: usize = 16;
-/// STUN requests to a shared server that may await a response.
+/// Binding requests to a shared server that may await a response.
 const MAX_STUN_REQUESTS: usize = 64;
+const STUN_BINDING_REQUEST: [u8; 2] = [0, 1];
 
 /// A spawned lookup of a name. `Sync`, as the datagram has to be.
 type Lookup =
@@ -111,7 +112,8 @@ struct SocketOptions {
 /// Every destination shares the first socket, so that peers see one source
 /// port. A reply only has the address of its server, so two fake IPs whose
 /// names are on one server can't share it: the later name gets another socket.
-/// STUN has to see the port of the first one, and is told apart by transaction.
+/// A STUN Binding request asks for the port of the first one, so it stays there
+/// and its reply is told apart by transaction.
 ///
 /// Packets that wait for DNS are sent while receiving, so the stream has to be
 /// polled.
@@ -121,11 +123,8 @@ pub(crate) struct DirectUdpIo {
     options: Option<SocketOptions>,
     /// The socket to receive from first, so that none starves.
     next_recv: usize,
-    /// Transactions with a server that another name uses.
+    /// Binding requests to a server that another name uses.
     stun_requests: LinkedHashMap<[u8; 12], SocksAddr>,
-    /// Names that got STUN. All their packets stay on the first socket, as TURN
-    /// needs.
-    stun_names: HashSet<SocksAddr>,
     resolver: ThreadSafeDNSResolver,
     diagnostics: ConnectDiagnostics,
     /// The socket is AF_INET6 (dual-stack): IPv4 destinations need mapping.
@@ -174,7 +173,6 @@ impl DirectUdpIo {
             options,
             next_recv: 0,
             stun_requests: LinkedHashMap::new(),
-            stun_names: HashSet::new(),
             resolver,
             diagnostics,
             is_ipv6,
@@ -390,10 +388,9 @@ impl DirectUdpIo {
                 .logical(dst, now)
                 .is_none_or(|other| other == name || !other.is_domain())
         };
-        if let Some(transaction) = stun_transaction(&pkt.data) {
-            if self.stun_names.len() < MAX_NAMES_PER_SERVER {
-                self.stun_names.insert(name.clone());
-            }
+        if pkt.data.starts_with(&STUN_BINDING_REQUEST)
+            && let Some(transaction) = stun_transaction(&pkt.data)
+        {
             let is_free = is_free(&self.sockets[0]);
             if !is_free {
                 self.stun_requests.insert(transaction, name.clone());
@@ -403,9 +400,7 @@ impl DirectUdpIo {
             }
             return (0, is_free);
         }
-        if self.sockets.len() == 1 && is_free(&self.sockets[0])
-            || self.stun_names.contains(name)
-        {
+        if self.sockets.len() == 1 && is_free(&self.sockets[0]) {
             return (0, true);
         }
         let known = self
@@ -564,7 +559,13 @@ impl PacketIo for DirectUdpIo {
         let src = src.to_canonical();
         let now = Instant::now();
         let replies = self.sockets.iter().any(|s| s.replies(&src, now));
+        let stun_name = if index == 0 && !self.stun_requests.is_empty() {
+            stun_transaction(data).and_then(|t| self.stun_requests.get(&t))
+        } else {
+            None
+        };
         let src_addr = match self.sockets[index].ip_to_logical.get_mut(&src) {
+            _ if let Some(name) = stun_name => name.clone(),
             Some((logical, expires)) if *expires > now => {
                 if !replies {
                     // The first reply after a gap must not revive names that
@@ -574,12 +575,7 @@ impl PacketIo for DirectUdpIo {
                     });
                 }
                 *expires = now + UDP_DOMAIN_MAP_TTL + REPLY_GRACE;
-                let requests = Some(&self.stun_requests).filter(|r| !r.is_empty());
-                requests
-                    .filter(|_| index == 0)
-                    .and_then(|requests| requests.get(&stun_transaction(data)?))
-                    .unwrap_or(logical)
-                    .clone()
+                logical.clone()
             }
             _ => src.into(),
         };
@@ -612,6 +608,7 @@ mod tests {
     use anyhow::Context as _;
     use futures::{SinkExt, StreamExt};
     use std::{
+        collections::HashSet,
         net::{Ipv4Addr, Ipv6Addr},
         sync::Arc,
         time::Duration,

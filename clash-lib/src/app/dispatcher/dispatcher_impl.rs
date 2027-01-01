@@ -2419,9 +2419,14 @@ mod tests {
                     .context("the session ended")?;
             assert_eq!(reply.src_addr, *name);
         }
-        // What follows on it, such as TURN data, stays there too.
-        for name in [&b, &a] {
+        // It is no reason for other packets to take over the server: the flow
+        // of the first name keeps its port and replies.
+        assert_eq!(client.source_seen(&server, b"q", &a).await?, mapped);
+        let own = client.source_seen(&server, b"q", &b).await?;
+        assert_ne!(own, mapped);
+        for (mapped, name) in [(mapped, &a), (own, &b)] {
             assert_eq!(client.source_seen(&server, b"q", name).await?, mapped);
+            assert_eq!(client.reply_source(&server, mapped).await?, *name);
         }
         Ok(())
     }
