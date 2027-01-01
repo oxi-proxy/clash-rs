@@ -84,14 +84,13 @@ fn bind_family(socket: &Socket, family: Domain, idx: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::app::net::InterfaceInfo;
+    use anyhow::Context as _;
     use network_interface::{NetworkInterface, NetworkInterfaceConfig};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     #[tracing_test::traced_test]
     fn bind_ipv6_socket_to_interface() -> anyhow::Result<()> {
-        use anyhow::Context as _;
-
         let iface: OutboundInterface = NetworkInterface::show()?
             .into_iter()
             .find(|iface| {
@@ -129,7 +128,7 @@ mod tests {
                     .iter()
                     .any(|addr| addr.ip() == Ipv4Addr::LOCALHOST)
             })
-            .expect("IPv4 loopback interface")
+            .context("IPv4 loopback interface not found")?
             .into();
         let ipv4_only = OutboundInterface::Detected(InterfaceInfo {
             name: iface.name.clone(),
@@ -145,9 +144,10 @@ mod tests {
 
         let v6_socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
         v6_socket.set_only_v6(true)?;
-        let err =
-            must_bind_socket_on_interface(&v6_socket, &ipv4_only, Domain::IPV6)
-                .expect_err("IPv6 bind on an IPv4-only interface must fail early");
+        let err = tokio_test::assert_err!(
+            must_bind_socket_on_interface(&v6_socket, &ipv4_only, Domain::IPV6),
+            "IPv6 bind on an IPv4-only interface must fail early"
+        );
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
         assert!(err.to_string().contains("has no IPv6 address"));
 

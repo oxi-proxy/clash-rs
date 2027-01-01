@@ -159,9 +159,12 @@ jobs:
             }
 
   no-unwrap:
-    name: Check unwrap/expect across all Rust targets
+    name: Check unwrap/expect (${{ matrix.os }})
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
@@ -173,4 +176,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace Clippy including tests
-        run: cargo clippy --workspace --all-targets --no-deps --config=.github/docker-tests.toml -F plus
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+        run: >-
+          cargo clippy --workspace --all-targets --no-deps -F plus
+          ${{ runner.os == 'Linux' && '--config=.github/docker-tests.toml' || '' }}
