@@ -154,9 +154,13 @@ impl InboundHandlerTrait for TproxyInbound {
         socket.set_reuse_port(true)?;
         socket.set_nonblocking(true)?;
         socket.set_broadcast(true)?;
-        // All clients share this socket, and the default holds a burst of about
-        // 140 packets. The system caps what it grants.
-        if let Err(err) = socket.set_recv_buffer_size(UDP_RECV_BUFFER) {
+        // All clients share this socket, and the usual default holds a burst of
+        // about 140 packets. The system caps what it grants.
+        if socket
+            .recv_buffer_size()
+            .is_ok_and(|size| size < UDP_RECV_BUFFER)
+            && let Err(err) = socket.set_recv_buffer_size(UDP_RECV_BUFFER)
+        {
             debug!("tproxy UDP receive buffer stays at its default: {err}");
         }
         let listener = UdpReceiver::bind(socket, self.addr, receive_ipv4)?;
