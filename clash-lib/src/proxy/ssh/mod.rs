@@ -37,7 +37,7 @@ use russh::{
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::{errors::ProxyError, io::Guarded},
+    common::{errors::ProxyError, io::Guarded, socket_mark::SocketMark},
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
     session::{ProxyName, Session, SocksAddr},
@@ -185,6 +185,7 @@ impl Handler {
         Ok(SshSession {
             handle,
             chain,
+            so_mark: sess.so_mark,
             unresponsive: AtomicBool::new(false),
         })
     }
@@ -192,28 +193,32 @@ impl Handler {
     async fn shared_session(
         &self,
         sess: &Session,
-        resolver: ThreadSafeDNSResolver,
+        resolver: &ThreadSafeDNSResolver,
     ) -> io::Result<Arc<SshSession>> {
-        let session = self
-            .sessions
-            .get_or_dial(
-                sess.iface.as_ref(),
-                |session| session.upgrade().is_some_and(|s| s.is_usable()),
-                drop,
-                || async {
-                    let session =
-                        self.log_in(sess, resolver, &DirectConnector).await;
-                    let session = Arc::new(session.map_err(Arc::new)?);
-                    let shared = Arc::downgrade(&session);
-                    tokio::spawn(keep_while_used(session));
-                    Ok(shared)
-                },
-            )
-            .await
-            .map_err(|e: Arc<io::Error>| io::Error::new(e.kind(), e))?;
-        session
-            .upgrade()
-            .ok_or_else(|| io::ErrorKind::ConnectionAborted.into())
+        loop {
+            let session = self
+                .sessions
+                .get_or_dial(
+                    sess.iface.as_ref(),
+                    |session| session.upgrade().is_some_and(|s| s.is_usable()),
+                    drop,
+                    || async {
+                        let session = self
+                            .log_in(sess, resolver.clone(), &DirectConnector)
+                            .await;
+                        let session = Arc::new(session.map_err(Arc::new)?);
+                        let shared = Arc::downgrade(&session);
+                        tokio::spawn(keep_while_used(session));
+                        Ok(shared)
+                    },
+                )
+                .await
+                .map_err(|e: Arc<io::Error>| io::Error::new(e.kind(), e))?;
+            // An idle session may end right after the check above.
+            if let Some(session) = session.upgrade() {
+                return Ok(session);
+            }
+        }
     }
 
     async fn open_stream(
@@ -248,6 +253,7 @@ impl Handler {
 struct SshSession {
     handle: Handle<Client>,
     chain: Vec<ProxyName>,
+    so_mark: Option<SocketMark>,
     unresponsive: AtomicBool,
 }
 
@@ -381,17 +387,27 @@ impl OutboundHandler for Handler {
     ) -> io::Result<ConnectedStream> {
         // The target of a dialer may change, and a probe should not leave a
         // session behind: these get one of their own.
-        if sess.ephemeral || self.dialer().is_some() {
-            let connector = self.dialer().unwrap_or(&DirectConnector);
+        if let Some(connector) = self.dialer() {
             return self
                 .connect_stream_with_connector(sess, resolver, connector)
                 .await;
         }
-        let session = self.shared_session(sess, resolver.clone()).await?;
+        if sess.ephemeral {
+            return self
+                .connect_stream_with_connector(sess, resolver, &DirectConnector)
+                .await;
+        }
+        let session = self.shared_session(sess, &resolver).await?;
+        // Its packets may take another route.
+        if session.so_mark != sess.so_mark {
+            return self
+                .connect_stream_with_connector(sess, resolver, &DirectConnector)
+                .await;
+        }
         match self.open_stream(session.clone(), &sess.destination).await {
             // It may have ended since its last use.
             Err(_) if session.handle.is_closed() => {
-                let session = self.shared_session(sess, resolver).await?;
+                let session = self.shared_session(sess, &resolver).await?;
                 self.open_stream(session, &sess.destination).await
             }
             result => result,
