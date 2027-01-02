@@ -127,7 +127,8 @@ function buildSankeyData(flows: FlowRecord[]): SankeyData {
         protocol: agg.protocol,
         uploadTotal: Math.round(agg.upload),
         downloadTotal: Math.round(agg.download),
-        connCount: agg.connCount,
+        // A flow is split evenly between its sources.
+        connCount: Math.ceil(agg.connCount),
         rule: agg.rule,
       });
     }
@@ -480,9 +481,9 @@ export function Flows() {
                 </td>
               </tr>
             ) : (
-              sortedFlows.map((flow: FlowRecord, idx: number) => (
+              sortedFlows.map((flow: FlowRecord) => (
                 <tr
-                  key={`${flow.dstHost}-${flow.dstPort}-${flow.protocol}-${idx}`}
+                  key={`${flow.dstHost}-${flow.dstPort}-${flow.protocol}`}
                   className="group transition-colors"
                   style={{ borderBottom: '1px solid var(--color-separator-subtle)' }}
                 >

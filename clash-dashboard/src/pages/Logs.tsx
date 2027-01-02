@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { memo, useState, useEffect, useRef } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { getWsUrl } from '../lib/api';
 import type { LogEntry } from '../lib/api';
@@ -32,7 +32,7 @@ const LEVEL_ACTIVE_STYLE: Record<string, { background: string; color: string }> 
 
 interface TimestampedLog extends LogEntry {
   id: number;
-  ts: Date;
+  ts: string;
 }
 
 let logId = 0;
@@ -52,6 +52,23 @@ function WsStatus({ state }: { state: string }) {
   );
 }
 
+const LogRow = memo(function LogRow({ log }: { log: TimestampedLog }) {
+  return (
+    <div className="flex items-baseline gap-3 py-0.5">
+      <span className="font-mono text-[11px] flex-shrink-0 w-20" style={{ color: 'var(--color-text-secondary)' }}>
+        {log.ts}
+      </span>
+      <div
+        className="w-1.5 h-1.5 rounded-full flex-shrink-0 self-center"
+        style={{ background: LEVEL_DOT_COLOR[log.type] ?? '#8e8e93' }}
+      />
+      <span className="font-mono text-[13px] break-all" style={{ color: '#f5f5f7' }}>
+        {log.payload}
+      </span>
+    </div>
+  );
+});
+
 export function Logs() {
   const { t, locale } = useI18n();
   const [level, setLevel] = useState<Level>('all');
@@ -61,16 +78,21 @@ export function Logs() {
   const effectivePaused = userPaused || hoverPaused;
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const wsUrl = getWsUrl('/ws/logs');
-  const { lastMessage, readyState } = useWebSocket<LogEntry>(wsUrl);
+  const wsUrl = getWsUrl(level === 'all' ? '/ws/logs' : `/ws/logs?level=${level}`);
+  const pending = useRef<TimestampedLog[]>([]);
+  const { readyState } = useWebSocket<LogEntry>(wsUrl, (entry) => {
+    pending.current.push({ ...entry, id: ++logId, ts: new Date().toLocaleTimeString(intlLocale(locale)) });
+  });
 
   useEffect(() => {
-    if (!lastMessage) return;
-    setLogs((prev) => [
-      ...prev,
-      { ...lastMessage, id: ++logId, ts: new Date() },
-    ].slice(-500));
-  }, [lastMessage]);
+    const timer = setInterval(() => {
+      if (pending.current.length === 0) return;
+      const batch = pending.current;
+      pending.current = [];
+      setLogs((prev) => [...prev, ...batch].slice(-500));
+    }, 200);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!effectivePaused) {
@@ -141,18 +163,7 @@ export function Logs() {
         ) : (
           <div className="space-y-0.5">
             {filtered.map((log) => (
-              <div key={log.id} className="flex items-baseline gap-3 py-0.5">
-                <span className="font-mono text-[11px] flex-shrink-0 w-20" style={{ color: 'var(--color-text-secondary)' }}>
-                  {log.ts.toLocaleTimeString(intlLocale(locale))}
-                </span>
-                <div
-                  className="w-1.5 h-1.5 rounded-full flex-shrink-0 self-center"
-                  style={{ background: LEVEL_DOT_COLOR[log.type] ?? '#8e8e93' }}
-                />
-                <span className="font-mono text-[13px] break-all" style={{ color: '#f5f5f7' }}>
-                  {log.payload}
-                </span>
-              </div>
+              <LogRow key={log.id} log={log} />
             ))}
           </div>
         )}

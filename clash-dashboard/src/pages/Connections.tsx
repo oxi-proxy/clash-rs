@@ -123,6 +123,9 @@ function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow[
   );
 }
 
+// Rendering more takes too long for an update each second.
+const MAX_ROWS = 200;
+
 export function Connections() {
   const { t } = useI18n();
   const [search, setSearch] = useState('');
@@ -141,7 +144,7 @@ export function Connections() {
     return () => document.removeEventListener('pointerover', onOver);
   }, []);
   const wsUrl = getWsUrl('/ws/connections');
-  const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
+  const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl, undefined, true);
 
   const activeConnections = lastMessage?.connections ?? [];
   const downloadTotal = lastMessage?.downloadTotal ?? 0;
@@ -178,7 +181,7 @@ export function Connections() {
         network: entry.network?.toUpperCase() ?? 'TCP',
         type: entry.inbound,
         host: entry.host,
-        sourceIP: entry.source?.split(':')[0] ?? '',
+        sourceIP: entry.source?.replace(/^\[?(.*?)\]?:\d+$/, '$1') ?? '',
         sourcePort: '',
         destinationPort: '',
       },
@@ -371,7 +374,7 @@ export function Connections() {
                 </td>
               </tr>
             ) : (
-              rows.map((conn: ConnectionRow) => (
+              rows.slice(0, MAX_ROWS).map((conn: ConnectionRow) => (
                 <tr
                   key={conn.id}
                   className="group transition-colors"
@@ -429,6 +432,11 @@ export function Connections() {
             )}
           </tbody>
         </table>
+        {rows.length > MAX_ROWS && (
+          <div className="py-3 text-center text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
+            {t('common.rowsShown', { shown: MAX_ROWS, total: rows.length })}
+          </div>
+        )}
       </div>
     </div>
   );

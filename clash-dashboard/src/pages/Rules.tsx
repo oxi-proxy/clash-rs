@@ -38,6 +38,8 @@ function RuleProviderRulesPanel({ name, behavior }: { name: string; behavior?: s
   const { data: rulesData, isLoading: rulesLoading, isError: rulesError } = useQuery({
     queryKey: ['rule-provider-rules', name],
     queryFn: () => getRuleProviderRules(name),
+    // The API lists the rules of no other kind.
+    enabled: behavior?.toLowerCase() === 'classical',
   });
 
   const { data: matchData, isLoading: matchLoading, isError: matchError } = useQuery({
@@ -139,6 +141,9 @@ function RuleProviderRulesPanel({ name, behavior }: { name: string; behavior?: s
     </div>
   );
 }
+
+// Rendering more delays each keystroke in the filter.
+const MAX_ROWS = 200;
 
 export function Rules() {
   const { t, locale } = useI18n();
@@ -287,7 +292,7 @@ export function Rules() {
               {t('rules.noMatchingRules')}
             </div>
           ) : (
-            filtered.map((rule, i) => {
+            filtered.slice(0, MAX_ROWS).map((rule, i) => {
               const typeStyle = getRuleTypeBadgeStyle(rule.type);
               return (
               <div
@@ -325,6 +330,11 @@ export function Rules() {
               </div>
               );
             })
+          )}
+          {filtered.length > MAX_ROWS && (
+            <div className="py-3 text-center text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
+              {t('common.rowsShown', { shown: MAX_ROWS, total: filtered.length })}
+            </div>
           )}
         </div>
       )}

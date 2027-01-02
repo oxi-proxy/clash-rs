@@ -16,6 +16,7 @@ export const common = defineMessages({
     pause: 'Pause',
     resume: 'Resume',
     all: 'All',
+    rowsShown: 'Showing {shown} of {total}. Use the filter to find others.',
   },
   'zh-CN': {
     clear: '清空',
@@ -30,5 +31,6 @@ export const common = defineMessages({
     pause: '暂停',
     resume: '继续',
     all: '全部',
+    rowsShown: '显示 {total} 条中的 {shown} 条，可用筛选查找其余的。',
   },
 });

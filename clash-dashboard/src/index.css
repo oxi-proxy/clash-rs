@@ -258,7 +258,8 @@ body {
     rgba(255, 255, 255, 0.18) 50%,
     transparent 100%
   );
-  animation: shimmer-sweep 4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  /* Once: an endless animation repaints the SVG filter of the card all the time. */
+  animation: shimmer-sweep 4s cubic-bezier(0.4, 0, 0.6, 1) both;
   pointer-events: none;
 }
 
