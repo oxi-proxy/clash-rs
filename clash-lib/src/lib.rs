@@ -30,7 +30,7 @@ mod proxy;
 mod runner;
 mod session;
 
-pub use app::logging::{EventCollector, LogEvent, setup_logging};
+pub use app::logging::{EventCollector, LogEvent, finish_logging, setup_logging};
 pub use components::RuntimeComponents;
 use components::create_components;
 pub use config::{

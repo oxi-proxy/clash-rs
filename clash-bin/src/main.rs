@@ -305,6 +305,15 @@ fn main() -> anyhow::Result<()> {
             )
     );
 
+    // A panic ends the process with the last log lines still queued.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if cfg!(panic = "abort") {
+            clash::finish_logging();
+        }
+    }));
+
     let mut _guard = None;
     if cli.help_improve {
         let mut options = sentry::ClientOptions::default();
@@ -330,6 +339,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     signals::handle()?;
+    let _finish = FinishLogging;
     clash::start_scaffold_with_overrides(
         clash::Options {
             config: clash::Config::Internal(config),
@@ -349,6 +359,15 @@ fn main() -> anyhow::Result<()> {
     )
     .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;
     Ok(())
+}
+
+/// Ends logging when `main` returns or unwinds.
+struct FinishLogging;
+
+impl Drop for FinishLogging {
+    fn drop(&mut self) {
+        clash::finish_logging();
+    }
 }
 
 #[cfg(all(windows, test))]

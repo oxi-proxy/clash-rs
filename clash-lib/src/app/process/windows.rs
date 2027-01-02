@@ -67,7 +67,10 @@ pub(super) fn exec(mut command: Command, launch_dir: Option<&Path>) -> io::Error
         .stderr(std::process::Stdio::inherit())
         .spawn()
     {
-        Ok(_) => std::process::exit(0),
+        Ok(_) => {
+            crate::finish_logging();
+            std::process::exit(0)
+        }
         Err(e) => e,
     }
 }
