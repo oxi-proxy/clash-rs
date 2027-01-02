@@ -77,8 +77,6 @@ pub enum Error {
     GeoSiteDownload(#[source] app::geodata::GeoDataError),
     #[error("dashboard download failed: {0}")]
     DashboardDownload(#[source] app::http_client::HttpError),
-    #[error("geosite database released")]
-    GeoSiteReleased,
     #[error("{0} timed out")]
     Timeout(&'static str, #[source] tokio::time::error::Elapsed),
     #[error("shutting down")]
