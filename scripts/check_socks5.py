@@ -14,7 +14,7 @@ def check_socks5_tun():
     if res[0] == req[0] and res[1] == req[1]:
         print(
             "got response %s from %s for request to %s" % (
-                res, address, "8.8.8.8:53")
+                res, address, "dns.google.com:53")
         )
     else:
         print("got invalid response %s from %s" % (res, address))
