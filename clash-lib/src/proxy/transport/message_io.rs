@@ -23,13 +23,20 @@ pub const MAX_WRITE: usize = 64 * 1024;
 /// [`MAX_WRITE`].
 pub struct MessageIo<T> {
     inner: StreamReader<T, Bytes>,
+    encode: fn(&[u8]) -> Bytes,
 }
 
 impl<T: Stream<Item = io::Result<Bytes>>> MessageIo<T> {
     pub fn wrap(inner: T) -> Self {
         Self {
             inner: StreamReader::new(inner),
+            encode: Bytes::copy_from_slice,
         }
+    }
+
+    /// Makes each message with `encode`, so that framing needs no second copy.
+    pub fn with_encode(self, encode: fn(&[u8]) -> Bytes) -> Self {
+        Self { encode, ..self }
     }
 }
 
@@ -69,8 +76,8 @@ where
         let sink = Pin::new(self.inner.get_mut());
         ready!(sink.poll_ready(cx))?;
         let n = buf.len().min(MAX_WRITE);
-        Pin::new(self.inner.get_mut())
-            .start_send(Bytes::copy_from_slice(&buf[..n]))?;
+        let message = (self.encode)(&buf[..n]);
+        Pin::new(self.inner.get_mut()).start_send(message)?;
         Poll::Ready(Ok(n))
     }
 
