@@ -188,9 +188,9 @@ async fn stack_to_tun(
             if pkt.is_empty() {
                 continue;
             }
-            // Take the packet only once the sink is ready, so a backpressure
+            // Take the packet only once the sink is ready, so a transient
             // error while it drains an earlier packet never costs this one.
-            res = retry_on_backpressure(&mut to_tun, |s, cx| s.poll_ready_unpin(cx))
+            res = retry_transient(&mut to_tun, |s, cx| s.poll_ready_unpin(cx))
                 .await
                 .and_then(|()| to_tun.start_send_unpin(pkt));
             if res.is_err() {
@@ -198,11 +198,10 @@ async fn stack_to_tun(
             }
         }
         // Flush even after a stack error, so the packets already taken are
-        // written; keep going past backpressure so none is left parked in
+        // written; keep going past transient errors so none is left parked in
         // the sink waiting for the next batch.
         if res.is_ok() {
-            res = retry_on_backpressure(&mut to_tun, |s, cx| s.poll_flush_unpin(cx))
-                .await;
+            res = retry_transient(&mut to_tun, |s, cx| s.poll_flush_unpin(cx)).await;
         }
         if let Err(e) = res {
             error!("failed to send pkt to tun: {}", e);
@@ -296,30 +295,36 @@ async fn accept_tcp(
     }
 }
 
-/// Drive a sink operation (readiness or flush) past TUN backpressure.
+/// Drive a sink operation (readiness or flush) past write errors that
+/// cost a packet but not the device.
 ///
-/// Only the Windows drivers (Wintun, TAP) report it: a write that found the
-/// send buffer full for too long returns TimedOut after the device gave up on
-/// (dropped) that packet and moved on, so every retry makes progress and the
-/// loop ends once the buffered packets are drained. On Unix the async fd turns
-/// a full buffer into `Pending` and this is a plain poll.
-async fn retry_on_backpressure<S>(
+/// The sink drops the packet that failed and moves on, so every retry makes
+/// progress and the loop ends once the buffered packets are drained.
+async fn retry_transient<S>(
     sink: &mut S,
     mut op: impl FnMut(&mut S, &mut Context<'_>) -> Poll<io::Result<()>>,
 ) -> io::Result<()> {
     loop {
         match std::future::poll_fn(|cx| op(&mut *sink, cx)).await {
-            Err(e) if is_tun_backpressure(&e) => {
-                warn!("tun send buffer full, dropping packet: {}", e);
+            Err(e) if is_transient(&e) => {
+                warn!("tun write failed, dropping packet: {}", e);
             }
             res => return res,
         }
     }
 }
 
-/// TimedOut/WouldBlock from a TUN write mean the driver's send buffer stayed
-/// full: the packet was dropped, the device is fine.
-fn is_tun_backpressure(e: &io::Error) -> bool {
+/// The Windows drivers report a send buffer that stays full as TimedOut or
+/// WouldBlock. On Unix a link that is down gives EIO or ENETDOWN, and a full
+/// queue ENOBUFS.
+fn is_transient(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EIO | libc::ENETDOWN | libc::ENOBUFS)
+    ) {
+        return true;
+    }
     matches!(
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
