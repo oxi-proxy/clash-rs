@@ -434,8 +434,11 @@ pub(crate) async fn create_components(
     }
 
     debug!("initializing router");
-    // Rule providers compile GeoSite groups whenever they refresh.
-    let keep_sites = !config.rule_providers.is_empty();
+    // Classical rule providers compile GeoSite groups whenever they refresh.
+    let keep_sites = config
+        .rule_providers
+        .values()
+        .any(|p| p.behavior() == config::def::RuleSetBehavior::Classical);
     let router = Router::new(
         config.rules,
         config.rule_providers,

@@ -14,7 +14,7 @@ const MAX_PENALTY: f64 = 100_000.0;
 /// The penalty system uses exponential growth for failures and exponential
 /// decay over time to allow recovery. Higher penalty values indicate worse
 /// performance and lower selection priority.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProxyPenalty {
     /// Current penalty value (higher = worse performance)
     value: f64,

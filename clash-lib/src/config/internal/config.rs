@@ -457,6 +457,16 @@ pub enum RuleProviderDef {
     Inline(InlineRuleProvider),
 }
 
+impl RuleProviderDef {
+    pub fn behavior(&self) -> RuleSetBehavior {
+        match self {
+            Self::Http(x) => x.behavior,
+            Self::File(x) => x.behavior,
+            Self::Inline(x) => x.behavior,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct HttpRuleProvider {
     pub url: String,

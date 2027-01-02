@@ -3,7 +3,7 @@ use crate::{
         geodata::geodata_proto::{Domain, domain::Type},
         router::rules::geodata::str_matcher::{Matcher, try_new_matcher},
     },
-    common::domain_trie::DomainSuffixTrie,
+    common::{domain_name::ascii_lowercase, domain_suffix_map::DomainSuffixMap},
 };
 use aho_corasick::AhoCorasick;
 use std::collections::HashSet;
@@ -14,7 +14,7 @@ pub trait DomainGroupMatcher: Send + Sync {
 
 pub struct SuccinctMatcherGroup {
     exact: HashSet<String>,
-    suffix_trie: DomainSuffixTrie<()>,
+    suffixes: DomainSuffixMap<()>,
     plain_ac: Option<AhoCorasick>,
     regex_matchers: Vec<Box<dyn Matcher>>,
     not: bool,
@@ -23,7 +23,7 @@ pub struct SuccinctMatcherGroup {
 impl SuccinctMatcherGroup {
     pub fn try_new(domains: Vec<Domain>, not: bool) -> Result<Self, crate::Error> {
         let mut exact = HashSet::new();
-        let mut suffix_trie = DomainSuffixTrie::new();
+        let mut suffixes = DomainSuffixMap::default();
         let mut plain_patterns = Vec::new();
         let mut regex_matchers = Vec::new();
 
@@ -41,7 +41,7 @@ impl SuccinctMatcherGroup {
                     regex_matchers.push(matcher);
                 }
                 Type::Domain => {
-                    suffix_trie.insert(&domain.value, ());
+                    suffixes.insert(&domain.value, ());
                 }
                 Type::Full => {
                     exact.insert(domain.value.to_ascii_lowercase());
@@ -66,7 +66,7 @@ impl SuccinctMatcherGroup {
 
         Ok(SuccinctMatcherGroup {
             exact,
-            suffix_trie,
+            suffixes,
             plain_ac,
             regex_matchers,
             not,
@@ -76,9 +76,8 @@ impl SuccinctMatcherGroup {
 
 impl DomainGroupMatcher for SuccinctMatcherGroup {
     fn apply(&self, domain: &str) -> bool {
-        let domain_lower = domain.to_ascii_lowercase();
-        let is_matched = self.exact.contains(&domain_lower)
-            || self.suffix_trie.search(domain).is_some()
+        let is_matched = self.exact.contains(ascii_lowercase(domain).as_ref())
+            || self.suffixes.search(domain).is_some()
             || self.plain_ac.as_ref().is_some_and(|ac| ac.is_match(domain))
             || self.regex_matchers.iter().any(|m| m.matches(domain));
 

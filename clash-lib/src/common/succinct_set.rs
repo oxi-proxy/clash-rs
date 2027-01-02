@@ -2,7 +2,9 @@
 //! impl: https://github.com/MetaCubeX/mihomo/blob/Meta/component/trie/domain_set.go
 //! I have no idea what's going on here, just copy the code from above link.
 
-use super::trie::StringTrie;
+use std::collections::VecDeque;
+
+use super::trie::valid_and_split_domain;
 
 static COMPLEX_WILDCARD: u8 = b'+';
 static WILDCARD: u8 = b'*';
@@ -249,79 +251,88 @@ impl DomainSet {
     }
 }
 
+/// Rules under one node: those from `s` to `e` share their first `col` bytes.
 struct QElt {
     s: usize,
     e: usize,
     col: usize,
 }
 
-/// Convert a `StringTrie` to a `DomainSet`.
-/// TODO: support loading from a binary file.
-/// e.g. the so called 'mrs' file in the MiHoMo project.
-impl<T> From<StringTrie<T>> for DomainSet {
-    fn from(value: StringTrie<T>) -> Self {
-        let mut keys = vec![];
-        value.traverse(|key, _| {
-            keys.push(key.chars().rev().collect::<String>());
-            true
-        });
-        keys.sort();
+/// Collects rules such as `a.com`, `*.a.com`, `.a.com` and `+.a.com`.
+#[derive(Default)]
+pub struct DomainSetBuilder {
+    /// Reversed.
+    keys: Vec<Vec<u8>>,
+}
+
+impl DomainSetBuilder {
+    /// `false` if `domain` is not valid.
+    pub fn insert(&mut self, domain: &str) -> bool {
+        if domain == "+" || !valid_and_split_domain(domain).1 {
+            return false;
+        }
+        let mut push = |parts: [&str; 2]| {
+            self.keys.push(parts.concat().into_bytes());
+            if let Some(key) = self.keys.last_mut() {
+                key.reverse();
+            }
+        };
+        if let Some(rest) = domain.strip_prefix("+.") {
+            push([rest, ""]);
+            push([domain, ""]);
+        } else if domain.starts_with('.') {
+            push(["+", domain]);
+        } else {
+            push([domain, ""]);
+        }
+        true
+    }
+
+    pub fn build(self) -> DomainSet {
+        let mut keys = self.keys;
+        keys.sort_unstable();
+        keys.dedup();
 
         let mut rv = DomainSet::default();
         if keys.is_empty() {
             return rv;
         }
-
         let mut l_idx = 0;
-
-        let mut queue = vec![QElt {
+        let mut node = 0;
+        let mut queue = VecDeque::from([QElt {
             s: 0,
             e: keys.len(),
             col: 0,
-        }];
-
-        let mut i = 0;
-        loop {
-            let elt = &mut queue[i];
-            if elt.col == keys[elt.s].len() {
-                elt.s += 1;
-                set_bit(&mut rv.leaves, i, true);
+        }]);
+        while let Some(QElt { mut s, e, col }) = queue.pop_front() {
+            // Keys are unique, so only the first can end here.
+            if keys[s].len() == col {
+                set_bit(&mut rv.leaves, node, true);
+                s += 1;
             }
-
-            let mut j = elt.s;
-            let e = elt.e;
-            let col = elt.col;
-            while j < e {
-                let frm = j;
-                while j < e && keys[j].chars().nth(col) == keys[frm].chars().nth(col)
-                {
-                    j += 1;
+            while s < e {
+                let first = s;
+                let label = keys[first][col];
+                while s < e && keys[s][col] == label {
+                    s += 1;
                 }
-
-                queue.push(QElt {
-                    s: frm,
-                    e: j,
+                queue.push_back(QElt {
+                    s: first,
+                    e: s,
                     col: col + 1,
                 });
-                // Safely handle potential None if keys[frm] is shorter than col
-                if let Some(char_at_col) = keys[frm].chars().nth(col) {
-                    rv.labels.push(char_at_col as u8);
-                    set_bit(&mut rv.label_bit_map, l_idx, false);
-                    l_idx += 1;
-                }
+                rv.labels.push(label);
+                set_bit(&mut rv.label_bit_map, l_idx, false);
+                l_idx += 1;
             }
-
             set_bit(&mut rv.label_bit_map, l_idx, true);
             l_idx += 1;
-
-            if i == queue.len() - 1 {
-                break;
-            }
-            i += 1;
+            node += 1;
         }
-
+        rv.leaves.shrink_to_fit();
+        rv.label_bit_map.shrink_to_fit();
+        rv.labels.shrink_to_fit();
         rv.init();
-
         rv
     }
 }
@@ -363,11 +374,9 @@ fn select_ith_one(bm: &[u64], ranks: &[i32], selects: &[i32], i: usize) -> usize
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     #[test]
     fn test_domain_set_complex_wildcard() {
-        let mut tree = super::StringTrie::new();
+        let mut builder = super::DomainSetBuilder::default();
         let domains = vec![
             "baidu.com",
             "google.com",
@@ -380,17 +389,12 @@ mod tests {
         ];
 
         for d in domains {
-            tree.insert(d, Arc::new(true));
+            assert!(builder.insert(d));
         }
 
-        let mut key_src = vec![];
-        tree.traverse(|key, _| {
-            key_src.push(key.to_owned());
-            true
-        });
-        key_src.sort();
+        let key_src = rules(&builder);
 
-        let set = super::DomainSet::from(tree);
+        let set = builder.build();
         assert!(set.has("test.cn"));
         assert!(set.has("cn"));
         assert!(set.has("mijia cloud"));
@@ -405,18 +409,18 @@ mod tests {
 
     #[test]
     fn empty_set_matches_nothing() {
-        let set = super::DomainSet::from(super::StringTrie::<()>::new());
+        let set = super::DomainSetBuilder::default().build();
         assert!(!set.has("example.com"));
         assert!(!set.has(""));
     }
 
     #[test]
     fn mrs_parts_must_describe_a_trie() {
-        let mut tree = super::StringTrie::new();
+        let mut builder = super::DomainSetBuilder::default();
         for d in ["+.example.com", "*.test.org", "a.b.net"] {
-            tree.insert(d, Arc::new(()));
+            assert!(builder.insert(d));
         }
-        let valid = super::DomainSet::from(tree);
+        let valid = builder.build();
         let parts = || {
             (
                 valid.leaves.clone(),
@@ -505,11 +509,11 @@ mod tests {
                     (rule, _) => rule,
                 })
                 .collect();
-            let mut tree = super::StringTrie::new();
+            let mut builder = super::DomainSetBuilder::default();
             for rule in &rules {
-                tree.insert(rule, Arc::new(()));
+                assert!(builder.insert(rule));
             }
-            let set = super::DomainSet::from(tree);
+            let set = builder.build();
             for _ in 0..10 {
                 let (host, _) = name(&labels[..5], 4);
                 let expected = rules.iter().any(|rule| rule_matches(rule, &host));
@@ -525,7 +529,7 @@ mod tests {
 
     #[test]
     fn test_domain_set_wildcard() {
-        let mut tree = super::StringTrie::new();
+        let mut builder = super::DomainSetBuilder::default();
         let domains = vec![
             "*.*.*.baidu.com",
             "www.baidu.*",
@@ -536,17 +540,12 @@ mod tests {
         ];
 
         for d in domains {
-            tree.insert(d, Arc::new(true));
+            assert!(builder.insert(d));
         }
 
-        let mut key_src = vec![];
-        tree.traverse(|key, _| {
-            key_src.push(key.to_owned());
-            true
-        });
-        key_src.sort();
+        let key_src = rules(&builder);
 
-        let set = super::DomainSet::from(tree);
+        let set = builder.build();
 
         assert!(set.has("www.baidu.com"));
         assert!(set.has("test.test.baidu.com"));
@@ -561,6 +560,16 @@ mod tests {
         assert!(!set.has("www.baidu."));
 
         test_dump(&key_src, &set);
+    }
+
+    /// The distinct rules `builder` holds.
+    fn rules(builder: &super::DomainSetBuilder) -> Vec<String> {
+        let rules: std::collections::BTreeSet<_> = builder
+            .keys
+            .iter()
+            .map(|key| key.iter().rev().map(|b| char::from(*b)).collect())
+            .collect();
+        rules.into_iter().collect()
     }
 
     fn test_dump(data_src: &Vec<String>, set: &super::DomainSet) {

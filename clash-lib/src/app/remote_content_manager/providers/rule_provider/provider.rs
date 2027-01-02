@@ -22,8 +22,9 @@ use crate::{
         router::{RuleMatcher, map_rule_type},
     },
     common::{
-        domain_name::{normalize_domain, punycode, unicode_domain},
-        succinct_set, trie,
+        domain_name::{ascii_lowercase, normalize_domain, punycode, unicode_domain},
+        domain_suffix_map::DomainSuffixMap,
+        succinct_set,
     },
     config::{
         def::{RuleSetBehavior, RuleSetFormat},
@@ -48,7 +49,7 @@ pub struct FastClassicalRules {
     raw_rules: Vec<String>,
     exact_domains: std::collections::HashSet<String>,
     /// Indexes into `raw_rules`.
-    domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie<usize>,
+    domain_suffixes: DomainSuffixMap<usize>,
     domain_keywords_ac: Option<aho_corasick::AhoCorasick>,
     ip_cidr: CidrTrie,
     asns: std::collections::HashSet<u32>,
@@ -68,7 +69,7 @@ impl FastClassicalRules {
         Self {
             raw_rules: Vec::new(),
             exact_domains: std::collections::HashSet::new(),
-            domain_suffix_trie: crate::common::domain_trie::DomainSuffixTrie::new(),
+            domain_suffixes: DomainSuffixMap::default(),
             domain_keywords_ac: None,
             ip_cidr: CidrTrie::new(),
             asns: std::collections::HashSet::new(),
@@ -103,22 +104,13 @@ impl FastClassicalRules {
     }
 
     fn matches_indexed_domain(&self, domain: &str) -> bool {
-        if !self.exact_domains.is_empty() {
-            let mut stack = [0u8; 256];
-            if domain.len() <= stack.len() {
-                for (dst, &src) in stack.iter_mut().zip(domain.as_bytes()) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                if let Ok(lower) = std::str::from_utf8(&stack[..domain.len()])
-                    && self.exact_domains.contains(lower)
-                {
-                    return true;
-                }
-            } else if self.exact_domains.contains(&domain.to_ascii_lowercase()) {
-                return true;
-            }
+        if self
+            .exact_domains
+            .contains(ascii_lowercase(domain).as_ref())
+        {
+            return true;
         }
-        if self.domain_suffix_trie.search(domain).is_some() {
+        if self.domain_suffixes.search(domain).is_some() {
             return true;
         }
         if let Some(ref ac) = self.domain_keywords_ac
@@ -137,7 +129,7 @@ impl FastClassicalRules {
             if self.exact_domains.contains(&domain_lower) {
                 return Some(format!("Domain,{domain_lower}"));
             }
-            if let Some(&index) = self.domain_suffix_trie.search(domain) {
+            if let Some(&index) = self.domain_suffixes.search(domain) {
                 return self.raw_rules.get(index).cloned();
             }
             if let Some(ref ac) = self.domain_keywords_ac {
@@ -677,7 +669,7 @@ fn make_rules(
     Ok(match behavior {
         RuleSetBehavior::Domain => RuleSet {
             rule_count: rules.len() as u64,
-            content: RuleContent::Domain(make_domain_rules(rules)?.into()),
+            content: RuleContent::Domain(make_domain_rules(rules)),
         },
         RuleSetBehavior::Ipcidr => make_ip_cidr_rules(rules),
         RuleSetBehavior::Classical => {
@@ -697,16 +689,16 @@ fn make_rules(
     })
 }
 
-fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error> {
-    let mut trie = trie::StringTrie::new();
+fn make_domain_rules(rules: Vec<String>) -> succinct_set::DomainSet {
+    let mut builder = succinct_set::DomainSetBuilder::default();
     for rule in rules {
-        if !punycode(&rule).is_some_and(|domain| {
-            trie.insert(&normalize_domain(&domain), Arc::new(true))
-        }) {
+        if !punycode(&rule)
+            .is_some_and(|domain| builder.insert(&normalize_domain(&domain)))
+        {
             warn!("ignoring invalid domain in rule set: {rule}");
         }
     }
-    Ok(trie)
+    builder.build()
 }
 
 fn make_ip_cidr_rules(rules: Vec<String>) -> RuleSet {
@@ -744,7 +736,7 @@ fn make_classical_rules(
 ) -> FastClassicalRules {
     let mut raw_rules = Vec::new();
     let mut exact_domains = std::collections::HashSet::new();
-    let mut domain_suffix_trie = crate::common::domain_trie::DomainSuffixTrie::new();
+    let mut domain_suffixes = DomainSuffixMap::default();
     let mut keywords = Vec::new();
     let mut ip_cidr = CidrTrie::new();
     let mut asns = std::collections::HashSet::new();
@@ -778,7 +770,7 @@ fn make_classical_rules(
                 true
             }
             RuleKind::DomainSuffix { domain_suffix, .. } => {
-                domain_suffix_trie.insert(domain_suffix, raw_rules.len());
+                domain_suffixes.insert(domain_suffix, raw_rules.len());
                 true
             }
             RuleKind::DomainKeyword { domain_keyword, .. } => {
@@ -816,7 +808,7 @@ fn make_classical_rules(
         find_process: other_rules.iter().any(|r| r.should_find_process()),
         raw_rules,
         exact_domains,
-        domain_suffix_trie,
+        domain_suffixes,
         domain_keywords_ac,
         ip_cidr,
         asns,
@@ -886,9 +878,7 @@ mod tests {
             "⒈\u{ad}.numbered.org",
             "全。角．点｡org",
         ];
-        let set = crate::common::succinct_set::DomainSet::from(
-            super::make_domain_rules(rules.map(str::to_owned).to_vec())?,
-        );
+        let set = super::make_domain_rules(rules.map(str::to_owned).to_vec());
         for host in [
             "example.com",
             "EXAMPLE.com",
