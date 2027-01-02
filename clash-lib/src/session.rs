@@ -8,6 +8,7 @@ use crate::{
 use bytes::{Buf, BufMut};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     fmt::{Debug, Display, Formatter},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -164,9 +165,13 @@ impl SocksAddr {
     }
 
     pub fn host(&self) -> String {
+        self.host_str().into_owned()
+    }
+
+    pub fn host_str(&self) -> Cow<'_, str> {
         match self {
-            SocksAddr::Ip(ip) => ip.ip().to_string(),
-            SocksAddr::Domain(domain, _) => domain.to_string(),
+            SocksAddr::Ip(ip) => ip.ip().to_string().into(),
+            SocksAddr::Domain(domain, _) => Cow::Borrowed(domain),
         }
     }
 
@@ -395,9 +400,18 @@ pub enum Type {
     Ignore,
 }
 
-impl Display for Type {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl Network {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+impl Type {
+    pub const fn name(self) -> &'static str {
+        match self {
             Self::Http => "HTTP",
             Self::HttpConnect => "HTTP-CONNECT",
             Self::Socks5 => "SOCKS5",
@@ -409,7 +423,13 @@ impl Display for Type {
             Self::Anytls => "ANYTLS",
             Self::Hysteria2 => "HYSTERIA2",
             Self::Ignore => "IGNORE",
-        })
+        }
+    }
+}
+
+impl Display for Type {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -890,7 +910,7 @@ impl ConnectDiagnostics {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionMetadata {
+pub struct SessionMetadata<'a> {
     network: Network,
     #[serde(rename = "type")]
     typ: Type,
@@ -901,20 +921,20 @@ pub struct SessionMetadata {
     #[serde(rename = "destinationIP")]
     destination_ip: String,
     destination_port: u16,
-    host: String,
-    asn: Option<String>,
-    country: Option<String>,
+    host: Cow<'a, str>,
+    asn: Option<&'a str>,
+    country: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    inbound_user: Option<String>,
+    inbound_user: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    process: Option<String>,
+    process: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    process_path: Option<String>,
+    process_path: Option<&'a str>,
 }
 
 impl Session {
     /// Describes the session in API responses.
-    pub fn metadata(&self) -> SessionMetadata {
+    pub fn metadata(&self) -> SessionMetadata<'_> {
         let ip = self.resolved_ip.or(self.destination.ip());
         SessionMetadata {
             network: self.network,
@@ -927,12 +947,12 @@ impl Session {
                 (None, _) => String::new(),
             },
             destination_port: self.destination.port(),
-            host: self.destination.host(),
-            asn: self.asn.clone(),
-            country: self.country.clone(),
-            inbound_user: self.inbound_user.clone(),
-            process: self.process.as_ref().map(|x| x.name.clone()),
-            process_path: self.process.as_ref().map(|x| x.path.clone()),
+            host: self.destination.host_str(),
+            asn: self.asn.as_deref(),
+            country: self.country.as_deref(),
+            inbound_user: self.inbound_user.as_deref(),
+            process: self.process.as_ref().map(|x| x.name.as_str()),
+            process_path: self.process.as_ref().map(|x| x.path.as_str()),
         }
     }
 }
