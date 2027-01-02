@@ -352,7 +352,7 @@ pub async fn ping_pong_udp_test(
                     pkt.data.len(),
                     pkt.data
                 );
-                assert_eq!(pkt.data, b"world");
+                assert_eq!(pkt.data, b"world"[..]);
                 tracing::trace!("proxy_fn(udp) end");
                 Ok(())
             }
@@ -547,7 +547,7 @@ pub async fn full_cone_test(
             ensure!(buf[..n] == *b"hello", "another request");
             server.send_to(b"world", client).await?;
             let reply = datagram.next().await.context("closed")?;
-            ensure!(reply.data == b"world", "another reply");
+            ensure!(reply.data == b"world"[..], "another reply");
             ensure!(reply.src_addr == destination, "from {}", reply.src_addr);
             seen.push(client);
         }
@@ -555,7 +555,7 @@ pub async fn full_cone_test(
 
         stranger.send_to(b"hi", seen[0]).await?;
         let packet = datagram.next().await.context("closed")?;
-        ensure!(packet.data == b"hi", "another packet");
+        ensure!(packet.data == b"hi"[..], "another packet");
         ensure!(
             packet.src_addr == address(&stranger)?,
             "from {}",
