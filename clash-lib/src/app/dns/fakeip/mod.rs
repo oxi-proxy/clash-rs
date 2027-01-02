@@ -17,8 +17,8 @@ pub trait Store: Sync + Send {
     async fn get_by_ip(&self, ip: net::IpAddr) -> Option<String>;
     async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
     async fn exist(&self, ip: net::IpAddr) -> bool;
-    /// The latest lease of an earlier run, and how many it left.
-    async fn newest(&self) -> Option<(net::IpAddr, usize)> {
+    /// The latest lease of an earlier run.
+    async fn newest(&self) -> Option<net::IpAddr> {
         None
     }
     #[allow(dead_code)]
@@ -183,12 +183,11 @@ impl Pool {
         // Goes on after the newest saved lease: the one that follows is free or
         // the oldest.
         if !std::mem::replace(&mut leased.resumed, true)
-            && let Some((newest, count)) = leased.store.newest().await
+            && let Some(newest) = leased.store.newest().await
             && let Some(newest) = self.lease(newest)
         {
             leased.next = newest;
             self.take_next(&mut leased);
-            leased.full = count as u128 > self.last - self.first;
         }
         if !leased.full {
             let start = leased.next;

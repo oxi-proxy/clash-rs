@@ -254,7 +254,11 @@ impl DhcpClient {
             Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
-            inner.iface_addr = iface_addr;
+            if inner.iface_addr != iface_addr {
+                // Another network, where the servers may not exist.
+                inner.clients.clear();
+                inner.iface_addr = iface_addr;
+            }
             Ok(expired)
         }
     }
@@ -535,6 +539,13 @@ mod test {
         }
         // No DHCP server answers here.
         assert_eq!(client.resolve().await?.len(), 1);
+
+        {
+            let mut inner = client.inner.lock().await;
+            inner.iface_expires_at = std::time::Instant::now();
+            inner.iface_addr = "192.0.2.1/24".parse()?;
+        }
+        assert!(client.resolve().await.is_err());
         Ok(())
     }
 
