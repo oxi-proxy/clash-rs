@@ -23,5 +23,6 @@ AI-disclosure: <harness>/<model-version>
 
 - [ ] I have read every changed line and can explain it, including any written by AI tools (must be checked by a human contributor, never by an AI/LLM)
 - [ ] Follows the [AI disclosure policy](https://github.com/oxi-proxy/clash-rs/blob/master/CONTRIBUTING.md#using-ai-tools) (when disclosure is required, include `AI-disclosure: <harness>/<model-version>` at the top of the PR body and an `Assisted-by: <harness>:<model-version>` trailer on each AI-assisted commit with a specific model version)
+- [ ] Reuses existing code and adds no unneeded types or code
 - [ ] Tests added or not needed
 - [ ] Docs updated or not needed

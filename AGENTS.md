@@ -37,9 +37,11 @@ End-to-end throughput tests are described in [bench/README.md](bench/README.md).
 ## Code Changes
 
 - Search for an existing function or type and extend it instead of adding a duplicate; remove replaced old paths in the same PR, and do not add unused code, options, or parameters.
+- Prefer the smallest change that solves the problem. Add a type only when existing types, functions or plain values cannot express it clearly, and never one that only forwards to another.
 - Give a type one `new`; use an options struct instead of many parameters or repeated `Option`/`bool` flags.
 - Never add `.unwrap()` or `.expect()`, including in tests — return a `Result` and use `?`.
 - Keep changes scoped to the request, and keep comments brief (explain why, not what).
+- Before opening a PR, review the diff and remove duplication, unneeded types and code the change does not need.
 
 ## Git Workflow
 
