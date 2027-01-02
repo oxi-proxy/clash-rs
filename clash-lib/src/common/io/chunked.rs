@@ -338,14 +338,15 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
         // written; whatever the inner stream doesn't take yet is drained by
         // the next read, write, flush or shutdown. They go out in one write,
         // so that an inner TLS stream can fill its records.
-        let max = this.codec.max_payload();
-        let n = buf.len().min(FULL_WRITE.div_ceil(max) * max);
-        this.wbuf.reserve(n + 512);
-        for payload in buf[..n].chunks(max) {
-            if let Err(e) = this.codec.encode(payload, &mut this.wbuf) {
+        this.wbuf.reserve(buf.len().min(FULL_WRITE) + 512);
+        let mut n = 0;
+        while n < buf.len().min(FULL_WRITE) {
+            let end = buf.len().min(n + this.codec.max_payload());
+            if let Err(e) = this.codec.encode(&buf[n..end], &mut this.wbuf) {
                 this.wbuf.clear();
                 return Poll::Ready(Err(e));
             }
+            n = end;
         }
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
             this.write_err = Some(e);
