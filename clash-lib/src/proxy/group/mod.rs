@@ -59,6 +59,8 @@ impl Group {
         }
         let mut members =
             self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        // A `Weak` keeps its address taken, so equal pointers are the same
+        // list.
         let seen = members.lists.iter().map(Weak::as_ptr);
         if !lists.iter().map(Arc::as_ptr).eq(seen) {
             let mut names = HashSet::new();
