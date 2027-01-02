@@ -18,6 +18,22 @@ use crate::{
     },
 };
 
+/// Whether `packet-encoding` asks for XUDP.
+pub fn wants_xudp(name: &str, encoding: Option<&str>, default: bool) -> bool {
+    match encoding {
+        None | Some("") => default,
+        Some("xudp") => true,
+        Some("none") => false,
+        Some(other) => {
+            warn(&format!(
+                "proxy {name}: packet-encoding `{other}` is not supported, each \
+                 UDP destination gets its own stream"
+            ));
+            false
+        }
+    }
+}
+
 /// The `network` of a proxy, with the options of each kind.
 #[derive(Default)]
 pub struct Network<'a> {

@@ -222,7 +222,7 @@ mod tests {
                 Box::new(client),
                 TEST_UUID_STR,
                 &("target.test".to_owned(), 443).try_into()?,
-                false,
+                super::super::stream::Command::Tcp,
                 Some("xtls-rprx-vision".to_owned()),
                 Default::default(),
             )?,

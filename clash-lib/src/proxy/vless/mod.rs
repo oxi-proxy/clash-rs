@@ -1,6 +1,9 @@
-use self::{stream::VlessStream, vision::new_vision_stream};
+use self::{
+    stream::{Command, VlessStream},
+    vision::new_vision_stream,
+};
 use super::{
-    AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
+    AnyDatagram, AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo, UdpSharing,
     transport::TransportLayer, utils::RemoteConnector,
 };
@@ -11,6 +14,7 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream,
         datagram::{FramedDatagram, LengthPacketCodec},
+        xudp::XudpCodec,
     },
     session::{ConnectStageName, ProxyName, Session},
 };
@@ -27,6 +31,8 @@ pub struct HandlerOptions {
     pub port: u16,
     pub uuid: String,
     pub udp: bool,
+    /// Carry all UDP destinations of a client in one stream.
+    pub xudp: bool,
     pub transport: Option<TransportLayer>,
     pub tls: Option<TransportLayer>,
     pub flow: Option<String>,
@@ -59,13 +65,13 @@ impl Handler {
         &self,
         s: AnyStream,
         sess: &Session,
-        is_udp: bool,
+        command: Command,
     ) -> io::Result<AnyStream> {
         // An Xray server rejects UDP on the Vision flow outright
         // (`proxy/vless/inbound/inbound.go`: "xtls-rprx-vision doesn't support
         // UDP"), so datagram sessions carry no flow and no Vision framing.
-        let use_vision =
-            !is_udp && self.opts.flow.as_deref() == Some("xtls-rprx-vision");
+        let use_vision = command == Command::Tcp
+            && self.opts.flow.as_deref() == Some("xtls-rprx-vision");
 
         // Only Vision can trigger a splice; everything else takes the plain
         // TLS path so it doesn't pay for per-record reads in `RecordReads`.
@@ -90,7 +96,7 @@ impl Handler {
             s,
             &self.opts.uuid,
             &sess.destination,
-            is_udp,
+            command,
             if use_vision {
                 self.opts.flow.clone()
             } else {
@@ -130,7 +136,11 @@ impl OutboundHandler for Handler {
     }
 
     fn udp_sharing(&self) -> UdpSharing {
-        UdpSharing::None
+        if self.opts.xudp {
+            UdpSharing::OneDomain
+        } else {
+            UdpSharing::None
+        }
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -155,7 +165,7 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let s = self.inner_proxy_stream(stream, sess, false).await?;
+        let s = self.inner_proxy_stream(stream, sess, Command::Tcp).await?;
         Ok(Connected::via(s, self, chain))
     }
 
@@ -177,14 +187,17 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let stream = self.inner_proxy_stream(stream, sess, true).await?;
-        let d = FramedDatagram::new(
-            stream,
-            LengthPacketCodec::new(sess.destination.clone()),
-            "vless",
-        );
-
-        Ok(Connected::via(Box::new(d), self, chain))
+        let destination = sess.destination.clone();
+        let d: AnyDatagram = if self.opts.xudp {
+            let s = self.inner_proxy_stream(stream, sess, Command::Mux).await?;
+            let codec = XudpCodec::new(destination);
+            Box::new(FramedDatagram::new(s, codec, "vless"))
+        } else {
+            let s = self.inner_proxy_stream(stream, sess, Command::Udp).await?;
+            let codec = LengthPacketCodec::new(destination);
+            Box::new(FramedDatagram::new(s, codec, "vless"))
+        };
+        Ok(Connected::via(d, self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -368,6 +381,7 @@ mod tests {
             port: 8443,
             uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
             udp: true,
+            xudp: true,
             tls: tls_client(None),
             transport: Some(TransportLayer::Ws(ws_client)),
             flow: None,
@@ -471,6 +485,7 @@ mod tests {
             port: 10002,
             uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
             udp: true,
+            xudp: true,
             tls: tls_client(Some(vec!["h2".to_owned()])),
             transport: Some(TransportLayer::Xhttp(xhttp_client)),
             flow: None,
@@ -645,12 +660,14 @@ xhttp-opts:
             port: 10002,
             uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
             udp: true,
+            xudp: true,
             tls: Some(TransportLayer::Reality(reality)),
             transport: None,
             flow: None,
         }));
 
-        run_test_suites_and_cleanup(handler, runner, Suite::all()).await
+        let suites = [Suite::all(), &[Suite::FullConeUdp]].concat();
+        run_test_suites_and_cleanup(handler, runner, &suites).await
     }
 
     /// With a wrong public key the server cannot authenticate us and hands the

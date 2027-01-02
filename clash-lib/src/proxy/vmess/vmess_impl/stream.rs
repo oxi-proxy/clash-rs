@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    CHUNK_SIZE, COMMAND_TCP, COMMAND_UDP, OPTION_CHUNK_STREAM, SECURITY_AES_128_GCM,
+    CHUNK_SIZE, COMMAND_MUX, OPTION_CHUNK_STREAM, SECURITY_AES_128_GCM,
     SECURITY_CHACHA20_POLY1305, SECURITY_NONE, Security, VERSION,
     cipher::AeadCipher,
     header,
@@ -229,7 +229,7 @@ pub(crate) async fn handshake<S>(
     dst: &SocksAddr,
     security: &Security,
     is_aead: bool,
-    is_udp: bool,
+    command: u8,
 ) -> io::Result<VmessCodec>
 where
     S: AsyncWrite + Unpin,
@@ -311,7 +311,7 @@ where
         resp_v,
         *security,
         is_aead,
-        is_udp,
+        command,
     )
     .await?;
 
@@ -339,7 +339,7 @@ async fn send_handshake_request<S: AsyncWrite + Unpin>(
     resp_v: u8,
     security: u8,
     is_aead: bool,
-    is_udp: bool,
+    command: u8,
 ) -> io::Result<()> {
     use hmac::{Hmac, Mac};
     type HmacMd5 = Hmac<Md5>;
@@ -371,13 +371,10 @@ async fn send_handshake_request<S: AsyncWrite + Unpin>(
 
     buf.put_u8(0);
 
-    if is_udp {
-        buf.put_u8(COMMAND_UDP);
-    } else {
-        buf.put_u8(COMMAND_TCP);
+    buf.put_u8(command);
+    if command != COMMAND_MUX {
+        dst.write_to_buf_vmess(&mut buf);
     }
-
-    dst.write_to_buf_vmess(&mut buf);
 
     if p > 0 {
         let mut padding = vec![0u8; p as usize];
@@ -432,7 +429,7 @@ pub(super) mod tests {
     use futures::task::noop_waker;
     use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
-    use super::*;
+    use super::{super::COMMAND_TCP, *};
     use crate::common::{
         crypto::RustCryptoAead,
         io::chunked::{
@@ -762,7 +759,7 @@ pub(super) mod tests {
                     &dst,
                     &SECURITY_AES_128_GCM,
                     aead,
-                    false,
+                    COMMAND_TCP,
                 )
                 .await;
                 if ok {

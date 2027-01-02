@@ -1,5 +1,5 @@
 use super::{
-    AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
+    AnyDatagram, AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo, UdpSharing,
     transport::TransportLayer, utils::RemoteConnector,
 };
@@ -26,6 +26,8 @@ pub struct HandlerOptions {
     pub alter_id: u16,
     pub security: String,
     pub udp: bool,
+    /// Carry all UDP destinations of a client in one stream.
+    pub xudp: bool,
     pub transport: Option<TransportLayer>,
     // maybe shadow-tls?
     pub tls: Option<TransportLayer>,
@@ -93,7 +95,11 @@ impl OutboundHandler for Handler {
     }
 
     fn udp_sharing(&self) -> UdpSharing {
-        UdpSharing::None
+        if self.opts.xudp {
+            UdpSharing::OneDomain
+        } else {
+            UdpSharing::None
+        }
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -154,8 +160,13 @@ impl OutboundHandler for Handler {
             .await?;
 
         let stream = self.wrap_transport(stream).await?;
-        let d = self.builder(sess)?.proxy_datagram(stream).await?;
-        Ok(Connected::via(Box::new(d), self, chain))
+        let builder = self.builder(sess)?;
+        let d: AnyDatagram = if self.opts.xudp {
+            Box::new(builder.proxy_xudp(stream).await?)
+        } else {
+            Box::new(builder.proxy_datagram(stream).await?)
+        };
+        Ok(Connected::via(d, self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -179,6 +190,7 @@ impl PlainProxyAPIResponse for Handler {
 #[cfg(test)]
 #[cfg(docker_test)]
 mod tests {
+    use anyhow::Context;
     use std::{collections::HashMap, io::Write};
 
     use super::*;
@@ -384,12 +396,56 @@ mod tests {
             alter_id: 0,
             security: "auto".into(),
             udp: true,
+            xudp: false,
             tls: tls_client(None),
             transport: Some(TransportLayer::Ws(ws_client)),
         };
         let handler = Arc::new(Handler::new(opts));
 
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
+    }
+
+    const VMESS_SERVER_CONFIG: &str = r#"{
+    "inbounds": [
+        {
+            "type": "vmess",
+            "listen": "0.0.0.0",
+            "listen_port": 10002,
+            "users": [{ "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811" }]
+        }
+    ],
+    "outbounds": [{ "type": "direct" }]
+}"#;
+
+    #[tokio::test]
+    async fn test_vmess_xudp() -> anyhow::Result<()> {
+        initialize();
+        let host_port = alloc_docker_port();
+        let mut config = tempfile::NamedTempFile::new()?;
+        config.write_all(VMESS_SERVER_CONFIG.as_bytes())?;
+        let path = config.path().to_str().context("path is not UTF-8")?;
+        let runner = DockerTestRunnerBuilder::new()
+            .image(IMAGE_SINGBOX)
+            .cmd(&["run", "-c", "/config.json"])
+            .mounts(&[(path, "/config.json")])
+            .host_port(host_port, 10002)
+            .build()
+            .await?;
+        let handler = Arc::new(Handler::new(HandlerOptions {
+            name: "test-vmess-xudp".into(),
+            common_opts: Default::default(),
+            server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
+            port: 10002,
+            uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+            alter_id: 0,
+            security: "auto".into(),
+            udp: true,
+            xudp: true,
+            tls: None,
+            transport: None,
+        }));
+        let suites = [Suite::all(), &[Suite::FullConeUdp]].concat();
+        run_test_suites_and_cleanup(handler, runner, &suites).await
     }
 
     async fn get_grpc_runner(host_port: u16) -> anyhow::Result<DockerTestRunner> {
@@ -432,6 +488,7 @@ mod tests {
             alter_id: 0,
             security: "auto".into(),
             udp: true,
+            xudp: false,
             tls: tls_client(None),
             transport: Some(TransportLayer::Grpc(grpc_client)),
         };
@@ -481,6 +538,7 @@ mod tests {
             alter_id: 0,
             security: "auto".into(),
             udp: false,
+            xudp: false,
             tls: tls_client(Some(vec!["h2".to_string()])),
             transport: Some(TransportLayer::H2(h2_client)),
         };

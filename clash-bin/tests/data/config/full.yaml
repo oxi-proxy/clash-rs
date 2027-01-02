@@ -440,6 +440,7 @@ proxies:
     alterId: 0                      # 0 = AEAD (recommended); >0 = legacy MD5 auth
     cipher: auto                    # auto | aes-128-gcm | chacha20-poly1305 | none
     udp: true
+    # packet-encoding: xudp         # full cone UDP, if the server supports it
     tls: true
     skip-cert-verify: false
     server-name: example.com        # SNI (alias: servername)
@@ -500,6 +501,7 @@ proxies:
         Host: example.com
     skip-cert-verify: false
     udp: true
+    # packet-encoding: none         # for servers without xudp, the default
 
   - name: vless-grpc
     type: vless

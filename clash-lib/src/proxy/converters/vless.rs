@@ -3,7 +3,7 @@ use crate::{
     config::internal::proxy::OutboundVless,
     proxy::{
         HandlerCommonOptions,
-        converters::utils::{Network, build_transport},
+        converters::utils::{Network, build_transport, wants_xudp},
         transport::{RealityClient, TLSOptions, TlsClient, TransportLayer},
         vless::{Handler, HandlerOptions},
     },
@@ -91,6 +91,11 @@ impl TryFrom<&OutboundVless> for Handler {
             port: s.common_opts.port,
             uuid: s.uuid.clone(),
             udp: s.udp.unwrap_or(true),
+            xudp: wants_xudp(
+                &s.common_opts.name,
+                s.packet_encoding.as_deref(),
+                true,
+            ),
             transport: build_transport(&network, &s.common_opts)?,
             tls,
             flow: s.flow.clone(),
@@ -243,5 +248,41 @@ mod tests {
             .unwrap();
             Handler::try_from(&config).unwrap();
         }
+    }
+
+    #[test]
+    fn xudp_is_the_default_here_but_not_for_vmess() -> anyhow::Result<()> {
+        use crate::{
+            config::internal::proxy::OutboundVmess,
+            proxy::{OutboundHandler, UdpSharing, vmess},
+        };
+        let common = "name: p, server: example.com, port: 443, uuid: u";
+        for (encoding, vless, vmess) in [
+            ("", UdpSharing::OneDomain, UdpSharing::None),
+            (
+                ", packet-encoding: xudp",
+                UdpSharing::OneDomain,
+                UdpSharing::OneDomain,
+            ),
+            (
+                ", packet-encoding: none",
+                UdpSharing::None,
+                UdpSharing::None,
+            ),
+            (
+                ", packet-encoding: packetaddr",
+                UdpSharing::None,
+                UdpSharing::None,
+            ),
+        ] {
+            let config: OutboundVless =
+                serde_yaml::from_str(&format!("{{{common}{encoding}}}"))?;
+            assert_eq!(Handler::try_from(&config)?.udp_sharing(), vless);
+            let config: OutboundVmess = serde_yaml::from_str(&format!(
+                "{{{common}, alterId: 0{encoding}}}"
+            ))?;
+            assert_eq!(vmess::Handler::try_from(&config)?.udp_sharing(), vmess);
+        }
+        Ok(())
     }
 }

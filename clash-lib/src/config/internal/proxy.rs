@@ -509,6 +509,9 @@ pub struct OutboundVmess {
     pub alter_id: u16,
     pub cipher: Option<String>,
     pub udp: Option<bool>,
+    /// How UDP packets are sent. `xudp` is full cone, but the server must
+    /// support it. By default each destination has its own stream.
+    pub packet_encoding: Option<String>,
     pub tls: Option<bool>,
     pub skip_cert_verify: Option<bool>,
     /// SHA-256 of the server's certificate in hex. It may be self-signed then.
@@ -536,6 +539,9 @@ pub struct OutboundVless {
     pub common_opts: CommonConfigOptions,
     pub uuid: String,
     pub udp: Option<bool>,
+    /// How UDP packets are sent. `xudp`, the default, is full cone. `none` is
+    /// for servers without it, with a stream for each destination.
+    pub packet_encoding: Option<String>,
     pub tls: Option<bool>,
     pub skip_cert_verify: Option<bool>,
     /// SHA-256 of the server's certificate in hex. It may be self-signed then.

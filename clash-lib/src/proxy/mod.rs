@@ -75,6 +75,7 @@ pub mod vmess;
 pub mod wg;
 #[cfg(any(feature = "naive", feature = "tuic"))]
 mod wind;
+mod xudp;
 
 pub mod group;
 pub use group::{fallback, loadbalance, relay, selector, urltest};

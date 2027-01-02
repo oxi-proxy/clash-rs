@@ -2063,6 +2063,7 @@ mod tests {
                 alter_id: 0,
                 security: "auto".to_owned(),
                 udp: true,
+                xudp: false,
                 transport: None,
                 tls: None,
             }));

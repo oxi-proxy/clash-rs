@@ -14,8 +14,14 @@ use crate::{
 };
 
 const VLESS_VERSION: u8 = 0;
-const VLESS_COMMAND_TCP: u8 = 1;
-const VLESS_COMMAND_UDP: u8 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Tcp = 1,
+    Udp = 2,
+    /// Has no destination.
+    Mux = 3,
+}
+
 /// Most payload bytes sent along with the request header.
 const MAX_COALESCED_PAYLOAD: usize = 16 * 1024;
 /// Longest flow that fits the single-byte varint in `build_addon_bytes`.
@@ -63,7 +69,7 @@ pub struct VlessStream {
     read_state: ReadState,
     uuid: uuid::Uuid,
     destination: SocksAddr,
-    is_udp: bool,
+    command: Command,
     flow: Option<String>,
     diagnostics: ConnectDiagnostics,
     handshake_started: Option<std::time::Instant>,
@@ -83,7 +89,7 @@ impl VlessStream {
             stream,
             uuid,
             destination,
-            is_udp,
+            if is_udp { Command::Udp } else { Command::Tcp },
             flow,
             ConnectDiagnostics::default(),
         )
@@ -93,7 +99,7 @@ impl VlessStream {
         stream: AnyStream,
         uuid: &str,
         destination: &SocksAddr,
-        is_udp: bool,
+        command: Command,
         flow: Option<String>,
         diagnostics: ConnectDiagnostics,
     ) -> io::Result<Self> {
@@ -127,7 +133,7 @@ impl VlessStream {
             },
             uuid,
             destination: destination.clone(),
-            is_udp,
+            command,
             flow,
             diagnostics,
             handshake_started: None,
@@ -172,13 +178,10 @@ impl VlessStream {
             buf.put_u8(0); // No addon
         }
 
-        if self.is_udp {
-            buf.put_u8(VLESS_COMMAND_UDP);
-        } else {
-            buf.put_u8(VLESS_COMMAND_TCP);
+        buf.put_u8(self.command as u8);
+        if self.command != Command::Mux {
+            self.destination.write_to_buf_vmess(&mut buf);
         }
-
-        self.destination.write_to_buf_vmess(&mut buf);
         buf
     }
 
@@ -501,6 +504,20 @@ mod tests {
         assert_eq!(&addon[2..], flow.as_bytes());
     }
 
+    #[test]
+    fn a_mux_request_has_no_destination() -> io::Result<()> {
+        let s = VlessStream::new_with_diagnostics(
+            dummy_stream(),
+            TEST_UUID,
+            &tcp_dest(),
+            Command::Mux,
+            None,
+            ConnectDiagnostics::default(),
+        )?;
+        assert_eq!(s.build_handshake_header()[17..], [0, 3]);
+        Ok(())
+    }
+
     // --- new() ---
 
     #[test]
@@ -576,7 +593,7 @@ mod tests {
             Box::new(client),
             TEST_UUID,
             &tcp_dest(),
-            false,
+            Command::Tcp,
             None,
             diagnostics.clone(),
         )?;
@@ -608,7 +625,7 @@ mod tests {
             Box::new(client),
             TEST_UUID,
             &tcp_dest(),
-            false,
+            Command::Tcp,
             None,
             diagnostics.clone(),
         )?;

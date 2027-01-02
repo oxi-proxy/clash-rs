@@ -4,7 +4,7 @@ use crate::{
     config::internal::proxy::OutboundVmess,
     proxy::{
         HandlerCommonOptions,
-        converters::utils::{Network, build_transport},
+        converters::utils::{Network, build_transport, wants_xudp},
         transport::{TLSOptions, TlsClient, TransportLayer},
         vmess::{Handler, HandlerOptions},
     },
@@ -49,6 +49,11 @@ impl TryFrom<&OutboundVmess> for Handler {
             alter_id: s.alter_id,
             security: s.cipher.clone().unwrap_or_default(),
             udp: s.udp.unwrap_or(true),
+            xudp: wants_xudp(
+                &s.common_opts.name,
+                s.packet_encoding.as_deref(),
+                false,
+            ),
             transport: build_transport(&network, &s.common_opts)?,
             tls: if s.tls.unwrap_or_default() {
                 Some(TransportLayer::Tls(TlsClient::new(TLSOptions {
