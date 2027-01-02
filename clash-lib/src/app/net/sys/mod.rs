@@ -78,7 +78,8 @@ pub(crate) fn routes_into_tun(
     protocol: socket2::Protocol,
     mark: Option<u32>,
 ) -> bool {
-    route_interface(dst, protocol, mark).map_or(true, is_receiving_tun)
+    !RECEIVING_TUNS.lock().ignore_poison().is_empty()
+        && route_interface(dst, protocol, mark).map_or(true, is_receiving_tun)
 }
 
 /// An interface's link state, addresses or routes changed.

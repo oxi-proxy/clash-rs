@@ -218,16 +218,19 @@ fn collect_routes(network: IpNet, excluded: &[IpNet], routes: &mut Vec<IpNet>) {
     if excluded.iter().any(|range| range.contains(&network)) {
         return;
     }
-    if network.prefix_len() == 0
-        || excluded.iter().any(|range| network.contains(range))
-    {
+    let inside: Vec<_> = excluded
+        .iter()
+        .filter(|range| network.contains(*range))
+        .copied()
+        .collect();
+    if network.prefix_len() == 0 || !inside.is_empty() {
         #[expect(
             clippy::unwrap_used,
             reason = "A strict subnet or default route has room for another prefix \
                       bit"
         )]
         for subnet in network.subnets(network.prefix_len() + 1).unwrap() {
-            collect_routes(subnet, excluded, routes);
+            collect_routes(subnet, &inside, routes);
         }
     } else {
         routes.push(network);
