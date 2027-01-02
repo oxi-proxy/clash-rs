@@ -81,11 +81,7 @@ impl Client for DhcpClient {
 
     async fn exchange(&self, msg: &Message) -> Result<Message, DnsError> {
         let clients = self.resolve().await?;
-        let mut dbg_str = vec![];
-        for c in &clients {
-            dbg_str.push(format!("{c:?}"));
-        }
-        debug!("using clients: {:?}", dbg_str);
+        debug!("using clients: {clients:?}");
         tokio::time::timeout(
             DHCP_TIMEOUT,
             EnhancedResolver::batch_exchange(&clients, msg),
@@ -151,7 +147,12 @@ impl DhcpClient {
             inner.generation
         };
         {
-            let dns = probe_dns_server(&self.interface()?).await?;
+            // The network may change during the probe.
+            let iface_addr = self.iface_addr().ok();
+            let dns = match probe_dns_server(&self.interface()?).await {
+                Ok(dns) => dns,
+                Err(err) => return self.servers_from_before(err).await,
+            };
             let clients = make_clients(
                 dns.into_iter()
                     .map(|s| NameServer {
@@ -175,15 +176,31 @@ impl DhcpClient {
             .await;
             // Servers discovered across a reset may belong to the previous
             // network: use them this once, but ask DHCP again next time.
-            self.store_discovered(generation, clients.clone()).await;
+            self.store_discovered(generation, iface_addr, clients.clone())
+                .await;
             Ok(clients)
         }
     }
 
+    /// What to use when DHCP fails with `err`.
+    async fn servers_from_before(
+        &self,
+        err: io::Error,
+    ) -> io::Result<Vec<ThreadSafeDNSClient>> {
+        let clients = self.inner.lock().await.clients.clone();
+        if clients.is_empty() {
+            return Err(err);
+        }
+        debug!("keeping the servers from before: {err}");
+        Ok(clients)
+    }
+
     /// Keeps `clients` unless a reset happened since `generation`.
+    /// `iface_addr` is the address they were discovered with, if any.
     async fn store_discovered(
         &self,
         generation: u64,
+        iface_addr: Option<ipnet::IpNet>,
         clients: Vec<ThreadSafeDNSClient>,
     ) -> bool {
         let mut inner = self.inner.lock().await;
@@ -191,6 +208,13 @@ impl DhcpClient {
         if current {
             inner.clients = clients;
             inner.discoveries += 1;
+            inner.iface_expires_at = Instant::now();
+            inner.dns_expires_at = inner.iface_expires_at;
+            if let Some(iface_addr) = iface_addr {
+                inner.iface_expires_at += IFACE_TTL;
+                inner.dns_expires_at += DHCP_TTL;
+                inner.iface_addr = iface_addr;
+            }
         }
         current
     }
@@ -203,6 +227,19 @@ impl DhcpClient {
                 format!("can not find interface: {}", self.iface),
             )
         })
+    }
+
+    /// The address of the interface as it is now.
+    fn iface_addr(&self) -> io::Result<ipnet::IpNet> {
+        let iface = self.interface()?;
+        let addr = iface
+            .addr_v4
+            .ok_or_else(|| unusable(&self.iface, "no address"))?;
+        let netmask = iface
+            .netmask_v4
+            .ok_or_else(|| unusable(&self.iface, "no netmask"))?;
+        ipnet::IpNet::with_netmask(addr.into(), netmask.into())
+            .map_err(|_| unusable(&self.iface, "invalid netmask"))
     }
 
     /// Check if interface updated or DHCP changed and update if necessary.
@@ -224,25 +261,16 @@ impl DhcpClient {
 
         inner.iface_expires_at = Instant::now().add(IFACE_TTL);
 
-        let iface = &self.interface()?;
-
-        let addr = iface
-            .addr_v4
-            .ok_or_else(|| unusable(&self.iface, "no address"))?;
-        let netmask = iface
-            .netmask_v4
-            .ok_or_else(|| unusable(&self.iface, "no netmask"))?;
-
-        if Instant::now() < inner.dns_expires_at
-            && inner.iface_addr.addr() == addr
-            && inner.iface_addr.netmask() == netmask
-        {
+        let iface_addr = self.iface_addr()?;
+        if Instant::now() < inner.dns_expires_at && inner.iface_addr == iface_addr {
             Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
-            inner.iface_addr =
-                ipnet::IpNet::with_netmask(addr.into(), netmask.into())
-                    .map_err(|_| unusable(&self.iface, "invalid netmask"))?;
+            if inner.iface_addr != iface_addr {
+                // Another network, where the servers may not exist.
+                inner.clients.clear();
+                inner.iface_addr = iface_addr;
+            }
             Ok(expired)
         }
     }
@@ -492,9 +520,70 @@ mod test {
         let probing = client.probe.lock().await;
         let mut resolve = Box::pin(client.resolve());
         assert!(futures::poll!(&mut resolve).is_pending());
-        assert!(client.store_discovered(0, vec![upstream]).await);
+        assert!(client.store_discovered(0, None, vec![upstream]).await);
         drop(probing);
         assert_eq!(resolve.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lease_lasts_from_its_discovery_and_survives_a_failed_one()
+    -> anyhow::Result<()> {
+        use anyhow::Context;
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()?
+            .into_iter()
+            .map(|i| i.name)
+            .find(|name| {
+                super::get_interface_by_name(name)
+                    .is_some_and(|i| i.addr_v4.is_some() && i.netmask_v4.is_some())
+            })
+            .context("no interface with a usable IPv4 address")?;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream: crate::dns::ThreadSafeDNSClient =
+            Arc::new(Upstream::default());
+        let addr = client.iface_addr()?;
+        client.store_discovered(0, Some(addr), vec![upstream]).await;
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Valid(_)
+        ));
+
+        {
+            let mut inner = client.inner.lock().await;
+            inner.iface_expires_at = std::time::Instant::now();
+            inner.dns_expires_at = inner.iface_expires_at;
+        }
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Expired { .. }
+        ));
+        let failure = || std::io::ErrorKind::TimedOut.into();
+        assert_eq!(client.servers_from_before(failure()).await?.len(), 1);
+
+        // Discovered without an address: not a lease.
+        let upstream = Arc::new(Upstream::default());
+        {
+            let mut inner = client.inner.lock().await;
+            inner.iface_expires_at = std::time::Instant::now() + super::IFACE_TTL;
+        }
+        client.store_discovered(0, None, vec![upstream]).await;
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Expired { .. }
+        ));
+
+        // Another network.
+        {
+            let mut inner = client.inner.lock().await;
+            inner.iface_expires_at = std::time::Instant::now();
+            inner.iface_addr = "192.0.2.1/24".parse()?;
+        }
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Expired { .. }
+        ));
+        assert!(client.servers_from_before(failure()).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -512,13 +601,13 @@ mod test {
         client.reset().await;
         assert!(
             !client
-                .store_discovered(before, vec![upstream.clone()])
+                .store_discovered(before, None, vec![upstream.clone()])
                 .await
         );
         assert!(client.inner.lock().await.clients.is_empty());
 
         let after = client.inner.lock().await.generation;
-        assert!(client.store_discovered(after, vec![upstream]).await);
+        assert!(client.store_discovered(after, None, vec![upstream]).await);
         assert_eq!(client.inner.lock().await.clients.len(), 1);
     }
 
