@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use futures::{SinkExt, StreamExt};
 use smoltcp::phy::Device;
 use tokio::io::AsyncReadExt;
@@ -877,6 +878,36 @@ async fn a_burst_of_small_udp_packets_is_not_dropped() -> anyhow::Result<()> {
     let replies = udp.take(COUNT).collect::<Vec<_>>();
     let replies = tokio::time::timeout(Duration::from_secs(5), replies).await?;
     assert_eq!(replies.len(), COUNT);
+    poller.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_burst_over_the_send_buffer_is_sent_to_the_end() -> anyhow::Result<()> {
+    const COUNT: usize = 200;
+    let (to_peer, mut from_device) = tokio::sync::mpsc::channel(1024);
+    let (_to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+    let (notifier, notified) = tokio::sync::mpsc::channel(1);
+    let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+    let ip = Ipv4Addr::new(10, 0, 0, 2);
+    let manager = Arc::new(DeviceManager::new(ip, None, vec![]));
+    let mut udp = manager.new_udp_socket(no_lookups()).await;
+    let remote = SocketAddr::from(([10, 0, 0, 1], 53));
+    for _ in 0..COUNT {
+        udp.send(UdpPacket::new(
+            vec![0; 1200],
+            SocksAddr::any_ipv4(),
+            SocksAddr::Ip(remote),
+        ))
+        .await?;
+    }
+    let poller =
+        tokio::spawn(async move { manager.poll_sockets(device, notified).await });
+    for _ in 0..COUNT {
+        tokio::time::timeout(Duration::from_secs(1), from_device.recv())
+            .await?
+            .context("device stopped")?;
+    }
     poller.abort();
     Ok(())
 }

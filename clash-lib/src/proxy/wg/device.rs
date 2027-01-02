@@ -599,6 +599,9 @@ impl DeviceManager {
                         // Nothing signals room, and packets may wait to be
                         // received.
                         next_poll = NextPoll::At(last_poll + POLL_INTERVAL);
+                    } else if udp_queue.values().any(|local| !local.queue.is_empty()) {
+                        // The sockets have room again.
+                        next_poll = NextPoll::Now;
                     } else if device.has_packets() {
                         next_poll.by(last_poll + POLL_INTERVAL);
                     }
