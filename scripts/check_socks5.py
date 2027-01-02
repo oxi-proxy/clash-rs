@@ -57,7 +57,7 @@ def check_socks5_udp(ip, port, rdns):
     if res[0] == req[0] and res[1] == req[1]:
         print(
             "got response %s from %s for request to %s" % (
-                res, address, "1.1.1.1:53")
+                res, address, "8.8.8.8:53")
         )
     else:
         print("got invalid response %s from %s" % (res, address))
@@ -79,12 +79,12 @@ def check_socks5_udp(ip, port, rdns):
 if __name__ == "__main__":
     import sys
 
-    if sys.argv[1] == 'tun':
+    if sys.argv[1:] == ["tun"]:
         check_socks5_tun()
         sys.exit(0)
 
     if len(sys.argv) < 3:
-        print("Usage: %s <ip> <port> [rdns]" % sys.argv[0])
+        print("Usage: %s tun | <ip> <port> [rdns]" % sys.argv[0])
         sys.exit(1)
 
     ip = sys.argv[1]

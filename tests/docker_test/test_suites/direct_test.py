@@ -130,7 +130,7 @@ def main(clash_bin=None):
     # Setup workspace
     # Since this file is now in tests/test_suites/, root is 3 levels up
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.abspath(os.path.join(current_dir, "..", ".."))
+    project_root = os.path.abspath(os.path.join(current_dir, "..", "..", ".."))
     run_dir = tempfile.mkdtemp(prefix="clash_test_")
     
     print(f"Project root: {project_root}")
