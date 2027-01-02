@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures::{Sink, Stream, ready};
+use futures::{Stream, ready};
 use h2::{SendStream, client::ResponseFuture};
 use http::{Request, Uri, Version};
 use prost::encoding::{decode_varint, encode_varint};
@@ -79,7 +79,7 @@ impl Transport for Client {
     }
 }
 
-pub type GrpcStream = MessageIo<Duplex<GrpcRecv, GrpcSink>>;
+pub type GrpcStream = MessageIo<Duplex<GrpcRecv, H2Sink>>;
 
 impl GrpcStream {
     pub fn new(resp: ResponseFuture, send: SendStream<Bytes>) -> Self {
@@ -89,8 +89,9 @@ impl GrpcStream {
                 buffer: BytesMut::with_capacity(1024 * 4),
                 msg: MessageState::default(),
             },
-            write: GrpcSink(H2Sink::new(send)),
+            write: H2Sink::new(send),
         })
+        .with_encode(encode_buf)
     }
 }
 
@@ -156,44 +157,7 @@ impl Stream for GrpcRecv {
     }
 }
 
-/// Wraps each message in a gRPC frame and a protobuf `bytes data = 1` field.
-#[derive(Debug)]
-pub struct GrpcSink(H2Sink);
-
-impl Sink<Bytes> for GrpcSink {
-    type Error = io::Error;
-
-    fn poll_ready(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_ready(cx)
-    }
-
-    fn start_send(mut self: Pin<&mut Self>, item: Bytes) -> io::Result<()> {
-        if item.is_empty() {
-            return Ok(());
-        }
-        Pin::new(&mut self.0).start_send(encode_buf(&item))
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_close(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        // END_STREAM half-closes; a RST_STREAM would also abort the download.
-        Pin::new(&mut self.0).poll_close(cx)
-    }
-}
-
-/// Encode data to grpc + protobuf format.
+/// Wraps `data` in a gRPC frame and a protobuf `bytes data = 1` field.
 pub(crate) fn encode_buf(data: &[u8]) -> Bytes {
     const PB_BUF_LEN: usize = 11;
     let mut pb_buf = [0u8; PB_BUF_LEN];
