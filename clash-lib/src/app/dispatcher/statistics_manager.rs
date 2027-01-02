@@ -80,13 +80,17 @@ struct ConnectionView<'a> {
     timings: ConnectionTimings,
 }
 
-impl<'a> From<&'a TrackerInfo> for ConnectionView<'a> {
-    fn from(info: &'a TrackerInfo) -> Self {
+/// An open connection with its upload and download at the time of a snapshot,
+/// so that they never exceed the totals.
+type SnapshotConnection = (Arc<TrackerInfo>, u64, u64);
+
+impl<'a> From<&'a SnapshotConnection> for ConnectionView<'a> {
+    fn from((info, upload, download): &'a SnapshotConnection) -> Self {
         Self {
             id: info.uuid,
             metadata: info.session_holder.metadata(),
-            upload: info.upload_total.load(Ordering::Acquire),
-            download: info.download_total.load(Ordering::Acquire),
+            upload: *upload,
+            download: *download,
             start: info.start_time,
             chains: &info.proxy_chain,
             rule: &info.rule,
@@ -100,14 +104,10 @@ impl<'a> From<&'a TrackerInfo> for ConnectionView<'a> {
 }
 
 fn serialize_connections<S: serde::Serializer>(
-    connections: &[Arc<TrackerInfo>],
+    connections: &[SnapshotConnection],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(
-        connections
-            .iter()
-            .map(|info| ConnectionView::from(info.as_ref())),
-    )
+    serializer.collect_seq(connections.iter().map(ConnectionView::from))
 }
 
 /// Key durations of a connection, so lists can be sorted without fetching
@@ -205,7 +205,7 @@ pub struct Snapshot {
     download_total: u64,
     upload_total: u64,
     #[serde(serialize_with = "serialize_connections")]
-    connections: Vec<Arc<TrackerInfo>>,
+    connections: Vec<SnapshotConnection>,
     memory: usize,
     recent_failures: Vec<FailedConnection>,
     recent_closed: Vec<ClosedFlowInfo>,
@@ -956,6 +956,16 @@ impl Manager {
             .cloned()
             .collect();
         recent_closed.reverse();
+        let connections = self
+            .active_connections_snapshot()
+            .into_iter()
+            .map(|info| {
+                let upload = info.upload_total.load(Ordering::Acquire);
+                let download = info.download_total.load(Ordering::Acquire);
+                (info, upload, download)
+            })
+            .collect();
+
         Snapshot {
             download_total: self
                 .download
@@ -967,7 +977,7 @@ impl Manager {
                 .0
                 .total
                 .load(std::sync::atomic::Ordering::Relaxed),
-            connections: self.active_connections_snapshot(),
+            connections,
             memory: self.memory_usage(),
             recent_failures: self.recent_failures_snapshot(),
             recent_closed,
