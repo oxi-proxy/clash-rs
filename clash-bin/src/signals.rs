@@ -10,6 +10,7 @@ pub fn handle() -> Result<(), ctrlc::Error> {
     ctrlc::set_handler(|| {
         if SIGNALLED.swap(true, Ordering::SeqCst) || !clash::shutdown() {
             tracing::warn!("exiting without cleaning up");
+            clash::finish_logging();
             std::process::exit(130);
         }
         tracing::info!("interrupt again to exit right away");

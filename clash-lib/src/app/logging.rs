@@ -10,14 +10,16 @@ use opentelemetry_semantic_conventions::{
 };
 use serde::Serialize;
 use std::{
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::Duration,
 };
 use tokio::sync::broadcast::Sender;
 use tracing::{
     Level, dispatcher, event_enabled, level_filters::LevelFilter,
     subscriber::NoSubscriber,
 };
+use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_log::{AsLog, LogTracer};
 #[cfg(feature = "telemetry")]
 use tracing_opentelemetry::OpenTelemetryLayer;
@@ -96,7 +98,8 @@ struct LoggingGuard {
     /// Whether our `LogTracer` is the `log` logger, so `log`'s level is ours.
     owns_log: bool,
     runtime_base: EnvFilter,
-    _file_appender: Option<tracing_appender::non_blocking::WorkerGuard>,
+    /// The threads that write to stdout and the log file.
+    writers: Mutex<Vec<WorkerGuard>>,
     #[cfg(feature = "telemetry")]
     _tracing_chrome: Option<std::sync::Mutex<tracing_chrome::FlushGuard>>,
     #[cfg(feature = "telemetry")]
@@ -212,6 +215,38 @@ pub fn setup_logging(
     });
 }
 
+/// Writes what is still queued and ends logging. Call it before the process
+/// exits.
+pub fn finish_logging() {
+    let Some(Ok(guard)) = LOGGING.get() else {
+        return;
+    };
+    let writers = std::mem::take(
+        &mut *guard.writers.lock().unwrap_or_else(PoisonError::into_inner),
+    );
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    // A reader of stdout that has stopped must not keep the process alive.
+    std::thread::spawn(move || {
+        drop(writers);
+        drop(done);
+    });
+    let _ = finished.recv_timeout(Duration::from_secs(2));
+}
+
+/// Writes lines on a thread of its own and drops those over `lines`, so that a
+/// slow or stopped reader cannot hold up the threads that log.
+fn non_blocking(
+    writer: impl Write + Send + 'static,
+    lines: usize,
+    thread: &str,
+) -> (NonBlocking, WorkerGuard) {
+    NonBlockingBuilder::default()
+        .buffered_lines_limit(lines)
+        .lossy(true)
+        .thread_name(thread)
+        .finish(writer)
+}
+
 fn setup_logging_inner(
     level: LogLevel,
     collector: EventCollector,
@@ -249,13 +284,8 @@ fn setup_logging_inner(
             .create(true)
             .append(true)
             .open(log_path)?;
-        let (non_blocking, guard) =
-            tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .buffered_lines_limit(16_000)
-                .lossy(true)
-                .thread_name("clash-logger-appender")
-                .finish(writer);
-        (Some(non_blocking), Some(guard))
+        let (writer, guard) = non_blocking(writer, 16_000, "clash-logger-appender");
+        (Some(writer), Some(guard))
     } else {
         (None, None)
     };
@@ -349,6 +379,8 @@ fn setup_logging_inner(
             .with_level(true)
             .with_writer(x)
     });
+    let (stdout, stdout_guard) =
+        non_blocking(std::io::stdout(), 4096, "clash-logger-stdout");
     let log_stdout_layer = tracing_subscriber::fmt::Layer::new()
         .with_timer(timer)
         .with_ansi(std::io::stdout().is_terminal())
@@ -358,7 +390,7 @@ fn setup_logging_inner(
         .with_line_number(true)
         .with_level(true)
         .with_thread_ids(cfg!(debug_assertions))
-        .with_writer(std::io::stdout);
+        .with_writer(stdout);
 
     let subscriber = {
         #[cfg(feature = "telemetry")]
@@ -396,7 +428,7 @@ fn setup_logging_inner(
         filter: filter_handle,
         owns_log,
         runtime_base,
-        _file_appender: guard,
+        writers: Mutex::new(guard.into_iter().chain([stdout_guard]).collect()),
         #[cfg(feature = "telemetry")]
         _tracing_chrome: tracing_chrome_g.map(std::sync::Mutex::new),
         #[cfg(feature = "telemetry")]

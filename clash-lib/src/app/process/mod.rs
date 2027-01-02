@@ -120,6 +120,7 @@ impl ProcessControl {
         command.args(std::env::args_os().skip(1));
         // The launch directory can be gone or inaccessible by now, which does
         // not matter if the arguments are all absolute.
+        crate::finish_logging();
         exec(command, self.launch_dir.as_deref())
     }
 }
