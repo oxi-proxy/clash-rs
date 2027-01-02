@@ -480,7 +480,8 @@ log-level: "trace"
 
         let handler = Arc::new(Handler::new("test-shadowquic".into(), opts));
         handler.register_connector(Arc::new(DirectConnector)).await;
-        run_test_suites_and_cleanup(handler, container, Suite::all()).await
+        let suites = [Suite::all(), &[Suite::FullConeUdp]].concat();
+        run_test_suites_and_cleanup(handler, container, &suites).await
     }
     #[tokio::test]
     async fn test_shadowquic_over_stream() -> anyhow::Result<()> {
@@ -495,7 +496,8 @@ log-level: "trace"
 
         let handler = Arc::new(Handler::new("test-shadowquic".into(), opts));
         handler.register_connector(Arc::new(DirectConnector)).await;
-        run_test_suites_and_cleanup(handler, container, Suite::all()).await
+        let suites = [Suite::all(), &[Suite::FullConeUdp]].concat();
+        run_test_suites_and_cleanup(handler, container, &suites).await
     }
 }
 
