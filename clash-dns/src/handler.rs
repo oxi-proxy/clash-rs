@@ -80,7 +80,7 @@ where
     async fn handle<H: ResponseHandler>(
         &self,
         request: &Request,
-        mut response_handle: H,
+        response_handle: &mut H,
     ) -> Result<ResponseInfo, DNSError> {
         if request.metadata.op_code != OpCode::Query {
             return Err(DNSError::InvalidOpQuery(format!(
@@ -180,7 +180,7 @@ where
     async fn handle_request<R: ResponseHandler, T: Time>(
         &self,
         request: &Request,
-        response_handle: R,
+        mut response_handle: R,
     ) -> ResponseInfo {
         debug!(
             "got dns request [{}][{:?}][{:?}] from {}",
@@ -190,19 +190,27 @@ where
             request.src()
         );
 
-        self.handle(request, response_handle)
-            .await
-            .unwrap_or_else(|e| {
-                debug!("dns request error: {}", e);
-                let mut metadata =
-                    Metadata::response_from_request(&request.metadata);
-                metadata.response_code = ResponseCode::ServFail;
-                Header {
-                    metadata,
-                    counts: HeaderCounts::default(),
-                }
-                .into()
-            })
+        let e = match self.handle(request, &mut response_handle).await {
+            Ok(info) => return info,
+            Err(e) => e,
+        };
+        debug!("dns request error: {}", e);
+        // Without a reply the client waits for its timeout and asks again.
+        if !matches!(e, DNSError::Server(_)) {
+            let resp = MessageResponseBuilder::new(&request.queries, None)
+                .error_msg(&request.metadata, ResponseCode::ServFail);
+            match response_handle.send_response(resp).await {
+                Ok(info) => return info,
+                Err(e) => debug!("failed to send the dns error reply: {}", e),
+            }
+        }
+        let mut metadata = Metadata::response_from_request(&request.metadata);
+        metadata.response_code = ResponseCode::ServFail;
+        Header {
+            metadata,
+            counts: HeaderCounts::default(),
+        }
+        .into()
     }
 }
 
@@ -542,6 +550,77 @@ mod tests {
         tokio::spawn(bg);
 
         send_query(&mut client).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_query_is_answered() -> anyhow::Result<()> {
+        use crate::DNSError;
+        use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+            time::timeout,
+        };
+
+        let mut exchanger = MockDnsMessageExchanger::new();
+        exchanger.expect_ipv6().returning(|| true);
+        exchanger.expect_exchange().returning(|_| {
+            async { Err(DNSError::QueryFailed("timed out".into())) }.boxed()
+        });
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let (udp_addr, tcp_addr) = (udp.local_addr()?, tcp.local_addr()?);
+        drop((udp, tcp));
+        let servers = super::bind_dns_servers(
+            DNSListenAddr {
+                udp: Some(udp_addr),
+                tcp: Some(tcp_addr),
+                ..Default::default()
+            },
+            exchanger,
+            std::path::Path::new("."),
+            std::future::pending(),
+        )
+        .await;
+        assert!(servers.failures.is_empty(), "{:?}", servers.failures);
+        tokio::spawn(
+            servers
+                .serve
+                .ok_or_else(|| anyhow::anyhow!("no DNS server"))?,
+        );
+
+        let question = Query::query(Name::from_ascii("bad.test.")?, RecordType::A);
+        for (op_code, question) in [
+            (OpCode::Query, Some(question.clone())),
+            (OpCode::Status, Some(question)),
+            (OpCode::Query, None),
+        ] {
+            let mut request = Message::new(4242, MessageType::Query, op_code);
+            request.queries.extend(question);
+            let wire = request.to_vec()?;
+            let check = |reply: &[u8]| -> anyhow::Result<()> {
+                let reply = Message::from_vec(reply)?;
+                assert_eq!(reply.metadata.id, 4242);
+                assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+                assert_eq!(reply.queries, request.queries);
+                Ok(())
+            };
+
+            let socket = UdpSocket::bind("127.0.0.1:0").await?;
+            socket.send_to(&wire, udp_addr).await?;
+            let mut buf = [0; 512];
+            let n = timeout(Duration::from_secs(5), socket.recv(&mut buf)).await??;
+            check(&buf[..n])?;
+
+            let mut stream = TcpStream::connect(tcp_addr).await?;
+            stream.write_u16(wire.len() as u16).await?;
+            stream.write_all(&wire).await?;
+            let n = timeout(Duration::from_secs(5), stream.read_u16()).await??;
+            let mut reply = vec![0; n.into()];
+            stream.read_exact(&mut reply).await?;
+            check(&reply)?;
+        }
         Ok(())
     }
 }

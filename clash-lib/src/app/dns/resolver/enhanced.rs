@@ -14,7 +14,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
-use hickory_net::NetError;
+use hickory_net::{DnsError as NetDnsError, NetError, NoRecords};
 use hickory_proto::{op, rr};
 use rand::seq::SliceRandom;
 use std::{
@@ -33,6 +33,9 @@ mod stats;
 
 /// How long `batch_exchange` waits for any nameserver.
 const BATCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest a name is cached as missing, in seconds.
+const MAX_NEGATIVE_TTL: u32 = 300;
 
 use stats::ResolverCounters;
 
@@ -132,7 +135,8 @@ pub struct EnhancedResolver {
     reverse_lookup_cache:
         Option<Arc<RwLock<lru_time_cache::LruCache<net::IpAddr, String>>>>,
 
-    /// Resolves the hostnames of encrypted nameservers.
+    /// Resolves the servers of proxies that nameservers dial through. Holds
+    /// `default-nameserver` and `proxy_resolver`.
     bootstrap: Option<Arc<EnhancedResolver>>,
 }
 
@@ -345,16 +349,32 @@ impl EnhancedResolver {
         let cache_generation = if let Some(lru_lock) = &self.lru_cache
             && let Ok(guard) = lru_lock.read()
         {
-            if let Some(Ok(cached)) = guard.entries.get(q, Instant::now()).map(|c| {
-                c.inspect_err(|x| warn!("failed to get cached message: {}", x))
-            }) {
+            if let Some(cached) = guard.entries.get(q, Instant::now()) {
                 self.stats.cache_hits.fetch_add(1, Relaxed);
                 trace!(
                     q = q.to_string(),
                     "cache hit for DNS query, returning cached response",
                 );
                 let mut reply = build_dns_response_message(message, true);
-                reply.add_answers(cached.answers.iter().cloned());
+                match cached {
+                    Ok(cached) => {
+                        reply.metadata.authentic_data =
+                            cached.metadata.authentic_data;
+                        reply.add_answers(cached.answers);
+                        reply.authorities = cached.authorities;
+                        reply.additionals = cached.additionals;
+                    }
+                    Err(NetError::Dns(NetDnsError::NoRecordsFound(cached))) => {
+                        reply.metadata.response_code = cached.response_code;
+                        reply.authorities.extend(
+                            cached
+                                .authorities
+                                .iter()
+                                .flat_map(|x| x.iter().cloned()),
+                        );
+                    }
+                    Err(e) => return Err(e.into()),
+                }
                 return Ok(reply);
             }
             Some(guard.generation)
@@ -415,22 +435,46 @@ impl EnhancedResolver {
             && let Some(lru_lock) = &self.lru_cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
-            && msg.metadata.response_code != op::ResponseCode::NXDomain
             && !is_server_failure(msg)
             && !msg.metadata.truncation
-            && {
-                let ips = EnhancedResolver::ip_list_of_message(msg);
-                ips.is_empty() || ips.iter().any(|ip| !ip.is_unspecified())
-            }
+            && let Some(entry) = Self::cache_entry(q, msg)
             && let Ok(guard) = lru_lock.read()
             && guard.generation == generation
         {
-            guard
-                .entries
-                .insert(q.clone(), Ok(msg.clone()), Instant::now());
+            guard.entries.insert(q.clone(), entry, Instant::now());
         }
 
         rv
+    }
+
+    /// What to cache for `msg`, if anything. The SOA record of a reply without
+    /// answers says how long the absence lasts (RFC 2308).
+    fn cache_entry(
+        q: &op::Query,
+        msg: &op::Message,
+    ) -> Option<Result<op::Message, NetError>> {
+        if msg.answers.is_empty() {
+            let ttl = msg.authorities.iter().find_map(|r| match &r.data {
+                rr::RData::SOA(soa) => Some(r.ttl.min(soa.minimum)),
+                _ => None,
+            })?;
+            let ttl = ttl.min(MAX_NEGATIVE_TTL);
+            // Clients must not keep the cached reply for longer than we do.
+            let mut authorities = msg.authorities.clone();
+            for record in &mut authorities {
+                record.ttl = record.ttl.min(ttl);
+            }
+            let mut entry = NoRecords::new(q.clone(), msg.metadata.response_code);
+            entry.negative_ttl = Some(ttl);
+            entry.authorities = Some(authorities.into());
+            return Some(Err(NetDnsError::NoRecordsFound(entry).into()));
+        }
+        if msg.metadata.response_code == op::ResponseCode::NXDomain {
+            return None;
+        }
+        let ips = Self::ip_list_of_message(msg);
+        (ips.is_empty() || ips.iter().any(|ip| !ip.is_unspecified()))
+            .then(|| Ok(msg.clone()))
     }
 
     fn clear_answers(&self) {
@@ -662,9 +706,9 @@ impl EnhancedResolver {
                 }
             }
         }
-        for resolver in [&self.proxy_resolver, &self.bootstrap]
-            .into_iter()
-            .flatten()
+        // `bootstrap` also has the clients of `proxy_resolver`.
+        if let Some(resolver) =
+            self.bootstrap.as_ref().or(self.proxy_resolver.as_ref())
         {
             clients.extend(resolver.clients());
         }
@@ -766,7 +810,7 @@ impl ClashResolver for EnhancedResolver {
         Ok(pick_v6(&ips))
     }
 
-    #[instrument(skip(self))]
+    #[instrument(skip(self), level = "trace")]
     async fn cached_for(&self, ip: net::IpAddr) -> Option<String> {
         if let Some(lru) = &self.reverse_lookup_cache
             && let Some(cached) = lru.read().await.peek(&ip)
@@ -846,9 +890,13 @@ impl ClashResolver for EnhancedResolver {
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
         self.clear_answers();
-        for resolver in [&self.proxy_resolver, &self.provider_resolver]
-            .into_iter()
-            .flatten()
+        for resolver in [
+            &self.proxy_resolver,
+            &self.provider_resolver,
+            &self.bootstrap,
+        ]
+        .into_iter()
+        .flatten()
         {
             resolver.clear_answers();
         }

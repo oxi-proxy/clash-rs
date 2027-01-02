@@ -1584,6 +1584,7 @@ struct FakeUpstream {
     /// `None` = transport error
     reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
     extra_answers: Vec<rr::RData>,
+    authority: Option<rr::RData>,
     truncated: bool,
     delay: std::time::Duration,
     calls: std::sync::atomic::AtomicUsize,
@@ -1601,6 +1602,7 @@ impl FakeUpstream {
         Self {
             reply,
             extra_answers: vec![],
+            authority: None,
             truncated: false,
             delay: std::time::Duration::from_millis(delay_ms),
             calls: Default::default(),
@@ -1654,6 +1656,10 @@ impl crate::dns::Client for FakeUpstream {
                 60,
                 data.clone(),
             ));
+        }
+        if let Some(data) = &self.authority {
+            let zone = msg.queries[0].name().base_name();
+            response.add_authority(rr::Record::from_rdata(zone, 60, data.clone()));
         }
         Ok(response)
     }
@@ -1803,6 +1809,43 @@ async fn truncated_replies_are_not_cached() -> anyhow::Result<()> {
             assert_eq!(reply.metadata.truncation, truncated);
         }
         assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_names_are_cached_as_long_as_the_soa_says() -> anyhow::Result<()> {
+    use op::ResponseCode::{NXDomain, NoError};
+    use std::sync::atomic::Ordering;
+
+    let root = rr::Name::root();
+    let soa =
+        rr::RData::SOA(rr::rdata::SOA::new(root.clone(), root, 1, 60, 60, 60, 30));
+    for rcode in [NXDomain, NoError] {
+        for (authority, calls) in [(Some(soa.clone()), 1), (None, 2)] {
+            let upstream = Arc::new(FakeUpstream {
+                authority: authority.clone(),
+                ..FakeUpstream::new(Some((rcode, None)), 0)
+            });
+            let mut resolver = EnhancedResolver::new_default().await;
+            resolver.main = vec![upstream.clone()];
+            resolver.lru_cache =
+                Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+            for ttl in [60, 30] {
+                let reply = resolver.exchange(&a_query("missing.test.")).await?;
+                assert_eq!(reply.metadata.response_code, rcode);
+                assert_eq!(
+                    reply.authorities.first().map(|x| &x.data),
+                    authority.as_ref()
+                );
+                assert!(reply.authorities.iter().all(|x| x.ttl <= ttl));
+            }
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+
+            resolver.clear_answers();
+            resolver.exchange(&a_query("missing.test.")).await?;
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), calls + 1);
+        }
     }
     Ok(())
 }
