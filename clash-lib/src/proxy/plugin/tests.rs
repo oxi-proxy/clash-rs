@@ -214,7 +214,7 @@ async fn udp_round_trip(mode: &str) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(pkt.data, b"ping");
+    assert_eq!(pkt.data, b"ping"[..]);
     assert_eq!(pkt.src_addr, SocksAddr::Ip(target));
 }
 

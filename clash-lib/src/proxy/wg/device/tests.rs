@@ -560,10 +560,10 @@ fn a_full_udp_reader_drops_the_packet_and_keeps_the_socket() {
     };
     assert!(deliver_udp(&tx, pkt(1)));
     assert!(deliver_udp(&tx, pkt(2)), "full reader keeps the socket");
-    assert_eq!(rx.try_recv().unwrap().data, [1]);
+    assert_eq!(rx.try_recv().unwrap().data, [1][..]);
     assert!(rx.try_recv().is_err(), "second packet was dropped");
     assert!(deliver_udp(&tx, pkt(3)), "delivers again once drained");
-    assert_eq!(rx.try_recv().unwrap().data, [3]);
+    assert_eq!(rx.try_recv().unwrap().data, [3][..]);
     drop(rx);
     assert!(!deliver_udp(&tx, pkt(4)), "gone reader ends the socket");
 }
@@ -599,7 +599,7 @@ async fn udp_to_a_domain_resolves_through_the_tunnel_without_stalling() {
         .await
         .expect("udp echo via a resolved domain")
         .unwrap();
-    assert_eq!(reply.data, b"hello");
+    assert_eq!(reply.data, b"hello"[..]);
     assert_eq!(
         reply.src_addr,
         SocksAddr::Ip("10.0.0.1:53".parse().unwrap())
@@ -669,7 +669,7 @@ async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
         .await
         .expect("first echo")
         .unwrap();
-    assert_eq!(reply.data, b"one");
+    assert_eq!(reply.data, b"one"[..]);
 
     // Past the stale lookup's 5s timeout and its close signal.
     tokio::time::sleep(Duration::from_secs(6)).await;
@@ -678,7 +678,7 @@ async fn a_socket_dropped_mid_lookup_leaves_its_handle_successor_alone() {
         .await
         .expect("socket still open after the stale lookup ended")
         .unwrap();
-    assert_eq!(reply.data, b"two");
+    assert_eq!(reply.data, b"two"[..]);
     poller.abort();
     peer.abort();
 }
@@ -749,7 +749,7 @@ async fn udp_to_a_domain_uses_the_local_resolver_without_tunnel_dns() {
         .await
         .expect("echo via the local resolver")
         .unwrap();
-    assert_eq!(reply.data, b"local");
+    assert_eq!(reply.data, b"local"[..]);
     poller.abort();
     peer.abort();
 }

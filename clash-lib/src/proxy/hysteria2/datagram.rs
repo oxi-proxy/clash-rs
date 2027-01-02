@@ -53,7 +53,7 @@ pub async fn new_datagram(
             let pkt_id = next_pkt_id;
             next_pkt_id = next_pkt_id.wrapping_add(1);
             if let Err(e) = conn.send_packet(
-                next_send.data.into(),
+                next_send.data,
                 next_send.dst_addr,
                 session_id,
                 pkt_id,

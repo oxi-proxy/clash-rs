@@ -5,6 +5,7 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::FutureExt;
 use std::{
     io,
@@ -140,7 +141,7 @@ impl TunnelUdpIo {
 }
 
 impl PacketIo for TunnelUdpIo {
-    type Outgoing = (Vec<u8>, SocketAddr);
+    type Outgoing = (Bytes, SocketAddr);
 
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
         match pkt.dst_addr {
@@ -165,7 +166,7 @@ impl PacketIo for TunnelUdpIo {
         let mut buf = ReadBuf::new(&mut self.read_buf);
         let src = ready!(self.socket.poll_recv_from(cx, &mut buf))?;
         Poll::Ready(Ok(UdpPacket {
-            data: buf.filled().to_vec(),
+            data: Bytes::copy_from_slice(buf.filled()),
             src_addr: src.into(),
             dst_addr: self.dst_addr.clone(),
             inbound_user: None,
@@ -194,7 +195,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(req.data, b"req");
+        assert_eq!(req.data, b"req"[..]);
         assert_eq!(req.src_addr, SocksAddr::Ip(client_addr));
         assert_eq!(req.dst_addr, target);
 

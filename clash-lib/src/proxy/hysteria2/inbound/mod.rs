@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
 use quinn::{
@@ -652,8 +652,7 @@ async fn handle_udp_datagrams(
             }
         };
 
-        let mut buf = BytesMut::from(data.as_ref());
-        let pkt = match HysUdpPacket::decode(&mut buf) {
+        let pkt = match HysUdpPacket::decode(data) {
             Ok(p) => p,
             Err(e) => {
                 debug!(
@@ -780,7 +779,7 @@ mod tests {
         Ok(input)
     }
 
-    async fn recv(input: &mut UdpSessionInput) -> Option<Vec<u8>> {
+    async fn recv(input: &mut UdpSessionInput) -> Option<Bytes> {
         let pkt = std::future::poll_fn(|cx| input.poll_recv(cx)).await;
         pkt.map(|pkt| pkt.data)
     }

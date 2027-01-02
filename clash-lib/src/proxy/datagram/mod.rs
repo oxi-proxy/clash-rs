@@ -1,4 +1,5 @@
 use crate::session::SocksAddr;
+use bytes::Bytes;
 use std::fmt::{Debug, Display, Formatter};
 
 mod channel;
@@ -15,7 +16,7 @@ pub(crate) use stream_send::StreamSendState;
 
 #[derive(Clone)]
 pub struct UdpPacket {
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub src_addr: SocksAddr,
     /// Logical destination for this packet. For fake-IP setups the dispatcher
     /// rewrites this to the resolved domain before forwarding, so proxy
@@ -30,7 +31,7 @@ pub struct UdpPacket {
 impl Default for UdpPacket {
     fn default() -> Self {
         Self {
-            data: Vec::new(),
+            data: Bytes::new(),
             src_addr: SocksAddr::any_ipv4(),
             dst_addr: SocksAddr::any_ipv4(),
             inbound_user: None,
@@ -60,9 +61,13 @@ impl Display for UdpPacket {
 }
 
 impl UdpPacket {
-    pub fn new(data: Vec<u8>, src_addr: SocksAddr, dst_addr: SocksAddr) -> Self {
+    pub fn new(
+        data: impl Into<Bytes>,
+        src_addr: SocksAddr,
+        dst_addr: SocksAddr,
+    ) -> Self {
         Self {
-            data,
+            data: data.into(),
             src_addr,
             dst_addr,
             inbound_user: None,

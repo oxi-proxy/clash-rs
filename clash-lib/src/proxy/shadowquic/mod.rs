@@ -308,7 +308,7 @@ impl OutboundHandler for Handler {
         let datagram = ChannelDatagram::with_codec(
             socket.0,
             socket.1,
-            |packet| Ok((packet.data.into(), to_sq_socks_addr(packet.dst_addr))),
+            |packet| Ok((packet.data, to_sq_socks_addr(packet.dst_addr))),
             move |(data, addr): (Bytes, SQAddr)| {
                 let Some(src_addr) = to_clash_socks_addr(addr) else {
                     tracing::warn!(
@@ -316,7 +316,9 @@ impl OutboundHandler for Handler {
                     );
                     return None;
                 };
-                Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
+                // A slice would keep a whole batch of QUIC packets alive.
+                let data = Bytes::copy_from_slice(&data);
+                Some(UdpPacket::new(data, src_addr, local_addr.clone()))
             },
         )
         .with_guard(conn);

@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::{io::ReadBuf, net::UdpSocket};
 use tracing::trace;
 
@@ -31,16 +31,16 @@ use crate::{
 // o  DST.ADDR       desired destination address
 // o  DST.PORT       desired destination port
 // o  DATA     user data
-pub fn encode_datagram(data: &[u8], addr: &SocksAddr) -> Vec<u8> {
+pub fn encode_datagram(data: &[u8], addr: &SocksAddr) -> Bytes {
     let mut dst = BytesMut::with_capacity(3 + addr.size() + data.len());
     dst.put_slice(&[0x0, 0x0, 0x0]);
     addr.write_buf(&mut dst);
     dst.put_slice(data);
-    dst.into()
+    dst.freeze()
 }
 
 /// The address and the payload of one datagram.
-pub fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, Vec<u8>)> {
+pub fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, &[u8])> {
     if src.len() < 3 {
         return Err(ProxyError::Protocol("short SOCKS5 UDP header".into()).into());
     }
@@ -48,8 +48,8 @@ pub fn decode_datagram(src: &[u8]) -> std::io::Result<(SocksAddr, Vec<u8>)> {
         return Err(ProxyError::Protocol("unsupported FRAG".into()).into());
     }
     let addr = SocksAddr::peek_read(&src[3..])?;
-    let packet = src[3 + addr.size()..].to_vec();
-    Ok((addr, packet))
+    let payload = &src[3 + addr.size()..];
+    Ok((addr, payload))
 }
 
 /// UDP socket of a SOCKS5 association.
@@ -77,7 +77,7 @@ impl Socks5InboundIo {
 }
 
 impl PacketIo for Socks5InboundIo {
-    type Outgoing = (Vec<u8>, SocketAddr);
+    type Outgoing = (Bytes, SocketAddr);
 
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
         match pkt.dst_addr {
@@ -110,7 +110,11 @@ impl PacketIo for Socks5InboundIo {
                 continue;
             }
             let (dst, data) = decode_datagram(&self.buf[..len])?;
-            return Poll::Ready(Ok(UdpPacket::new(data, src.into(), dst)));
+            return Poll::Ready(Ok(UdpPacket::new(
+                Bytes::copy_from_slice(data),
+                src.into(),
+                dst,
+            )));
         }
     }
 }
@@ -132,7 +136,7 @@ mod tests {
     fn datagrams_round_trip_and_bad_ones_are_rejected() -> anyhow::Result<()> {
         let addr = SocksAddr::Domain("a.test".to_owned(), 53);
         let wire = encode_datagram(b"hello", &addr);
-        assert_eq!(decode_datagram(&wire)?, (addr, b"hello".to_vec()));
+        assert_eq!(decode_datagram(&wire)?, (addr, &b"hello"[..]));
         for bad in [
             &[0u8, 0][..],
             &[0, 0, 0],
@@ -171,7 +175,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pkt.data, b"ok");
+        assert_eq!(pkt.data, b"ok"[..]);
         assert_eq!(
             pkt.src_addr,
             SocksAddr::Ip(other_port.local_addr().unwrap())
@@ -194,7 +198,7 @@ mod tests {
         let mut buf = [0; 64];
         let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
             .await??;
-        assert_eq!(decode_datagram(&buf[..n])?, (remote, b"reply".to_vec()));
+        assert_eq!(decode_datagram(&buf[..n])?, (remote, &b"reply"[..]));
         Ok(())
     }
 

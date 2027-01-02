@@ -1,4 +1,5 @@
 use crate::common::socket_mark::SocketMark;
+use bytes::Bytes;
 mod udp;
 
 use super::{
@@ -379,7 +380,7 @@ async fn handle_inbound_datagram(
                     );
                     for chunk in udp_datagrams(&buf[..meta.len], meta.stride) {
                         let pkt = UdpPacket {
-                            data: chunk.to_vec(),
+                            data: Bytes::copy_from_slice(chunk),
                             src_addr: meta.addr.to_canonical().into(),
                             dst_addr: orig_dst.to_canonical().into(),
                             inbound_user: None,

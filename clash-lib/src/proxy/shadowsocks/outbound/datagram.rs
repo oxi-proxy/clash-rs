@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::{
     io,
     net::SocketAddr,
@@ -56,7 +57,7 @@ impl<S> PacketIo for ShadowsocksPacketIo<S>
 where
     S: DatagramSend + DatagramReceive + Unpin,
 {
-    type Outgoing = (shadowsocks::relay::Address, Vec<u8>);
+    type Outgoing = (shadowsocks::relay::Address, Bytes);
 
     fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Self::Outgoing> {
         if self.exhausted {
@@ -116,7 +117,7 @@ where
             }
         };
         Poll::Ready(Ok(UdpPacket {
-            data: buf.filled()[..n].to_vec(),
+            data: Bytes::copy_from_slice(&buf.filled()[..n]),
             src_addr: match src {
                 shadowsocks::relay::Address::SocketAddress(a) => a.into(),
                 shadowsocks::relay::Address::DomainNameAddress(host, port) => {
@@ -210,7 +211,7 @@ impl DatagramSend for ShadowsocksUdpIo {
         if !w.flush_pending {
             ready!(w.datagram.poll_ready_unpin(cx))?;
             w.datagram.start_send_unpin(UdpPacket {
-                data: buf.to_vec(),
+                data: Bytes::copy_from_slice(buf),
                 src_addr: SocksAddr::any_ipv4(),
                 dst_addr: target.into(),
                 inbound_user: None,
@@ -364,7 +365,7 @@ mod tests {
 
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].data, b"payload");
+        assert_eq!(sent[0].data, b"payload"[..]);
     }
     /// Once packet ids are used up the sink stays closed: a caller that
     /// retries after the error must not get the last id sent again.
@@ -398,7 +399,7 @@ mod tests {
         datagram.io.ss_control.packet_id = u64::MAX;
 
         let pkt = || UdpPacket {
-            data: b"x".to_vec(),
+            data: b"x".as_slice().into(),
             src_addr: SocksAddr::any_ipv4(),
             dst_addr: "1.2.3.4:53".parse::<SocketAddr>().unwrap().into(),
             inbound_user: None,

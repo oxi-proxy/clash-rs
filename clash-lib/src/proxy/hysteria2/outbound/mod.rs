@@ -24,7 +24,7 @@ use crate::{
     },
     session::{ProxyName, Session, SocksAddr},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use h3::client::SendRequest;
 use h3_quinn::{Connection as H3QuinnConnection, OpenStreams};
@@ -669,8 +669,7 @@ impl HysteriaConnection {
 
     pub async fn recv_packet(&self, pkt: Bytes) {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
-        let mut buf: BytesMut = pkt.into();
-        let pkt = match codec::HysUdpPacket::decode(&mut buf) {
+        let pkt = match codec::HysUdpPacket::decode(pkt) {
             Ok(pkt) => pkt,
             Err(e) => {
                 tracing::warn!("hysteria2 dropping malformed udp datagram: {e}");

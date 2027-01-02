@@ -196,7 +196,7 @@ mod tests {
     fn send_resumes_when_capacity_returns() {
         let (mut sink, mut rx) = full_queue();
         let packet = UdpPacket {
-            data: vec![42],
+            data: vec![42].into(),
             ..Default::default()
         };
         let mut send = task::spawn(sink.send(packet));
@@ -204,7 +204,7 @@ mod tests {
         assert!(rx.try_recv().unwrap().data.is_empty());
         assert!(send.is_woken());
         assert_ready!(send.poll()).unwrap();
-        assert_eq!(rx.try_recv().unwrap().data, [42]);
+        assert_eq!(rx.try_recv().unwrap().data, [42][..]);
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -307,11 +307,11 @@ mod tests {
         assert_eq!(probe.capacity(), 1, "rejected packet releases the permit");
         assert_ready!(sink.poll_ready_unpin(&mut cx)).unwrap();
         sink.start_send_unpin(UdpPacket {
-            data: vec![1],
+            data: vec![1].into(),
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(rx.try_recv().unwrap(), [1]);
+        assert_eq!(rx.try_recv().unwrap(), [1][..]);
     }
 
     #[test]
@@ -323,7 +323,7 @@ mod tests {
             |_| Ok(()),
             |n: u8| {
                 (n != 0).then(|| UdpPacket {
-                    data: vec![n],
+                    data: vec![n].into(),
                     ..Default::default()
                 })
             },
@@ -335,7 +335,7 @@ mod tests {
         assert_pending!(next.poll());
         tx.try_send(7).unwrap();
         assert!(next.is_woken());
-        assert_eq!(assert_ready!(next.poll()).unwrap().data, [7]);
+        assert_eq!(assert_ready!(next.poll()).unwrap().data, [7][..]);
         drop(next);
         drop(tx);
         let mut next = task::spawn(stream.next());

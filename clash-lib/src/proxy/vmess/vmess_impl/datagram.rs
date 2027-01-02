@@ -1,6 +1,6 @@
 use std::io;
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
 use super::stream::VmessCodec;
@@ -58,8 +58,10 @@ impl Decoder for VmessPacketCodec {
                 // the response header
                 Frame::Data(range) if range.is_empty() => {}
                 Frame::Data(range) | Frame::Last(range) => {
+                    frame.truncate(range.end);
+                    frame.advance(range.start);
                     return Ok(Some(UdpPacket {
-                        data: frame[range].to_vec(),
+                        data: frame.freeze(),
                         src_addr: self.peer.clone(),
                         dst_addr: SocksAddr::any_ipv4(),
                         inbound_user: None,
@@ -130,7 +132,7 @@ mod tests {
     }
 
     fn packet(len: usize) -> UdpPacket {
-        let data = (0..len).map(|i| i as u8).collect();
+        let data = (0..len).map(|i| i as u8).collect::<Vec<_>>();
         UdpPacket::new(data, peer(), peer())
     }
 
@@ -182,7 +184,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(packets, [b"hello", b"world"]);
+            assert_eq!(packets, [&b"hello"[..], b"world"]);
             assert_eq!(end, Some(io::ErrorKind::UnexpectedEof));
         }
     }

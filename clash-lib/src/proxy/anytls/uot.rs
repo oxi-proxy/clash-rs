@@ -2,7 +2,7 @@
 
 use std::io;
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 use tracing::debug;
 
@@ -20,7 +20,7 @@ const FAMILIES: [u8; 3] =
 fn decode_packet(
     src: &mut BytesMut,
     fixed: Option<&SocksAddr>,
-) -> io::Result<Option<(SocksAddr, Vec<u8>)>> {
+) -> io::Result<Option<(SocksAddr, Bytes)>> {
     let Some(&family) = src.first() else {
         return Ok(None);
     };
@@ -55,7 +55,7 @@ fn decode_packet(
         }
     };
     packet.advance(header_len);
-    Ok(Some((remote, packet.to_vec())))
+    Ok(Some((remote, packet.freeze())))
 }
 
 /// The reverse of [`decode_packet`]. `remote` is `None` if it is fixed.
@@ -64,6 +64,7 @@ fn encode_packet(remote: Option<&SocksAddr>, data: &[u8], dst: &mut BytesMut) {
         debug!("dropping oversized udp packet: {} bytes", data.len());
         return;
     };
+    dst.reserve(remote.map_or(0, SocksAddr::size) + 2 + data.len());
     if let Some(remote) = remote {
         let start = dst.len();
         remote.write_buf(dst);
@@ -175,7 +176,7 @@ mod tests {
                 .decode(&mut buf)?
                 .ok_or_else(|| anyhow::anyhow!("no packet"))?;
             assert!(buf.is_empty());
-            assert_eq!(packet.data, b"hi");
+            assert_eq!(packet.data, b"hi"[..]);
             assert_eq!(packet.src_addr, source());
             assert_eq!(packet.dst_addr, address);
             assert_eq!(packet.inbound_user.as_deref(), Some("alice"));
@@ -187,7 +188,7 @@ mod tests {
             let packet = ClientCodec
                 .decode(&mut buf)?
                 .ok_or_else(|| anyhow::anyhow!("no packet"))?;
-            assert_eq!(packet.data, b"hi");
+            assert_eq!(packet.data, b"hi"[..]);
             assert_eq!(packet.src_addr, address);
             let request = UdpPacket::new(packet.data, source(), address);
             ClientCodec.encode(request, &mut buf)?;

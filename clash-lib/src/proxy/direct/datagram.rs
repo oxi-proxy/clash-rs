@@ -10,6 +10,7 @@ use crate::{
     },
     session::{ConnectDiagnostics, ConnectStageName, Session, SocksAddr},
 };
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered, task::AtomicWaker};
 use hashlink::LinkedHashMap;
 use std::{
@@ -577,7 +578,7 @@ impl PacketIo for DirectUdpIo {
             _ => src.into(),
         };
         Poll::Ready(Ok(UdpPacket {
-            data: data.to_vec(),
+            data: Bytes::copy_from_slice(data),
             src_addr,
             dst_addr: SocksAddr::any_ipv4(),
             ..Default::default()
@@ -647,7 +648,7 @@ mod tests {
         let dst = SocksAddr::Domain("echo.test".to_owned(), echo_port);
         datagram
             .send(UdpPacket {
-                data: b"hello".to_vec(),
+                data: b"hello".as_slice().into(),
                 dst_addr: dst.clone(),
                 ..Default::default()
             })
@@ -660,7 +661,7 @@ mod tests {
             .expect("stream ended");
 
         assert_eq!(pkt.src_addr, dst, "src_addr must be restored to the domain");
-        assert_eq!(pkt.data, b"hello");
+        assert_eq!(pkt.data, b"hello"[..]);
     }
 
     /// A single outbound socket sends to **two** different domain destinations
@@ -677,7 +678,7 @@ mod tests {
         // One socket, two destinations — 1→N.
         datagram
             .send(UdpPacket {
-                data: b"to-a".to_vec(),
+                data: b"to-a".as_slice().into(),
                 dst_addr: dst_a.clone(),
                 ..Default::default()
             })
@@ -685,7 +686,7 @@ mod tests {
             .unwrap();
         datagram
             .send(UdpPacket {
-                data: b"to-b".to_vec(),
+                data: b"to-b".as_slice().into(),
                 dst_addr: dst_b.clone(),
                 ..Default::default()
             })
@@ -725,7 +726,7 @@ mod tests {
         for _ in 0..3 {
             datagram
                 .send(UdpPacket {
-                    data: b"hi".to_vec(),
+                    data: b"hi".as_slice().into(),
                     dst_addr: dst.clone(),
                     ..Default::default()
                 })
@@ -741,7 +742,7 @@ mod tests {
 
     fn packet(dst: &SocksAddr) -> UdpPacket {
         UdpPacket {
-            data: b"hello".to_vec(),
+            data: b"hello".as_slice().into(),
             dst_addr: dst.clone(),
             ..Default::default()
         }
@@ -929,7 +930,7 @@ mod tests {
             let first: SocketAddr = "[2001:db8::1]:443".parse()?;
             // Too large to send, so the other family fails too.
             let oversized = UdpPacket {
-                data: vec![0; 65536],
+                data: vec![0; 65536].into(),
                 ..packet(&name)
             };
             send_unreachable(&mut datagram.io, oversized, first);
@@ -1086,7 +1087,7 @@ mod tests {
         // DNS succeeds, but the packet is too large to send.
         let unsent = SocksAddr::Domain("b.test".into(), addr.port() ^ 1);
         let oversized = UdpPacket {
-            data: vec![0; 65536],
+            data: vec![0; 65536].into(),
             ..packet(&unsent)
         };
         send_now(&mut datagram, oversized).await?;
@@ -1139,7 +1140,7 @@ mod tests {
         let good = SocksAddr::Ip((Ipv4Addr::LOCALHOST, echo_port).into());
         datagram
             .send(UdpPacket {
-                data: b"ok".to_vec(),
+                data: b"ok".as_slice().into(),
                 dst_addr: good.clone(),
                 ..Default::default()
             })
@@ -1150,7 +1151,7 @@ mod tests {
             .await
             .expect("echo timed out")
             .expect("stream ended");
-        assert_eq!(pkt.data, b"ok");
+        assert_eq!(pkt.data, b"ok"[..]);
         assert_eq!(pkt.src_addr, good);
     }
 
@@ -1178,7 +1179,7 @@ mod tests {
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
         for round in 0..2u8 {
             for i in 0..3 {
-                let data = vec![round, i];
+                let data = vec![round, i].into();
                 datagram
                     .send(UdpPacket {
                         data,
@@ -1239,7 +1240,7 @@ mod tests {
         let dst = SocksAddr::Domain("echo.test".to_owned(), echo_port);
         datagram
             .send(UdpPacket {
-                data: b"establish".to_vec(),
+                data: b"establish".as_slice().into(),
                 dst_addr: dst.clone(),
                 ..Default::default()
             })
@@ -1269,7 +1270,7 @@ mod tests {
             .expect("stream ended");
 
         // Full-cone: the packet is delivered (not dropped).
-        assert_eq!(pkt.data, b"unsolicited");
+        assert_eq!(pkt.data, b"unsolicited"[..]);
         // src_addr is the raw IP because the sender is not in ip_to_logical.
         assert_eq!(pkt.src_addr, SocksAddr::Ip(third_party_addr));
     }

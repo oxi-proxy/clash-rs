@@ -342,7 +342,7 @@ mod tests {
             .io;
 
         d.send(UdpPacket {
-            data: b"hello-v4".to_vec(),
+            data: b"hello-v4".as_slice().into(),
             dst_addr: SocksAddr::Ip(echo),
             ..Default::default()
         })
@@ -353,7 +353,7 @@ mod tests {
             .await
             .expect("timed out")
             .expect("stream ended");
-        assert_eq!(pkt.data, b"hello-v4");
+        assert_eq!(pkt.data, b"hello-v4"[..]);
     }
 
     /// Same path but sending to two different IPv4 destinations via the same
@@ -379,7 +379,7 @@ mod tests {
 
         for (dst, payload) in [(echo_a, b"to-a" as &[u8]), (echo_b, b"to-b")] {
             d.send(UdpPacket {
-                data: payload.to_vec(),
+                data: payload.to_vec().into(),
                 dst_addr: SocksAddr::Ip(dst),
                 ..Default::default()
             })
@@ -424,7 +424,7 @@ mod tests {
             .io;
 
         d.send(UdpPacket {
-            data: b"hello-v6".to_vec(),
+            data: b"hello-v6".as_slice().into(),
             dst_addr: SocksAddr::Ip(echo),
             ..Default::default()
         })
@@ -435,6 +435,6 @@ mod tests {
             .await
             .expect("timed out")
             .expect("stream ended");
-        assert_eq!(pkt.data, b"hello-v6");
+        assert_eq!(pkt.data, b"hello-v6"[..]);
     }
 }

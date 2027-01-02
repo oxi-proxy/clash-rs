@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::net::SocketAddr;
 use wind_core::{types::TargetAddr, udp::UdpPacket as WindPacket};
 
@@ -33,11 +34,13 @@ impl From<UdpPacket> for WindPacket {
         Self {
             source: None,
             target: packet.dst_addr.into(),
-            payload: packet.data.into(),
+            payload: packet.data,
         }
     }
 }
 
 pub(super) fn udp_reply(packet: WindPacket, local: SocksAddr) -> UdpPacket {
-    UdpPacket::new(packet.payload.to_vec(), packet.target.into(), local)
+    // A slice would keep a whole batch of QUIC packets alive.
+    let data = Bytes::copy_from_slice(&packet.payload);
+    UdpPacket::new(data, packet.target.into(), local)
 }

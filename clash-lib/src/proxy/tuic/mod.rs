@@ -917,7 +917,7 @@ mod tests {
         for probe in [b"hello-udp".as_slice(), b"second".as_slice()] {
             datagram
                 .send(UdpPacket {
-                    data: probe.to_vec(),
+                    data: probe.to_vec().into(),
                     dst_addr: ClashSocksAddr::Ip(echo),
                     ..Default::default()
                 })
@@ -973,7 +973,7 @@ mod tests {
 
         datagram
             .send(UdpPacket {
-                data: b"hello-udp".to_vec(),
+                data: b"hello-udp".as_slice().into(),
                 dst_addr: ClashSocksAddr::Ip(echo),
                 ..Default::default()
             })
@@ -982,7 +982,7 @@ mod tests {
             .await
             .expect("UDP reply timed out")
             .expect("UDP session ended before the reply");
-        assert_eq!(reply.data, b"hello-udp");
+        assert_eq!(reply.data, b"hello-udp"[..]);
 
         // Force the connection down; the supervisor reconnects with the
         // default 500ms backoff.
@@ -1029,7 +1029,7 @@ mod tests {
             .io;
         datagram
             .send(UdpPacket {
-                data: b"after-reconnect".to_vec(),
+                data: b"after-reconnect".as_slice().into(),
                 dst_addr: ClashSocksAddr::Ip(echo),
                 ..Default::default()
             })
@@ -1038,7 +1038,7 @@ mod tests {
             .await
             .expect("UDP reply after reconnect timed out")
             .expect("UDP session ended before the reply after reconnect");
-        assert_eq!(reply.data, b"after-reconnect");
+        assert_eq!(reply.data, b"after-reconnect"[..]);
 
         Ok(())
     }
@@ -1108,7 +1108,7 @@ mod tests {
 
         datagram
             .send(UdpPacket {
-                data: b"hello-udp".to_vec(),
+                data: b"hello-udp".as_slice().into(),
                 dst_addr: ClashSocksAddr::Ip(udp_echo),
                 ..Default::default()
             })
@@ -1116,7 +1116,7 @@ mod tests {
         let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
             .await?
             .context("UDP session ended after handler drop")?;
-        assert_eq!(reply.data, b"hello-udp");
+        assert_eq!(reply.data, b"hello-udp"[..]);
 
         drop(stream);
         assert!(
@@ -1126,7 +1126,7 @@ mod tests {
 
         datagram
             .send(UdpPacket {
-                data: b"second-udp".to_vec(),
+                data: b"second-udp".as_slice().into(),
                 dst_addr: ClashSocksAddr::Ip(udp_echo),
                 ..Default::default()
             })
@@ -1134,7 +1134,7 @@ mod tests {
         let reply = tokio::time::timeout(Duration::from_secs(4), datagram.next())
             .await?
             .context("UDP session ended after TCP stream closed")?;
-        assert_eq!(reply.data, b"second-udp");
+        assert_eq!(reply.data, b"second-udp"[..]);
 
         drop(datagram);
         assert!(

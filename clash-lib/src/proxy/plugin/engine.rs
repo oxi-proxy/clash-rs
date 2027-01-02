@@ -346,14 +346,14 @@ fn incoming(p: Packet) -> Option<UdpPacket> {
 fn to_destination(p: UdpPacket) -> Packet {
     Packet {
         addr: to_address(&p.dst_addr),
-        data: p.data,
+        data: p.data.into(),
     }
 }
 
 fn from_source(p: UdpPacket) -> Packet {
     Packet {
         addr: to_address(&p.src_addr),
-        data: p.data,
+        data: p.data.into(),
     }
 }
 

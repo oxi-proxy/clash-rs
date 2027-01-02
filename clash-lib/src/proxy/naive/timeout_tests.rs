@@ -164,7 +164,7 @@ async fn established_udp_survives_request_timeout() -> Result<()> {
             let reply = bytes::Bytes::from_static(&[0, 10, 0, 0, 127, 0, 0, 1, 0, 53, 0, 1, 42]);
             stream.send_data(reply, false)?;
             let packet = datagram.next().await.context("established UDP association closed")?;
-            ensure!(packet.data == [42] && packet.src_addr == SocksAddr::Ip("127.0.0.1:53".parse()?));
+            ensure!(packet.data == [42][..] && packet.src_addr == SocksAddr::Ip("127.0.0.1:53".parse()?));
             anyhow::Ok(())
         };
         tokio::select! {

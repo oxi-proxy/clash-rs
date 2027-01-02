@@ -45,8 +45,7 @@ impl Decoder for TrojanUdpCodec {
                     return Ok(None);
                 }
                 src.advance(frame.header_len);
-                let data = src[..frame.data_len].to_vec();
-                src.advance(frame.data_len);
+                let data = src.split_to(frame.data_len).freeze();
                 Ok(Some(UdpPacket {
                     data,
                     // Dual-stack servers report IPv4 sources as mapped IPv6.
@@ -111,6 +110,7 @@ fn parse_frame(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use std::{
         pin::Pin,
         task::{Context, Poll},
@@ -186,7 +186,7 @@ mod tests {
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let payload = b"hello trojan udp payload with enough length";
         let packet = UdpPacket {
-            data: payload.to_vec(),
+            data: payload.to_vec().into(),
             src_addr: remote_addr.clone(),
             dst_addr: dst_addr.clone(),
             inbound_user: None,
@@ -221,11 +221,17 @@ mod tests {
         )));
 
         let p = stream.next().await.unwrap();
-        assert_eq!((p.src_addr, p.data), (domain.clone(), b"first".to_vec()));
+        assert_eq!(
+            (p.src_addr, p.data),
+            (domain.clone(), Bytes::from_static(b"first"))
+        );
         let p = stream.next().await.unwrap();
-        assert_eq!((p.src_addr, p.data), (v6, Vec::new()));
+        assert_eq!((p.src_addr, p.data), (v6, Bytes::new()));
         let p = stream.next().await.unwrap();
-        assert_eq!((p.src_addr, p.data), (domain, b"third packet".to_vec()));
+        assert_eq!(
+            (p.src_addr, p.data),
+            (domain, Bytes::from_static(b"third packet"))
+        );
         assert!(stream.next().await.is_none());
     }
 
@@ -284,8 +290,8 @@ mod tests {
         data.extend(frame(&domain, b"second"));
         for split in 0..=data.len() {
             let mut d = new_datagram(Box::new(SplitStream::new(&data, &[split])));
-            assert_eq!(d.next().await.unwrap().data, b"first", "split {split}");
-            assert_eq!(d.next().await.unwrap().data, b"second", "split {split}");
+            assert_eq!(d.next().await.unwrap().data, b"first"[..], "split {split}");
+            assert_eq!(d.next().await.unwrap().data, b"second"[..], "split {split}");
             assert!(d.next().await.is_none());
         }
     }
@@ -297,7 +303,7 @@ mod tests {
         data.push(0xff); // invalid address type
         data.extend(frame(&addr, b"never"));
         let mut d = new_datagram(Box::new(SplitStream::new(&data, &[])));
-        assert_eq!(d.next().await.unwrap().data, b"ok");
+        assert_eq!(d.next().await.unwrap().data, b"ok"[..]);
         for _ in 0..3 {
             let next =
                 tokio::time::timeout(std::time::Duration::from_secs(1), d.next())
@@ -368,7 +374,7 @@ mod tests {
         let reads = io.reads.clone();
         let mut server = new_datagram(Box::new(io));
         let p = server.next().await.unwrap();
-        assert_eq!((p.src_addr, p.data), (dst, max));
+        assert_eq!((p.src_addr, p.data), (dst, max.into()));
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
@@ -382,7 +388,7 @@ mod tests {
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let test_payload = b"roundtrip trojan udp packet data";
         let packet = UdpPacket {
-            data: test_payload.to_vec(),
+            data: test_payload.to_vec().into(),
             src_addr: remote_addr.clone(),
             dst_addr: dst_addr.clone(),
             inbound_user: None,
@@ -391,7 +397,7 @@ mod tests {
         client.send(packet).await.expect("send should succeed");
 
         let received = server.next().await.expect("should receive packet");
-        assert_eq!(received.data, test_payload);
+        assert_eq!(received.data, test_payload[..]);
         assert_eq!(received.src_addr, dst_addr);
     }
 
@@ -407,7 +413,7 @@ mod tests {
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         client
             .send(UdpPacket {
-                data: b"last".to_vec(),
+                data: b"last".as_slice().into(),
                 src_addr: remote_addr.clone(),
                 dst_addr,
                 inbound_user: None,
@@ -417,7 +423,7 @@ mod tests {
         client.close().await.expect("close must succeed");
 
         let first = server.next().await.expect("packet sent before close");
-        assert_eq!(first.data, b"last");
+        assert_eq!(first.data, b"last"[..]);
         let end =
             tokio::time::timeout(std::time::Duration::from_secs(1), server.next())
                 .await

@@ -295,7 +295,7 @@ pub struct HysUdpPacket {
     pub frag_id: u8,
     pub frag_count: u8,
     pub addr: SocksAddr,
-    pub data: Vec<u8>,
+    pub data: Bytes,
 }
 
 impl std::fmt::Debug for HysUdpPacket {
@@ -313,7 +313,7 @@ impl std::fmt::Debug for HysUdpPacket {
 
 impl HysUdpPacket {
     /// `decode` method, `encode` has been moved to Fragments
-    pub fn decode(buf: &mut BytesMut) -> std::io::Result<Self> {
+    pub fn decode(mut buf: Bytes) -> std::io::Result<Self> {
         let malformed = |msg: &str| {
             std::io::Error::from(ProxyError::Protocol(format!(
                 "hysteria2 udp packet: {msg}"
@@ -326,7 +326,7 @@ impl HysUdpPacket {
         let pkt_id = buf.get_u16();
         let frag_id = buf.get_u8();
         let frag_count = buf.get_u8();
-        let addr_len = VarInt::decode(buf)
+        let addr_len = VarInt::decode(&mut buf)
             .map_err(|_| malformed("bad address length"))?
             .into_inner();
         let addr_len = usize::try_from(addr_len).unwrap_or(usize::MAX);
@@ -335,15 +335,15 @@ impl HysUdpPacket {
         if buf.remaining() < addr_len {
             return Err(malformed("address length out of bounds"));
         }
-        let addr: Vec<u8> = buf.split_to(addr_len).into();
-        let data = buf.split().to_vec();
+        let addr = buf.split_to(addr_len);
         Ok(Self {
             session_id,
             pkt_id,
             frag_id,
             frag_count,
             addr: to_socksaddr(&addr)?,
-            data,
+            // A slice would keep a whole batch of QUIC packets alive.
+            data: Bytes::copy_from_slice(&buf),
         })
     }
 }
@@ -520,13 +520,15 @@ impl Defragger {
             if self.cnt as usize == self.frags.len() {
                 // now we have all fragments
                 let frags = std::mem::take(&mut self.frags);
-                let mut iters = frags.into_iter();
-                let mut pkt0 = iters.next()??;
+                let len = frags.iter().flatten().map(|pkt| pkt.data.len()).sum();
+                let mut data = BytesMut::with_capacity(len);
+                for pkt in frags.iter().flatten() {
+                    data.extend_from_slice(&pkt.data);
+                }
+                let mut pkt0 = frags.into_iter().next()??;
                 pkt0.frag_count = 1;
                 pkt0.frag_id = 0;
-                for pkt in iters {
-                    pkt0.data.extend_from_slice(&pkt?.data);
-                }
+                pkt0.data = data.freeze();
                 return Some(pkt0);
             }
         }
@@ -584,7 +586,7 @@ fn udp_decode_oversized_addr_len_does_not_panic() {
     buf.put_u8(0); // frag_id
     buf.put_u8(1); // frag_count
     buf.put_u8(63); // varint addr_len = 63, but zero address bytes follow
-    let err = HysUdpPacket::decode(&mut buf);
+    let err = HysUdpPacket::decode(buf.freeze());
     assert!(
         matches!(
             err.as_ref()

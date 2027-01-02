@@ -141,7 +141,7 @@ fn spawn_recv(
 
             if recv_tx
                 .send(UdpPacket {
-                    data: data.into(),
+                    data,
                     src_addr: remote.into(),
                     dst_addr: local_addr.clone(),
                     inbound_user: None,

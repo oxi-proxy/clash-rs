@@ -758,7 +758,9 @@ mod tests {
                 attempts.clone(),
                 replies,
                 move |mut packet| {
-                    packet.data[2] |= 0x80; // The DNS response flag.
+                    let mut data = Vec::from(packet.data);
+                    data[2] |= 0x80; // The DNS response flag.
+                    packet.data = data.into();
                     std::mem::swap(&mut packet.src_addr, &mut packet.dst_addr);
                     Ok((packet, deliver.clone()))
                 },

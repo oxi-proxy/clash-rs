@@ -162,7 +162,7 @@ impl Decoder for LengthPacketCodec {
                 continue;
             }
             return Ok(Some(UdpPacket {
-                data: frame.to_vec(),
+                data: frame.freeze(),
                 src_addr: self.peer.clone(),
                 dst_addr: self.peer.clone(),
                 inbound_user: None,
@@ -183,12 +183,13 @@ impl Encoder<UdpPacket> for LengthPacketCodec {
             debug!("dropping oversized udp packet: {} bytes", item.data.len());
             return Ok(());
         }
-        self.inner.encode(item.data.as_slice(), dst)
+        self.inner.encode(item.data, dst)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use bytes::Bytes;
     use std::{
         sync::{
             Arc,
@@ -302,7 +303,7 @@ pub(crate) mod tests {
         FramedDatagram::new(Box::new(io), LengthPacketCodec::new(peer()), "test")
     }
 
-    async fn collect(mut d: FramedDatagram<LengthPacketCodec>) -> Vec<Vec<u8>> {
+    async fn collect(mut d: FramedDatagram<LengthPacketCodec>) -> Vec<Bytes> {
         let mut out = Vec::new();
         while let Some(p) = tokio::time::timeout(Duration::from_secs(5), d.next())
             .await
@@ -323,16 +324,12 @@ pub(crate) mod tests {
         data.extend(wire(&big));
         for split in 0..=data.len() {
             let d = datagram(SplitStream::new(&data, &[split]));
-            assert_eq!(
-                collect(d).await,
-                vec![b"first".to_vec(), big.clone()],
-                "split at {split}"
-            );
+            assert_eq!(collect(d).await, [&b"first"[..], &big], "split at {split}");
         }
         // One byte per read.
         let splits: Vec<usize> = (1..data.len()).collect();
         let d = datagram(SplitStream::new(&data, &splits));
-        assert_eq!(collect(d).await, vec![b"first".to_vec(), big]);
+        assert_eq!(collect(d).await, [&b"first"[..], &big]);
     }
 
     #[tokio::test]
@@ -384,7 +381,7 @@ pub(crate) mod tests {
         let mut data = wire(b"ok");
         data.extend(&wire(b"truncated")[..5]);
         let mut d = datagram(SplitStream::new(&data, &[]));
-        assert_eq!(d.next().await.unwrap().data, b"ok");
+        assert_eq!(d.next().await.unwrap().data, b"ok"[..]);
         assert!(d.next().await.is_none());
         assert!(d.next().await.is_none());
     }

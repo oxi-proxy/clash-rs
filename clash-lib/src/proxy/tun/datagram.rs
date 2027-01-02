@@ -73,7 +73,7 @@ pub(super) fn inbound_datagram(
                 }
                 trace!("tun dns hijack: {local_addr} -> {remote_addr}");
                 let mut dns_writer = dns_writer.clone();
-                dns.spawn(data.data().to_vec(), move |reply| async move {
+                dns.spawn(data.into_bytes(), move |reply| async move {
                     if let Err(e) = dns_writer
                         .send((reply, remote_addr, local_addr).into())
                         .await
@@ -85,7 +85,7 @@ pub(super) fn inbound_datagram(
             }
 
             let pkt = UdpPacket {
-                data: data.data().into(),
+                data: data.into_bytes(),
                 src_addr: local_addr.into(),
                 dst_addr: remote_addr.into(),
                 inbound_user: None,

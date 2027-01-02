@@ -215,6 +215,7 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
 mod tests {
     use super::*;
     use crate::session::SocksAddr;
+    use bytes::Bytes;
     use futures::{SinkExt, StreamExt, task::noop_waker};
     use std::{
         collections::VecDeque,
@@ -229,17 +230,17 @@ mod tests {
     struct MockIo {
         /// Results for successive send attempts; empty means success.
         send_results: VecDeque<Poll<io::Result<()>>>,
-        sent: Vec<Vec<u8>>,
+        sent: Vec<Bytes>,
         attempts: usize,
         recv: VecDeque<Poll<io::Result<UdpPacket>>>,
         recv_waker: Option<Waker>,
     }
 
     impl PacketIo for MockIo {
-        type Outgoing = Vec<u8>;
+        type Outgoing = Bytes;
 
-        fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Vec<u8>> {
-            if pkt.data == b"reject" {
+        fn prepare(&mut self, pkt: UdpPacket) -> io::Result<Bytes> {
+            if pkt.data == b"reject"[..] {
                 return Err(io::Error::other("rejected"));
             }
             Ok(pkt.data)
@@ -248,7 +249,7 @@ mod tests {
         fn poll_send(
             &mut self,
             _: &mut Context<'_>,
-            pkt: &mut Vec<u8>,
+            pkt: &mut Bytes,
         ) -> Poll<io::Result<()>> {
             self.attempts += 1;
             let res = self.send_results.pop_front().unwrap_or(Poll::Ready(Ok(())));
@@ -286,7 +287,7 @@ mod tests {
         assert!(d.send(pkt(b"bad")).await.is_err());
         d.send(pkt(b"good")).await.unwrap();
 
-        assert_eq!(d.io.sent, vec![b"good".to_vec()]);
+        assert_eq!(d.io.sent, [&b"good"[..]]);
         assert_eq!(d.io.attempts, 2, "the failed packet is not retried");
     }
 
@@ -303,7 +304,7 @@ mod tests {
         assert!(d.poll_flush_unpin(&mut cx).is_pending());
         // poll_ready finishes the queued packet instead of taking a new one.
         assert!(matches!(d.poll_ready_unpin(&mut cx), Poll::Ready(Ok(()))));
-        assert_eq!(d.io.sent, vec![b"x".to_vec()]);
+        assert_eq!(d.io.sent, [&b"x"[..]]);
         assert!(matches!(d.poll_flush_unpin(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(d.io.attempts, 2);
     }
@@ -320,7 +321,7 @@ mod tests {
         io.recv.push_back(Poll::Ready(Ok(pkt(b"ok"))));
         let mut d = PacketDatagram::new(io);
 
-        assert_eq!(d.next().await.unwrap().data, b"ok");
+        assert_eq!(d.next().await.unwrap().data, b"ok"[..]);
     }
 
     #[tokio::test]
@@ -384,7 +385,7 @@ mod tests {
         assert!(d.send(pkt(b"reject")).await.is_err());
         d.send(pkt(b"good")).await.unwrap();
 
-        assert_eq!(d.io.sent, vec![b"good".to_vec()]);
+        assert_eq!(d.io.sent, [&b"good"[..]]);
     }
 
     #[test]
@@ -399,7 +400,7 @@ mod tests {
         assert!(d.poll_flush_unpin(&mut cx).is_pending());
         assert!(d.start_send_unpin(pkt(b"second")).is_err());
         assert!(matches!(d.poll_flush_unpin(&mut cx), Poll::Ready(Ok(()))));
-        assert_eq!(d.io.sent, vec![b"first".to_vec()]);
+        assert_eq!(d.io.sent, [&b"first"[..]]);
     }
 
     #[test]
@@ -419,7 +420,7 @@ mod tests {
         assert_eq!(count.0.load(Ordering::SeqCst), 1, "woken to poll again");
         assert!(d.io.recv_waker.is_none());
         match d.poll_next_unpin(&mut cx) {
-            Poll::Ready(Some(p)) => assert_eq!(p.data, b"ok"),
+            Poll::Ready(Some(p)) => assert_eq!(p.data, b"ok"[..]),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -496,7 +497,7 @@ mod tests {
         loop {
             match d.poll_next_unpin(&mut cx) {
                 Poll::Pending => {}
-                Poll::Ready(Some(p)) => break assert_eq!(p.data, b"ok"),
+                Poll::Ready(Some(p)) => break assert_eq!(p.data, b"ok"[..]),
                 Poll::Ready(None) => panic!("ended on transient errors"),
             }
         }

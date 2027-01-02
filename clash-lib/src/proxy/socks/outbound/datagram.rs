@@ -121,6 +121,7 @@ impl Stream for Socks5Datagram {
             }
             match decode_datagram(&packet.data) {
                 Ok((src, data)) => {
+                    let data = packet.data.slice_ref(data);
                     trace!("received UDP packet from {src} to {from}");
                     return Poll::Ready(Some(UdpPacket::new(data, src, from)));
                 }
@@ -183,7 +184,7 @@ mod tests {
         let pkt = tokio::time::timeout(Duration::from_secs(5), d.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("closed"))?;
-        assert_eq!(pkt.data, b"ok");
+        assert_eq!(pkt.data, b"ok"[..]);
         assert_eq!(pkt.src_addr, SocksAddr::Ip("1.2.3.4:53".parse()?));
         Ok(())
     }

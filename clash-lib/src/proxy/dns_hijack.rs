@@ -1,6 +1,7 @@
 //! DNS hijacking shared by the TUN and TPROXY inbounds.
 
 use crate::app::dns::{ThreadSafeDNSResolver, exchange_with_resolver};
+use bytes::Bytes;
 use hickory_proto::op::{Message, ResponseCode};
 use std::{future::Future, io};
 use tokio::task::JoinSet;
@@ -88,7 +89,7 @@ impl DnsHijacker {
 
     /// Resolves `query` and hands the encoded reply to `reply`. Drops the
     /// query and returns false when too many queries are in flight.
-    pub(crate) fn spawn<F, Fut>(&mut self, query: Vec<u8>, reply: F) -> bool
+    pub(crate) fn spawn<F, Fut>(&mut self, query: Bytes, reply: F) -> bool
     where
         F: FnOnce(Vec<u8>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
@@ -191,11 +192,12 @@ mod tests {
     async fn spawn_delivers_reply() {
         let mut hijacker = DnsHijacker::new(txt_resolver());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(
-            hijacker.spawn(txt_query().to_vec().unwrap(), |data| async move {
+        assert!(hijacker.spawn(
+            txt_query().to_vec().unwrap().into(),
+            |data| async move {
                 let _ = tx.send(data);
-            })
-        );
+            }
+        ));
         let reply = Message::from_vec(&rx.await.unwrap()).unwrap();
         assert_eq!(reply.answers[0].record_type(), RecordType::TXT);
     }
@@ -227,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_drops_queries_past_the_limit() {
         let mut hijacker = DnsHijacker::new(txt_resolver());
-        let query = txt_query().to_vec().unwrap();
+        let query = Bytes::from(txt_query().to_vec().unwrap());
         // Replies that never finish keep every query in flight. Yielding lets
         // each task resolve and park on its reply before the next spawn.
         for _ in 0..MAX_IN_FLIGHT {
@@ -240,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn finished_queries_free_their_slots() {
         let mut hijacker = DnsHijacker::new(txt_resolver());
-        let query = txt_query().to_vec().unwrap();
+        let query = Bytes::from(txt_query().to_vec().unwrap());
         for _ in 0..MAX_IN_FLIGHT * 2 {
             assert!(hijacker.spawn(query.clone(), |_| async {}));
             tokio::task::yield_now().await;
@@ -254,7 +256,7 @@ mod tests {
         let mut hijacker = DnsHijacker::new(resolver);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         assert!(hijacker.spawn(
-            txt_query().to_vec().unwrap(),
+            txt_query().to_vec().unwrap().into(),
             move |_| async move {
                 let _ = rx.await;
             }

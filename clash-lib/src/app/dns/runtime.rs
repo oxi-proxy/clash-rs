@@ -2,6 +2,7 @@ use crate::{
     common::socket_mark::SocketMark,
     proxy::{AnyDatagram, AnyStream},
 };
+use bytes::Bytes;
 use std::{
     io,
     net::SocketAddr,
@@ -290,7 +291,7 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
                 SocketAddr::from(([0u16; 8], 0))
             };
             state.datagram.start_send_unpin(UdpPacket {
-                data: buf.to_vec(),
+                data: Bytes::copy_from_slice(buf),
                 src_addr: src.into(),
                 dst_addr: target.into(),
                 inbound_user: None,

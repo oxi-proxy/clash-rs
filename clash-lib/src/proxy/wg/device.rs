@@ -418,7 +418,7 @@ impl DeviceManager {
                                 while socket.can_recv() {
                                     match socket.recv() {
                                         Ok((data, md)) if !data.is_empty() => {
-                                            let pkt = UdpPacket::new(data.into(), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4());
+                                            let pkt = UdpPacket::new(Bytes::copy_from_slice(data), crate::session::SocksAddr::Ip(SocketAddr::new(md.endpoint.addr.into(), md.endpoint.port)), SocksAddr::any_ipv4());
                                             if !deliver_udp(sender, pkt) {
                                                 trace!("socket {} closed from remote(?), aboring connection", handle);
                                                 socket.close();

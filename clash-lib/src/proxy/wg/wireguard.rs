@@ -10,7 +10,7 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -134,7 +134,7 @@ impl WireguardTunnel {
             .lock()
             .await
             .send(UdpPacket {
-                data: packet,
+                data: packet.into(),
                 src_addr: SocksAddr::any_ipv4(),
                 dst_addr: self.endpoint.into(),
                 inbound_user: None,
@@ -218,7 +218,7 @@ impl WireguardTunnel {
         let mut send_buf = vec![0u8; 65535];
 
         loop {
-            let mut item = match rx
+            let item = match rx
                 .next()
                 .instrument(trace_span!(
                     "wg_receive",
@@ -233,7 +233,7 @@ impl WireguardTunnel {
                 }
             };
 
-            let data = &mut item.data;
+            let mut data = BytesMut::from(item.data);
             if data.len() > 3 {
                 data[1] = 0;
                 data[2] = 0;
@@ -246,7 +246,7 @@ impl WireguardTunnel {
             let mut outgoing = Vec::new();
             let result = {
                 let mut peer = self.peer();
-                match peer.decapsulate(None, data, &mut send_buf) {
+                match peer.decapsulate(None, &data, &mut send_buf) {
                     TunnResult::WriteToNetwork(packet) => {
                         outgoing.push(packet.to_vec());
                         while let TunnResult::WriteToNetwork(packet) =

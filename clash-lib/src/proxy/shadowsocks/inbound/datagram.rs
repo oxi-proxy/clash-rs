@@ -5,6 +5,7 @@ use crate::{
     },
     session::SocksAddr,
 };
+use bytes::Bytes;
 use shadowsocks::{
     ProxySocket,
     relay::udprelay::{
@@ -150,7 +151,7 @@ impl PacketIo for ShadowsocksInboundIo {
         }
 
         Poll::Ready(Ok(UdpPacket {
-            data: read_buf.filled()[..n].to_vec(),
+            data: Bytes::copy_from_slice(&read_buf.filled()[..n]),
             src_addr: src.into(),
             dst_addr: match target {
                 shadowsocks::relay::Address::SocketAddress(a) => a.into(),
@@ -271,12 +272,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(req.data, b"ping");
+        assert_eq!(req.data, b"ping"[..]);
         assert_eq!(req.src_addr, SocksAddr::Ip(client_addr));
 
         inbound
             .send(UdpPacket {
-                data: b"pong".to_vec(),
+                data: b"pong".as_slice().into(),
                 src_addr: target.into(),
                 dst_addr: client_addr.into(),
                 inbound_user: None,
@@ -334,7 +335,7 @@ mod tests {
             .await
             .unwrap()
             .expect("stream must survive the invalid packet");
-        assert_eq!(req.data, b"ping");
+        assert_eq!(req.data, b"ping"[..]);
     }
 
     #[tokio::test]

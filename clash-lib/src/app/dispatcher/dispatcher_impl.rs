@@ -2706,9 +2706,7 @@ mod tests {
             .chain(stuck)
             .chain([("other", address.into())]);
         for (data, dst) in packets {
-            client
-                .send(UdpPacket::new(data.into(), src().into(), dst))
-                .await?;
+            client.send(UdpPacket::new(data, src().into(), dst)).await?;
         }
         let received = async || {
             let mut buf = [0; 64];

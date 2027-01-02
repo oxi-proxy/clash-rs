@@ -108,11 +108,7 @@ impl Decoder for XudpCodec {
                 SocksAddr::read_from_buf_vmess(address)?
             };
             frame.advance(header_len);
-            return Ok(Some(UdpPacket::new(
-                frame.to_vec(),
-                source,
-                SocksAddr::any_ipv4(),
-            )));
+            return Ok(Some(UdpPacket::new(frame, source, SocksAddr::any_ipv4())));
         }
     }
 }
@@ -133,16 +129,16 @@ impl Encoder<UdpPacket> for XudpCodec {
             debug!("dropping a udp packet of {} bytes", item.data.len());
             return Ok(());
         }
-        let mut metadata = BytesMut::new();
-        metadata.put_u16(0);
-        metadata.put_u8(if self.opened { STATUS_KEEP } else { STATUS_NEW });
-        metadata.put_u8(OPTION_DATA);
-        metadata.put_u8(NETWORK_UDP);
-        item.dst_addr.write_to_buf_vmess(&mut metadata);
+        let metadata_len = BARE_METADATA + 1 + item.dst_addr.size();
+        dst.reserve(2 + metadata_len + 2 + item.data.len());
+        dst.put_u16(metadata_len as u16);
+        dst.put_u16(0);
+        dst.put_u8(if self.opened { STATUS_KEEP } else { STATUS_NEW });
+        dst.put_u8(OPTION_DATA);
+        dst.put_u8(NETWORK_UDP);
+        item.dst_addr.write_to_buf_vmess(dst);
         self.opened = true;
 
-        dst.put_u16(metadata.len() as u16);
-        dst.put_slice(&metadata);
         dst.put_u16(item.data.len() as u16);
         dst.put_slice(&item.data);
         Ok(())
@@ -152,6 +148,7 @@ impl Encoder<UdpPacket> for XudpCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     fn destination() -> SocksAddr {
         SocksAddr::from((std::net::Ipv4Addr::new(192, 0, 2, 1), 53))
@@ -160,7 +157,7 @@ mod tests {
     fn sources(
         codec: &mut XudpCodec,
         wire: &[u8],
-    ) -> io::Result<Vec<(SocksAddr, Vec<u8>)>> {
+    ) -> io::Result<Vec<(SocksAddr, Bytes)>> {
         let mut buf = BytesMut::new();
         let mut packets = Vec::new();
         for byte in wire {
@@ -230,10 +227,10 @@ mod tests {
         assert_eq!(
             packets,
             [
-                (destination(), b"a".to_vec()),
-                (ip("1.2.3.4")?, b"b".to_vec()),
-                (ip("::1")?, b"c".to_vec()),
-                (ip("test")?, b"d".to_vec()),
+                (destination(), Bytes::from_static(b"a")),
+                (ip("1.2.3.4")?, Bytes::from_static(b"b")),
+                (ip("::1")?, Bytes::from_static(b"c")),
+                (ip("test")?, Bytes::from_static(b"d")),
             ]
         );
         Ok(())

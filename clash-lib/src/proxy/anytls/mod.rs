@@ -668,7 +668,7 @@ mod tests {
             let mut datagram = handler.connect_datagram(&sess, resolver).await?.io;
             datagram
                 .send(UdpPacket {
-                    data: vec![0; 300],
+                    data: vec![0; 300].into(),
                     ..Default::default()
                 })
                 .await?;
