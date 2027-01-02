@@ -1,8 +1,9 @@
 use std::{
     borrow::Cow,
+    collections::HashMap,
     io,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -80,9 +81,12 @@ pub struct HandlerOptions {
     pub host_key_algorithms: Option<Vec<Algorithm>>,
 }
 
+type Sessions = DialCache<Weak<SshSession>, Arc<io::Error>>;
+
 pub struct Handler {
     opts: HandlerOptions,
-    sessions: DialCache<Weak<SshSession>, Arc<io::Error>>,
+    /// By socket mark, as packets with another one may take another route.
+    sessions: Mutex<HashMap<Option<SocketMark>, Arc<Sessions>>>,
 
     connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
@@ -185,7 +189,6 @@ impl Handler {
         Ok(SshSession {
             handle,
             chain,
-            so_mark: sess.so_mark,
             unresponsive: AtomicBool::new(false),
         })
     }
@@ -195,9 +198,15 @@ impl Handler {
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
     ) -> io::Result<Arc<SshSession>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(sess.so_mark)
+            .or_default()
+            .clone();
         loop {
-            let session = self
-                .sessions
+            let session = sessions
                 .get_or_dial(
                     sess.iface.as_ref(),
                     |session| session.upgrade().is_some_and(|s| s.is_usable()),
@@ -226,12 +235,19 @@ impl Handler {
         session: Arc<SshSession>,
         destination: &SocksAddr,
     ) -> io::Result<ConnectedStream> {
-        let opening = session.handle.channel_open_direct_tcpip(
-            destination.host(),
-            destination.port() as _,
-            "0.0.0.0",
-            0,
-        );
+        let opening = {
+            let session = session.clone();
+            let (host, port) = (destination.host(), destination.port());
+            // In a task, so that a channel that opens after the caller stopped
+            // waiting is dropped as a stream, which closes it.
+            tokio::spawn(async move {
+                session
+                    .handle
+                    .channel_open_direct_tcpip(host, port.into(), "0.0.0.0", 0)
+                    .await
+                    .map(russh::Channel::into_stream)
+            })
+        };
         let Ok(channel) =
             tokio::time::timeout(SSH_CHANNEL_OPEN_TIMEOUT, opening).await
         else {
@@ -239,7 +255,7 @@ impl Handler {
             tokio::spawn(check(session));
             return Err(ProxyError::Timeout("ssh channel open").into());
         };
-        let stream = channel.map_err(io::Error::other)?.into_stream();
+        let stream = channel?.map_err(io::Error::other)?;
         let chain = session.chain.clone();
         Ok(Connected::via(
             Box::new(Guarded::new(stream, session)),
@@ -253,7 +269,6 @@ impl Handler {
 struct SshSession {
     handle: Handle<Client>,
     chain: Vec<ProxyName>,
-    so_mark: Option<SocketMark>,
     unresponsive: AtomicBool,
 }
 
@@ -398,12 +413,6 @@ impl OutboundHandler for Handler {
                 .await;
         }
         let session = self.shared_session(sess, &resolver).await?;
-        // Its packets may take another route.
-        if session.so_mark != sess.so_mark {
-            return self
-                .connect_stream_with_connector(sess, resolver, &DirectConnector)
-                .await;
-        }
         match self.open_stream(session.clone(), &sess.destination).await {
             // It may have ended since its last use.
             Err(_) if session.handle.is_closed() => {
@@ -513,7 +522,7 @@ mod algorithm_tests {
 
 #[cfg(test)]
 mod session_tests {
-    use std::{collections::HashMap, sync::atomic::AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
     use rand_chacha::rand_core::SeedableRng;
     use russh::{
@@ -532,6 +541,8 @@ mod session_tests {
     const ECHO: u16 = 7;
     /// Sends without end.
     const SOURCE: u16 = 19;
+    /// Takes a while to accept.
+    const SLOW: u16 = 1;
 
     #[derive(Default)]
     struct Stats {
@@ -574,9 +585,12 @@ mod session_tests {
             reply: server::ChannelOpenHandle,
             _: &mut server::Session,
         ) -> Result<(), Self::Error> {
-            reply.accept().await;
             let id = channel.id();
             let task = tokio::spawn(async move {
+                if port == u32::from(SLOW) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                reply.accept().await;
                 let mut stream = channel.into_stream();
                 if port == u32::from(SOURCE) {
                     while stream.write_all(&[0; 32 * 1024]).await.is_ok() {}
@@ -669,6 +683,19 @@ mod session_tests {
             }
         })
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_opens_too_late_is_closed() -> anyhow::Result<()> {
+        let (handler, stats) = serve().await?;
+        let mut other = open(&handler, ECHO).await?;
+        let late = open(&handler, SLOW);
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, late).await.is_err());
+        becomes(&stats.channels, 2).await?;
+        becomes(&stats.channels, 1).await?;
+        echo(&mut other).await?;
         Ok(())
     }
 
