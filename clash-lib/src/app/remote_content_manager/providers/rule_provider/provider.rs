@@ -763,7 +763,6 @@ fn make_classical_rules(
         };
         resolve_ip |= rule_matcher.should_resolve_ip();
 
-        let options = rule_type.options();
         let indexed = match rule_type.kind() {
             RuleKind::Domain { domain, .. } => {
                 exact_domains.insert(domain.clone());
@@ -777,7 +776,7 @@ fn make_classical_rules(
                 keywords.push(domain_keyword.clone());
                 true
             }
-            RuleKind::IpCidr { ipnet, .. } if !options.no_resolve => {
+            RuleKind::IpCidr { ipnet, .. } => {
                 ip_cidr.insert(&ipnet.to_string());
                 true
             }
@@ -1395,6 +1394,12 @@ mod tests {
             (
                 RuleSetBehavior::Classical,
                 vec!["IP-CIDR,10.0.0.0/8", "DST-PORT,80"],
+                "10.1.2.3:443",
+                "IPCIDR,10.0.0.0/8",
+            ),
+            (
+                RuleSetBehavior::Classical,
+                vec!["DST-PORT,443", "IP-CIDR,10.0.0.0/8,no-resolve"],
                 "10.1.2.3:443",
                 "IPCIDR,10.0.0.0/8",
             ),

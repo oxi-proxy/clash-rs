@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{Arc, LazyLock},
 };
 
@@ -88,6 +89,9 @@ pub(crate) async fn find_process(
         Network::Tcp => Protocol::TCP,
         Network::Udp => Protocol::UDP,
     };
+    if !is_local(source.ip().to_canonical()).await {
+        return None;
+    }
     let owners = socket_table().await?;
     let process = socket_owner(source, protocol, &owners).await?;
     Some(ProcessInfo {
@@ -95,6 +99,20 @@ pub(crate) async fn find_process(
         name: process.name.clone(),
         path: process.path.clone(),
     })
+}
+
+/// Whether the system accepts `ip` as an address of its own. Listing all
+/// sockets for a client on another device would find nothing.
+async fn is_local(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    tokio::task::spawn_blocking(move || {
+        !UdpSocket::bind((ip, 0))
+            .is_err_and(|e| e.kind() == ErrorKind::AddrNotAvailable)
+    })
+    .await
+    .unwrap_or(true)
 }
 
 async fn socket_owner(
@@ -177,6 +195,18 @@ mod tests {
         let a = a.unwrap();
         assert!(Arc::ptr_eq(&a, &b.unwrap()));
         assert!(!Arc::ptr_eq(&a, &socket_table().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn only_own_addresses_are_local() -> anyhow::Result<()> {
+        assert!(is_local("127.0.0.1".parse()?).await);
+        assert!(!is_local("192.0.2.42".parse()?).await);
+        // The address that connects to another device.
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        if socket.connect("192.0.2.42:53").is_ok() {
+            assert!(is_local(socket.local_addr()?.ip()).await);
+        }
+        Ok(())
     }
 
     #[tokio::test]

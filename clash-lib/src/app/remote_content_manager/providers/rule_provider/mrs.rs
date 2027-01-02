@@ -379,11 +379,11 @@ fn range_to_cidrs_v4(start: Ipv4Addr, end: Ipv4Addr) -> Result<Vec<IpNet>> {
         };
 
         // 2. Find the largest block size that fits in the remaining range
-        let remaining_ips = end_u32 - current + 1;
+        let remaining_ips = u64::from(end_u32 - current) + 1;
 
         // Find the largest power of 2 that is <= remaining_ips
         // Note: remaining_ips is always >= 1 due to loop condition
-        let max_block_size_bits = 31 - remaining_ips.leading_zeros();
+        let max_block_size_bits = 63 - remaining_ips.leading_zeros();
 
         // Take the minimum: we can't use more bits than alignment allows
         let block_size_bits = trailing_zeros.min(max_block_size_bits);
@@ -422,11 +422,11 @@ fn range_to_cidrs_v6(start: Ipv6Addr, end: Ipv6Addr) -> Result<Vec<IpNet>> {
         };
 
         // 2. Find the largest block size that fits in the remaining range
-        let remaining_ips = end_u128 - current + 1;
-
-        // Find the largest power of 2 that is <= remaining_ips
-        // Note: remaining_ips is always >= 1 due to loop condition
-        let max_block_size_bits = 127 - remaining_ips.leading_zeros();
+        // The largest power of 2 that is <= remaining_ips. All addresses
+        // together are 2^128, one more than a u128 holds.
+        let max_block_size_bits = (end_u128 - current)
+            .checked_add(1)
+            .map_or(128, |remaining_ips| 127 - remaining_ips.leading_zeros());
 
         // Take the minimum: we can't use more bits than alignment allows
         let block_size_bits = trailing_zeros.min(max_block_size_bits);
@@ -437,13 +437,10 @@ fn range_to_cidrs_v6(start: Ipv6Addr, end: Ipv6Addr) -> Result<Vec<IpNet>> {
         result.push(cidr);
 
         // Move to next block
-        debug_assert!(
-            block_size_bits < 128,
-            "block_size_bits should always be less than 128"
-        );
-        let block_size = 1u128 << block_size_bits;
-
-        match current.checked_add(block_size) {
+        match 1u128
+            .checked_shl(block_size_bits)
+            .and_then(|block_size| current.checked_add(block_size))
+        {
             Some(next) if next <= end_u128 => current = next,
             _ => break,
         }
@@ -711,6 +708,20 @@ mod tests {
                 remaining_ips, expected_bits, calculated_bits
             );
         }
+    }
+
+    #[test]
+    fn test_range_to_cidrs_all_addresses() -> anyhow::Result<()> {
+        for (start, end, all) in [
+            ("0.0.0.0", "255.255.255.255", "0.0.0.0/0"),
+            ("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "::/0"),
+        ] {
+            assert_eq!(
+                range_to_cidrs(start.parse()?, end.parse()?)?,
+                [all.parse()?]
+            );
+        }
+        Ok(())
     }
 
     #[test]

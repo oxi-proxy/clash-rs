@@ -736,12 +736,19 @@ pub fn map_rule_type(
             target,
             country_code,
             ..
-        } => Box::new(rules::geoip::GeoIP {
-            target,
-            country_code,
-            no_resolve: options.no_resolve,
-            mmdb: mmdb.clone(),
-        }),
+        } => {
+            if mmdb.is_none() && !country_code.eq_ignore_ascii_case("LAN") {
+                warn!(
+                    "GEOIP,{country_code} never matches because `mmdb` is not set"
+                );
+            }
+            Box::new(rules::geoip::GeoIP {
+                target,
+                country_code,
+                no_resolve: options.no_resolve,
+                mmdb: mmdb.clone(),
+            })
+        }
         RuleKind::GeoSite {
             target,
             country_code,

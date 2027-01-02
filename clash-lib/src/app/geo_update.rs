@@ -377,18 +377,21 @@ struct LiveSites {
 
 impl GeoDataLookupTrait for LiveSites {
     fn matcher(&self, code: &str) -> crate::Result<Box<dyn DomainGroupMatcher>> {
+        let released = {
+            let snapshot = self.live.read().ignore_poison();
+            snapshot.sites.is_none() && !snapshot.groups.contains_key(code)
+        };
+        // Without the lock, so that rules keep matching.
+        let compile = || GeoData::open_verified(&self.path)?.compile(code);
+        let compiled = released.then(compile).transpose()?;
         let mut snapshot = self.live.write().ignore_poison();
         let key = if let Some((key, _)) = snapshot.groups.get_key_value(code) {
             key.clone()
         } else {
-            let group = if let Some(sites) = &snapshot.sites {
-                sites.compile(code)?
-            } else {
-                // Rules keep matching while the file is read.
-                drop(snapshot);
-                let group = GeoData::open_verified(&self.path)?.compile(code)?;
-                snapshot = self.live.write().ignore_poison();
-                group
+            let group = match (compiled, &snapshot.sites) {
+                (Some(group), _) => group,
+                (None, Some(sites)) => sites.compile(code)?,
+                (None, None) => compile()?,
             };
             let key: Arc<str> = code.into();
             snapshot.groups.retain(|key, _| Arc::strong_count(key) > 1);
@@ -578,6 +581,22 @@ mod tests {
         databases.live.write().ignore_poison().groups.clear();
         assert!(lookup.matcher("test")?.apply("a.test"));
         assert!(databases.live.read().ignore_poison().sites.is_none());
+
+        // Groups looked up at the same time share one entry.
+        databases.live.write().ignore_poison().groups.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (tx, lookup) = (tx.clone(), &lookup);
+                scope.spawn(move || tx.send(lookup.matcher("test")));
+            }
+        });
+        drop(tx);
+        let groups = rx.into_iter().collect::<crate::Result<Vec<_>>>()?;
+        assert_eq!(groups.len(), 8);
+        let live = databases.live.read().ignore_poison();
+        let (key, _) = live.groups.get_key_value("test").context("no group")?;
+        assert_eq!(Arc::strong_count(key), 9);
         Ok(())
     }
 
