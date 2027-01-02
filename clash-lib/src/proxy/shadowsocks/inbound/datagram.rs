@@ -1,6 +1,7 @@
 use crate::{
     proxy::{
         datagram::{PacketIo, UdpPacket, check_sent},
+        shadowsocks::to_address,
         utils::{SourceFilter, ToCanonical},
     },
     session::SocksAddr,
@@ -168,12 +169,7 @@ impl PacketIo for ShadowsocksInboundIo {
         cx: &mut Context<'_>,
         pkt: &mut UdpPacket,
     ) -> Poll<std::io::Result<()>> {
-        let addr: shadowsocks::relay::Address = match &pkt.src_addr {
-            SocksAddr::Ip(addr) => shadowsocks::relay::Address::SocketAddress(*addr),
-            SocksAddr::Domain(host, port) => {
-                shadowsocks::relay::Address::DomainNameAddress(host.clone(), *port)
-            }
-        };
+        let addr = to_address(&pkt.src_addr);
 
         // The entry exists once poll_recv saw a request from this client.
         // Without it we'd have no user key and silently fall back to iPSK,

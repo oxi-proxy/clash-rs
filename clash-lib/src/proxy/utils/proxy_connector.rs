@@ -232,6 +232,7 @@ impl RemoteConnector for ProxyConnector {
         let resolver = self.resolver(resolver, &destination);
         let sess = Session {
             attempted_proxies: self.attempted_proxies.clone(),
+            ephemeral: self.ephemeral,
             ..hop_session(Network::Udp, destination, iface, so_mark)
         };
         sess.record_proxy_attempt(self.proxy.as_ref());

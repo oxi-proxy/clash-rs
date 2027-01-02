@@ -36,7 +36,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Forward an unauthenticated TLS stream to a fallback backend for camouflage.
 ///
-/// The 32 bytes already consumed for the password check are prepended before
+/// The bytes already consumed for the password check are prepended before
 /// piping the rest of the (decrypted) application stream to the backend.
 async fn handle_fallback(
     mut tls_stream: ServerTls,
@@ -81,16 +81,34 @@ async fn authenticate(
     raw_stream: TcpStream,
     acceptor: &TlsAcceptor,
     users: &watch::Receiver<Arc<UserMap>>,
-) -> io::Result<(ServerTls, [u8; 32], bool)> {
+    has_fallback: bool,
+) -> io::Result<(ServerTls, [u8; 32], Auth)> {
     let mut stream = acceptor.accept(raw_stream).await?;
     let mut hash = [0; 32];
-    stream.read_exact(&mut hash).await?;
-    let known = users.borrow().contains_key(&hash);
-    if known {
-        let mut padding = vec![0; stream.read_u16().await? as usize];
-        stream.read_exact(&mut padding).await?;
+    let read = stream.read(&mut hash).await?;
+    if read < hash.len() {
+        // Clients send the hash in one record. Waiting for the rest would show
+        // a short probe that this is not the fallback server.
+        if read > 0 && has_fallback {
+            return Ok((stream, hash, Auth::Unknown { read }));
+        }
+        stream.read_exact(&mut hash[read..]).await?;
     }
-    Ok((stream, hash, known))
+    if !users.borrow().contains_key(&hash) {
+        let read = hash.len();
+        return Ok((stream, hash, Auth::Unknown { read }));
+    }
+    let mut padding = vec![0; stream.read_u16().await? as usize];
+    stream.read_exact(&mut padding).await?;
+    Ok((stream, hash, Auth::Known))
+}
+
+enum Auth {
+    Known,
+    /// Only the first `read` bytes of the hash were received.
+    Unknown {
+        read: usize,
+    },
 }
 
 /// None if the user was removed or the listener has stopped. Sessions may
@@ -134,20 +152,27 @@ impl Inbound {
     ) {
         let authenticated = timeout(
             HANDSHAKE_TIMEOUT,
-            authenticate(raw_stream, &self.acceptor, &self.users),
+            authenticate(
+                raw_stream,
+                &self.acceptor,
+                &self.users,
+                self.fallback.is_some(),
+            ),
         )
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        let (stream, hash, known) = match authenticated {
+        let (stream, hash, auth) = match authenticated {
             Ok(authenticated) => authenticated,
             Err(err) => {
                 debug!("anytls inbound handshake with {src_addr} failed: {err}");
                 return;
             }
         };
-        if !known {
+        if let Auth::Unknown { read } = auth {
             match &self.fallback {
-                Some(addr) => handle_fallback(stream, &hash, addr, src_addr).await,
+                Some(addr) => {
+                    handle_fallback(stream, &hash[..read], addr, src_addr).await
+                }
                 None => warn!(
                     "anytls inbound rejected connection from {src_addr}: wrong \
                      password"
@@ -239,7 +264,6 @@ async fn read_request(
 mod tests {
     use crate::proxy::anytls::inbound::tls::build_tls_acceptor;
     use futures::FutureExt;
-    use sha2::Digest;
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -274,113 +298,67 @@ mod tests {
         waiting.await;
     }
 
-    /// Tests that unauthenticated connections are forwarded to the fallback
-    /// backend. A plain TLS client sends an HTTP GET (not AnyTLS protocol),
-    /// so the 32-byte hash check fails and the stream is piped to a local
-    /// mock server that mimics Google's generate_204 endpoint.
+    /// Whoever is not a client gets the answer of the fallback server, also if
+    /// the request is shorter than a password hash.
     #[tokio::test]
-    async fn test_anytls_fallback_to_mock_generate_204() {
+    async fn probes_reach_the_fallback() -> anyhow::Result<()> {
         install_crypto_provider();
-
-        // ── Mock backend: returns HTTP 204 (like Google generate_204)
-        // ─────────
-        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend_listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            let (mut conn, _) = backend_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = conn.read(&mut buf).await;
-            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-        });
-
-        // ── AnyTLS inbound with fallback → mock backend
-        // ───────────────────────
-        let rcgen::CertifiedKey {
-            cert,
-            signing_key: key_pair,
-        } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let cert_pem = cert.pem();
-        let key_pem = key_pair.serialize_pem();
-
-        let anytls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let anytls_addr = anytls_listener.local_addr().unwrap();
-        let acceptor = build_tls_acceptor(Some(&cert_pem), Some(&key_pem)).unwrap();
-
-        tokio::spawn(async move {
-            let (stream, src) = anytls_listener.accept().await.unwrap();
-            let mut map = std::collections::HashMap::new();
-            let hash: [u8; 32] =
-                sha2::Sha256::digest("correct-password".as_bytes()).into();
-            map.insert(hash, "user".to_string());
-            handle_fallback_connection(
-                stream,
-                src,
-                acceptor,
-                Arc::new(map),
-                Some(backend_addr.to_string()),
-            )
-            .await;
-        });
-
-        // ── Plain TLS client — sends HTTP GET, not AnyTLS ────────────────────
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let acceptor = build_tls_acceptor(
+            Some(&cert.pem()),
+            Some(&signing_key.serialize_pem()),
+        )?;
         let tls_config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(tls_config));
-        let tcp = TcpStream::connect(anytls_addr).await.unwrap();
-        let mut tls = connector
-            .connect(
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                tcp,
-            )
-            .await
-            .unwrap();
 
-        tls.write_all(
-            b"GET /generate_204 HTTP/1.1\r\nHost: clients3.google.com\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        tls.flush().await.unwrap();
-
-        let mut resp = Vec::new();
-        tls.read_to_end(&mut resp).await.unwrap();
-        let resp_str = String::from_utf8_lossy(&resp);
-
-        assert!(
-            resp_str.contains("204"),
-            "expected HTTP 204 from fallback, got: {resp_str}"
-        );
-    }
-
-    /// Thin wrapper to exercise handle_fallback path without a full Dispatcher.
-    async fn handle_fallback_connection(
-        raw: tokio::net::TcpStream,
-        src: std::net::SocketAddr,
-        acceptor: tokio_rustls::TlsAcceptor,
-        user_map: Arc<std::collections::HashMap<[u8; 32], String>>,
-        fallback: Option<String>,
-    ) {
-        use tokio::io::AsyncReadExt as _;
-
-        let mut tls = match acceptor.accept(raw).await {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let mut hash_buf = [0u8; 32];
-        if tls.read_exact(&mut hash_buf).await.is_err() {
-            return;
+        for request in [
+            &b"GET / HTTP/1.0\r\n\r\n"[..],
+            b"GET /generate_204 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        ] {
+            let backend = TcpListener::bind("127.0.0.1:0").await?;
+            let (_users, users) = tokio::sync::watch::channel(Arc::default());
+            let inbound = super::Inbound {
+                acceptor: acceptor.clone(),
+                dispatcher: Default::default(),
+                users,
+                fw_mark: None,
+                fallback: Some(backend.local_addr()?.to_string()),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let serve = async {
+                let (stream, src) = listener.accept().await?;
+                inbound.handle_connection(stream, src).await;
+                anyhow::Ok(())
+            };
+            let answer = async {
+                let (mut stream, _) = backend.accept().await?;
+                let mut got = vec![0; request.len()];
+                stream.read_exact(&mut got).await?;
+                assert_eq!(got, request);
+                stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+                anyhow::Ok(())
+            };
+            let probe = async {
+                let tcp = TcpStream::connect(addr).await?;
+                let name = rustls::pki_types::ServerName::try_from("localhost")?;
+                let mut tls = connector.connect(name, tcp).await?;
+                tls.write_all(request).await?;
+                let mut reply = Vec::new();
+                tls.read_to_end(&mut reply).await?;
+                assert!(reply.starts_with(b"HTTP/1.1 204"));
+                anyhow::Ok(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::try_join!(serve, answer, probe)
+            })
+            .await??;
         }
-        if user_map.contains_key(&hash_buf) {
-            return; // authenticated — not testing this path
-        }
-        if let Some(addr) = fallback {
-            super::handle_fallback(tls, &hash_buf, &addr, src).await;
-        }
+        Ok(())
     }
 
     /// Rustls certificate verifier that accepts anything (for tests).
