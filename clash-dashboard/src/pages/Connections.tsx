@@ -5,6 +5,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { X, Trash2, Search, ArrowUp, ArrowDown, ArrowUpDown, Activity } from 'lucide-react';
 import type { ConnectionsData, Connection, ConnectStage, ConnectionDiagnostic } from '../lib/api';
 import { useI18n, type TranslateFn } from '../i18n';
+import { MoreRows, ROWS } from '../components/MoreRows';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -123,11 +124,9 @@ function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow[
   );
 }
 
-// Rendering more takes too long for an update each second.
-const MAX_ROWS = 200;
-
 export function Connections() {
   const { t } = useI18n();
+  const [shown, setShown] = useState(ROWS);
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir } | null>(null);
   // Row order captured while the pointer is over the table, so live updates
@@ -374,7 +373,7 @@ export function Connections() {
                 </td>
               </tr>
             ) : (
-              rows.slice(0, MAX_ROWS).map((conn: ConnectionRow) => (
+              rows.slice(0, shown).map((conn: ConnectionRow) => (
                 <tr
                   key={conn.id}
                   className="group transition-colors"
@@ -432,11 +431,7 @@ export function Connections() {
             )}
           </tbody>
         </table>
-        {rows.length > MAX_ROWS && (
-          <div className="py-3 text-center text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t('common.rowsShown', { shown: MAX_ROWS, total: rows.length })}
-          </div>
-        )}
+        <MoreRows shown={shown} total={rows.length} onMore={() => setShown(shown + ROWS)} />
       </div>
     </div>
   );

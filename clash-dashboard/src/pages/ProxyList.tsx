@@ -226,20 +226,18 @@ export function ProxyList() {
     setTestingAll(true);
     setFailedProviders([]);
     try {
-      const untested = [...configProxies];
       const proxyKeys = configProxies.map((p) => `static::${p.name}`);
       proxyKeys.forEach((k) => setTestingProxies((s) => new Set(s).add(k)));
-      const [providerResults] = await Promise.all([
-        Promise.allSettled(providers.map((p) => healthcheckProvider(p.name))),
-        Promise.all(Array.from({ length: PARALLEL_TESTS }, async () => {
-          for (let proxy = untested.shift(); proxy; proxy = untested.shift()) {
-            await getProxyDelay(proxy.name, TEST_URL, TEST_TIMEOUT).catch(() => {});
-          }
-        })),
-      ]);
+      const failed: string[] = [];
+      const tests = [
+        ...providers.map((p) => () => healthcheckProvider(p.name).catch(() => { failed.push(p.name); })),
+        ...configProxies.map((p) => () => getProxyDelay(p.name, TEST_URL, TEST_TIMEOUT).catch(() => {})),
+      ];
+      await Promise.all(Array.from({ length: PARALLEL_TESTS }, async () => {
+        for (let test = tests.shift(); test; test = tests.shift()) await test();
+      }));
       proxyKeys.forEach((k) => setTestingProxies((s) => { const next = new Set(s); next.delete(k); return next; }));
-      const failed = providers.filter((_, i) => providerResults[i].status === 'rejected').map((p) => p.name);
-      if (failed.length > 0) setFailedProviders(failed);
+      setFailedProviders((names) => [...new Set([...names, ...failed])]);
       await Promise.all([
         queryClient.refetchQueries({ queryKey: ['proxies'] }),
         queryClient.refetchQueries({ queryKey: ['providers'] }),

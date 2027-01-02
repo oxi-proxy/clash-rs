@@ -2,7 +2,7 @@ import { memo, useState, useEffect, useRef } from 'react';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { getWsUrl } from '../lib/api';
 import type { LogEntry } from '../lib/api';
-import { intlLocale, useI18n, type MessageKey } from '../i18n';
+import { intlLocale, useI18n, type Locale, type MessageKey } from '../i18n';
 
 const LEVELS = ['all', 'debug', 'info', 'warning', 'error'] as const;
 type Level = (typeof LEVELS)[number];
@@ -32,7 +32,7 @@ const LEVEL_ACTIVE_STYLE: Record<string, { background: string; color: string }> 
 
 interface TimestampedLog extends LogEntry {
   id: number;
-  ts: string;
+  ts: Date;
 }
 
 let logId = 0;
@@ -52,11 +52,11 @@ function WsStatus({ state }: { state: string }) {
   );
 }
 
-const LogRow = memo(function LogRow({ log }: { log: TimestampedLog }) {
+const LogRow = memo(function LogRow({ log, locale }: { log: TimestampedLog; locale: Locale }) {
   return (
     <div className="flex items-baseline gap-3 py-0.5">
       <span className="font-mono text-[11px] flex-shrink-0 w-20" style={{ color: 'var(--color-text-secondary)' }}>
-        {log.ts}
+        {log.ts.toLocaleTimeString(intlLocale(locale))}
       </span>
       <div
         className="w-1.5 h-1.5 rounded-full flex-shrink-0 self-center"
@@ -81,7 +81,7 @@ export function Logs() {
   const wsUrl = getWsUrl(level === 'all' ? '/ws/logs' : `/ws/logs?level=${level}`);
   const pending = useRef<TimestampedLog[]>([]);
   const { readyState } = useWebSocket<LogEntry>(wsUrl, (entry) => {
-    pending.current.push({ ...entry, id: ++logId, ts: new Date().toLocaleTimeString(intlLocale(locale)) });
+    pending.current.push({ ...entry, id: ++logId, ts: new Date() });
   });
 
   useEffect(() => {
@@ -163,7 +163,7 @@ export function Logs() {
         ) : (
           <div className="space-y-0.5">
             {filtered.map((log) => (
-              <LogRow key={log.id} log={log} />
+              <LogRow key={log.id} log={log} locale={locale} />
             ))}
           </div>
         )}

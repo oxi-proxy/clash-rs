@@ -4,6 +4,7 @@ import { getRules, getRuleProviders, updateRuleProvider, getRuleProviderRules, m
 import { RefreshCw, Search } from 'lucide-react';
 import type { RuleProvider } from '../lib/api';
 import { intlLocale, useI18n } from '../i18n';
+import { MoreRows, ROWS } from '../components/MoreRows';
 
 function getRuleTypeBadgeStyle(type: string): { background: string; color: string } {
   switch (type) {
@@ -142,12 +143,10 @@ function RuleProviderRulesPanel({ name, behavior }: { name: string; behavior?: s
   );
 }
 
-// Rendering more delays each keystroke in the filter.
-const MAX_ROWS = 200;
-
 export function Rules() {
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
+  const [shown, setShown] = useState(ROWS);
   const [search, setSearch] = useState('');
   const [updatingRuleProviders, setUpdatingRuleProviders] = useState<Set<string>>(new Set());
   const [expandedRuleProviders, setExpandedRuleProviders] = useState<Set<string>>(new Set());
@@ -292,7 +291,7 @@ export function Rules() {
               {t('rules.noMatchingRules')}
             </div>
           ) : (
-            filtered.slice(0, MAX_ROWS).map((rule, i) => {
+            filtered.slice(0, shown).map((rule, i) => {
               const typeStyle = getRuleTypeBadgeStyle(rule.type);
               return (
               <div
@@ -331,11 +330,7 @@ export function Rules() {
               );
             })
           )}
-          {filtered.length > MAX_ROWS && (
-            <div className="py-3 text-center text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('common.rowsShown', { shown: MAX_ROWS, total: filtered.length })}
-            </div>
-          )}
+          <MoreRows shown={shown} total={filtered.length} onMore={() => setShown(shown + ROWS)} />
         </div>
       )}
 

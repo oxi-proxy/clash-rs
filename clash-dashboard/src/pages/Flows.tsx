@@ -83,10 +83,10 @@ function buildSankeyData(flows: FlowRecord[]): SankeyData {
   for (const flow of top15) {
     const dstId = `dst:${flow.dstHost || `port-${flow.dstPort}`}`;
     const srcIps = flow.srcIps.length > 0 ? flow.srcIps : ['unknown'];
-    const perIp = 1 / srcIps.length;
+    const srcIds = groupSrcs ? ['src:Local Network'] : srcIps.map(ip => `src:${ip}`);
+    const perIp = 1 / srcIds.length;
 
-    for (const ip of srcIps) {
-      const srcId = groupSrcs ? 'src:Local Network' : `src:${ip}`;
+    for (const srcId of srcIds) {
       if (!linkAgg.has(srcId)) linkAgg.set(srcId, new Map());
       const dstMap = linkAgg.get(srcId)!;
       const linkKey = `${dstId}|${flow.protocol.toUpperCase()}|${flow.dstPort}`;
