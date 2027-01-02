@@ -12,6 +12,9 @@ use std::{
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// A single write takes the full chunks that hold this much payload.
+const FULL_WRITE: usize = 64 * 1024;
+
 /// What a decoded frame yields to the reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
@@ -331,13 +334,18 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
             return this.park(sent);
         }
 
-        // From here the encoded chunk is owned by `wbuf` and reported as
+        // From here the encoded chunks are owned by `wbuf` and reported as
         // written; whatever the inner stream doesn't take yet is drained by
-        // the next read, write, flush or shutdown.
-        let n = buf.len().min(this.codec.max_payload());
-        if let Err(e) = this.codec.encode(&buf[..n], &mut this.wbuf) {
-            this.wbuf.clear();
-            return Poll::Ready(Err(e));
+        // the next read, write, flush or shutdown. They go out in one write,
+        // so that an inner TLS stream can fill its records.
+        let max = this.codec.max_payload();
+        let n = buf.len().min(FULL_WRITE.div_ceil(max) * max);
+        this.wbuf.reserve(n + 512);
+        for payload in buf[..n].chunks(max) {
+            if let Err(e) = this.codec.encode(payload, &mut this.wbuf) {
+                this.wbuf.clear();
+                return Poll::Ready(Err(e));
+            }
         }
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
             this.write_err = Some(e);
@@ -352,6 +360,8 @@ impl<S: AsyncWrite + Unpin, C: ChunkEncoder + Unpin> AsyncWrite
         let this = self.get_mut();
         let drained = this.poll_drain(cx);
         ready!(this.park(drained))?;
+        // An idle stream should not hold on to its buffer.
+        this.wbuf = BytesMut::new();
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -770,9 +780,9 @@ pub(crate) mod tests {
         let chunks: Vec<&[u8]> = data.chunks(100).collect();
         assert_eq!(s.get_mut().written, wire(&chunks));
 
-        // one chunk per call
-        let mut s = ChunkedStream::new(Scripted::new(vec![]), toy());
-        assert_eq!(s.write(&data).await.unwrap(), 100);
+        // all chunks in one write
+        assert_eq!(s.get_mut().writes, 1);
+        assert_eq!(s.wbuf.capacity(), 0);
     }
 
     #[tokio::test]

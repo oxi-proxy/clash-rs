@@ -386,8 +386,7 @@ mod tests {
                 .unwrap();
 
         let payload = vec![0x5au8; MAX_FRAME_CONTENT + 100];
-        let written = vs.write(&payload).await.unwrap();
-        assert_eq!(written, MAX_FRAME_CONTENT, "first frame is capped");
+        assert_eq!(vs.write(&payload).await.unwrap(), payload.len());
         vs.flush().await.unwrap();
 
         let mut uuid = [0u8; 16];
@@ -400,8 +399,6 @@ mod tests {
 
         // Remainder goes out as its own frame.
         let rest = &payload[MAX_FRAME_CONTENT..];
-        assert_eq!(vs.write(rest).await.unwrap(), rest.len());
-        vs.flush().await.unwrap();
         let (cmd, content, plen) = read_frame(&mut server).await;
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, rest);
