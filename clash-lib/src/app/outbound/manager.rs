@@ -212,10 +212,9 @@ impl OutboundManager {
             return Some(h);
         }
         for provider in self.proxy_providers.values() {
-            for proxy in provider.proxies().await {
-                if proxy.name() == name {
-                    return Some(proxy);
-                }
+            let proxies = provider.proxies().await;
+            if let Some(proxy) = proxies.iter().find(|p| p.name() == name) {
+                return Some(proxy.clone());
             }
         }
         None
@@ -244,7 +243,7 @@ impl OutboundManager {
             .try_as_group_handler()
             .and_then(|group| group.group().providers.first())
         {
-            Some(provider) => provider.proxies().await,
+            Some(provider) => provider.proxies().await.to_vec(),
             None => vec![],
         };
         groups.retain(|p| {
@@ -294,7 +293,7 @@ impl OutboundManager {
     /// `false` for automatic health checks (honour backoff for dead nodes).
     pub async fn url_test(
         &self,
-        outbounds: &Vec<AnyOutboundHandler>,
+        outbounds: &[AnyOutboundHandler],
         url: &str,
         timeout: Duration,
         force: bool,
@@ -488,6 +487,7 @@ impl OutboundManager {
                 icon: outbound_group.icon().cloned(),
                 test_url: outbound_group.health_check().url.map(str::to_owned),
                 providers: self.build_group_providers(outbound_group, handlers)?,
+                members: Default::default(),
             };
             let proxy_health = self.proxy_health.clone();
             let handler: AnyOutboundHandler = match outbound_group {
@@ -947,7 +947,7 @@ mod tests {
         let sess = Session::default();
         let dialled = async || {
             let mut names = vec![];
-            for proxy in nodes.proxies().await {
+            for proxy in nodes.proxies().await.iter() {
                 let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
                 tokio::select! {
                     _ = server.accept() => names.push(proxy.name().to_owned()),
@@ -1286,7 +1286,7 @@ mod tests {
         mock_provider.expect_proxies().returning(|| {
             let mut node = MockDummyOutboundHandler::new();
             node.expect_identity().return_const("sub-node-1".into());
-            vec![Arc::new(node)]
+            [Arc::new(node) as _].into()
         });
 
         mgr.proxy_providers

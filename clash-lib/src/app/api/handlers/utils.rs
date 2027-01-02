@@ -85,7 +85,7 @@ pub async fn group_url_test(
     // and would switch to the fastest node of the old delays.
     let results = outbound_manager
         .url_test(
-            &[vec![proxy_for_test], members].concat(),
+            &[&[proxy_for_test], &members[..]].concat(),
             resolve_latency_test_url(
                 group.group().test_url.as_deref(),
                 fallback_url,

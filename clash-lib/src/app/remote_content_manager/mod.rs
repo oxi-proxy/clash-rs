@@ -378,7 +378,7 @@ impl ProxyHealth {
     ///   is still accurate).
     pub async fn check(
         &self,
-        outbounds: &Vec<AnyOutboundHandler>,
+        outbounds: &[AnyOutboundHandler],
         url: &str,
         timeout: Option<Duration>,
         force: bool,
@@ -392,7 +392,7 @@ impl ProxyHealth {
     #[instrument(skip(self, outbounds))]
     pub async fn check_with_max_age(
         &self,
-        outbounds: &Vec<AnyOutboundHandler>,
+        outbounds: &[AnyOutboundHandler],
         url: &str,
         timeout: Option<Duration>,
         force: bool,
@@ -505,15 +505,6 @@ impl ProxyHealth {
         self.check_round.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub async fn last_test_round_for(&self, proxies: &[AnyOutboundHandler]) -> u64 {
-        let state = self.proxy_state.read().await;
-        proxies
-            .iter()
-            .filter_map(|proxy| state.get(proxy).map(|s| s.last_test_round))
-            .max()
-            .unwrap_or(0)
-    }
-
     pub async fn alive(&self, proxy: &AnyOutboundHandler) -> bool {
         self.proxy_state
             .read()
@@ -540,49 +531,58 @@ impl ProxyHealth {
             })
     }
 
-    /// [`Self::alive_and_last_delay`] for each proxy, under one lock.
+    /// [`Self::alive_and_last_delay`] of each proxy and their latest test
+    /// round, under one lock.
     pub(crate) async fn alive_and_last_delays(
         &self,
         proxies: &[AnyOutboundHandler],
-    ) -> Vec<(bool, Option<Duration>)> {
-        let state = self.proxy_state.read().await;
-        proxies
+    ) -> (Vec<(bool, Option<Duration>)>, u64) {
+        let states = self.proxy_state.read().await;
+        let mut round = 0;
+        let health = proxies
             .iter()
             .map(|proxy| {
-                state.get(proxy).map_or((true, None), |state| {
+                states.get(proxy).map_or((true, None), |state| {
+                    round = round.max(state.last_test_round);
                     (
                         state.alive,
                         state.delay_history.back().map(|history| history.delay),
                     )
                 })
             })
-            .collect()
+            .collect();
+        (health, round)
     }
 
-    /// [`Self::alive`], [`Self::last_delay`], packet loss and RTT in one
-    /// lookup.
+    /// [`Self::alive`], [`Self::last_delay`], packet loss and RTT of each
+    /// proxy, under one lock.
     pub(crate) async fn health_metrics(
         &self,
-        proxy: &AnyOutboundHandler,
-    ) -> HealthMetrics {
-        let state = self.proxy_state.read().await;
-        let Some(state) = state.get(proxy) else {
-            return HealthMetrics {
-                alive: true,
-                ..Default::default()
-            };
-        };
-        let alive = state.alive;
-        HealthMetrics {
-            alive,
-            last_delay: state
-                .delay_history
-                .back()
-                .map(|history| history.delay)
-                .filter(|_| alive),
-            packet_loss: packet_loss(&state.delay_history),
-            rtt: rtt(&state.delay_history),
-        }
+        proxies: &[AnyOutboundHandler],
+    ) -> Vec<HealthMetrics> {
+        let states = self.proxy_state.read().await;
+        proxies
+            .iter()
+            .map(|proxy| {
+                let Some(state) = states.get(proxy) else {
+                    return HealthMetrics {
+                        alive: true,
+                        ..Default::default()
+                    };
+                };
+                let alive = state.alive;
+                HealthMetrics {
+                    alive,
+                    last_delay: state
+                        .delay_history
+                        .back()
+                        .map(|history| history.delay)
+                        .filter(|_| alive),
+                    packet_loss: packet_loss(&state.delay_history),
+                    rtt: rtt(&state.delay_history),
+                }
+            })
+            .collect()
     }
 
     /// Liveness, delay history and the results by test URL read together, so a
@@ -1031,7 +1031,7 @@ mod tests {
         let url = "http://www.gstatic.com/generate_204";
         let proxies = vec![mine, other];
         for _ in 0..3 {
-            health.check(&proxies[..1].to_vec(), url, None, false).await;
+            health.check(&proxies[..1], url, None, false).await;
         }
         let results = health.check(&proxies, url, None, false).await;
         let skipped = results.iter().map(|r| r.as_ref().is_err_and(is_backoff));
@@ -1314,11 +1314,12 @@ mod tests {
             .report_delay(down, true, Duration::from_millis(50))
             .await;
         manager.report_delay(down, false, Duration::ZERO).await;
-        let batch = manager.alive_and_last_delays(&proxies).await;
+        let (batch, _) = manager.alive_and_last_delays(&proxies).await;
         assert_eq!(batch.len(), proxies.len());
-        for (proxy, pair) in proxies.iter().zip(batch) {
+        let metrics = manager.health_metrics(&proxies).await;
+        assert_eq!(metrics.len(), proxies.len());
+        for ((proxy, pair), m) in proxies.iter().zip(batch).zip(metrics) {
             assert_eq!(manager.alive_and_last_delay(proxy).await, pair);
-            let m = manager.health_metrics(proxy).await;
             assert_eq!(m.alive, manager.alive(proxy).await);
             assert_eq!(m.last_delay, manager.last_delay(proxy).await);
         }
@@ -1328,7 +1329,8 @@ mod tests {
     async fn rtt_excludes_failed_tests() {
         let manager =
             remote_content_manager::ProxyHealth::for_test(Arc::new(NoopResolver));
-        let [p, q] = &["p", "q"].map(proxy);
+        let proxies = ["p", "q"].map(proxy);
+        let [p, q] = &proxies;
         manager
             .report_delay(p, true, Duration::from_millis(100))
             .await;
@@ -1336,12 +1338,17 @@ mod tests {
         manager
             .report_delay(p, true, Duration::from_millis(300))
             .await;
-        let metrics = manager.health_metrics(p).await;
-        assert_eq!(metrics.rtt, Some(200.0));
-        assert_eq!(metrics.packet_loss, Some(1.0 / 3.0));
-
         manager.report_delay(q, false, Duration::ZERO).await;
-        assert_eq!(manager.health_metrics(q).await.rtt, None);
+        let rtt_and_loss: Vec<_> = manager
+            .health_metrics(&proxies)
+            .await
+            .iter()
+            .map(|m| (m.rtt, m.packet_loss))
+            .collect();
+        assert_eq!(
+            rtt_and_loss,
+            [(Some(200.0), Some(1.0 / 3.0)), (None, Some(1.0))]
+        );
     }
 
     #[tokio::test]

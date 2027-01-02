@@ -145,7 +145,7 @@ pub(super) async fn test_delay(
     let timeout = Duration::from_millis(q.timeout.into());
     let name = proxy.name().to_owned();
     let result = outbound_manager
-        .url_test(&vec![proxy], &q.url, timeout, true)
+        .url_test(&[proxy], &q.url, timeout, true)
         .await
         .pop()
         .unwrap_or_else(|| Err(std::io::Error::other(GroupTestError::NoResult)));

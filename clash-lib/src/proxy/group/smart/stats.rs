@@ -18,7 +18,7 @@ pub struct SiteStats {
     /// serialization
     pub success_history: Vec<bool>,
     /// Last time this site was accessed (Unix timestamp seconds)
-    last_attempt_secs: u64,
+    pub(super) last_attempt_secs: u64,
     /// Last successful connection (Unix timestamp seconds)
     #[serde(default)]
     pub last_success_secs: Option<u64>,

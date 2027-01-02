@@ -514,7 +514,7 @@ impl ClashMcp {
         // A plain test: unlike the REST group delay it never forces a
         // url-test group to switch.
         let res = om
-            .url_test(&vec![proxy], url, timeout, true)
+            .url_test(&[proxy], url, timeout, true)
             .await
             .into_iter()
             .next()
@@ -1369,8 +1369,10 @@ async fn egress_uncached(
                 return audit::Egress::Unknown;
             }
             let mut all = vec![];
-            for hop in hops {
-                all.push(egress_of_handler(hop, depth - 1, memo.clone()).await);
+            for hop in hops.iter() {
+                all.push(
+                    egress_of_handler(hop.clone(), depth - 1, memo.clone()).await,
+                );
             }
             return if all.contains(&audit::Egress::Blocked) {
                 audit::Egress::Blocked
@@ -1386,8 +1388,10 @@ async fn egress_uncached(
             // Its active-proxy lookup commits a selection, and it can switch
             // at any time, so judge it by its members.
             let mut all = vec![];
-            for m in g.get_proxies().await {
-                all.push(egress_of_handler(m, depth - 1, memo.clone()).await);
+            for m in g.get_proxies().await.iter() {
+                all.push(
+                    egress_of_handler(m.clone(), depth - 1, memo.clone()).await,
+                );
             }
             return match all.first() {
                 Some(e) if all.iter().all(|x| x == e) => *e,

@@ -14,8 +14,9 @@ use tracing::{debug, info};
 
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver, events::EventSeverity,
-        remote_content_manager::ProxyHealth,
+        dns::ThreadSafeDNSResolver,
+        events::EventSeverity,
+        remote_content_manager::{HealthMetrics, ProxyHealth},
     },
     proxy::{
         AnyOutboundHandler, ConnectedStream, ConnectorType, OutboundHandler,
@@ -93,6 +94,30 @@ pub struct SmartCandidate {
     pub sticky: bool,
     pub site_history: Option<SiteHistory>,
     pub ip_history: Option<SiteHistory>,
+}
+
+struct Scored<'a> {
+    proxy: &'a AnyOutboundHandler,
+    score: f64,
+    alive: bool,
+    penalty: f64,
+    sticky: bool,
+    site_stats: Option<&'a stats::SiteStats>,
+    ip_stats: Option<&'a stats::SiteStats>,
+}
+
+impl From<Scored<'_>> for SmartCandidate {
+    fn from(scored: Scored<'_>) -> Self {
+        Self {
+            name: scored.proxy.name().to_owned(),
+            score: scored.score,
+            alive: scored.alive,
+            penalty: scored.penalty,
+            sticky: scored.sticky,
+            site_history: scored.site_stats.map(SiteHistory::from),
+            ip_history: scored.ip_stats.map(SiteHistory::from),
+        }
+    }
 }
 
 /// Recent results of one member for one site or IP.
@@ -203,8 +228,11 @@ impl Handler {
                 let Some(state) = state_weak.upgrade() else {
                     break;
                 };
-                let data_to_save = state.lock().await.export_data();
+                let changed = state.lock().await.export_changes();
                 drop(state);
+                let Some(data_to_save) = changed else {
+                    continue;
+                };
 
                 if cancel.is_cancelled() {
                     break;
@@ -224,22 +252,29 @@ impl Handler {
         sess: &Session,
         tried: &HashSet<String>,
     ) -> Option<AnyOutboundHandler> {
-        let mut proxies = self.group.proxies(true).await;
-        proxies.retain(|proxy| !tried.contains(proxy.name()));
-        self.best_of(sess, proxies).await
+        let members = self.group.proxies(true).await;
+        if tried.is_empty() {
+            return self.best_of(sess, &members).await;
+        }
+        let untried: Vec<_> = members
+            .iter()
+            .filter(|proxy| !tried.contains(proxy.name()))
+            .cloned()
+            .collect();
+        self.best_of(sess, &untried).await
     }
 
     /// The members that carry UDP, or that can connect through another proxy
     async fn capable(&self, udp: bool, touch: bool) -> Vec<AnyOutboundHandler> {
         let mut proxies = Vec::new();
-        for proxy in self.group.proxies(touch).await {
+        for proxy in self.group.proxies(touch).await.iter() {
             let capable = if udp {
                 proxy.support_udp().await
             } else {
                 !matches!(proxy.support_connector().await, ConnectorType::None)
             };
             if capable {
-                proxies.push(proxy);
+                proxies.push(proxy.clone());
             }
         }
         proxies
@@ -249,32 +284,33 @@ impl Handler {
     async fn best_of(
         &self,
         sess: &Session,
-        proxies: Vec<AnyOutboundHandler>,
+        proxies: &[AnyOutboundHandler],
     ) -> Option<AnyOutboundHandler> {
-        let selected = self.scored(sess, proxies).await.into_iter().next()?;
-        debug!("{} selected proxy: {}", self.name(), selected.1.name);
-        Some(selected.0)
+        // Before the lock, so that nothing waits while it is held.
+        let health = self.proxy_health.health_metrics(proxies).await;
+        let mut state = self.smart_state.lock().await;
+        state.decay_penalties_if_due();
+        let selected = self
+            .scored(sess, &state, proxies, health)
+            .min_by(|a, b| a.score.total_cmp(&b.score))?
+            .proxy;
+        debug!("{} selected proxy: {}", self.name(), selected.name());
+        Some(selected.clone())
     }
 
-    /// Scores `proxies` for the session's site, best (lowest) first.
+    /// Scores `proxies` for the session's site, lower is better.
     ///
     /// Considers site stickiness, the site's and IP's history (delay,
     /// success rate, trend, stability), penalties and health.
-    async fn scored(
-        &self,
+    fn scored<'a>(
+        &'a self,
         sess: &Session,
-        proxies: Vec<AnyOutboundHandler>,
-    ) -> Vec<(AnyOutboundHandler, SmartCandidate)> {
+        state: &'a SmartState,
+        proxies: &'a [AnyOutboundHandler],
+        health: Vec<HealthMetrics>,
+    ) -> impl Iterator<Item = Scored<'a>> {
         let site = sess.destination.host();
         let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
-
-        // Phase 1: fetch health without holding the smart_state lock, so
-        // other tasks that need smart_state are not blocked on these awaits.
-        let mut metrics_list = Vec::with_capacity(proxies.len());
-        for proxy in proxies {
-            let health = self.proxy_health.health_metrics(&proxy).await;
-            metrics_list.push((proxy, health));
-        }
 
         let site_tuning = self.proxy_health.get_site_tuning(sess);
         let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
@@ -283,14 +319,10 @@ impl Handler {
         let alive_penalty = site_tuning.alive_penalty.unwrap_or(5000.0);
         let bandwidth_weight = self.opts.bandwidth_weight.unwrap_or(0.0);
 
-        // Phase 2: lock smart_state for pure in-memory scoring.
-        let mut state_guard = self.smart_state.lock().await;
-        state_guard.cleanup_stale_if_due();
         let stickiness = self.opts.site_stickiness.unwrap_or(0.8).clamp(0.0, 1.0);
-        let last_used = state_guard.last_used_for(&site);
+        let last_used = state.last_used_for(&site);
 
-        let mut candidates = Vec::with_capacity(metrics_list.len());
-        for (proxy, health) in metrics_list {
+        proxies.iter().zip(health).map(move |(proxy, health)| {
             let name = proxy.name();
             let delay = health
                 .last_delay
@@ -300,14 +332,11 @@ impl Handler {
             let rtt = health.rtt.unwrap_or(9999.0);
             let alive = health.alive;
 
-            let site_stats = state_guard.get_site_stats(name, &site);
+            let site_stats = state.get_site_stats(name, &site);
             let ip_stats = dest_ip
                 .as_ref()
-                .and_then(|ip| state_guard.get_site_stats(name, ip));
-            let penalty = state_guard
-                .get_penalty(name)
-                .map(|p| p.value())
-                .unwrap_or(0.0);
+                .and_then(|ip| state.get_site_stats(name, ip));
+            let penalty = state.get_penalty(name).map(|p| p.value()).unwrap_or(0.0);
 
             // Trend: improving gets a 10% bonus, degrading a 10% penalty.
             let history_delay = |stats: Option<&stats::SiteStats>| {
@@ -350,20 +379,16 @@ impl Handler {
             }
 
             debug!("{} proxy {} score: {:.1}", self.name(), name, score);
-            let candidate = SmartCandidate {
-                name: name.to_owned(),
+            Scored {
+                proxy,
                 score,
                 alive,
                 penalty,
                 sticky,
-                site_history: site_stats.map(SiteHistory::from),
-                ip_history: ip_stats.map(SiteHistory::from),
-            };
-            candidates.push((proxy, candidate));
-        }
-
-        candidates.sort_by(|a, b| a.1.score.total_cmp(&b.1.score));
-        candidates
+                site_stats,
+                ip_stats,
+            }
+        })
     }
 
     /// Why the group would pick what it picks for `sess`, from the same
@@ -371,14 +396,17 @@ impl Handler {
     pub async fn decision(&self, sess: &Session) -> SmartDecision {
         let proxies = match sess.network {
             Network::Tcp => self.group.proxies(false).await,
-            Network::Udp => self.capable(true, false).await,
+            Network::Udp => self.capable(true, false).await.into(),
         };
-        let candidates: Vec<_> = self
-            .scored(sess, proxies)
-            .await
-            .into_iter()
-            .map(|(_, candidate)| candidate)
-            .collect();
+        let health = self.proxy_health.health_metrics(&proxies).await;
+        let mut candidates: Vec<SmartCandidate> = {
+            let mut state = self.smart_state.lock().await;
+            state.decay_penalties_if_due();
+            self.scored(sess, &state, &proxies, health)
+                .map(SmartCandidate::from)
+                .collect()
+        };
+        candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
         let reason = match candidates.first() {
             None => "no_candidates",
             Some(_) if candidates.iter().all(|c| !c.alive) => "no_healthy_candidate",
@@ -599,6 +627,9 @@ impl Handler {
 
     /// Calculate optimal retry count based on site history
     async fn calculate_max_retries(&self, site: &str) -> u32 {
+        if let Some(configured) = self.opts.max_retries.filter(|max| *max > 0) {
+            return configured;
+        }
         let state_guard = self.smart_state.lock().await;
 
         // Collect site success rate data, filtering out proxies with no
@@ -620,15 +651,8 @@ impl Handler {
 
         drop(state_guard);
 
-        // Use configured max retries or calculate based on site history
-        let configured_max = self.opts.max_retries.unwrap_or(0);
         let calculated_max = (3.0 * (2.0 - avg_success_rate)).round() as u32;
-
-        if configured_max > 0 {
-            configured_max
-        } else {
-            calculated_max.clamp(2, 6) // Reasonable bounds
-        }
+        calculated_max.clamp(2, 6) // Reasonable bounds
     }
 
     /// Record successful connection metrics
@@ -665,7 +689,7 @@ impl SelectingGroup for Handler {
 
     async fn pick(&self, sess: &Session, udp: bool) -> Option<AnyOutboundHandler> {
         let proxies = self.capable(udp, true).await;
-        self.best_of(sess, proxies).await
+        self.best_of(sess, &proxies).await
     }
 
     async fn carries_udp(&self) -> bool {
@@ -758,7 +782,9 @@ mod selection_tests {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
         let proxies = [member("slow", slow_capable), member("fast", true)];
-        provider.expect_proxies().return_const(proxies.to_vec());
+        provider
+            .expect_proxies()
+            .return_const(crate::proxy::ProxyList::from(proxies.clone()));
         let health = ProxyHealth::new(
             Arc::new(NoopResolver),
             None,
@@ -1042,7 +1068,7 @@ mod tests {
         provider.expect_healthcheck().returning(|| ());
         provider
             .expect_proxies()
-            .returning(move || vec![ss_handler.clone()]);
+            .returning(move || [ss_handler.clone()].into());
         let group = Group {
             name: "test-smart-group".into(),
             providers: vec![Arc::new(provider)],
