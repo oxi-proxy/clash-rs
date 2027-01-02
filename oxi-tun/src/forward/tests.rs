@@ -105,6 +105,19 @@ async fn persistent_write_failure_ends_forwarding() {
     assert!(device.flushes.is_empty());
 }
 
+#[test]
+fn only_large_packets_take_the_read_buffer() -> io::Result<()> {
+    for (len, left) in [(1, 9000), (2250, 9000), (2251, 6749), (9000, 0)] {
+        let mut buf = BytesMut::zeroed(9000);
+        buf.truncate(len);
+        let packet = PacketCodec.decode(&mut buf)?;
+        assert_eq!(packet.map(|p| p.len()), Some(len));
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), left);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_consecutive_read_errors_stop_the_device() {
     let errors = |n| (0..n).map(|_| Err(io::Error::other("read failed")));

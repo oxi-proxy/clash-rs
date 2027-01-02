@@ -269,7 +269,7 @@ tun:
     - 1.1.1.1/32
     - 8.8.8.8/32
 
-  # mtu: 1500                       # MTU for the TUN interface
+  # mtu: 9000                       # MTU for the TUN interface
 
   so-mark: 0                        # fwmark for TUN-originated packets (Linux only)
   route-table: 2468                 # Policy routing table (Linux only)

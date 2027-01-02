@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_rs::{
     AsyncDevice,
-    async_framed::{BytesCodec, DeviceFramed},
+    async_framed::{Decoder, DeviceFramed, Encoder},
 };
 use watfaq_netstack::{
     NetStack, NetStackOptions, Packet, TcpListener, TcpStream, UdpSocket,
@@ -57,6 +57,36 @@ pub trait HandlerFactory: Send + Sync + 'static {
     fn handler(&self) -> impl Future<Output = Self::Handler> + Send;
 }
 
+/// Copies small packets, so that one in a queue does not hold a whole read
+/// buffer, and the next read can use that buffer.
+struct PacketCodec;
+
+impl Decoder for PacketCodec {
+    type Error = io::Error;
+    type Item = BytesMut;
+
+    fn decode(&mut self, buf: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        if buf.len() > buf.capacity() / 4 {
+            return Ok(Some(buf.split()));
+        }
+        let packet = BytesMut::from(&buf[..]);
+        buf.clear();
+        Ok(Some(packet))
+    }
+}
+
+impl Encoder<Bytes> for PacketCodec {
+    type Error = io::Error;
+
+    fn encode(&mut self, packet: Bytes, buf: &mut BytesMut) -> io::Result<()> {
+        buf.extend_from_slice(&packet);
+        Ok(())
+    }
+}
+
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
 pub(crate) async fn run(
     device: Arc<AsyncDevice>,
@@ -66,7 +96,7 @@ pub(crate) async fn run(
     stack_options: NetStackOptions,
 ) -> Result<(), Error> {
     forward(
-        || DeviceFramed::new(device.clone(), BytesCodec::new()),
+        || DeviceFramed::new(device.clone(), PacketCodec),
         host,
         network,
         cancellation_token,

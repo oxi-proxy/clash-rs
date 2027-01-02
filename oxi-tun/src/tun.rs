@@ -98,9 +98,9 @@ impl<H: TunHost> Tun<H> {
         if let Some(size) = self.cfg.tcp_buffer_size {
             stack_options.tcp_buffer_size = size;
         }
-        if let Some(mtu) = self.cfg.mtu {
-            stack_options.mtu = mtu;
-        }
+        // Segments also stay within the MSS of the app, in case the device of
+        // a VPN service has a smaller MTU.
+        stack_options.mtu = self.cfg.mtu.unwrap_or(device::DEFAULT_MTU);
         self.start_driver(System {
             host: self.host.clone(),
             stack_options,

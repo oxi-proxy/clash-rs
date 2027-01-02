@@ -153,6 +153,9 @@ fn parse_guid(url: &Url) -> Result<Option<u128>, uuid::Error> {
         .transpose()
 }
 
+/// TCP ends at the netstack, so the MTU of the real network does not matter.
+pub(crate) const DEFAULT_MTU: u16 = 9000;
+
 pub fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
@@ -444,7 +447,12 @@ mod desktop {
         dev: &NamedDevice,
         assign_addresses: bool,
     ) -> DeviceBuilder {
-        let default_mtu = if cfg!(windows) { 65535 } else { 1500 };
+        // The netstack drops IP fragments, so keep room for large datagrams.
+        let default_mtu = if cfg!(windows) {
+            65535
+        } else {
+            super::DEFAULT_MTU
+        };
         let mut builder = DeviceBuilder::new()
             .name(&dev.name)
             .mtu(cfg.mtu.unwrap_or(default_mtu));
