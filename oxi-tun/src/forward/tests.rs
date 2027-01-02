@@ -85,7 +85,7 @@ async fn batches_retry_backpressure_and_flush_before_stack_error() {
         Ok(Packet::new(vec![255])),
     ]);
     stack_to_tun(stream::iter(packets), &mut device).await;
-    assert_eq!(device.flushes, [128, 129]);
+    assert_eq!(device.flushes, [32, 64, 96, 128, 129]);
     assert!(
         device
             .packets
@@ -114,6 +114,19 @@ async fn persistent_write_failure_ends_forwarding() {
     assert!(device.flushes.is_empty());
 }
 
+#[test]
+fn only_large_packets_take_the_read_buffer() -> io::Result<()> {
+    for (len, left) in [(1, 9000), (2250, 9000), (2251, 6749), (9000, 0)] {
+        let mut buf = BytesMut::zeroed(9000);
+        buf.truncate(len);
+        let packet = PacketCodec.decode(&mut buf)?;
+        assert_eq!(packet.map(|p| p.len()), Some(len));
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), left);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_consecutive_read_errors_stop_the_device() {
     let errors = |n| (0..n).map(|_| Err(io::Error::other("read failed")));
@@ -130,6 +143,22 @@ async fn only_consecutive_read_errors_stop_the_device() {
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].data(), b"test");
     assert!(matches!(input.next().await, Some(Ok(_))));
+}
+
+#[tokio::test]
+async fn a_busy_device_does_not_starve_the_other_loops() {
+    let reads = AtomicUsize::new(0);
+    let input = stream::iter((0..10_000).map(|_| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        Ok(BytesMut::new())
+    }));
+    let sink = futures::sink::drain().sink_map_err(|e| match e {});
+    tokio::select! {
+        biased;
+        _ = tun_to_stack(input, sink) => {}
+        () = tokio::task::yield_now() => {}
+    }
+    assert!(reads.load(Ordering::Relaxed) < 1000);
 }
 
 #[derive(Clone, Default)]

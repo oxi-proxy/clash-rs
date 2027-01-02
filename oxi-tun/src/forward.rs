@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_rs::{
     AsyncDevice,
-    async_framed::{BytesCodec, DeviceFramed},
+    async_framed::{Decoder, DeviceFramed, Encoder},
 };
 use watfaq_netstack::{
     NetStack, NetStackOptions, Packet, TcpListener, TcpStream, UdpSocket,
@@ -57,10 +57,39 @@ pub trait HandlerFactory: Send + Sync + 'static {
     fn handler(&self) -> impl Future<Output = Self::Handler> + Send;
 }
 
+/// Copies small packets, so that one in a queue does not hold a whole read
+/// buffer, and the next read can use that buffer.
+struct PacketCodec;
+
+impl Decoder for PacketCodec {
+    type Error = io::Error;
+    type Item = BytesMut;
+
+    fn decode(&mut self, buf: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        if buf.len() > buf.capacity() / 4 {
+            return Ok(Some(buf.split()));
+        }
+        let packet = BytesMut::from(&buf[..]);
+        buf.clear();
+        Ok(Some(packet))
+    }
+}
+
+impl Encoder<Bytes> for PacketCodec {
+    type Error = io::Error;
+
+    fn encode(&mut self, packet: Bytes, buf: &mut BytesMut) -> io::Result<()> {
+        buf.extend_from_slice(&packet);
+        Ok(())
+    }
+}
+
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
 pub(crate) async fn run(
     device: Arc<AsyncDevice>,
-    mtu: Option<u16>,
     host: impl HandlerFactory,
     network: impl NetworkBindings,
     cancellation_token: CancellationToken,
@@ -68,11 +97,12 @@ pub(crate) async fn run(
 ) -> Result<(), Error> {
     forward(
         || {
-            let mut framed = DeviceFramed::new(device.clone(), BytesCodec::new());
+            let mut framed = DeviceFramed::new(device.clone(), PacketCodec);
             // The MTU of a descriptor from a VPN service can't be asked for,
             // and the default size would cut larger packets off.
-            if let Some(mtu) = mtu {
-                framed.set_read_buffer_size(usize::from(mtu) + 64);
+            let mtu = usize::from(stack_options.mtu);
+            if framed.read_buffer_size() < mtu {
+                framed.set_read_buffer_size(mtu + 64);
             }
             framed
         },
@@ -176,9 +206,9 @@ async fn stack_to_tun(
     from_stack: impl Stream<Item = io::Result<Packet>> + Unpin,
     mut to_tun: impl Sink<Bytes, Error = io::Error> + Unpin,
 ) -> Error {
-    /// Matches tun-rs's offload batch size, so a batch never forces a flush
-    /// part-way through.
-    const BATCH: usize = 128;
+    /// With offload the sink keeps a buffer of 64 KiB for each packet of the
+    /// largest batch. It flushes by itself at 128 packets.
+    const BATCH: usize = 32;
 
     let mut batches = from_stack.ready_chunks(BATCH);
     while let Some(batch) = batches.next().await {
@@ -236,6 +266,9 @@ async fn tun_to_stack(
 
     let mut read_errors = 0;
     while let Some(pkt) = from_tun.next().await {
+        // Reads on Windows don't spend Tokio's budget, so a steady flow of
+        // packets would starve the loops that share this task.
+        tokio::task::consume_budget().await;
         let pkt = match pkt {
             Ok(pkt) => {
                 read_errors = 0;

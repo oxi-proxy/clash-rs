@@ -98,9 +98,11 @@ impl<H: TunHost> Tun<H> {
         if let Some(size) = self.cfg.tcp_buffer_size {
             stack_options.tcp_buffer_size = size;
         }
+        // Segments also stay within the MSS of the app, in case the device of
+        // a VPN service has a smaller MTU.
+        stack_options.mtu = self.cfg.mtu.unwrap_or(device::DEFAULT_MTU);
         self.start_driver(System {
             host: self.host.clone(),
-            mtu: self.cfg.mtu,
             stack_options,
             #[cfg(unix)]
             retained_fd: self.retained_fd.clone(),
@@ -222,7 +224,6 @@ trait Driver: PolicyDriver + Send + 'static {
 
 struct System<H> {
     host: H,
-    mtu: Option<u16>,
     stack_options: NetStackOptions,
     #[cfg(unix)]
     retained_fd: Arc<std::sync::OnceLock<ExternalDevice>>,
@@ -278,7 +279,6 @@ impl<H: TunHost> Driver for System<H> {
     ) -> impl Future<Output = Result<(), Error>> + Send + 'static {
         run(
             device.clone(),
-            self.mtu,
             self.host.clone(),
             self.host.network_changes(),
             cancel,
