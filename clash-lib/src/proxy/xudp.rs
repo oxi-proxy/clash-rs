@@ -26,6 +26,8 @@ const NETWORK_UDP: u8 = 2;
 /// Metadata without an address.
 const BARE_METADATA: usize = 4;
 const MAX_METADATA: usize = 512;
+/// Servers may end the stream, with all its destinations, at a larger packet.
+const MAX_PAYLOAD: usize = 8192;
 
 /// The client's side.
 pub(crate) struct XudpCodec {
@@ -127,12 +129,10 @@ impl Encoder<UdpPacket> for XudpCodec {
             )
             .into());
         }
-        let Some(data_len) =
-            u16::try_from(item.data.len()).ok().filter(|len| *len > 0)
-        else {
+        if !(1..=MAX_PAYLOAD).contains(&item.data.len()) {
             debug!("dropping a udp packet of {} bytes", item.data.len());
             return Ok(());
-        };
+        }
         let mut metadata = BytesMut::new();
         metadata.put_u16(0);
         metadata.put_u8(if self.opened { STATUS_KEEP } else { STATUS_NEW });
@@ -143,7 +143,7 @@ impl Encoder<UdpPacket> for XudpCodec {
 
         dst.put_u16(metadata.len() as u16);
         dst.put_slice(&metadata);
-        dst.put_u16(data_len);
+        dst.put_u16(item.data.len() as u16);
         dst.put_slice(&item.data);
         Ok(())
     }
@@ -181,7 +181,7 @@ mod tests {
         // The empty and the oversized one are not sent.
         for (len, to) in [
             (0, destination()),
-            (u16::MAX as usize + 1, destination()),
+            (MAX_PAYLOAD + 1, destination()),
             (2, destination()),
             (1, domain),
         ] {
@@ -198,6 +198,16 @@ mod tests {
             ]
             .concat()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_packet_is_sent() -> io::Result<()> {
+        let mut buf = BytesMut::new();
+        let packet =
+            UdpPacket::new(vec![1; MAX_PAYLOAD], destination(), destination());
+        XudpCodec::new(destination()).encode(packet, &mut buf)?;
+        assert_eq!(buf.len(), 2 + 12 + 2 + MAX_PAYLOAD);
         Ok(())
     }
 
