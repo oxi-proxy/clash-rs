@@ -479,7 +479,11 @@ pub async fn start(
                 }
             };
             info!("reloading config");
-            let mut config = match config.try_parse() {
+            // A large config would hold up the traffic of a one-thread runtime.
+            let parsed = tokio::task::spawn_blocking(move || config.try_parse())
+                .await
+                .unwrap_or_else(|e| Err(Error::Io(e.into())));
+            let mut config = match parsed {
                 Ok(c) => c,
                 Err(e) => {
                     error!("failed to reload config: {}", e);
