@@ -584,15 +584,15 @@ mod tests {
 
         // Groups looked up at the same time share one entry.
         databases.live.write().ignore_poison().groups.clear();
-        let groups = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| lookup.matcher("test")))
-                .collect();
-            threads
-                .into_iter()
-                .filter_map(|thread| thread.join().ok()?.ok())
-                .collect::<Vec<_>>()
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (tx, lookup) = (tx.clone(), &lookup);
+                scope.spawn(move || tx.send(lookup.matcher("test")));
+            }
         });
+        drop(tx);
+        let groups = rx.into_iter().collect::<crate::Result<Vec<_>>>()?;
         assert_eq!(groups.len(), 8);
         let live = databases.live.read().ignore_poison();
         let (key, _) = live.groups.get_key_value("test").context("no group")?;
