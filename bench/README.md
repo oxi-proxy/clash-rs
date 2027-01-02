@@ -199,7 +199,7 @@ and `commit_range` inputs without a label.
 
 3. **Execution & variance reduction**:
    - Creates a veth pair (`veth0 <-> veth1 @ namespace`) with TEST-NET-1 IPs
-   - Builds the candidate and baseline revisions with the Cargo release profile (`standard` feature set, `-C target-cpu=native`)
+   - Builds the candidate and baseline revisions with the Cargo release profile (`standard` feature set, `-C target-cpu=x86-64-v3`)
    - Pins `iperf3` client, `clash-rs`, and `iperf3` server to disjoint CPU sets on 4+ CPU hosts (pass `--no-cpu-pin` to disable)
    - Uses `-O 1 -t 4` warmup discard, 250 ms cooldown, interleaved/rotated rounds (`A-B`, `B-A`, `A-B`, ...) across candidate and baseline inside the same namespace, and adaptive extra runs (up to `--max-extra-runs`, default 2) when relative standard deviation exceeds 5%
    - Reports median ± scaled MAD (or sample stdev for `n = 2`) with propagated percentage uncertainty (`±σ`), and posts results as a PR comment from an isolated `comment` job
@@ -211,7 +211,7 @@ and `commit_range` inputs without a label.
    - Warning if regression exceeds 5%
    - Clash-rs logs available as downloadable artifact
 
-The TUN benchmark builds the release binary with `target-cpu=native` on both
+The TUN benchmark builds the release binary with `target-cpu=x86-64-v3` on both
 revisions so comparisons always share identical hardware and build settings.
 
 ### Test Methodology
