@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useWebSocket } from './useWebSocket';
 import { getWsUrl } from '../lib/api';
 import type { TrafficData } from '../lib/api';
@@ -18,8 +18,6 @@ interface UseTrafficReturn {
 
 export function useTraffic(): UseTrafficReturn {
   const url = getWsUrl('/ws/traffic');
-  const { lastMessage } = useWebSocket<TrafficData>(url);
-
   const [history, setHistory] = useState<TrafficHistory>({
     up: new Array(HISTORY_LENGTH).fill(0),
     down: new Array(HISTORY_LENGTH).fill(0),
@@ -28,18 +26,17 @@ export function useTraffic(): UseTrafficReturn {
 
   const [current, setCurrent] = useState<TrafficData>({ up: 0, down: 0 });
 
-  useEffect(() => {
-    if (!lastMessage) return;
-    setCurrent(lastMessage);
+  useWebSocket<TrafficData>(url, (message) => {
+    setCurrent(message);
     setHistory((prev) => {
       const now = Date.now() / 1000;
       return {
-        up: [...prev.up.slice(1), lastMessage.up],
-        down: [...prev.down.slice(1), lastMessage.down],
+        up: [...prev.up.slice(1), message.up],
+        down: [...prev.down.slice(1), message.down],
         timestamps: [...prev.timestamps.slice(1), now],
       };
     });
-  }, [lastMessage]);
+  }, true);
 
   return { history, current };
 }

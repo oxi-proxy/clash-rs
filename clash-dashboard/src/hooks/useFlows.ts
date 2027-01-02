@@ -36,7 +36,7 @@ interface UseFlowsReturn {
 
 export function useFlows(includeClosed = true): UseFlowsReturn {
   const url = getWsUrl(`/ws/flows?interval=5&top=50&include_closed=${includeClosed}`);
-  const { lastMessage, readyState } = useWebSocket<FlowRecord[]>(url);
+  const { lastMessage, readyState } = useWebSocket<FlowRecord[]>(url, undefined, true);
 
   const [flows, setFlows] = useState<FlowRecord[]>([]);
 

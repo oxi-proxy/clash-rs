@@ -7,16 +7,20 @@ interface UseWebSocketReturn<T> {
   readyState: ReadyState;
 }
 
+/**
+ * With `onMessage`, `lastMessage` stays null, so that a message does not render
+ * the component by itself. `pauseHidden` disconnects while the tab is hidden.
+ */
 export function useWebSocket<T = unknown>(
   url: string | null,
   onMessage?: (message: T) => void,
+  pauseHidden = false,
 ): UseWebSocketReturn<T> {
   const [lastMessage, setLastMessage] = useState<T | null>(null);
   const [readyState, setReadyState] = useState<ReadyState>('CLOSED');
   const wsRef = useRef<WebSocket | null>(null);
   const retryCount = useRef(0);
   const retryTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const unmounted = useRef(false);
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
 
@@ -29,31 +33,30 @@ export function useWebSocket<T = unknown>(
       setLastMessage(null);
       return;
     }
-    if (unmounted.current) return;
 
     setReadyState('CONNECTING');
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
     ws.onopen = () => {
-      if (unmounted.current) { ws.close(); return; }
+      if (wsRef.current !== ws) return;
       setReadyState('OPEN');
       retryCount.current = 0;
     };
 
     ws.onmessage = (event) => {
-      if (unmounted.current) return;
+      if (wsRef.current !== ws) return;
       try {
         const data = JSON.parse(event.data) as T;
-        setLastMessage(data);
-        onMessageRef.current?.(data);
+        if (onMessageRef.current) onMessageRef.current(data);
+        else setLastMessage(data);
       } catch {
         // ignore parse errors
       }
     };
 
     ws.onclose = () => {
-      if (unmounted.current) return;
+      if (wsRef.current !== ws) return;
       setReadyState('CLOSED');
       wsRef.current = null;
 
@@ -68,18 +71,26 @@ export function useWebSocket<T = unknown>(
   }, [url]);
 
   useEffect(() => {
-    unmounted.current = false;
-    connect();
+    // The handlers of a socket do nothing once it is not the current one.
+    const disconnect = () => {
+      if (retryTimeout.current) clearTimeout(retryTimeout.current);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
+    };
+    const update = () => {
+      disconnect();
+      if (!pauseHidden || !document.hidden) connect();
+      else setReadyState('CLOSED');
+    };
+    update();
+    if (pauseHidden) document.addEventListener('visibilitychange', update);
 
     return () => {
-      unmounted.current = true;
-      if (retryTimeout.current) clearTimeout(retryTimeout.current);
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
+      document.removeEventListener('visibilitychange', update);
+      disconnect();
     };
-  }, [connect]);
+  }, [connect, pauseHidden]);
 
   return { lastMessage, readyState };
 }

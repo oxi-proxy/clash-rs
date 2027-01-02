@@ -5,6 +5,7 @@ import { useWebSocket } from '../hooks/useWebSocket';
 import { X, Trash2, Search, ArrowUp, ArrowDown, ArrowUpDown, Activity } from 'lucide-react';
 import type { ConnectionsData, Connection, ConnectStage, ConnectionDiagnostic } from '../lib/api';
 import { useI18n, type TranslateFn } from '../i18n';
+import { MoreRows, ROWS } from '../components/MoreRows';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -125,6 +126,7 @@ function ConnectionTimeline({ id, status }: { id: string; status: ConnectionRow[
 
 export function Connections() {
   const { t } = useI18n();
+  const [shown, setShown] = useState(ROWS);
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir } | null>(null);
   // Row order captured while the pointer is over the table, so live updates
@@ -141,7 +143,7 @@ export function Connections() {
     return () => document.removeEventListener('pointerover', onOver);
   }, []);
   const wsUrl = getWsUrl('/ws/connections');
-  const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
+  const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl, undefined, true);
 
   const activeConnections = lastMessage?.connections ?? [];
   const downloadTotal = lastMessage?.downloadTotal ?? 0;
@@ -178,7 +180,7 @@ export function Connections() {
         network: entry.network?.toUpperCase() ?? 'TCP',
         type: entry.inbound,
         host: entry.host,
-        sourceIP: entry.source?.split(':')[0] ?? '',
+        sourceIP: entry.source?.replace(/^\[?(.*?)\]?:\d+$/, '$1') ?? '',
         sourcePort: '',
         destinationPort: '',
       },
@@ -371,7 +373,7 @@ export function Connections() {
                 </td>
               </tr>
             ) : (
-              rows.map((conn: ConnectionRow) => (
+              rows.slice(0, shown).map((conn: ConnectionRow) => (
                 <tr
                   key={conn.id}
                   className="group transition-colors"
@@ -429,6 +431,7 @@ export function Connections() {
             )}
           </tbody>
         </table>
+        <MoreRows shown={shown} total={rows.length} onMore={() => setShown(shown + ROWS)} />
       </div>
     </div>
   );

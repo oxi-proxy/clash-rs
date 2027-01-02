@@ -7,7 +7,7 @@ export const proxyGroups = defineMessages({
     noGroupsForMode: 'No groups for this mode',
     test: 'Test',
     testing: 'Testing…',
-    autoSelectedHint: 'Auto-selected — click to force override',
+    autoSelectedHint: 'Selected automatically',
     testLatencyFor: 'Test latency for {name} — click to retest',
   },
   'zh-CN': {
@@ -16,7 +16,7 @@ export const proxyGroups = defineMessages({
     noGroupsForMode: '当前模式下无代理组',
     test: '测速',
     testing: '测速中…',
-    autoSelectedHint: '自动选择，点击节点可强制指定',
+    autoSelectedHint: '自动选择',
     testLatencyFor: '测试 {name} 的延迟，点击可重新测速',
   },
 });

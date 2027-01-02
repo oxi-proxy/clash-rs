@@ -5,7 +5,6 @@ import { Layout } from './components/Layout';
 import { Overview } from './pages/Overview';
 import { ProxyList } from './pages/ProxyList';
 import { Connections } from './pages/Connections';
-import { Flows } from './pages/Flows';
 import { Rules } from './pages/Rules';
 import { Logs } from './pages/Logs';
 import { DNS } from './pages/DNS';
@@ -15,6 +14,7 @@ import { Diagnostics } from './pages/Diagnostics';
 import { I18nProvider } from './i18n';
 
 // Loads the Anthropic SDK only when the assistant is opened.
+const Flows = lazy(() => import('./pages/Flows').then((m) => ({ default: m.Flows })));
 const Chat = lazy(() => import('./pages/Chat').then((m) => ({ default: m.Chat })));
 
 const queryClient = new QueryClient({
@@ -37,7 +37,7 @@ export default function App() {
               <Route path="proxies" element={<ProxyList />} />
               <Route path="providers" element={<ProxyList />} />
               <Route path="connections" element={<Connections />} />
-              <Route path="flows" element={<Flows />} />
+              <Route path="flows" element={<Suspense><Flows /></Suspense>} />
               <Route path="rules" element={<Rules />} />
               <Route path="logs" element={<Logs />} />
               <Route path="dns" element={<DNS />} />

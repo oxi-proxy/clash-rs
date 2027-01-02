@@ -237,7 +237,7 @@ body {
 /* Vivid card shimmer sweep (animated light streak across gradient cards) */
 @keyframes shimmer-sweep {
   0%   { transform: translateX(-120%) skewX(-20deg); }
-  100% { transform: translateX(250%) skewX(-20deg); }
+  100% { transform: translateX(300%) skewX(-20deg); }
 }
 
 .vivid-shimmer {
@@ -258,7 +258,8 @@ body {
     rgba(255, 255, 255, 0.18) 50%,
     transparent 100%
   );
-  animation: shimmer-sweep 4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  /* Once: an endless animation repaints the SVG filter of the card all the time. */
+  animation: shimmer-sweep 4s cubic-bezier(0.4, 0, 0.6, 1) both;
   pointer-events: none;
 }
 

@@ -4,11 +4,10 @@ import { getProxies, getProxyProviders, selectProxy, getGroupDelay, getProxyDela
 import { RefreshCw, ChevronDown, ChevronUp, Check, Activity } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../i18n';
-import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, getGroupTypeBadgeStyle, DOWN_COLOR } from '../lib/proxyStyle';
+import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, getGroupTypeBadgeStyle, DOWN_COLOR, GROUP_TYPES } from '../lib/proxyStyle';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
-const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance'];
 
 function getGroupAccentColor(type: string): string {
   if (type === 'Selector') return '#0071e3';
@@ -78,12 +77,12 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   Object.assign(mergedProxies, proxies); // registry entries take precedence
 
   const globalGroup = proxies['GLOBAL'];
-  const sortIndex: string[] = globalGroup?.all ?? [];
+  const sortIndex = new Map((globalGroup?.all ?? []).map((name, i) => [name, i]));
 
   function sortByConfig<T extends { name: string }>(items: T[]): T[] {
     return [...items].sort((a, b) => {
-      const ia = sortIndex.indexOf(a.name);
-      const ib = sortIndex.indexOf(b.name);
+      const ia = sortIndex.get(a.name) ?? -1;
+      const ib = sortIndex.get(b.name) ?? -1;
       if (ia !== -1 && ib !== -1) return ia - ib;
       if (ia !== -1) return -1;
       if (ib !== -1) return 1;

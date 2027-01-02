@@ -177,10 +177,77 @@ function EditSection({ title, children }: { title: string; children: React.React
   );
 }
 
+/** Apart from `Overview`, so that a message does not render the whole page. */
+function ConnectionsCard() {
+  const { t } = useI18n();
+  const wsUrl = getWsUrl('/ws/connections?interval=5');
+  const { lastMessage: connData } = useWebSocket<ConnectionsData>(wsUrl, undefined, true);
+  const connCount = connData?.connections?.length ?? 0;
+  const uploadTotal = connData?.uploadTotal ?? 0;
+  const downloadTotal = connData?.downloadTotal ?? 0;
+  return (
+    <VividStatCard
+      label={t('overview.connections')}
+      value={String(connCount)}
+      subtext={`↑ ${formatBytesTotal(uploadTotal)}  ↓ ${formatBytesTotal(downloadTotal)}`}
+      icon={<Activity size={18} className="text-white" />}
+      gradient="linear-gradient(135deg, #ff9500 0%, #ff6b00 100%)"
+      shadow="0 8px 24px rgba(255,149,0,0.35)"
+    />
+  );
+}
+
+/** The cards, with `children` after the two for speed, and the traffic chart. */
+function TrafficSection({ children }: { children: React.ReactNode }) {
+  const { t } = useI18n();
+  const { history, current } = useTraffic();
+  return (
+    <>
+      {/* Vivid stat cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <VividStatCard
+          label={t('overview.uploadSpeed')}
+          value={formatSpeed(current.up)}
+          icon={<ArrowUp size={18} className="text-white" />}
+          gradient="linear-gradient(135deg, #0071e3 0%, #0051a8 100%)"
+          shadow="0 8px 24px rgba(0,113,227,0.35)"
+        />
+        <VividStatCard
+          label={t('overview.downloadSpeed')}
+          value={formatSpeed(current.down)}
+          icon={<ArrowDown size={18} className="text-white" />}
+          gradient="linear-gradient(135deg, #34c759 0%, #00a550 100%)"
+          shadow="0 8px 24px rgba(52,199,89,0.35)"
+        />
+        {children}
+      </div>
+
+      {/* Traffic chart — always dark */}
+      <div className="rounded-2xl p-5" style={{ background: 'linear-gradient(135deg, #1e2a3a 0%, #0f1923 100%)' }}>
+        <div className="flex items-center justify-between mb-4">
+          <span className="text-[15px] font-semibold text-white">{t('overview.networkTraffic')}</span>
+          <div className="flex items-center gap-5 text-xs">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#60a5fa]" />
+              <span className="text-white/70">{t('common.upload')}</span>
+              <span className="font-mono font-medium text-[#60a5fa]">{formatSpeed(current.up)}</span>
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#34d399]" />
+              <span className="text-white/70">{t('common.download')}</span>
+              <span className="font-mono font-medium text-[#34d399]">{formatSpeed(current.down)}</span>
+            </span>
+          </div>
+        </div>
+        <TrafficChart timestamps={history.timestamps} up={history.up} down={history.down} />
+      </div>
+    </>
+  );
+}
+
 export function Overview() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  const { history, current } = useTraffic();
   const { data: memory } = useQuery({ queryKey: ['memory'], queryFn: getMemory, refetchInterval: 5000 });
   const { data: configs, isLoading: configsLoading } = useQuery({ queryKey: ['configs'], queryFn: getConfigs, refetchInterval: 10000 });
 
@@ -200,12 +267,6 @@ export function Overview() {
   });
 
   function patch(fields: PatchableConfig) { patchMutation.mutate(fields); }
-
-  const wsUrl = getWsUrl('/ws/connections');
-  const { lastMessage: connData } = useWebSocket<ConnectionsData>(wsUrl);
-  const connCount = connData?.connections?.length ?? 0;
-  const uploadTotal = connData?.uploadTotal ?? 0;
-  const downloadTotal = connData?.downloadTotal ?? 0;
 
   const memValue = memory ? formatMB(memory.inuse) : '—';
   const memSubtext = memory
@@ -240,30 +301,8 @@ export function Overview() {
         </div>
       </div>
 
-      {/* Vivid stat cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <VividStatCard
-          label={t('overview.uploadSpeed')}
-          value={formatSpeed(current.up)}
-          icon={<ArrowUp size={18} className="text-white" />}
-          gradient="linear-gradient(135deg, #0071e3 0%, #0051a8 100%)"
-          shadow="0 8px 24px rgba(0,113,227,0.35)"
-        />
-        <VividStatCard
-          label={t('overview.downloadSpeed')}
-          value={formatSpeed(current.down)}
-          icon={<ArrowDown size={18} className="text-white" />}
-          gradient="linear-gradient(135deg, #34c759 0%, #00a550 100%)"
-          shadow="0 8px 24px rgba(52,199,89,0.35)"
-        />
-        <VividStatCard
-          label={t('overview.connections')}
-          value={String(connCount)}
-          subtext={`↑ ${formatBytesTotal(uploadTotal)}  ↓ ${formatBytesTotal(downloadTotal)}`}
-          icon={<Activity size={18} className="text-white" />}
-          gradient="linear-gradient(135deg, #ff9500 0%, #ff6b00 100%)"
-          shadow="0 8px 24px rgba(255,149,0,0.35)"
-        />
+      <TrafficSection>
+        <ConnectionsCard />
         <VividStatCard
           label={t('overview.memory')}
           value={memValue}
@@ -272,27 +311,7 @@ export function Overview() {
           gradient="linear-gradient(135deg, #af52de 0%, #7b2cbf 100%)"
           shadow="0 8px 24px rgba(175,82,222,0.35)"
         />
-      </div>
-
-      {/* Traffic chart — always dark */}
-      <div className="rounded-2xl p-5" style={{ background: 'linear-gradient(135deg, #1e2a3a 0%, #0f1923 100%)' }}>
-        <div className="flex items-center justify-between mb-4">
-          <span className="text-[15px] font-semibold text-white">{t('overview.networkTraffic')}</span>
-          <div className="flex items-center gap-5 text-xs">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-[#60a5fa]" />
-              <span className="text-white/70">{t('common.upload')}</span>
-              <span className="font-mono font-medium text-[#60a5fa]">{formatSpeed(current.up)}</span>
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-[#34d399]" />
-              <span className="text-white/70">{t('common.download')}</span>
-              <span className="font-mono font-medium text-[#34d399]">{formatSpeed(current.down)}</span>
-            </span>
-          </div>
-        </div>
-        <TrafficChart timestamps={history.timestamps} up={history.up} down={history.down} />
-      </div>
+      </TrafficSection>
 
       {/* Mode switcher + expandable proxy groups */}
       {cfg && (

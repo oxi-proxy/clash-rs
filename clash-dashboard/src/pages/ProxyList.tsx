@@ -7,13 +7,13 @@ import {
 import { Activity, RefreshCw, Zap } from 'lucide-react';
 import type { Proxy, ProxyProvider } from '../lib/api';
 import { intlLocale, useI18n } from '../i18n';
-import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, DOWN_COLOR } from '../lib/proxyStyle';
+import { getLastDelay, getLatencyColor, getProxyTypeBadgeStyle, DOWN_COLOR, GROUP_TYPES } from '../lib/proxyStyle';
 import { LatencyBars } from '../components/LatencyBars';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
-
-const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay'];
+// A browser opens 6 connections to the API. Leave some for other requests.
+const PARALLEL_TESTS = 4;
 
 interface ProxyCardProps {
   proxy: Proxy;
@@ -155,7 +155,7 @@ export function ProxyList() {
   const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set());
   const [updatingProviders, setUpdatingProviders] = useState<Set<string>>(new Set());
   const [testingAll, setTestingAll] = useState(false);
-  const [batchFailedProviders, setBatchFailedProviders] = useState<string[]>([]);
+  const [failedProviders, setFailedProviders] = useState<string[]>([]);
 
   const { data: proxiesData, isLoading: proxiesLoading, isError: proxiesError } = useQuery({
     queryKey: ['proxies'],
@@ -224,19 +224,20 @@ export function ProxyList() {
 
   async function testAllProxies() {
     setTestingAll(true);
-    setBatchFailedProviders([]);
+    setFailedProviders([]);
     try {
       const proxyKeys = configProxies.map((p) => `static::${p.name}`);
       proxyKeys.forEach((k) => setTestingProxies((s) => new Set(s).add(k)));
-      const [providerResults] = await Promise.all([
-        Promise.allSettled(providers.map((p) => healthcheckProvider(p.name))),
-        Promise.allSettled(configProxies.map((proxy) =>
-          getProxyDelay(proxy.name, TEST_URL, TEST_TIMEOUT).catch(() => {})
-        )),
-      ]);
+      const failed: string[] = [];
+      const tests = [
+        ...providers.map((p) => () => healthcheckProvider(p.name).catch(() => { failed.push(p.name); })),
+        ...configProxies.map((p) => () => getProxyDelay(p.name, TEST_URL, TEST_TIMEOUT).catch(() => {})),
+      ];
+      await Promise.all(Array.from({ length: PARALLEL_TESTS }, async () => {
+        for (let test = tests.shift(); test; test = tests.shift()) await test();
+      }));
       proxyKeys.forEach((k) => setTestingProxies((s) => { const next = new Set(s); next.delete(k); return next; }));
-      const failed = providers.filter((_, i) => providerResults[i].status === 'rejected').map((p) => p.name);
-      if (failed.length > 0) setBatchFailedProviders(failed);
+      setFailedProviders((names) => [...new Set([...names, ...failed])]);
       await Promise.all([
         queryClient.refetchQueries({ queryKey: ['proxies'] }),
         queryClient.refetchQueries({ queryKey: ['providers'] }),
@@ -251,6 +252,9 @@ export function ProxyList() {
     try {
       await updateProxyProvider(provider.name);
       await queryClient.invalidateQueries({ queryKey: ['providers'] });
+      setFailedProviders((names) => names.filter((name) => name !== provider.name));
+    } catch {
+      setFailedProviders((names) => [...new Set([...names, provider.name])]);
     } finally {
       setUpdatingProviders((s) => { const next = new Set(s); next.delete(provider.name); return next; });
     }
@@ -276,13 +280,13 @@ export function ProxyList() {
             <Zap size={12} className={testingAll ? 'animate-pulse' : ''} />
             {testingAll ? t('proxyList.testingAll') : t('proxyList.testAll')}
           </button>
-          {batchFailedProviders.length > 0 && !testingAll && (
+          {failedProviders.length > 0 && !testingAll && (
             <span
               className="text-[11px] px-2 py-0.5 rounded-full"
               style={{ background: 'rgba(255,149,0,0.1)', color: '#ff9500' }}
-              title={t('proxyList.failedTitle', { names: batchFailedProviders.join(', ') })}
+              title={t('proxyList.failedTitle', { names: failedProviders.join(', ') })}
             >
-              {t(batchFailedProviders.length === 1 ? 'proxyList.providersFailedOne' : 'proxyList.providersFailedOther', { n: batchFailedProviders.length })}
+              {t(failedProviders.length === 1 ? 'proxyList.providersFailedOne' : 'proxyList.providersFailedOther', { n: failedProviders.length })}
             </span>
           )}
         </div>

@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import Anthropic from '@anthropic-ai/sdk';
-import Markdown from 'react-markdown';
+import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowUp, Check, ChevronRight, Plus, Settings2, Sparkles, Square, Wrench, X } from 'lucide-react';
 import { listTools, McpError } from '../lib/mcp';
@@ -114,6 +114,16 @@ function ToolCard({ item, onDecide }: {
   );
 }
 
+const PLUGINS = [remarkGfm];
+const COMPONENTS: Components = {
+  a: (props) => <a {...props} target="_blank" rel="noreferrer" />,
+  // Images would load on their own, so tool output could leak through a URL.
+  img: ({ alt }) => (alt ? <span>[{alt}]</span> : null),
+};
+const AssistantMessage = memo(({ text }: { text: string }) => (
+  <Markdown remarkPlugins={PLUGINS} components={COMPONENTS}>{text}</Markdown>
+));
+
 export function Chat() {
   const { t } = useI18n();
   const [items, setItemsState] = useState<Item[]>(() => sessionFor(getApiUrl()).items);
@@ -133,10 +143,14 @@ export function Chat() {
     staleTime: 60_000,
   });
 
+  const frame = useRef<number | null>(null);
   // Through the session, so updates still land after the page unmounts.
   const setItems = (update: (prev: Item[]) => Item[]) => {
     session.items = update(session.items);
-    setItemsState(session.items);
+    frame.current ??= requestAnimationFrame(() => {
+      frame.current = null;
+      setItemsState(session.items);
+    });
   };
   const generation = useRef(0);
   const patchTool = (id: string, patch: Partial<Extract<Item, { kind: 'tool' }>>) =>
@@ -336,13 +350,7 @@ export function Chat() {
           if (item.kind === 'assistant') {
             return (
               <div key={i} className="chat-md max-w-[90%] text-[14px]" style={{ color: 'var(--color-text-primary)' }}>
-                <Markdown remarkPlugins={[remarkGfm]} components={{
-                  a: (props) => <a {...props} target="_blank" rel="noreferrer" />,
-                  // Images would load on their own, so tool output could leak through a URL.
-                  img: ({ alt }) => (alt ? <span>[{alt}]</span> : null),
-                }}>
-                  {item.text}
-                </Markdown>
+                <AssistantMessage text={item.text} />
               </div>
             );
           }

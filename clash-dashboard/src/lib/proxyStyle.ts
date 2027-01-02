@@ -47,6 +47,8 @@ export function getProxyTypeBadgeStyle(type: string): { background: string; colo
   return NEUTRAL_BADGE;
 }
 
+export const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay', 'Smart'];
+
 /** Colored pill for a proxy group's type (Selector, URLTest, …). */
 export function getGroupTypeBadgeStyle(type: string): { background: string; color: string } {
   if (type === 'Selector') return badge('#0071e3');

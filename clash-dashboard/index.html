@@ -16,10 +16,6 @@
           <feBlend in="SourceGraphic" in2="grayNoise" mode="overlay" result="blend"/>
           <feComposite in="blend" in2="SourceGraphic" operator="in"/>
         </filter>
-        <filter id="liquid-refract" x="-10%" y="-10%" width="120%" height="120%">
-          <feTurbulence type="fractalNoise" baseFrequency="0.018 0.025" numOctaves="3" seed="7" result="warp"/>
-          <feDisplacementMap in="SourceGraphic" in2="warp" scale="4" xChannelSelector="R" yChannelSelector="G"/>
-        </filter>
       </defs>
     </svg>
     <div id="root"></div>

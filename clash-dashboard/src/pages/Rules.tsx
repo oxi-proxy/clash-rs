@@ -4,6 +4,7 @@ import { getRules, getRuleProviders, updateRuleProvider, getRuleProviderRules, m
 import { RefreshCw, Search } from 'lucide-react';
 import type { RuleProvider } from '../lib/api';
 import { intlLocale, useI18n } from '../i18n';
+import { MoreRows, ROWS } from '../components/MoreRows';
 
 function getRuleTypeBadgeStyle(type: string): { background: string; color: string } {
   switch (type) {
@@ -38,6 +39,8 @@ function RuleProviderRulesPanel({ name, behavior }: { name: string; behavior?: s
   const { data: rulesData, isLoading: rulesLoading, isError: rulesError } = useQuery({
     queryKey: ['rule-provider-rules', name],
     queryFn: () => getRuleProviderRules(name),
+    // The API lists the rules of no other kind.
+    enabled: behavior?.toLowerCase() === 'classical',
   });
 
   const { data: matchData, isLoading: matchLoading, isError: matchError } = useQuery({
@@ -143,6 +146,7 @@ function RuleProviderRulesPanel({ name, behavior }: { name: string; behavior?: s
 export function Rules() {
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
+  const [shown, setShown] = useState(ROWS);
   const [search, setSearch] = useState('');
   const [updatingRuleProviders, setUpdatingRuleProviders] = useState<Set<string>>(new Set());
   const [expandedRuleProviders, setExpandedRuleProviders] = useState<Set<string>>(new Set());
@@ -287,7 +291,7 @@ export function Rules() {
               {t('rules.noMatchingRules')}
             </div>
           ) : (
-            filtered.map((rule, i) => {
+            filtered.slice(0, shown).map((rule, i) => {
               const typeStyle = getRuleTypeBadgeStyle(rule.type);
               return (
               <div
@@ -326,6 +330,7 @@ export function Rules() {
               );
             })
           )}
+          <MoreRows shown={shown} total={filtered.length} onMore={() => setShown(shown + ROWS)} />
         </div>
       )}
 
