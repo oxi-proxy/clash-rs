@@ -1,4 +1,12 @@
-use std::{borrow::Cow, io, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    io,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 
@@ -10,6 +18,10 @@ const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keepalive replies keep the session alive, so a server that never confirms
 /// the channel would otherwise hang setup.
 const SSH_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_PING_TIMEOUT: Duration = Duration::from_secs(5);
+const SSH_IDLE_CHECK: Duration = Duration::from_secs(30);
+/// What a stream may have in flight, and so its throughput per round trip.
+const SSH_WINDOW: u32 = 8 * 1024 * 1024;
 
 mod auth;
 mod closable;
@@ -25,15 +37,16 @@ use russh::{
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::ProxyError,
+    common::{errors::ProxyError, io::Guarded},
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::{ProxyName, Session},
+    session::{ProxyName, Session, SocksAddr},
 };
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, ProxyInfo, utils::RemoteConnector,
+    OutboundType, PlainProxyAPIResponse, ProxyInfo,
+    utils::{DialCache, DirectConnector, RemoteConnector},
 };
 
 impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
@@ -69,6 +82,7 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    sessions: DialCache<Weak<SshSession>, Arc<io::Error>>,
 
     connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
@@ -87,8 +101,181 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
+            sessions: Default::default(),
             connector: Default::default(),
         }
+    }
+
+    async fn log_in(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<SshSession> {
+        let Connected {
+            io: stream, chain, ..
+        } = connector
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                sess.so_mark,
+            )
+            .await?;
+
+        // key exchange algorithms
+        let kex = Cow::Borrowed(KEX_ALGORITHMS);
+        // host key algorithms
+        let key = match self.opts.host_key_algorithms.clone() {
+            Some(host_key_algorithms) => Cow::Owned(host_key_algorithms),
+            // An empty list would offer no host key algorithms at all and fail
+            // every handshake, so fall back to russh's defaults.
+            None => Preferred::DEFAULT.key,
+        };
+        // Keepalives keep idle tunnels open and detect a dead server in ~60s.
+        let mut config = client::Config::default();
+        config.inactivity_timeout = None;
+        config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
+        config.keepalive_max = 3;
+        config.window_size = SSH_WINDOW;
+        config.preferred = Preferred {
+            kex,
+            key,
+            cipher: Cow::Borrowed(cipher_preference()),
+            ..Default::default()
+        };
+
+        let config = Arc::new(config);
+
+        let server_public_key = self.opts.host_key.as_ref().map(|x| {
+            x.iter()
+                .filter_map(|x| {
+                    russh::keys::ssh_key::PublicKey::from_openssh(x).ok()
+                })
+                .collect::<Vec<_>>()
+        });
+        let sh = connector::Client { server_public_key };
+
+        // russh reads each packet's length and body with separate unbuffered
+        // reads; buffer them so a 32 KiB packet costs well under one syscall.
+        // BufReader passes writes straight through.
+        let closer = Arc::new(Closer::default());
+        let stream = tokio::io::BufReader::with_capacity(
+            SSH_READ_BUFFER,
+            Closable::new(stream, closer.clone()),
+        );
+        // Closes the transport unless authentication completes, including when
+        // the caller drops this future.
+        let close_guard = CloseGuard::new(closer);
+        let handshake = async {
+            let mut session = client::connect_stream(config, stream, sh)
+                .await
+                .map_err(io::Error::other)?;
+            auth0(&mut session, &self.opts).await?;
+            Ok::<_, io::Error>(session)
+        };
+        let handle =
+            match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
+                Ok(session) => session?,
+                Err(_) => return Err(ProxyError::Timeout("ssh handshake").into()),
+            };
+        // Authenticated: dropping the session handle now ends its task.
+        close_guard.disarm();
+        Ok(SshSession {
+            handle,
+            chain,
+            unresponsive: AtomicBool::new(false),
+        })
+    }
+
+    async fn shared_session(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<Arc<SshSession>> {
+        let session = self
+            .sessions
+            .get_or_dial(
+                sess.iface.as_ref(),
+                |session| session.upgrade().is_some_and(|s| s.is_usable()),
+                drop,
+                || async {
+                    let session =
+                        self.log_in(sess, resolver, &DirectConnector).await;
+                    let session = Arc::new(session.map_err(Arc::new)?);
+                    let shared = Arc::downgrade(&session);
+                    tokio::spawn(keep_while_used(session));
+                    Ok(shared)
+                },
+            )
+            .await
+            .map_err(|e: Arc<io::Error>| io::Error::new(e.kind(), e))?;
+        session
+            .upgrade()
+            .ok_or_else(|| io::ErrorKind::ConnectionAborted.into())
+    }
+
+    async fn open_stream(
+        &self,
+        session: Arc<SshSession>,
+        destination: &SocksAddr,
+    ) -> io::Result<ConnectedStream> {
+        let opening = session.handle.channel_open_direct_tcpip(
+            destination.host(),
+            destination.port() as _,
+            "0.0.0.0",
+            0,
+        );
+        let Ok(channel) =
+            tokio::time::timeout(SSH_CHANNEL_OPEN_TIMEOUT, opening).await
+        else {
+            // The target or the session may be at fault.
+            tokio::spawn(check(session));
+            return Err(ProxyError::Timeout("ssh channel open").into());
+        };
+        let stream = channel.map_err(io::Error::other)?.into_stream();
+        let chain = session.chain.clone();
+        Ok(Connected::via(
+            Box::new(Guarded::new(stream, session)),
+            self,
+            chain,
+        ))
+    }
+}
+
+/// A login, which carries many streams.
+struct SshSession {
+    handle: Handle<Client>,
+    chain: Vec<ProxyName>,
+    unresponsive: AtomicBool,
+}
+
+impl SshSession {
+    fn is_usable(&self) -> bool {
+        !self.handle.is_closed() && !self.unresponsive.load(Ordering::Relaxed)
+    }
+}
+
+/// Later streams skip the login until no stream was open for a while.
+async fn keep_while_used(session: Arc<SshSession>) {
+    let mut idle = false;
+    while session.is_usable() {
+        tokio::time::sleep(SSH_IDLE_CHECK).await;
+        let unused = Arc::strong_count(&session) == 1;
+        if unused && idle {
+            break;
+        }
+        idle = unused;
+    }
+}
+
+/// Keepalives need a minute to end a session with a dead server. New streams
+/// should not wait for that.
+async fn check(session: Arc<SshSession>) {
+    let ping = session.handle.send_ping();
+    if tokio::time::timeout(SSH_PING_TIMEOUT, ping).await.is_err() {
+        session.unresponsive.store(true, Ordering::Relaxed);
     }
 }
 
@@ -187,96 +374,38 @@ impl OutboundHandler for Handler {
         ConnectorType::Tcp
     }
 
+    async fn connect_stream(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<ConnectedStream> {
+        // The target of a dialer may change, and a probe should not leave a
+        // session behind: these get one of their own.
+        if sess.ephemeral || self.dialer().is_some() {
+            let connector = self.dialer().unwrap_or(&DirectConnector);
+            return self
+                .connect_stream_with_connector(sess, resolver, connector)
+                .await;
+        }
+        let session = self.shared_session(sess, resolver.clone()).await?;
+        match self.open_stream(session.clone(), &sess.destination).await {
+            // It may have ended since its last use.
+            Err(_) if session.handle.is_closed() => {
+                let session = self.shared_session(sess, resolver).await?;
+                self.open_stream(session, &sess.destination).await
+            }
+            result => result,
+        }
+    }
+
     async fn connect_stream_with_connector(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
-        let Connected {
-            io: stream, chain, ..
-        } = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
-            )
-            .await?;
-
-        // key exchange algorithms
-        let kex = Cow::Borrowed(KEX_ALGORITHMS);
-        // host key algorithms
-        let key = match self.opts.host_key_algorithms.clone() {
-            Some(host_key_algorithms) => Cow::Owned(host_key_algorithms),
-            // An empty list would offer no host key algorithms at all and fail
-            // every handshake, so fall back to russh's defaults.
-            None => Preferred::DEFAULT.key,
-        };
-        // Keepalives keep idle tunnels open and detect a dead server in ~60s.
-        let mut config = client::Config::default();
-        config.inactivity_timeout = None;
-        config.keepalive_interval = Some(SSH_KEEPALIVE_INTERVAL);
-        config.keepalive_max = 3;
-        config.preferred = Preferred {
-            kex,
-            key,
-            cipher: Cow::Borrowed(cipher_preference()),
-            ..Default::default()
-        };
-
-        let config = Arc::new(config);
-
-        let server_public_key = self.opts.host_key.as_ref().map(|x| {
-            x.iter()
-                .filter_map(|x| {
-                    russh::keys::ssh_key::PublicKey::from_openssh(x).ok()
-                })
-                .collect::<Vec<_>>()
-        });
-        let sh = connector::Client { server_public_key };
-
-        // russh reads each packet's length and body with separate unbuffered
-        // reads; buffer them so a 32 KiB packet costs well under one syscall.
-        // BufReader passes writes straight through.
-        let closer = Arc::new(Closer::default());
-        let stream = tokio::io::BufReader::with_capacity(
-            SSH_READ_BUFFER,
-            Closable::new(stream, closer.clone()),
-        );
-        // Closes the transport unless authentication completes, including when
-        // the caller drops this future.
-        let close_guard = CloseGuard::new(closer);
-        let handshake = async {
-            let mut session = client::connect_stream(config, stream, sh)
-                .await
-                .map_err(io::Error::other)?;
-            auth0(&mut session, &self.opts).await?;
-            Ok::<_, io::Error>(session)
-        };
-        let session =
-            match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
-                Ok(session) => session?,
-                Err(_) => return Err(ProxyError::Timeout("ssh handshake").into()),
-            };
-        // Authenticated: dropping the session handle now ends its task.
-        close_guard.disarm();
-
-        let dst = sess.destination.clone();
-        let channel = tokio::time::timeout(
-            SSH_CHANNEL_OPEN_TIMEOUT,
-            session.channel_open_direct_tcpip(
-                dst.host(),
-                sess.destination.port() as _,
-                "0.0.0.0",
-                0,
-            ),
-        )
-        .await
-        .map_err(|_| ProxyError::Timeout("ssh channel open"))?
-        .map_err(io::Error::other)?;
-        Ok(Connected::via(Box::new(channel.into_stream()), self, chain))
+        let session = self.log_in(sess, resolver, connector).await?;
+        self.open_stream(Arc::new(session), &sess.destination).await
     }
 
     /// connect to remote target via UDP
@@ -362,6 +491,203 @@ mod algorithm_tests {
         let decoded =
             russh::keys::decode_secret_key(&encrypted, Some("passphrase"))?;
         assert_eq!(decoded.public_key(), key.public_key());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use std::{collections::HashMap, sync::atomic::AtomicUsize};
+
+    use rand_chacha::rand_core::SeedableRng;
+    use russh::{
+        ChannelId,
+        keys::PrivateKey,
+        server::{self, Auth},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::app::dns::MockClashResolver;
+
+    const ECHO: u16 = 7;
+    /// Sends without end.
+    const SOURCE: u16 = 19;
+
+    #[derive(Default)]
+    struct Stats {
+        logins: AtomicUsize,
+        sessions: AtomicUsize,
+        channels: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct Server {
+        stats: Arc<Stats>,
+        channels: HashMap<ChannelId, tokio::task::AbortHandle>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.stats.sessions.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl server::Handler for Server {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _: &str,
+            _: &str,
+        ) -> Result<Auth, Self::Error> {
+            self.stats.logins.fetch_add(1, Ordering::SeqCst);
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<server::Msg>,
+            _: &str,
+            port: u32,
+            _: &str,
+            _: u32,
+            reply: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let id = channel.id();
+            let task = tokio::spawn(async move {
+                let mut stream = channel.into_stream();
+                if port == u32::from(SOURCE) {
+                    while stream.write_all(&[0; 32 * 1024]).await.is_ok() {}
+                }
+                let (mut read, mut write) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+            self.stats.channels.fetch_add(1, Ordering::SeqCst);
+            self.channels.insert(id, task.abort_handle());
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(task) = self.channels.remove(&channel) {
+                task.abort();
+                self.stats.channels.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    async fn serve() -> anyhow::Result<(Handler, Arc<Stats>)> {
+        let mut rng = rand_chacha::ChaCha12Rng::from_seed([7; 32]);
+        let mut config = server::Config::default();
+        config.keys = vec![PrivateKey::random(&mut rng, Algorithm::Ed25519)?];
+        config.auth_rejection_time = Duration::ZERO;
+        config.methods = (&[russh::MethodKind::Password][..]).into();
+        let config = Arc::new(config);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let handler = Handler::new(HandlerOptions {
+            name: "ssh".into(),
+            common_opts: Default::default(),
+            server: "127.0.0.1".to_owned(),
+            port: listener.local_addr()?.port(),
+            username: "user".to_owned(),
+            password: Some("password".to_owned()),
+            totp: None,
+            private_key: None,
+            private_key_passphrase: None,
+            host_key: None,
+            host_key_algorithms: None,
+        });
+        let stats = Arc::new(Stats::default());
+        tokio::spawn({
+            let stats = stats.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    stats.sessions.fetch_add(1, Ordering::SeqCst);
+                    let server = Server {
+                        stats: stats.clone(),
+                        channels: HashMap::new(),
+                    };
+                    tokio::spawn(server::run_stream(config.clone(), stream, server));
+                }
+            }
+        });
+        Ok((handler, stats))
+    }
+
+    async fn open(
+        handler: &Handler,
+        port: u16,
+    ) -> io::Result<crate::proxy::AnyStream> {
+        let sess = Session {
+            destination: SocksAddr::Ip(([127, 0, 0, 1], port).into()),
+            ..Default::default()
+        };
+        let resolver = Arc::new(MockClashResolver::new());
+        Ok(handler.connect_stream(&sess, resolver).await?.io)
+    }
+
+    async fn echo(stream: &mut crate::proxy::AnyStream) -> anyhow::Result<()> {
+        stream.write_all(b"ping").await?;
+        stream.flush().await?;
+        let mut buf = [0; 4];
+        let read = stream.read_exact(&mut buf);
+        tokio::time::timeout(Duration::from_secs(5), read).await??;
+        assert_eq!(&buf, b"ping");
+        Ok(())
+    }
+
+    async fn becomes(count: &AtomicUsize, expected: usize) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while count.load(Ordering::SeqCst) != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streams_share_a_login_but_do_not_wait_for_each_other()
+    -> anyhow::Result<()> {
+        let (handler, stats) = serve().await?;
+        let (stalled, a, b) = tokio::try_join!(
+            open(&handler, SOURCE),
+            open(&handler, ECHO),
+            open(&handler, ECHO),
+        )?;
+        let (mut a, mut b) = (a, b);
+        // Long enough to fill what the unread stream may buffer.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        echo(&mut a).await?;
+        echo(&mut b).await?;
+        assert_eq!(stats.logins.load(Ordering::SeqCst), 1);
+
+        drop((stalled, a));
+        becomes(&stats.channels, 1).await?;
+        echo(&mut b).await?;
+        drop(b);
+        becomes(&stats.channels, 0).await?;
+
+        // Kept for the next stream, but not for ever.
+        echo(&mut open(&handler, ECHO).await?).await?;
+        assert_eq!(stats.logins.load(Ordering::SeqCst), 1);
+        becomes(&stats.channels, 0).await?;
+        tokio::time::pause();
+        tokio::time::sleep(SSH_IDLE_CHECK * 3).await;
+        tokio::time::resume();
+        becomes(&stats.sessions, 0).await?;
+        echo(&mut open(&handler, ECHO).await?).await?;
+        assert_eq!(stats.logins.load(Ordering::SeqCst), 2);
         Ok(())
     }
 }
