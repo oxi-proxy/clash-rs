@@ -1430,6 +1430,9 @@ async fn test_half_open_connections_are_bounded()
     for port in 10_000..12_000 {
         let syn = build_tcp_segment_ports(port, 80, 0, 0, 0x02, u16::MAX, &[]);
         stack_sink.send(Packet::new(syn)).await?;
+        // Does not answer the SYN-ACK.
+        let stray = build_tcp_segment_ports(port, 80, 1, 9, 0x10, u16::MAX, &[]);
+        stack_sink.send(Packet::new(stray)).await?;
     }
     let mut streams = Vec::new();
     while let Ok(Some(stream)) =

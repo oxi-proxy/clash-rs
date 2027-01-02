@@ -16,7 +16,7 @@ use smoltcp::{
     wire::{IpProtocol, TcpPacket},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     net::SocketAddr,
     sync::{
         Arc, Weak,
@@ -89,6 +89,9 @@ pub(crate) struct TcpStreamHandle {
     /// The stack holds received data that did not fit `recv_buffer`.
     pub(crate) recv_blocked: AtomicBool,
 
+    /// The client answered our SYN-ACK.
+    connected: AtomicBool,
+
     /// Read/write half-close and teardown flags shared with `TcpStream`.
     pub(crate) close: TcpCloseState,
 
@@ -108,6 +111,7 @@ impl TcpStreamHandle {
             send_buffer: LockFreeRingBuffer::new(buffer_size),
             send_waker: AtomicWaker::new(),
             recv_blocked: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             close: TcpCloseState::new(),
         }
     }
@@ -240,8 +244,10 @@ impl TcpListener {
             (SocketAddr, SocketAddr),
             Weak<TcpStreamHandle>,
         > = HashMap::new();
-        let is_open = |handle: &Weak<TcpStreamHandle>| {
-            handle.upgrade().is_some_and(|x| !x.close.is_socket_gone())
+        let is_half_open = |handle: &Weak<TcpStreamHandle>| {
+            handle.upgrade().is_some_and(|x| {
+                !x.connected.load(Ordering::Acquire) && !x.close.is_socket_gone()
+            })
         };
 
         while let n = inbound.recv_many(&mut packet_buf, 32).await
@@ -288,7 +294,7 @@ impl TcpListener {
                 if packet.syn() && !packet.ack() {
                     let conn_tuple = (src_addr, dst_addr);
 
-                    if syn_tracker.get(&conn_tuple).is_some_and(is_open) {
+                    if syn_tracker.get(&conn_tuple).is_some_and(is_half_open) {
                         device_injector.send(frame).map_err(|e| {
                             error!("Failed to inject retransmitted SYN packet: {e}");
                             closed("Failed to inject retransmitted SYN packet")
@@ -298,7 +304,7 @@ impl TcpListener {
                     }
 
                     if syn_tracker.len() >= SYN_TRACK_MAX {
-                        syn_tracker.retain(|_, handle| is_open(handle));
+                        syn_tracker.retain(|_, handle| is_half_open(handle));
                         if syn_tracker.len() >= SYN_TRACK_MAX {
                             trace!("too many half-open connections, dropping SYN");
                             continue;
@@ -336,10 +342,11 @@ impl TcpListener {
                         error!("Failed to register TCP socket: {e}");
                         closed("Failed to register TCP socket")
                     })?;
-                } else if !syn_tracker.is_empty() {
-                    // Non-SYN packet: the connection has progressed past the
-                    // handshake, so remove the tracker entry to free the slot.
-                    syn_tracker.remove(&(src_addr, dst_addr));
+                } else if let Entry::Occupied(entry) =
+                    syn_tracker.entry((src_addr, dst_addr))
+                    && !is_half_open(entry.get())
+                {
+                    entry.remove();
                 }
 
                 device_injector.send(frame).map_err(|e| {
@@ -754,6 +761,7 @@ impl TcpListener {
                     ) && added_at.remove(handle).is_some()
                     {
                         socket.set_timeout(Some(ESTABLISHED_TIMEOUT));
+                        socket_control.connected.store(true, Ordering::Release);
                     }
                     if socket.is_active() || unread || awaiting_syn {
                         true
