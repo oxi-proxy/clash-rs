@@ -3,6 +3,8 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+
 use crate::{
     app::net::{OutboundInterface, PerBinding},
     common::singleflight::SingleFlight,
@@ -74,7 +76,13 @@ impl<T: Clone, E: Clone> DialCache<T, E> {
                     return Ok(c);
                 }
                 let value = dial().await?;
-                let retired = self.lock().insert(iface.cloned(), value.clone());
+                // Takes a while, so it comes before the lock.
+                let present = NetworkInterface::show().ok();
+                let retired = self.lock().insert(
+                    iface.cloned(),
+                    value.clone(),
+                    present.as_deref(),
+                );
                 retired.into_iter().for_each(&retire);
                 Ok(value)
             })

@@ -211,21 +211,23 @@ impl<T> PerBinding<T> {
     }
 
     /// Keeps `value` for `iface`. Returns what it replaces, and what was kept
-    /// for interfaces that are gone now, for the caller to close.
-    pub fn insert(&mut self, iface: Option<OutboundInterface>, value: T) -> Vec<T> {
-        // When listing interfaces fails, nothing is taken for gone.
-        let present: Option<Vec<(u32, String)>> = NetworkInterface::show()
-            .ok()
-            .map(|all| all.into_iter().map(|i| (i.index, i.name)).collect());
+    /// for interfaces that are not in `present`, for the caller to close.
+    /// Nothing is taken for gone without that list.
+    pub fn insert(
+        &mut self,
+        iface: Option<OutboundInterface>,
+        value: T,
+        present: Option<&[NetworkInterface]>,
+    ) -> Vec<T> {
         let (retired, kept) =
             std::mem::take(&mut self.0)
                 .into_iter()
                 .partition(|(bound, _)| {
                     same_interface(bound.as_ref(), iface.as_ref())
-                        || bound.as_ref().zip(present.as_ref()).is_some_and(
+                        || bound.as_ref().zip(present).is_some_and(
                             |(bound, present)| {
-                                !present.iter().any(|(index, name)| {
-                                    *index == bound.index && *name == bound.name
+                                !present.iter().any(|i| {
+                                    i.index == bound.index && i.name == bound.name
                                 })
                             },
                         )
@@ -400,23 +402,28 @@ mod tests {
     #[test]
     fn keeps_one_value_per_binding_and_retires_stale_ones() {
         use super::PerBinding;
+        use network_interface::NetworkInterfaceConfig;
         let lo = local_interface();
         let gone = OutboundInterface::Explicit(super::InterfaceInfo {
             name: "crs-gone0".to_owned(),
             index: 999,
             ..super::InterfaceInfo::clone(&lo)
         });
+        let present = network_interface::NetworkInterface::show().ok();
         let mut cache = PerBinding::default();
-        assert!(cache.insert(Some(lo.clone()), "lo").is_empty());
+        let insert = |cache: &mut PerBinding<_>, iface, value| {
+            cache.insert(iface, value, present.as_deref())
+        };
+        assert!(insert(&mut cache, Some(lo.clone()), "lo").is_empty());
         // Another binding does not displace a working one.
-        assert!(cache.insert(None, "unbound").is_empty());
-        assert!(cache.insert(Some(gone.clone()), "gone").is_empty());
+        assert!(insert(&mut cache, None, "unbound").is_empty());
+        assert!(insert(&mut cache, Some(gone.clone()), "gone").is_empty());
         assert_eq!(cache.get(Some(&lo)), Some(&"lo"));
         assert_eq!(cache.get(None), Some(&"unbound"));
         assert_eq!(cache.get(Some(&gone)), Some(&"gone"));
 
         // Replacing a value also retires those of vanished interfaces.
-        let mut retired = cache.insert(None, "unbound again");
+        let mut retired = insert(&mut cache, None, "unbound again");
         retired.sort();
         assert_eq!(retired, ["gone", "unbound"]);
         assert_eq!(cache.get(Some(&gone)), None);
@@ -429,7 +436,10 @@ mod tests {
             ..super::InterfaceInfo::clone(&lo)
         });
         assert_eq!(cache.get(Some(&with_v6)), Some(&"lo"));
-        assert_eq!(cache.insert(None, "unbound once more"), ["unbound again"]);
+        assert_eq!(
+            insert(&mut cache, None, "unbound once more"),
+            ["unbound again"]
+        );
         assert_eq!(cache.get(Some(&lo)), Some(&"lo"));
     }
 

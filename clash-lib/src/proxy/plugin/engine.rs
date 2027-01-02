@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
+    thread::Thread,
     time::Duration,
 };
 
@@ -89,6 +90,8 @@ const MAX_LOG: usize = 4096;
 /// Ticks of guest code running with no open connection before the instance
 /// is stopped.
 const ORPHAN_TICKS: u32 = 100;
+/// The ticker parks after this many ticks without running plugin code.
+const IDLE_TICKS: u32 = 100;
 
 /// Caps the linear memory of all of an instance's memories together.
 #[derive(Default)]
@@ -159,22 +162,62 @@ impl Drop for OpenConn {
     }
 }
 
+/// Plugin instances that run on some thread right now.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The ticker sleeps until one runs again.
+static PARKED: AtomicBool = AtomicBool::new(false);
+static TICKER: OnceLock<Result<Thread, String>> = OnceLock::new();
+
+/// Runs guest code: the epoch advances while `guest` is being polled.
+async fn with_epochs<T>(guest: impl Future<Output = T>) -> T {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let mut guest = std::pin::pin!(guest);
+    std::future::poll_fn(|cx| {
+        RUNNING.fetch_add(1, Ordering::SeqCst);
+        let _running = Running;
+        if PARKED.load(Ordering::SeqCst)
+            && let Some(Ok(ticker)) = TICKER.get()
+        {
+            ticker.unpark();
+        }
+        guest.as_mut().poll(cx)
+    })
+    .await
+}
+
 fn start_epoch_ticker(engine: &'static Engine) -> Result<(), String> {
-    static TICKER: OnceLock<Result<(), String>> = OnceLock::new();
+    let running = || RUNNING.load(Ordering::SeqCst) > 0;
     TICKER
         .get_or_init(|| {
             std::thread::Builder::new()
                 .name("plugin-epoch".into())
                 .spawn(move || {
+                    let mut idle = 0;
                     loop {
                         std::thread::sleep(EPOCH_TICK);
                         engine.increment_epoch();
+                        idle = if running() { 0 } else { idle + 1 };
+                        if idle == IDLE_TICKS {
+                            PARKED.store(true, Ordering::SeqCst);
+                            if !running() {
+                                std::thread::park();
+                            }
+                            PARKED.store(false, Ordering::SeqCst);
+                            idle = 0;
+                        }
                     }
                 })
-                .map(|_| ())
+                .map(|ticker| ticker.thread().clone())
                 .map_err(|e| format!("spawn plugin epoch thread: {e}"))
         })
-        .clone()
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 /// A compiled plugin component, shared by every proxy that uses it.
@@ -646,9 +689,7 @@ impl Instance {
             }
             Ok(UpdateDeadline::Yield(1))
         });
-        let instance = plugin
-            .pre
-            .instantiate_async(&mut store)
+        let instance = with_epochs(plugin.pre.instantiate_async(&mut store))
             .await
             .map_err(|e| format!("failed to instantiate plugin: {e:#}"))?;
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -658,11 +699,10 @@ impl Instance {
         let on_stop = stopped.clone().drop_guard();
         tokio::spawn(async move {
             let _on_stop = on_stop;
-            let res = store
-                .run_concurrent(async move |accessor| {
-                    drive(accessor, instance, options, ready_tx, rx).await
-                })
-                .await;
+            let res = with_epochs(store.run_concurrent(async move |accessor| {
+                drive(accessor, instance, options, ready_tx, rx).await
+            }))
+            .await;
             match res {
                 Ok(Ok(())) => debug!(plugin = name, "plugin instance stopped"),
                 Ok(Err(e)) | Err(e) => {

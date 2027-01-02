@@ -115,7 +115,12 @@ mod macos {
             let mut w = w.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 1500];
-                while let Ok((n, peer)) = uc.recv_from(&mut buf).await {
+                // Each packet has its own socket here, so it must not stay
+                // open.
+                let idle = std::time::Duration::from_secs(30);
+                while let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(idle, uc.recv_from(&mut buf)).await
+                {
                     debug!(
                         "received UDP packet from remote reply {n} bytes from \
                          {peer}"
