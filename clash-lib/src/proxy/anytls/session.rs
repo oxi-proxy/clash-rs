@@ -342,7 +342,9 @@ impl Shared {
                 self.set_peer_version(&settings);
                 let mut reply = BytesMut::new();
                 let md5 = setting(&settings, "padding-md5");
-                if md5.is_some_and(|md5| md5 != PaddingScheme::default().md5()) {
+                if md5
+                    .is_some_and(|md5| md5 != PaddingScheme::shared_default().md5())
+                {
                     reply = encode_frame(
                         CMD_UPDATE_PADDING_SCHEME,
                         0,
@@ -465,7 +467,7 @@ pub(super) async fn serve(
     let (read, io) = tokio::io::split(stream);
     let writer = Writer {
         io,
-        padding: Default::default(),
+        padding: PaddingScheme::shared_default(),
         // Only clients pad their packets.
         packets: u32::MAX,
     };

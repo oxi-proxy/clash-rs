@@ -2,7 +2,7 @@ use std::io;
 
 use mockall::mock;
 
-use super::{AnyOutboundHandler, DialWithConnector, OutboundHandler, OutboundType};
+use super::{DialWithConnector, OutboundHandler, OutboundType, ProxyList};
 use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
@@ -31,7 +31,7 @@ mock! {
 
     #[async_trait::async_trait]
     impl ProxyProvider for DummyProxyProvider {
-        async fn proxies(&self) -> Vec<AnyOutboundHandler>;
+        async fn proxies(&self) -> ProxyList;
         async fn touch(&self);
         async fn healthcheck(&self);
     }

@@ -175,6 +175,24 @@ async fn save_cache(
     .await?
 }
 
+/// Off the async runtime, as a long list takes a while. Hands `content` back.
+async fn parse<T, E, P>(
+    parser: &Arc<P>,
+    content: Vec<u8>,
+) -> Result<(Vec<u8>, T), FetchError>
+where
+    T: Send + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    P: Fn(&[u8]) -> Result<T, E> + Send + Sync + 'static,
+{
+    let parser = parser.clone();
+    tokio::task::spawn_blocking(move || {
+        let parsed = parser(&content).map_err(|e| FetchError::Parse(e.into()))?;
+        Ok((content, parsed))
+    })
+    .await?
+}
+
 impl<T, E, U, P> Fetcher<U, P>
 where
     T: Send + Sync + 'static,
@@ -268,7 +286,7 @@ where
 
         // Whether `content` came from the network rather than the cache.
         let mut downloaded = false;
-        let mut content = match metadata(&vehicle_path) {
+        let content = match metadata(&vehicle_path) {
             Ok(meta) => {
                 let content = fs::read(&vehicle_path)?;
                 is_local = true;
@@ -291,19 +309,15 @@ where
             }
         };
 
-        let parser_guard = &self.parser;
-
-        let items = match (parser_guard)(&content) {
-            Ok(proxies) => proxies,
-            Err(e) => {
-                if !is_local {
-                    return Err(FetchError::Parse(e.into()));
-                }
-                // The cache is unreadable: replace it with a fresh copy.
-                content = read_vehicle(&self.vehicle, &self.cancel_token).await?;
+        let (content, items) = match parse(&self.parser, content).await {
+            // The cache is unreadable: replace it with a fresh copy.
+            Err(FetchError::Parse(_)) if is_local => {
+                let content =
+                    read_vehicle(&self.vehicle, &self.cancel_token).await?;
                 downloaded = true;
-                (parser_guard)(&content).map_err(|e| FetchError::Parse(e.into()))?
+                parse(&self.parser, content).await?
             }
+            parsed => parsed?,
         };
 
         let hash = utils::md5(&content);
@@ -382,7 +396,6 @@ where
         // overwrite a newer one.
         let _updating = state.updating.lock().await;
         let content = read_vehicle(&vehicle, cancel_token).await?;
-        let proxies = parser(&content).map_err(|e| FetchError::Parse(e.into()))?;
 
         let now = SystemTime::now();
         let hash = utils::md5(&content);
@@ -411,15 +424,17 @@ where
             this.loaded = true;
             return Ok(false);
         }
-        this.hash = None;
         drop(this);
+
+        let (content, items) = parse(&parser, content).await?;
+        state.inner.write().await.hash = None;
 
         if vehicle.typ() != ProviderVehicleType::File {
             save_cache(vehicle.path().to_owned(), content, cancel_token).await?;
         }
 
         if let Some(on_update) = on_update {
-            on_update(proxies).await;
+            on_update(items).await;
         }
 
         let mut this = state.inner.write().await;
@@ -431,7 +446,7 @@ where
 
     /// Run one update cycle, invoking `on_update` when the content changed.
     /// Shared by the polling loop and the file watcher so they can't diverge.
-    /// Returns whether the content was read and parsed.
+    /// Returns whether the content was read, and parsed if it changed.
     async fn run_update(
         state: Arc<State>,
         vehicle: ThreadSafeProviderVehicle,
@@ -663,9 +678,8 @@ mod tests {
             parsed.push(message);
         }
 
-        assert!(parsed.len() > 5);
-        assert_eq!(parsed[0], vec![1, 2, 3]);
-        assert_eq!(parsed[1], vec![4, 5, 6]);
+        // The later polls find the same content, and parse nothing.
+        assert_eq!(parsed, [[1, 2, 3], [4, 5, 6]]);
     }
 
     fn http_vehicle(path: &Path, body: &'static [u8]) -> MockProviderVehicle {

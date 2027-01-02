@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// Canonical form for destinations, routing rules and every domain key the DNS
 /// module matches on (hosts, nameserver-policy, fallback-filter domains,
 /// fake-ip filters): Punycode in lowercase with one trailing root dot removed.
@@ -30,6 +32,15 @@ pub(crate) fn punycode(domain: &str) -> Option<String> {
         (!ascii.is_empty()).then(|| ascii.into_owned())
     });
     Some(labels.collect::<Option<Vec<_>>>()?.join("."))
+}
+
+/// `domain` in lowercase, without a copy if it is that already.
+pub(crate) fn ascii_lowercase(domain: &str) -> Cow<'_, str> {
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(domain.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(domain)
+    }
 }
 
 /// A normalized `domain` as people read it, if that differs. For rules that

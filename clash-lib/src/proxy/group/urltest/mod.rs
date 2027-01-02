@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -273,6 +273,16 @@ impl Handler {
         }
     }
 
+    /// Providers may bring new names with each update.
+    fn forget_removed(&self, members: &[AnyOutboundHandler]) {
+        if let Ok(mut cb) = self.circuit_breaker.lock()
+            && cb.nodes.len() > members.len()
+        {
+            let names: HashSet<_> = members.iter().map(|m| m.name()).collect();
+            cb.nodes.retain(|name, _| names.contains(name.as_str()));
+        }
+    }
+
     pub(crate) fn record_success(&self, name: &str) {
         if let Ok(mut cb) = self.circuit_breaker.lock() {
             cb.record_success(name);
@@ -374,9 +384,14 @@ impl Handler {
         let mut current_alive = false;
         let mut current_tripped = false;
         let mut current_delay = Duration::MAX;
-        let health = proxy_health.alive_and_last_delays(&proxies).await;
+        let (health, current_round) =
+            proxy_health.alive_and_last_delays(&proxies).await;
         let tripped: Vec<bool> = {
-            let circuit_breaker = self.circuit_breaker.lock().ok();
+            let circuit_breaker = self
+                .circuit_breaker
+                .lock()
+                .ok()
+                .filter(|cb| !cb.nodes.is_empty());
             proxies
                 .iter()
                 .map(|p| {
@@ -466,7 +481,6 @@ impl Handler {
         };
 
         // --- Detect whether this is a new round of healthcheck ---
-        let current_round = proxy_health.last_test_round_for(&proxies).await;
         let is_new_round = if current_round > 0 {
             if let Ok(mut state) = self.adaptive_state.lock() {
                 if current_round != state.last_seen_round {
@@ -590,6 +604,7 @@ impl SelectingGroup for Handler {
             self.record_success(proxy);
         } else {
             self.record_failure(proxy);
+            self.forget_removed(&self.group.proxies(false).await);
         }
     }
 }
@@ -670,7 +685,7 @@ mod tests {
     async fn test_empty_provider_returns_none_active_proxy() {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_name().return_const("provider1".to_owned());
-        provider.expect_proxies().returning(Vec::new);
+        provider.expect_proxies().returning(|| [].into());
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
         let handler = super::Handler::new(
@@ -696,7 +711,7 @@ mod tests {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
-            move || proxies.clone()
+            move || proxies.clone().into()
         });
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
@@ -761,7 +776,7 @@ mod tests {
                 if reversed.load(Ordering::Relaxed) {
                     proxies.reverse();
                 }
-                proxies
+                proxies.into()
             }
         });
 
@@ -808,7 +823,7 @@ mod tests {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
-            move || proxies.clone()
+            move || proxies.clone().into()
         });
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
@@ -855,7 +870,7 @@ mod tests {
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
-            move || proxies.clone()
+            move || proxies.clone().into()
         });
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));
@@ -911,7 +926,7 @@ mod tests {
         provider.expect_touch().returning(|| ());
         provider.expect_proxies().returning({
             let proxies = proxies.clone();
-            move || proxies.clone()
+            move || proxies.clone().into()
         });
 
         let proxy_health = ProxyHealth::for_test(Arc::new(NoopResolver));

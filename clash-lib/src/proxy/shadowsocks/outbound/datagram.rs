@@ -22,6 +22,7 @@ use crate::{
     proxy::{
         AnyDatagram,
         datagram::{PacketIo, UdpPacket, check_sent, sink_closed},
+        shadowsocks::to_address,
     },
     session::SocksAddr,
 };
@@ -63,8 +64,7 @@ where
         if self.exhausted {
             return Err(packet_id_closed());
         }
-        let addr = (pkt.dst_addr.host(), pkt.dst_addr.port()).into();
-        Ok((addr, pkt.data))
+        Ok((to_address(&pkt.dst_addr), pkt.data))
     }
 
     fn poll_send(

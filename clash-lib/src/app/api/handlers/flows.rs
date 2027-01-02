@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, atomic::Ordering},
+};
 
 use axum::{
     Json, Router,
@@ -9,10 +14,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    app::{api::AppState, dispatcher::StatisticsManager},
-    session::Network,
-};
+use crate::app::{api::AppState, dispatcher::StatisticsManager};
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/", get(handle))
@@ -46,8 +48,8 @@ pub struct FlowQuery {
 pub struct FlowRecord {
     pub dst_host: String,
     pub dst_port: u16,
-    pub protocol: String,
-    pub src_ips: Vec<String>,
+    pub protocol: &'static str,
+    pub src_ips: Vec<IpAddr>,
     /// Each source with the inbound it came through, e.g. 127.0.0.1 via "HTTP"
     /// and 198.19.0.2 via "TUN".
     pub sources: Vec<FlowSource>,
@@ -69,10 +71,10 @@ pub struct FlowRecord {
 
 #[derive(Serialize, Clone, PartialEq, Eq)]
 pub struct FlowSource {
-    pub ip: String,
+    pub ip: IpAddr,
     /// Session type the connection arrived through ("HTTP", "HTTP-CONNECT",
     /// "SOCKS5", "TUN", ...).
-    pub inbound: String,
+    pub inbound: &'static str,
 }
 
 // ---------------------------------------------------------------------------
@@ -80,62 +82,54 @@ pub struct FlowSource {
 // ---------------------------------------------------------------------------
 
 #[derive(Hash, PartialEq, Eq)]
-struct FlowKey {
-    dst_host: String,
+struct FlowKey<'a> {
+    dst_host: Cow<'a, str>,
     dst_port: u16,
-    protocol: String,
+    protocol: &'static str,
 }
 
 // ---------------------------------------------------------------------------
 // Per-key accumulator
 // ---------------------------------------------------------------------------
 
-/// Data extracted from one connection tracker, passed into `Acc::apply`.
-struct ConnEntry {
-    src_ip: String,
-    inbound: String,
+/// Data of one connection, passed into `Acc::apply`.
+struct ConnEntry<'a> {
+    source: FlowSource,
     upload: u64,
     download: u64,
-    rule: String,
-    rule_payload: String,
-    chains: Vec<String>,
-    country: Option<String>,
-    asn: Option<String>,
+    rule: &'a str,
+    rule_payload: &'a str,
+    chains: &'a [String],
+    country: Option<&'a str>,
+    asn: Option<&'a str>,
     start_time: DateTime<Utc>,
     is_active: bool,
 }
 
-struct Acc {
-    src_ips: Vec<String>,
+#[derive(Default)]
+struct Acc<'a> {
+    src_ips: Vec<IpAddr>,
     sources: Vec<FlowSource>,
-    conn_count: usize,
     active_count: usize,
     closed_count: usize,
     upload_total: u64,
     download_total: u64,
-    rule: String,
-    rule_payload: String,
-    chains: Vec<String>,
-    country: Option<String>,
-    asn: Option<String>,
+    rule: &'a str,
+    rule_payload: &'a str,
+    chains: &'a [String],
+    country: Option<&'a str>,
+    asn: Option<&'a str>,
     last_seen: DateTime<Utc>,
 }
 
-impl Acc {
-    fn apply(&mut self, entry: ConnEntry) {
-        if !entry.src_ip.is_empty() {
-            let source = FlowSource {
-                ip: entry.src_ip.clone(),
-                inbound: entry.inbound,
-            };
-            if !self.sources.contains(&source) {
-                self.sources.push(source);
-            }
-            if !self.src_ips.contains(&entry.src_ip) {
-                self.src_ips.push(entry.src_ip);
-            }
+impl<'a> Acc<'a> {
+    fn apply(&mut self, entry: ConnEntry<'a>) {
+        if !self.src_ips.contains(&entry.source.ip) {
+            self.src_ips.push(entry.source.ip);
         }
-        self.conn_count += 1;
+        if !self.sources.contains(&entry.source) {
+            self.sources.push(entry.source);
+        }
         if entry.is_active {
             self.active_count += 1;
         } else {
@@ -145,22 +139,20 @@ impl Acc {
         self.download_total += entry.download;
         // Keep the payload paired with its rule even when the first rule (e.g.
         // MATCH) has no payload and later connections match a process path.
-        if self.rule.is_empty() && !entry.rule.is_empty() {
+        if self.rule.is_empty() {
             self.rule = entry.rule;
             self.rule_payload = entry.rule_payload;
         }
-        if self.chains.is_empty() && !entry.chains.is_empty() {
+        if self.chains.is_empty() {
             self.chains = entry.chains;
         }
-        if self.country.is_none() && entry.country.is_some() {
-            self.country = entry.country;
-        }
-        if self.asn.is_none() && entry.asn.is_some() {
-            self.asn = entry.asn;
-        }
-        if entry.start_time > self.last_seen {
-            self.last_seen = entry.start_time;
-        }
+        self.country = self.country.or(entry.country);
+        self.asn = self.asn.or(entry.asn);
+        self.last_seen = self.last_seen.max(entry.start_time);
+    }
+
+    fn bytes_total(&self) -> u64 {
+        self.upload_total + self.download_total
     }
 }
 
@@ -173,135 +165,84 @@ pub(crate) async fn build_flow_records(
     top: usize,
     include_closed: bool,
 ) -> Vec<FlowRecord> {
-    use std::sync::atomic::Ordering;
-
-    let mut map: HashMap<FlowKey, Acc> = HashMap::new();
-
-    // Helper to insert/merge one TrackerInfo into the map.
-    macro_rules! merge_info {
-        ($info:expr, $chains:expr, $is_active:expr) => {{
-            let info = $info;
-            let dst_host = info.session_holder.destination.host();
-            let dst_port = info.session_holder.destination.port();
-            let protocol = match info.session_holder.network {
-                Network::Tcp => "tcp".to_string(),
-                Network::Udp => "udp".to_string(),
-            };
-            let key = FlowKey {
-                dst_host,
-                dst_port,
-                protocol,
-            };
-            let acc = map.entry(key).or_insert_with(|| Acc {
-                src_ips: Vec::new(),
-                sources: Vec::new(),
-                conn_count: 0,
-                active_count: 0,
-                closed_count: 0,
-                upload_total: 0,
-                download_total: 0,
-                rule: String::new(),
-                rule_payload: String::new(),
-                chains: Vec::new(),
-                country: None,
-                asn: None,
-                last_seen: DateTime::<Utc>::MIN_UTC,
-            });
-            acc.apply(ConnEntry {
-                src_ip: info.session_holder.source.ip().to_string(),
-                inbound: info.session_holder.typ.to_string(),
-                upload: info.upload_total.load(Ordering::Relaxed),
-                download: info.download_total.load(Ordering::Relaxed),
-                rule: info.rule.clone(),
-                rule_payload: info.rule_payload.clone(),
-                chains: $chains,
-                country: info.session_holder.country.clone(),
-                asn: info.session_holder.asn.clone(),
-                start_time: info.start_time,
-                is_active: $is_active,
-            });
-        }};
-    }
-
-    // Active connections — use active_connections_snapshot so session_holder
-    // is preserved (snapshot() materialises a reduced view that drops it).
     let active = mgr.active_connections_snapshot();
+    let closed = if include_closed {
+        mgr.closed_flows_snapshot()
+    } else {
+        Vec::new()
+    };
+    let mut map: HashMap<FlowKey, Acc> = HashMap::new();
     for info in &active {
-        let chains = info.proxy_chain.clone();
-        merge_info!(info, chains, true);
+        let sess = &info.session_holder;
+        let key = FlowKey {
+            dst_host: sess.destination.host_str(),
+            dst_port: sess.destination.port(),
+            protocol: sess.network.name(),
+        };
+        map.entry(key).or_default().apply(ConnEntry {
+            source: FlowSource {
+                ip: sess.source.ip(),
+                inbound: sess.typ.name(),
+            },
+            upload: info.upload_total.load(Ordering::Relaxed),
+            download: info.download_total.load(Ordering::Relaxed),
+            rule: &info.rule,
+            rule_payload: &info.rule_payload,
+            chains: &info.proxy_chain,
+            country: sess.country.as_deref(),
+            asn: sess.asn.as_deref(),
+            start_time: info.start_time,
+            is_active: true,
+        });
+    }
+    for info in &closed {
+        let key = FlowKey {
+            dst_host: info.host.as_str().into(),
+            dst_port: info.destination_port,
+            protocol: info.network,
+        };
+        map.entry(key).or_default().apply(ConnEntry {
+            source: FlowSource {
+                ip: info.source_ip,
+                inbound: info.inbound,
+            },
+            upload: info.upload_total,
+            download: info.download_total,
+            rule: &info.rule,
+            rule_payload: &info.rule_payload,
+            chains: &info.proxy_chain,
+            country: info.country.as_deref(),
+            asn: info.asn.as_deref(),
+            start_time: info.start_time,
+            is_active: false,
+        });
     }
 
-    // Closed connections (ring buffer) — uses ClosedFlowInfo which has
-    // pre-extracted concrete fields (no session_holder needed).
-    if include_closed {
-        let closed = mgr.closed_flows_snapshot();
-        for info in &closed {
-            let key = FlowKey {
-                dst_host: info.host.clone(),
-                dst_port: info.destination_port,
-                protocol: info.network.clone(),
-            };
-            let acc = map.entry(key).or_insert_with(|| Acc {
-                src_ips: Vec::new(),
-                sources: Vec::new(),
-                conn_count: 0,
-                active_count: 0,
-                closed_count: 0,
-                upload_total: 0,
-                download_total: 0,
-                rule: String::new(),
-                rule_payload: String::new(),
-                chains: Vec::new(),
-                country: None,
-                asn: None,
-                last_seen: DateTime::<Utc>::MIN_UTC,
-            });
-            acc.apply(ConnEntry {
-                src_ip: info.source_ip.clone(),
-                inbound: info.inbound.clone(),
-                upload: info.upload_total,
-                download: info.download_total,
-                rule: info.rule.clone(),
-                rule_payload: info.rule_payload.clone(),
-                chains: info.proxy_chain.clone(),
-                country: info.country.clone(),
-                asn: info.asn.clone(),
-                start_time: info.start_time,
-                is_active: false,
-            });
-        }
-    }
-
-    // Convert accumulator map → sorted FlowRecord list.
-    let mut records: Vec<FlowRecord> = map
+    let mut flows: Vec<_> = map.into_iter().collect();
+    flows.sort_by_key(|(_, acc)| std::cmp::Reverse(acc.bytes_total()));
+    flows.truncate(top);
+    flows
         .into_iter()
-        .map(|(key, acc)| {
-            let bytes_total = acc.upload_total + acc.download_total;
-            FlowRecord {
-                dst_host: key.dst_host,
-                dst_port: key.dst_port,
-                protocol: key.protocol,
-                src_ips: acc.src_ips,
-                sources: acc.sources,
-                conn_count: acc.conn_count,
-                active_count: acc.active_count,
-                closed_count: acc.closed_count,
-                upload_total: acc.upload_total,
-                download_total: acc.download_total,
-                bytes_total,
-                rule: acc.rule,
-                rule_payload: acc.rule_payload,
-                chains: acc.chains,
-                country: acc.country,
-                asn: acc.asn,
-                last_seen: acc.last_seen,
-            }
+        .map(|(key, acc)| FlowRecord {
+            bytes_total: acc.bytes_total(),
+            dst_host: key.dst_host.into_owned(),
+            dst_port: key.dst_port,
+            protocol: key.protocol,
+            src_ips: acc.src_ips,
+            sources: acc.sources,
+            conn_count: acc.active_count + acc.closed_count,
+            active_count: acc.active_count,
+            closed_count: acc.closed_count,
+            upload_total: acc.upload_total,
+            download_total: acc.download_total,
+            rule: acc.rule.to_owned(),
+            rule_payload: acc.rule_payload.to_owned(),
+            chains: acc.chains.to_vec(),
+            country: acc.country.map(str::to_owned),
+            asn: acc.asn.map(str::to_owned),
+            last_seen: acc.last_seen,
         })
-        .collect();
-
-    records.sort_by_key(|r| std::cmp::Reverse(r.bytes_total));
-    records.truncate(top);
-    records
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -323,16 +264,22 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        app::dispatcher::TrackerInfo,
+        session::{Session, SocksAddr},
+    };
 
-    fn entry(ip: &str, inbound: &str) -> ConnEntry {
+    fn entry(ip: [u8; 4], inbound: &'static str) -> ConnEntry<'static> {
         ConnEntry {
-            src_ip: ip.to_string(),
-            inbound: inbound.to_string(),
+            source: FlowSource {
+                ip: ip.into(),
+                inbound,
+            },
             upload: 1,
             download: 2,
-            rule: String::new(),
-            rule_payload: String::new(),
-            chains: Vec::new(),
+            rule: "",
+            rule_payload: "",
+            chains: &[],
             country: None,
             asn: None,
             start_time: Utc::now(),
@@ -340,61 +287,83 @@ mod tests {
         }
     }
 
-    fn empty_acc() -> Acc {
-        Acc {
-            src_ips: Vec::new(),
-            sources: Vec::new(),
-            conn_count: 0,
-            active_count: 0,
-            closed_count: 0,
-            upload_total: 0,
-            download_total: 0,
-            rule: String::new(),
-            rule_payload: String::new(),
-            chains: Vec::new(),
-            country: None,
-            asn: None,
-            last_seen: DateTime::<Utc>::MIN_UTC,
-        }
-    }
-
     #[test]
     fn aggregated_payload_comes_from_the_selected_rule() {
-        let mut acc = empty_acc();
-        let mut first = entry("127.0.0.1", "HTTP");
-        first.rule = "Match".to_owned();
-        acc.apply(first);
-        let mut next = entry("127.0.0.1", "HTTP");
-        next.rule = "ProcessPath".to_owned();
-        next.rule_payload = "/bin/client".to_owned();
-        acc.apply(next);
+        let mut acc = Acc::default();
+        acc.apply(ConnEntry {
+            rule: "Match",
+            ..entry([127, 0, 0, 1], "HTTP")
+        });
+        acc.apply(ConnEntry {
+            rule: "ProcessPath",
+            rule_payload: "/bin/client",
+            ..entry([127, 0, 0, 1], "HTTP")
+        });
         assert_eq!(acc.rule, "Match");
         assert!(acc.rule_payload.is_empty());
     }
 
     #[test]
     fn sources_keep_each_ip_inbound_pair_once() {
-        let mut acc = empty_acc();
-        acc.apply(entry("127.0.0.1", "HTTP"));
-        acc.apply(entry("127.0.0.1", "HTTP"));
-        acc.apply(entry("127.0.0.1", "SOCKS5"));
-        acc.apply(entry("198.19.0.2", "TUN"));
-        acc.apply(entry("", "TUN"));
+        let mut acc = Acc::default();
+        for (ip, inbound) in [
+            ([127, 0, 0, 1], "HTTP"),
+            ([127, 0, 0, 1], "HTTP"),
+            ([127, 0, 0, 1], "SOCKS5"),
+            ([198, 19, 0, 2], "TUN"),
+        ] {
+            acc.apply(entry(ip, inbound));
+        }
 
-        assert_eq!(acc.src_ips, vec!["127.0.0.1", "198.19.0.2"]);
-        let pairs: Vec<_> = acc
-            .sources
-            .iter()
-            .map(|s| (s.ip.as_str(), s.inbound.as_str()))
-            .collect();
+        let ips = [[127, 0, 0, 1], [198, 19, 0, 2]].map(IpAddr::from);
+        assert_eq!(acc.src_ips, ips);
+        let pairs: Vec<_> = acc.sources.iter().map(|s| (s.ip, s.inbound)).collect();
         assert_eq!(
             pairs,
-            vec![
-                ("127.0.0.1", "HTTP"),
-                ("127.0.0.1", "SOCKS5"),
-                ("198.19.0.2", "TUN")
-            ]
+            [(ips[0], "HTTP"), (ips[0], "SOCKS5"), (ips[1], "TUN")]
         );
-        assert_eq!(acc.conn_count, 5);
+        assert_eq!(acc.active_count, 4);
+    }
+
+    #[tokio::test]
+    async fn open_and_closed_connections_to_a_host_are_one_flow()
+    -> anyhow::Result<()> {
+        let mgr = StatisticsManager::new();
+        let track = |host: &str, upload: u64| {
+            let info = Arc::new(TrackerInfo {
+                uuid: uuid::Uuid::new_v4(),
+                upload_total: upload.into(),
+                session_holder: Session {
+                    destination: SocksAddr::Domain(host.into(), 443),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let (close, closed) = tokio::sync::oneshot::channel();
+            mgr.track(info.clone(), close);
+            (info.uuid, closed)
+        };
+        let (gone, _) = track("a.test", 2);
+        let _open = [track("a.test", 3), track("b.test", 4)];
+        mgr.untrack(gone);
+
+        let flows = build_flow_records(&mgr, 1, true).await;
+        let json = serde_json::to_value(&flows)?;
+        assert_eq!(flows.len(), 1);
+        for (key, value) in [
+            ("dstHost", "a.test".into()),
+            ("protocol", "tcp".into()),
+            ("srcIps", serde_json::json!(["0.0.0.0"])),
+            (
+                "sources",
+                serde_json::json!([{ "ip": "0.0.0.0", "inbound": "HTTP" }]),
+            ),
+            ("activeCount", 1.into()),
+            ("closedCount", 1.into()),
+            ("bytesTotal", 5.into()),
+        ] {
+            assert_eq!(json[0][key], value, "{key}");
+        }
+        Ok(())
     }
 }

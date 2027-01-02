@@ -190,8 +190,9 @@ impl Handler {
             wg.start_polling(rx, send_pair.1).await;
         });
 
-        // use to notify the device manager to poll sockets
-        let packet_notifier = tokio::sync::mpsc::channel(1024);
+        // use to notify the device manager to poll sockets, which then takes
+        // all packets
+        let packet_notifier = tokio::sync::mpsc::channel(1);
 
         let device = device::VirtualIpDevice::new(
             send_pair.0,

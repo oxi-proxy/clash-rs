@@ -13,7 +13,8 @@ use public_suffix::{DEFAULT_PROVIDER, EffectiveTLDProvider};
 use tokio::sync::Mutex;
 
 use crate::{
-    app::remote_content_manager::ProxyHealth, proxy::AnyOutboundHandler,
+    app::remote_content_manager::ProxyHealth,
+    proxy::{AnyOutboundHandler, ProxyList},
     session::Session,
 };
 
@@ -21,10 +22,7 @@ use crate::{
 /// to the whole list when none is alive; `None` if the list is empty. The
 /// returned future borrows nothing, so no lock is held while it runs.
 pub type StrategyFn = Box<
-    dyn Fn(
-            Vec<AnyOutboundHandler>,
-            &Session,
-        ) -> BoxFuture<'static, Option<AnyOutboundHandler>>
+    dyn Fn(ProxyList, &Session) -> BoxFuture<'static, Option<AnyOutboundHandler>>
         + Send
         + Sync,
 >;
@@ -38,7 +36,8 @@ fn get_key(sess: &Session) -> String {
         crate::session::SocksAddr::Domain(host, _) => DEFAULT_PROVIDER
             .effective_tld_plus_one(host)
             .map(|s| s.to_string())
-            .unwrap_or_default(),
+            // A single label or a public suffix.
+            .unwrap_or_else(|_| host.clone()),
     }
 }
 
@@ -83,7 +82,7 @@ async fn first_alive(
 
 pub fn strategy_rr(proxy_health: ProxyHealth) -> StrategyFn {
     let next = Arc::new(AtomicUsize::new(1));
-    Box::new(move |proxies: Vec<AnyOutboundHandler>, _: &Session| {
+    Box::new(move |proxies: ProxyList, _: &Session| {
         let next = next.clone();
         let proxy_health = proxy_health.clone();
         Box::pin(async move {
@@ -275,7 +274,7 @@ mod tests {
         };
     }
 
-    fn proxies(names: &[&str]) -> Vec<AnyOutboundHandler> {
+    fn proxies(names: &[&str]) -> ProxyList {
         names
             .iter()
             .map(|n| Arc::new(NoopOutboundHandler { name: (*n).into() }) as _)
@@ -311,7 +310,7 @@ mod tests {
                 .await
                 .is_some()
         );
-        assert!(strategy_fn(vec![], &Session::default()).await.is_none());
+        assert!(strategy_fn([].into(), &Session::default()).await.is_none());
     }
 
     #[tokio::test]
@@ -322,7 +321,7 @@ mod tests {
 
         for i in 1..50 {
             let sess = session_to(Ipv4Addr::new(10, 0, 0, i));
-            for p in &proxies {
+            for p in proxies.iter() {
                 manager.report_alive(p, true, None).await;
             }
             let first = strategy_fn(proxies.clone(), &sess).await.unwrap();
@@ -337,7 +336,7 @@ mod tests {
         }
 
         // None alive: falls back to the hashed proxy.
-        for p in &proxies {
+        for p in proxies.iter() {
             manager.report_alive(p, false, None).await;
         }
         let sess = session_to(Ipv4Addr::new(1, 1, 1, 1));
@@ -406,18 +405,18 @@ mod tests {
         assert_cache_state!(CACHE_HIT);
 
         // 1.5.1 a reordered list keeps the proxy
-        let mut reordered = proxies.clone();
+        let mut reordered = proxies.to_vec();
         reordered.rotate_left(1);
-        let res = strategy_fn(reordered, &session1)
+        let res = strategy_fn(reordered.into(), &session1)
             .await
             .ok_or_else(|| anyhow::anyhow!("no proxy"))?;
         assert_eq!(res.name(), session1_outbound_name_2);
         assert_cache_state!(CACHE_HIT);
 
         // 1.5.2 a list without it is a miss
-        let mut others = proxies.clone();
+        let mut others = proxies.to_vec();
         others.retain(|p| p.name() != session1_outbound_name_2);
-        let res = strategy_fn(others, &session1)
+        let res = strategy_fn(others.into(), &session1)
             .await
             .ok_or_else(|| anyhow::anyhow!("no proxy"))?;
         assert_ne!(res.name(), session1_outbound_name_2);

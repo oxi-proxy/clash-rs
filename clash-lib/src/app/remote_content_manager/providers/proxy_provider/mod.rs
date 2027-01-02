@@ -9,15 +9,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::{
-    app::remote_content_manager::providers::Provider, proxy::AnyOutboundHandler,
-};
+use crate::{app::remote_content_manager::providers::Provider, proxy::ProxyList};
 
 pub type ArcProxyProvider = Arc<dyn ProxyProvider + Send + Sync>;
 
 #[async_trait]
 pub trait ProxyProvider: Provider {
-    async fn proxies(&self) -> Vec<AnyOutboundHandler>;
+    /// The same list until the proxies change.
+    async fn proxies(&self) -> ProxyList;
     async fn touch(&self);
     /// this is a blocking call, you may want to spawn a new task to run this
     async fn healthcheck(&self);

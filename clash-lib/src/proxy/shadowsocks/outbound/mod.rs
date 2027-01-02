@@ -6,6 +6,7 @@ use self::{
     stream::ShadowSocksStream,
 };
 
+use super::to_address;
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
     common::{errors::ProxyError, io::SendHeader},
@@ -79,7 +80,7 @@ impl Handler {
             self.ctx.clone(),
             stream,
             cfg,
-            (sess.destination.host(), sess.destination.port()),
+            to_address(&sess.destination),
         );
 
         Ok(Box::new(SendHeader::new(ShadowSocksStream::new(

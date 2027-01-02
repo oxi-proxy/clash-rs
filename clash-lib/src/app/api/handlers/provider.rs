@@ -107,8 +107,8 @@ pub(crate) async fn get_providers(
     for (name, p) in outbound_manager.get_proxy_providers() {
         let proxies = p.proxies().await;
         let indices: Vec<usize> = proxies
-            .into_iter()
-            .map(|proxy| unique.intern(proxy))
+            .iter()
+            .map(|proxy| unique.intern(proxy.clone()))
             .collect();
         let info = p.info().await;
         provider_rows.push((name, info, indices));

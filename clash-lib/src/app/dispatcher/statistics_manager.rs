@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    net::IpAddr,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicU8, Ordering},
@@ -41,43 +42,72 @@ pub struct UserTraffic {
     pub download: u64,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Default)]
 pub struct TrackerInfo {
-    #[serde(rename = "id")]
     pub uuid: uuid::Uuid,
-    /// Filled in snapshots only.
-    pub metadata: Option<SessionMetadata>,
-    #[serde(rename = "upload")]
     pub upload_total: AtomicU64,
-    #[serde(rename = "download")]
     pub download_total: AtomicU64,
-    #[serde(rename = "start")]
     pub start_time: chrono::DateTime<Utc>,
-    #[serde(rename = "chains")]
     pub proxy_chain: Vec<String>,
-    #[serde(rename = "rule")]
     pub rule: String,
-    #[serde(rename = "rulePayload")]
     pub rule_payload: String,
-    /// Filled in snapshots only.
-    #[serde(flatten)]
-    pub timings: ConnectionTimings,
 
-    #[serde(skip)]
     pub session_holder: Session,
 
     /// Per-user byte counters, separate from `upload_total`/`download_total`.
     /// Only incremented when `session_holder.inbound_user` is set.
     /// Swapped to 0 on drain — never touched by `snapshot()`.
-    #[serde(skip)]
     pub user_upload: AtomicU64,
-    #[serde(skip)]
     pub user_download: AtomicU64,
-    #[serde(skip)]
     pub(crate) last_activity: AtomicU64,
     /// The proxies of `proxy_chain`, as told apart in quality statistics.
-    #[serde(skip)]
     pub(crate) quality_proxies: Vec<(ProxyName, crate::proxy::OutboundType)>,
+}
+
+/// An open connection in API responses.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionView<'a> {
+    id: uuid::Uuid,
+    metadata: SessionMetadata<'a>,
+    upload: u64,
+    download: u64,
+    start: chrono::DateTime<Utc>,
+    chains: &'a [String],
+    rule: &'a str,
+    rule_payload: &'a str,
+    #[serde(flatten)]
+    timings: ConnectionTimings,
+}
+
+/// An open connection with its upload and download at the time of a snapshot,
+/// so that they never exceed the totals.
+type SnapshotConnection = (Arc<TrackerInfo>, u64, u64);
+
+impl<'a> From<&'a SnapshotConnection> for ConnectionView<'a> {
+    fn from((info, upload, download): &'a SnapshotConnection) -> Self {
+        Self {
+            id: info.uuid,
+            metadata: info.session_holder.metadata(),
+            upload: *upload,
+            download: *download,
+            start: info.start_time,
+            chains: &info.proxy_chain,
+            rule: &info.rule,
+            rule_payload: &info.rule_payload,
+            timings: info
+                .session_holder
+                .connect_diagnostics
+                .with_stages(ConnectionTimings::from_stages),
+        }
+    }
+}
+
+fn serialize_connections<S: serde::Serializer>(
+    connections: &[SnapshotConnection],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(connections.iter().map(ConnectionView::from))
 }
 
 /// Key durations of a connection, so lists can be sorted without fetching
@@ -121,7 +151,7 @@ impl ConnectionTimings {
 
 impl TrackerInfo {
     fn touch(&self, mgr: &Manager) {
-        if mgr.live_admission_limit.is_some() {
+        if mgr.evicts_connections() {
             let tick = mgr.activity_tick.load(Ordering::Relaxed);
             if self.last_activity.load(Ordering::Relaxed) < tick {
                 self.last_activity.fetch_max(tick, Ordering::Relaxed);
@@ -174,7 +204,8 @@ impl TrackerInfo {
 pub struct Snapshot {
     download_total: u64,
     upload_total: u64,
-    connections: Vec<TrackerInfo>,
+    #[serde(serialize_with = "serialize_connections")]
+    connections: Vec<SnapshotConnection>,
     memory: usize,
     recent_failures: Vec<FailedConnection>,
     recent_closed: Vec<ClosedFlowInfo>,
@@ -186,9 +217,9 @@ pub struct FailedConnection {
     pub id: uuid::Uuid,
     pub recorded_at: chrono::DateTime<Utc>,
     pub host: String,
-    pub inbound: String,
+    pub inbound: &'static str,
     pub source: String,
-    pub network: String,
+    pub network: &'static str,
     #[serde(rename = "connectDurationMs")]
     pub connect_duration_ms: f64,
     #[serde(skip)]
@@ -292,10 +323,10 @@ pub struct ClosedFlowInfo {
     /// Pre-extracted from Session for /flows API consumption.
     pub host: String,
     pub destination_port: u16,
-    pub network: String,
-    pub source_ip: String,
+    pub network: &'static str,
+    pub source_ip: IpAddr,
     /// How the connection entered the core (session type: "HTTP", "TUN", ...).
-    pub inbound: String,
+    pub inbound: &'static str,
     pub country: Option<String>,
     pub asn: Option<String>,
     #[serde(flatten)]
@@ -325,12 +356,9 @@ impl ClosedFlowInfo {
             rule_payload: info.rule_payload.clone(),
             host: info.session_holder.destination.host(),
             destination_port: info.session_holder.destination.port(),
-            network: match info.session_holder.network {
-                crate::session::Network::Tcp => "tcp".to_string(),
-                crate::session::Network::Udp => "udp".to_string(),
-            },
-            source_ip: info.session_holder.source.ip().to_string(),
-            inbound: info.session_holder.typ.to_string(),
+            network: info.session_holder.network.name(),
+            source_ip: info.session_holder.source.ip(),
+            inbound: info.session_holder.typ.name(),
             country: info.session_holder.country.clone(),
             asn: info.session_holder.asn.clone(),
             timings: ConnectionTimings::from_stages(&connect_trace),
@@ -748,12 +776,9 @@ impl Manager {
             id,
             recorded_at: Utc::now(),
             host: session.destination.host(),
-            inbound: session.typ.to_string(),
+            inbound: session.typ.name(),
             source: session.source.to_string(),
-            network: match session.network {
-                crate::session::Network::Tcp => "tcp".to_owned(),
-                crate::session::Network::Udp => "udp".to_owned(),
-            },
+            network: session.network.name(),
             connect_duration_ms: stages
                 .last()
                 .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
@@ -919,34 +944,27 @@ impl Manager {
         let cutoff = diagnostic_cutoff(
             self.diagnostic_retention_secs.load(Ordering::Relaxed),
         );
-        let mut recent_closed = self.closed_flows_snapshot();
-        recent_closed.retain(|flow| flow.closed_at >= cutoff);
-        let keep_from = recent_closed.len().saturating_sub(100);
-        recent_closed.drain(..keep_from);
-        let mut connections = vec![];
-        let infos: Vec<_> = {
-            let conns = self.lock_connections();
-            conns.values().map(|(info, _)| info.clone()).collect()
-        };
-        for t in infos {
-            connections.push(TrackerInfo {
-                uuid: t.uuid,
-                upload_total: AtomicU64::new(t.upload_total.load(Ordering::Acquire)),
-                download_total: AtomicU64::new(
-                    t.download_total.load(Ordering::Acquire),
-                ),
-                start_time: t.start_time,
-                proxy_chain: t.proxy_chain.clone(),
-                rule: t.rule.clone(),
-                rule_payload: t.rule_payload.clone(),
-                metadata: Some(t.session_holder.metadata()),
-                timings: t
-                    .session_holder
-                    .connect_diagnostics
-                    .with_stages(ConnectionTimings::from_stages),
-                ..Default::default()
-            });
-        }
+        let mut recent_closed: Vec<_> = self
+            .closed_flows
+            .lock()
+            .ignore_poison()
+            .ring
+            .iter()
+            .rev()
+            .filter(|flow| flow.closed_at >= cutoff)
+            .take(100)
+            .cloned()
+            .collect();
+        recent_closed.reverse();
+        let connections = self
+            .active_connections_snapshot()
+            .into_iter()
+            .map(|info| {
+                let upload = info.upload_total.load(Ordering::Acquire);
+                let download = info.download_total.load(Ordering::Acquire);
+                (info, upload, download)
+            })
+            .collect();
 
         Snapshot {
             download_total: self
@@ -1012,7 +1030,7 @@ impl Manager {
             let Some(manager) = manager.upgrade() else {
                 return;
             };
-            if manager.live_admission_limit.is_some() {
+            if manager.evicts_connections() {
                 manager.activity_tick.fetch_add(1, Ordering::Relaxed);
             }
             manager.upload_blip.store(

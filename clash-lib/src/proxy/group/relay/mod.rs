@@ -7,7 +7,7 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, OutboundHandler, OutboundType, ProxyError,
+        DialWithConnector, OutboundHandler, OutboundType, ProxyError, ProxyList,
         group::{Group, GroupProxyAPIResponse},
         utils::{
             ProxyConnector, RemoteConnector, provider_helper::any_provider_empty,
@@ -34,10 +34,10 @@ impl Handler {
         Arc::new(Self { group })
     }
 
-    async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
+    async fn get_proxies(&self, touch: bool) -> ProxyList {
         // Never shorten the chain because a provider has not loaded yet.
         if any_provider_empty(&self.group.providers).await {
-            return vec![];
+            return ProxyList::from([]);
         }
         self.group.proxies(touch).await
     }
@@ -48,17 +48,21 @@ impl Handler {
         &self,
         sess: &Session,
     ) -> io::Result<(AnyOutboundHandler, Option<Box<dyn RemoteConnector>>)> {
-        let mut proxies = self.get_proxies(true).await;
-        let last = proxies
-            .pop()
+        let proxies = self.get_proxies(true).await;
+        let (last, hops) = proxies
+            .split_last()
             .ok_or_else(|| ProxyError::NoProxy(self.name().to_owned()))?;
         let mut connector: Option<Box<dyn RemoteConnector>> = None;
-        for proxy in proxies {
+        for proxy in hops {
             debug!("relay `{}` via proxy `{}`", self.name(), proxy.name());
-            connector = Some(Box::new(ProxyConnector::new(proxy, connector, sess)));
+            connector = Some(Box::new(ProxyConnector::new(
+                proxy.clone(),
+                connector,
+                sess,
+            )));
         }
         debug!("relay `{}` via proxy `{}`", self.name(), last.name());
-        Ok((last, connector))
+        Ok((last.clone(), connector))
     }
 }
 
@@ -174,7 +178,7 @@ impl GroupProxyAPIResponse for Handler {
         &self.group
     }
 
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
+    async fn get_proxies(&self) -> ProxyList {
         Handler::get_proxies(self, false).await
     }
 
@@ -233,7 +237,9 @@ mod chain_tests {
                         .map(hop)
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     let mut provider = MockDummyProxyProvider::new();
-                    provider.expect_proxies().returning(move || members.clone());
+                    provider
+                        .expect_proxies()
+                        .returning(move || members.clone().into());
                     Arc::new(loadbalance::Handler::new(
                         Group {
                             name: name.into(),
@@ -275,7 +281,9 @@ mod chain_tests {
                 .map(|name| hop(name))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || proxies.clone());
+            provider
+                .expect_proxies()
+                .returning(move || proxies.clone().into());
             let relay = Handler::new(Group {
                 providers: vec![Arc::new(provider)],
                 ..Default::default()
@@ -291,12 +299,12 @@ mod chain_tests {
     async fn unloaded_provider_does_not_shorten_the_chain() {
         let mut loaded = MockDummyProxyProvider::new();
         loaded.expect_touch().returning(|| ());
-        loaded
-            .expect_proxies()
-            .returning(|| vec![Arc::new(NoopOutboundHandler { name: "a".into() })]);
+        loaded.expect_proxies().returning(|| {
+            [Arc::new(NoopOutboundHandler { name: "a".into() }) as _].into()
+        });
         let mut empty = MockDummyProxyProvider::new();
         empty.expect_touch().returning(|| ());
-        empty.expect_proxies().returning(Vec::new);
+        empty.expect_proxies().returning(|| [].into());
 
         let handler = Handler::new(Group {
             providers: vec![Arc::new(loaded), Arc::new(empty)],
@@ -379,7 +387,7 @@ mod tests {
 
         provider
             .expect_proxies()
-            .returning(move || vec![ss_handler.clone()]);
+            .returning(move || [ss_handler.clone()].into());
 
         let handler = Handler::new(Group {
             providers: vec![Arc::new(provider)],
@@ -418,7 +426,7 @@ mod tests {
 
         provider
             .expect_proxies()
-            .returning(move || vec![ss_handler.clone(), ss_handler.clone()]);
+            .returning(move || [ss_handler.clone(), ss_handler.clone()].into());
 
         let handler = Handler::new(Group {
             providers: vec![Arc::new(provider)],

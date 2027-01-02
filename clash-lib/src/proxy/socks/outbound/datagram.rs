@@ -5,6 +5,7 @@ use std::{
 };
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
+use tokio::io::{AsyncRead, ReadBuf};
 use tracing::{debug, trace};
 
 use crate::{
@@ -17,8 +18,8 @@ use crate::{
 };
 
 pub(crate) struct Socks5Datagram {
-    // hold the socket to keep it alive and drop it when this is dropped
-    _socket: AnyStream,
+    /// The association ends with this connection, on either side.
+    control: AnyStream,
     remote: SocketAddr,
     // None: the server returned an unspecified BND.ADDR, so only the port is
     // checked.
@@ -28,13 +29,13 @@ pub(crate) struct Socks5Datagram {
 
 impl Socks5Datagram {
     pub(crate) fn new(
-        socket: AnyStream,
+        control: AnyStream,
         remote: SocketAddr,
         relay_ip: Option<IpAddr>,
         inner: AnyDatagram,
     ) -> Self {
         Self {
-            _socket: socket,
+            control,
             remote,
             relay_ip: relay_ip.map(|ip| ip.to_canonical()),
             inner,
@@ -46,19 +47,6 @@ impl Socks5Datagram {
             && self.relay_ip.is_none_or(|ip| {
                 src.ip().is_some_and(|src| ip == src.to_canonical())
             })
-    }
-}
-
-impl Drop for Socks5Datagram {
-    fn drop(&mut self) {
-        // this should drop the inner socket too.
-        // https://datatracker.ietf.org/doc/html/rfc1928
-        // A UDP association terminates when the TCP connection that the UDP
-        // ASSOCIATE request arrived on terminates.
-        // ideally we should be able to shutdown the UDP association
-        // when the TCP connection is closed, but we don't have a way to do that
-        // as there is no close() method on UdpSocket.
-        trace!("UDP relay to {} closed, closing socket", self.remote);
     }
 }
 
@@ -113,6 +101,17 @@ impl Stream for Socks5Datagram {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let pin = self.get_mut();
+        let mut byte = [0];
+        let mut buf = ReadBuf::new(&mut byte);
+        while let Poll::Ready(read) =
+            Pin::new(&mut pin.control).poll_read(cx, &mut buf)
+        {
+            if read.is_err() || buf.filled().is_empty() {
+                debug!("the SOCKS5 server ended the UDP relay {}", pin.remote);
+                return Poll::Ready(None);
+            }
+            buf.clear();
+        }
         while let Some(packet) = std::task::ready!(pin.inner.poll_next_unpin(cx)) {
             let from = packet.src_addr;
             if !pin.is_from_relay(&from) {
@@ -147,26 +146,39 @@ mod tests {
         },
         session::Session,
     };
+    use futures::FutureExt;
     use std::{io, sync::Arc, time::Duration};
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
         net::UdpSocket,
     };
 
     async fn datagram(
         remote: SocketAddr,
         relay_ip: Option<IpAddr>,
-    ) -> io::Result<(Socks5Datagram, SocketAddr)> {
+    ) -> io::Result<(Socks5Datagram, SocketAddr, DuplexStream)> {
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         let local = socket.local_addr()?;
         let io = DirectUdpIo::new(socket, Arc::new(NoopResolver));
+        let (control, server) = tokio::io::duplex(1);
         let datagram = Socks5Datagram::new(
-            Box::new(tokio::io::duplex(1).0),
+            Box::new(control),
             remote,
             relay_ip,
             Box::new(PacketDatagram::new(io)),
         );
-        Ok((datagram, local))
+        Ok((datagram, local, server))
+    }
+
+    #[tokio::test]
+    async fn ends_with_the_control_connection() -> anyhow::Result<()> {
+        let (mut d, _, mut server) = datagram("127.0.0.1:1".parse()?, None).await?;
+        server.write_all(b"ignored").now_or_never();
+        assert!(futures::poll!(d.next()).is_pending());
+        drop(server);
+        let end = tokio::time::timeout(Duration::from_secs(5), d.next()).await?;
+        assert!(end.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -174,7 +186,8 @@ mod tests {
         let relay = UdpSocket::bind("127.0.0.1:0").await?;
         let other = UdpSocket::bind("127.0.0.1:0").await?;
         let relay_addr = relay.local_addr()?;
-        let (mut d, local) = datagram(relay_addr, Some(relay_addr.ip())).await?;
+        let (mut d, local, _server) =
+            datagram(relay_addr, Some(relay_addr.ip())).await?;
 
         let good = [0u8, 0, 0, 0x01, 1, 2, 3, 4, 0, 53, b'o', b'k'];
         other.send_to(&good, local).await?;
@@ -193,13 +206,13 @@ mod tests {
     async fn relay_check_ignores_scope_and_unspecified_ip() -> anyhow::Result<()> {
         let from = |addr: &str| addr.parse().map(SocksAddr::Ip);
 
-        let (d, _) =
+        let (d, ..) =
             datagram("[fe80::1]:1080".parse()?, Some("fe80::1".parse()?)).await?;
         assert!(d.is_from_relay(&from("[fe80::1%3]:1080")?));
         assert!(!d.is_from_relay(&from("[fe80::1%3]:1081")?));
         assert!(!d.is_from_relay(&from("[fe80::2]:1080")?));
 
-        let (d, _) = datagram("1.2.3.4:1080".parse()?, None).await?;
+        let (d, ..) = datagram("1.2.3.4:1080".parse()?, None).await?;
         assert!(d.is_from_relay(&from("5.6.7.8:1080")?));
         assert!(!d.is_from_relay(&from("1.2.3.4:1081")?));
         Ok(())

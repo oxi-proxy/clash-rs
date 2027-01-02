@@ -3,7 +3,7 @@ use std::{
     io::{Error, ErrorKind},
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
 };
 
@@ -100,7 +100,9 @@ impl tokio::io::AsyncRead for TcpStream {
 
         let n = read_buf.dequeue_to_read_buf(buf);
 
-        self.notify_tcp_socket_ready();
+        if self.handle.recv_blocked.swap(false, Ordering::AcqRel) {
+            self.notify_tcp_socket_ready();
+        }
         trace!("TcpStream::poll_read: (proxy)read {n} bytes from recv buffer");
 
         Poll::Ready(Ok(()))

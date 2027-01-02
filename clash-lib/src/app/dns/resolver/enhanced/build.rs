@@ -180,6 +180,7 @@ impl EnhancedResolver {
         let nameserver_resolver = Arc::new(Self {
             hosts: hosts.clone(),
             proxy_resolver: proxy_resolver.clone(),
+            lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(64))),
             ..Self::with_main(default_resolver.main.clone())
         });
 
@@ -280,6 +281,8 @@ impl EnhancedResolver {
             None
         };
 
+        let reverse_lookup = !matches!(cfg.enhance_mode, DNSMode::FakeIp);
+
         Self {
             stats,
             events,
@@ -340,17 +343,18 @@ impl EnhancedResolver {
             provider_resolver,
             proxy_server_domains: proxy_server_domains_trie,
 
-            reverse_lookup_cache: Some(Arc::new(RwLock::new(
-                lru_time_cache::LruCache::with_expiry_duration_and_capacity(
-                    Duration::from_secs(3), /* should be shorter than TTL so
-                                             * client won't be connecting to a
-                                             * different server after the ip is
-                                             * reverse mapped to hostname and
-                                             * being resolved again */
-                    1024,
-                ),
-            ))),
-            bootstrap: Some(default_resolver),
+            // Only read without fake IPs.
+            reverse_lookup_cache: reverse_lookup.then(|| {
+                Arc::new(RwLock::new(
+                    lru_time_cache::LruCache::with_expiry_duration_and_capacity(
+                        // Shorter than the TTL, or a client may connect to a
+                        // server the name no longer resolves to.
+                        Duration::from_secs(3),
+                        1024,
+                    ),
+                ))
+            }),
+            bootstrap: Some(nameserver_resolver),
         }
     }
 }

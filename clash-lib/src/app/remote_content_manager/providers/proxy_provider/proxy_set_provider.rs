@@ -10,7 +10,7 @@ use crate::{
     },
     config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths, yaml},
     proxy::{
-        AnyOutboundHandler, Plugins, reject,
+        AnyOutboundHandler, Plugins, ProxyList, reject,
         utils::{DialerConnector, OutboundHandlerRegistry},
     },
 };
@@ -40,7 +40,7 @@ type ProxyParser = Box<
 pub struct ProxySetProvider {
     fetcher: Fetcher<ProxyUpdater, ProxyParser>,
     hc: Arc<HealthCheck>,
-    inner: Arc<tokio::sync::RwLock<Vec<AnyOutboundHandler>>>,
+    inner: Arc<tokio::sync::RwLock<ProxyList>>,
 }
 
 impl ProxySetProvider {
@@ -70,7 +70,7 @@ impl ProxySetProvider {
             });
         }
 
-        let inner = Arc::new(tokio::sync::RwLock::new(Vec::new()));
+        let inner = Arc::new(tokio::sync::RwLock::new(ProxyList::from([])));
 
         let inner_clone = inner.clone();
 
@@ -99,7 +99,7 @@ impl ProxySetProvider {
                     // Both lists change together, even if this is cancelled.
                     let mut proxies = inner.write().await;
                     hc.update(input.clone()).await;
-                    *proxies = input;
+                    *proxies = input.into();
                     drop(proxies);
                     if hc.should_check_now() {
                         tokio::spawn(async move {
@@ -234,7 +234,7 @@ impl Provider for ProxySetProvider {
 
 #[async_trait]
 impl ProxyProvider for ProxySetProvider {
-    async fn proxies(&self) -> Vec<AnyOutboundHandler> {
+    async fn proxies(&self) -> ProxyList {
         self.inner.read().await.clone()
     }
 

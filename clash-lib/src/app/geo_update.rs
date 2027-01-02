@@ -222,16 +222,15 @@ impl GeoDatabases {
     }
 
     pub fn sites(&self) -> Option<GeoDataLookup> {
-        self.live
-            .read()
-            .ignore_poison()
-            .sites
-            .as_ref()
-            .map(|_| Arc::new(LiveSites(self.live.clone())) as GeoDataLookup)
+        let source = self.sources.iter().find(|s| s.kind == Database::GeoSite)?;
+        Some(Arc::new(LiveSites {
+            live: self.live.clone(),
+            path: source.path.clone(),
+        }))
     }
 
-    /// Frees the decoded GeoSite database and keeps the compiled groups. Only
-    /// call this when no more groups will be compiled.
+    /// Frees the decoded GeoSite database and keeps the compiled groups. Each
+    /// further group then reads the file again.
     pub fn release_sites(&self) {
         self.live.write().ignore_poison().sites = None;
     }
@@ -371,26 +370,36 @@ impl MmdbLookupTrait for LiveMmdb {
     }
 }
 
-struct LiveSites(Shared);
+struct LiveSites {
+    live: Shared,
+    path: PathBuf,
+}
 
 impl GeoDataLookupTrait for LiveSites {
     fn matcher(&self, code: &str) -> crate::Result<Box<dyn DomainGroupMatcher>> {
-        let mut snapshot = self.0.write().ignore_poison();
+        let released = {
+            let snapshot = self.live.read().ignore_poison();
+            snapshot.sites.is_none() && !snapshot.groups.contains_key(code)
+        };
+        // Without the lock, so that rules keep matching.
+        let compile = || GeoData::open_verified(&self.path)?.compile(code);
+        let compiled = released.then(compile).transpose()?;
+        let mut snapshot = self.live.write().ignore_poison();
         let key = if let Some((key, _)) = snapshot.groups.get_key_value(code) {
             key.clone()
         } else {
-            let group = snapshot
-                .sites
-                .as_ref()
-                .ok_or(crate::Error::GeoSiteReleased)?
-                .compile(code)?;
+            let group = match (compiled, &snapshot.sites) {
+                (Some(group), _) => group,
+                (None, Some(sites)) => sites.compile(code)?,
+                (None, None) => compile()?,
+            };
             let key: Arc<str> = code.into();
             snapshot.groups.retain(|key, _| Arc::strong_count(key) > 1);
             snapshot.groups.insert(key.clone(), group);
             key
         };
         Ok(Box::new(LiveGroup {
-            live: self.0.clone(),
+            live: self.live.clone(),
             key,
         }))
     }
@@ -485,6 +494,8 @@ fn persist_batch(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
 
     #[tokio::test]
@@ -536,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn released_sites_keep_compiled_groups() {
+    fn released_sites_keep_compiled_groups() -> anyhow::Result<()> {
         // GeoSiteList { GeoSite { "TEST", [Domain { Full, "a.test" }] } }
         let domain = b"\x08\x03\x12\x06a.test";
         let mut site = b"\x0a\x04TEST\x12".to_vec();
@@ -545,19 +556,48 @@ mod tests {
         let mut list = vec![0x0a, site.len() as u8];
         list.extend(site);
 
+        let file = NamedTempFile::new()?;
+        fs::write(file.path(), &list)?;
+
         let databases = GeoDatabases {
-            sources: vec![],
+            sources: vec![Source {
+                kind: Database::GeoSite,
+                path: file.path().to_owned(),
+                urls: vec![],
+            }],
             live: Arc::new(RwLock::new(Snapshot {
-                sites: Some(GeoData::decode(&list).unwrap()),
+                sites: Some(GeoData::decode(&list)?),
                 ..Default::default()
             })),
         };
-        let lookup = databases.sites().unwrap();
-        let group = lookup.matcher("test").unwrap();
+        let lookup = databases.sites().context("no lookup")?;
+        let group = lookup.matcher("test")?;
         databases.release_sites();
         assert!(group.apply("a.test"));
         assert!(!group.apply("b.test"));
         assert!(lookup.matcher("other").is_err());
+
+        // A rule preview can ask for a group that no rule uses.
+        databases.live.write().ignore_poison().groups.clear();
+        assert!(lookup.matcher("test")?.apply("a.test"));
+        assert!(databases.live.read().ignore_poison().sites.is_none());
+
+        // Groups looked up at the same time share one entry.
+        databases.live.write().ignore_poison().groups.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (tx, lookup) = (tx.clone(), &lookup);
+                scope.spawn(move || tx.send(lookup.matcher("test")));
+            }
+        });
+        drop(tx);
+        let groups = rx.into_iter().collect::<crate::Result<Vec<_>>>()?;
+        assert_eq!(groups.len(), 8);
+        let live = databases.live.read().ignore_poison();
+        let (key, _) = live.groups.get_key_value("test").context("no group")?;
+        assert_eq!(Arc::strong_count(key), 9);
+        Ok(())
     }
 
     #[test]

@@ -15,5 +15,7 @@ pub(crate) use dispatcher_impl::{
 pub use statistics_manager::ClosedFlowInfo;
 #[cfg(all(test, feature = "mcp"))]
 pub use statistics_manager::FailureClass;
+#[cfg(test)]
+pub use statistics_manager::TrackerInfo;
 pub use statistics_manager::{Manager as StatisticsManager, UserTraffic};
 pub use tracker::Tracker;

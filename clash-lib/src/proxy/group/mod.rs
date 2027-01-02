@@ -5,14 +5,19 @@ use crate::{
     },
     proxy::{
         AnyOutboundHandler, ConnectedDatagram, ConnectedStream, ConnectorType,
-        DialWithConnector, OutboundHandler, OutboundType, ProxyError,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        DialWithConnector, OutboundHandler, OutboundType, ProxyError, ProxyList,
+        utils::RemoteConnector,
     },
     session::{ProxyName, Session},
 };
 use async_trait::async_trait;
 use serde::Serialize;
-use std::{future::Future, io};
+use std::{
+    collections::HashSet,
+    future::Future,
+    io,
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 use tracing::debug;
 
 pub mod fallback;
@@ -29,12 +34,57 @@ pub struct Group {
     pub icon: Option<String>,
     pub test_url: Option<String>,
     pub providers: Vec<ArcProxyProvider>,
+    pub members: Mutex<Members>,
+}
+
+/// Which proxies of the providers belong to the group. Holds no proxy, so that
+/// those a provider drops can go.
+#[derive(Default)]
+pub struct Members {
+    /// The lists that `kept` was made of.
+    lists: Vec<Weak<[AnyOutboundHandler]>>,
+    /// List and index of the first proxy of each name.
+    kept: Vec<(usize, usize)>,
 }
 
 impl Group {
     /// The proxies of all its providers. `touch` marks the providers as used.
-    async fn proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
+    async fn proxies(&self, touch: bool) -> ProxyList {
+        let mut lists = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            if touch {
+                provider.touch().await;
+            }
+            lists.push(provider.proxies().await);
+        }
+        let mut members =
+            self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        // A `Weak` keeps its address taken, so equal pointers are the same
+        // list.
+        let seen = members.lists.iter().map(Weak::as_ptr);
+        if !lists.iter().map(Arc::as_ptr).eq(seen) {
+            let mut names = HashSet::new();
+            members.kept = lists
+                .iter()
+                .enumerate()
+                .flat_map(|(list, proxies)| {
+                    proxies.iter().enumerate().map(move |(i, p)| (list, i, p))
+                })
+                .filter(|(.., proxy)| names.insert(proxy.name()))
+                .map(|(list, index, _)| (list, index))
+                .collect();
+            members.lists = lists.iter().map(Arc::downgrade).collect();
+        }
+        if let [list] = &lists[..]
+            && list.len() == members.kept.len()
+        {
+            return list.clone();
+        }
+        members
+            .kept
+            .iter()
+            .map(|&(list, index)| lists[list][index].clone())
+            .collect()
     }
 }
 
@@ -207,7 +257,7 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
 
     /// Returns all proxies in the group, which are usually stored in a list of
     /// ProxyProviders.
-    async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
+    async fn get_proxies(&self) -> ProxyList {
         self.group().proxies(false).await
     }
 
@@ -239,4 +289,59 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// Switches to the node with the lowest delay after a manual test, ignoring
     /// the tolerance. Only url-test groups do anything here.
     fn force_fastest(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::Group;
+    use crate::{
+        app::remote_content_manager::{
+            ProxyHealth,
+            healthcheck::HealthCheck,
+            providers::proxy_provider::{ArcProxyProvider, PlainProvider},
+        },
+        proxy::{
+            AnyOutboundHandler,
+            utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
+        },
+    };
+
+    #[tokio::test]
+    async fn first_proxy_of_each_name_wins_in_order() -> anyhow::Result<()> {
+        let proxy = |name: &str| -> AnyOutboundHandler {
+            Arc::new(NoopOutboundHandler { name: name.into() })
+        };
+        let provider = |name: &str, proxies| {
+            let hc = HealthCheck::new(
+                vec![],
+                "http://example.com".into(),
+                0,
+                false,
+                ProxyHealth::for_test(Arc::new(NoopResolver)),
+            );
+            Ok::<_, crate::Error>(Arc::new(PlainProvider::new(
+                name.into(),
+                proxies,
+                hc,
+            )?) as ArcProxyProvider)
+        };
+        let a = proxy("a");
+        let providers = vec![
+            provider("p1", vec![a.clone(), proxy("b"), proxy("a")])?,
+            provider("p2", vec![proxy("b"), proxy("c")])?,
+        ];
+        let group = Group {
+            providers,
+            ..Default::default()
+        };
+        let proxies = group.proxies(false).await;
+        let names: Vec<_> = proxies.iter().map(|p| p.name().to_owned()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert!(Arc::ptr_eq(&proxies[0], &a));
+        // The second call uses what the first found out.
+        assert!(Arc::ptr_eq(&group.proxies(false).await[0], &a));
+        Ok(())
+    }
 }

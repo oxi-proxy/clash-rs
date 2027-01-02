@@ -172,7 +172,9 @@ mod tests {
         let proxies = [member("primary"), member("backup")];
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_touch().returning(|| ());
-        provider.expect_proxies().return_const(proxies.to_vec());
+        provider
+            .expect_proxies()
+            .return_const(crate::proxy::ProxyList::from(proxies.clone()));
         let group = Handler::new(
             Group {
                 name: "fallback".into(),

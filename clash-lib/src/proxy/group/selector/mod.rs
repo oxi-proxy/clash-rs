@@ -158,7 +158,7 @@ mod tests {
             proxy1.expect_identity().return_const("provider1".into());
             let mut proxy2 = MockDummyOutboundHandler::new();
             proxy2.expect_identity().return_const("provider2".into());
-            vec![Arc::new(proxy1), Arc::new(proxy2)]
+            [Arc::new(proxy1) as _, Arc::new(proxy2) as _].into()
         });
 
         let handler = super::Handler::new(
@@ -252,7 +252,7 @@ mod tests {
             let mut provider = MockDummyProxyProvider::new();
             provider.expect_proxies().returning(move || {
                 if !loaded.load(Ordering::Relaxed) {
-                    return vec![];
+                    return [].into();
                 }
                 names
                     .iter()
@@ -291,7 +291,7 @@ mod tests {
         mock_provider
             .expect_name()
             .return_const("provider1".to_owned());
-        mock_provider.expect_proxies().returning(Vec::new);
+        mock_provider.expect_proxies().returning(|| [].into());
 
         let handler = super::Handler::new(
             Group {

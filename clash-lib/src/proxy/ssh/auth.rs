@@ -71,13 +71,20 @@ pub async fn authenticate(
     if let Some(password) = opts.password.clone() {
         config_auth.push(Box::new(PasswordAuth { password }) as Box<dyn Auth>);
     }
-    match load_private_key(opts) {
-        Ok(private_key) => {
-            config_auth
-                .push(Box::new(PublicKeyAuth { private_key }) as Box<dyn Auth>);
-        }
-        Err(e) => {
-            tracing::warn!("load private key failed: {:?}", e);
+    if let Some(key) = opts.private_key.clone() {
+        let passphrase = opts.private_key_passphrase.clone();
+        // Decrypting a key is slow on purpose.
+        let loaded = tokio::task::spawn_blocking(move || {
+            load_private_key(key, passphrase.as_deref())
+        });
+        match loaded.await.map_err(io::Error::other).flatten() {
+            Ok(private_key) => {
+                config_auth
+                    .push(Box::new(PublicKeyAuth { private_key }) as Box<dyn Auth>);
+            }
+            Err(e) => {
+                tracing::warn!("load private key failed: {:?}", e);
+            }
         }
     }
 
@@ -226,13 +233,16 @@ impl Auth for PublicKeyAuth {
         client: &mut Handle<Client>,
         username: &str,
     ) -> core::result::Result<AuthResult, russh::Error> {
+        // This waits for an extension that not all servers send.
+        let hash = if self.private_key.algorithm().is_rsa() {
+            client.best_supported_rsa_hash().await?.flatten()
+        } else {
+            None
+        };
         client
             .authenticate_publickey(
                 username,
-                PrivateKeyWithHashAlg::new(
-                    Arc::new(self.private_key.clone()),
-                    client.best_supported_rsa_hash().await?.flatten(),
-                ),
+                PrivateKeyWithHashAlg::new(Arc::new(self.private_key.clone()), hash),
             )
             .await
     }
@@ -242,15 +252,10 @@ fn home_not_found() -> ProxyError {
     ProxyError::InvalidConfig("home directory not found".into())
 }
 
-fn load_private_key(opts: &HandlerOptions) -> io::Result<PrivateKey> {
-    let key_path_or_content = match opts.private_key.clone() {
-        Some(key_path) => key_path,
-        None => {
-            return Err(
-                ProxyError::InvalidConfig("private key not found".into()).into()
-            );
-        }
-    };
+fn load_private_key(
+    key_path_or_content: String,
+    passphrase: Option<&str>,
+) -> io::Result<PrivateKey> {
     if key_path_or_content.contains("PRIVATE KEY") {
         // raw content
         PrivateKey::from_openssh(&key_path_or_content).map_err(io::Error::other)
@@ -266,8 +271,7 @@ fn load_private_key(opts: &HandlerOptions) -> io::Result<PrivateKey> {
         } else {
             key_path_or_content
         };
-        load_secret_key(key_path, opts.private_key_passphrase.as_deref())
-            .map_err(io::Error::other)
+        load_secret_key(key_path, passphrase).map_err(io::Error::other)
     }
 }
 

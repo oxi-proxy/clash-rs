@@ -1,5 +1,5 @@
-use crate::common::errors::ProxyError;
-use shadowsocks::crypto::CipherKind;
+use crate::{common::errors::ProxyError, session::SocksAddr};
+use shadowsocks::{crypto::CipherKind, relay::Address};
 
 pub mod inbound;
 pub mod outbound;
@@ -19,6 +19,15 @@ pub(crate) fn map_cipher(cipher: &str) -> std::io::Result<CipherKind> {
 
         "rc4-md5" => Ok(CipherKind::SS_RC4_MD5),
         _ => Err(ProxyError::Unsupported(format!("cipher {cipher}")).into()),
+    }
+}
+
+fn to_address(addr: &SocksAddr) -> Address {
+    match addr {
+        SocksAddr::Ip(addr) => Address::SocketAddress(*addr),
+        SocksAddr::Domain(host, port) => {
+            Address::DomainNameAddress(host.clone(), *port)
+        }
     }
 }
 

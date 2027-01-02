@@ -420,6 +420,8 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     }
 }
 pub type AnyOutboundHandler = Arc<dyn OutboundHandler>;
+/// Shared, as every connection through a group looks at all its members.
+pub type ProxyList = Arc<[AnyOutboundHandler]>;
 
 #[async_trait]
 pub trait DialWithConnector {

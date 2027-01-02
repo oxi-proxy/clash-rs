@@ -95,6 +95,15 @@ async fn batches_retry_backpressure_and_flush_before_stack_error() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_that_is_down_does_not_end_forwarding() {
+    for code in [libc::EIO, libc::ENETDOWN, libc::ENOBUFS] {
+        assert!(is_transient(&io::Error::from_raw_os_error(code)));
+    }
+    assert!(!is_transient(&io::Error::from_raw_os_error(libc::EBADF)));
+}
+
 #[tokio::test]
 async fn persistent_write_failure_ends_forwarding() {
     let mut device = MemoryTun::new(mpsc::unbounded_channel().1);

@@ -53,18 +53,14 @@ pub(super) struct PaddingScheme {
     packets: HashMap<u32, Vec<Rule>>,
 }
 
-impl Default for PaddingScheme {
-    fn default() -> Self {
-        Self::parse(DEFAULT_SCHEME.as_bytes()).unwrap_or_else(|| Self {
-            md5: md5_str(DEFAULT_SCHEME.as_bytes()),
-            stop: 0,
-            packets: HashMap::new(),
-        })
-    }
-}
-
-static DEFAULT_PADDING_SCHEME: LazyLock<Arc<PaddingScheme>> =
-    LazyLock::new(|| Arc::new(PaddingScheme::default()));
+static DEFAULT_PADDING_SCHEME: LazyLock<Arc<PaddingScheme>> = LazyLock::new(|| {
+    let scheme = PaddingScheme::parse(DEFAULT_SCHEME.as_bytes());
+    Arc::new(scheme.unwrap_or_else(|| PaddingScheme {
+        md5: md5_str(DEFAULT_SCHEME.as_bytes()),
+        stop: 0,
+        packets: HashMap::new(),
+    }))
+});
 
 impl PaddingScheme {
     /// Shared default scheme so large AnyTLS proxy lists avoid parsing
@@ -128,7 +124,7 @@ mod tests {
 
     #[test]
     fn default_scheme_follows_the_spec() {
-        let scheme = PaddingScheme::default();
+        let scheme = PaddingScheme::shared_default();
         assert_eq!(scheme.stop, 8);
         assert_eq!(scheme.auth_padding(), 30);
         assert!(matches!(scheme.chunks(1)[..], [Chunk::Size(100..=399)]));

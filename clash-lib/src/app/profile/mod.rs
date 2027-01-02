@@ -139,7 +139,10 @@ impl ThreadSafeCacheFile {
             let _flushing = flushing;
             // What this profile doesn't keep may have changed since it was
             // read.
-            if let Ok(s) = std::fs::read_to_string(&path)
+            let keeps_all =
+                persist.selected && persist.fake_ip && persist.smart_stats;
+            if !keeps_all
+                && let Ok(s) = std::fs::read_to_string(&path)
                 && let Ok(saved) = serde_yaml::from_str::<Db>(&s)
             {
                 if !persist.selected {
@@ -322,8 +325,11 @@ impl CacheFile {
         group_name: &str,
         stats: crate::proxy::group::smart::state::SmartStateData,
     ) {
-        self.dirty = true;
-        self.db.smart_stats.insert(group_name.to_string(), stats);
+        // An idle group saves the same statistics again and again.
+        if self.db.smart_stats.get(group_name) != Some(&stats) {
+            self.dirty = true;
+            self.db.smart_stats.insert(group_name.to_string(), stats);
+        }
     }
 
     pub fn get_smart_stats(

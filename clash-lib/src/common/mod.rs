@@ -2,7 +2,7 @@ pub mod auth;
 pub mod crypto;
 pub mod defer;
 pub mod domain_name;
-pub mod domain_trie;
+pub mod domain_suffix_map;
 pub mod errors;
 pub mod http;
 pub mod io;

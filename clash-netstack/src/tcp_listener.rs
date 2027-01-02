@@ -8,13 +8,22 @@ use crate::{
     tcp_close_state::TcpCloseState,
     tcp_stream::TcpStream,
 };
+use bytes::{Buf, BytesMut};
 use futures::task::AtomicWaker;
 use smoltcp::{
     iface::Interface,
     socket::tcp,
     wire::{IpProtocol, TcpPacket},
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    net::SocketAddr,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 // Each local TCP flow has two smoltcp buffers and two application rings.
@@ -31,28 +40,33 @@ const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// outbound channel, so smoltcp timers keep running.
 const TX_FULL_MAINTENANCE: Duration = Duration::from_millis(250);
 
-/// Time-to-live for SYN tracker entries. Duplicates within this window are
-/// suppressed to prevent the same SYN from creating multiple smoltcp sockets.
-const SYN_TRACK_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-/// Maximum tracked half-open SYN entries. Bounds memory under a SYN flood
-/// (~100 bytes/entry → ~1 MiB at 10 000).
-const SYN_TRACK_MAX: usize = 10_000;
+/// How long a client may take to answer our SYN-ACK.
+const HANDSHAKE_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(30);
+/// How long the peer of an established connection may stay silent.
+const ESTABLISHED_TIMEOUT: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(if cfg!(target_os = "linux") {
+        7200
+    } else {
+        60
+    });
+/// Maximum half-open connections. Bounds memory under a SYN flood: each has
+/// its buffers already.
+const SYN_TRACK_MAX: usize = 1024;
 
-/// A smoltcp TCP socket configured for a netstack connection (not yet
-/// listening).
 fn closed(what: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, what)
 }
 
+/// A smoltcp TCP socket configured for a netstack connection (not yet
+/// listening).
 fn new_tcp_socket(buffer_size: usize) -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0u8; buffer_size]),
         tcp::SocketBuffer::new(vec![0u8; buffer_size]),
     );
     socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(28)));
-    socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
-        if cfg!(target_os = "linux") { 7200 } else { 60 },
-    )));
+    socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
     socket.set_ack_delay(Some(Duration::from_millis(10).into()));
     socket.set_nagle_enabled(false);
     socket.set_congestion_control(tcp::CongestionControl::Cubic);
@@ -72,6 +86,12 @@ pub(crate) struct TcpStreamHandle {
     pub(crate) send_buffer: LockFreeRingBuffer,
     pub(crate) send_waker: AtomicWaker,
 
+    /// The stack holds received data that did not fit `recv_buffer`.
+    pub(crate) recv_blocked: AtomicBool,
+
+    /// The client answered our SYN-ACK.
+    connected: AtomicBool,
+
     /// Read/write half-close and teardown flags shared with `TcpStream`.
     pub(crate) close: TcpCloseState,
 
@@ -90,8 +110,29 @@ impl TcpStreamHandle {
             recv_waker: AtomicWaker::new(),
             send_buffer: LockFreeRingBuffer::new(buffer_size),
             send_waker: AtomicWaker::new(),
+            recv_blocked: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             close: TcpCloseState::new(),
         }
+    }
+}
+
+/// Moves what the app wrote into the smoltcp socket, as far as it fits.
+fn fill_send_queue(socket: &mut tcp::Socket<'_>, control: &TcpStreamHandle) {
+    let buf = &control.send_buffer;
+    let mut notify = false;
+    while socket.can_send() && !buf.is_empty() {
+        if let Ok(n) = socket.send(|buffer| {
+            let n = buf.dequeue_slice(buffer);
+            (n, n)
+        }) {
+            trace!("Sent {n} bytes to TCP socket");
+            let _ = n;
+        }
+        notify = true;
+    }
+    if notify {
+        control.send_waker.wake();
     }
 }
 
@@ -198,20 +239,21 @@ impl TcpListener {
         buffer_size: usize,
     ) -> std::io::Result<()> {
         let mut packet_buf = Vec::with_capacity(32);
-        let mut syn_tracker: HashMap<(SocketAddr, SocketAddr), std::time::Instant> =
-            HashMap::new();
-        let mut last_prune_time = std::time::Instant::now();
+        // Connections whose client has not answered the SYN-ACK yet. A repeated
+        // SYN must not create a second socket.
+        let mut syn_tracker: HashMap<
+            (SocketAddr, SocketAddr),
+            Weak<TcpStreamHandle>,
+        > = HashMap::new();
+        let is_half_open = |handle: &Weak<TcpStreamHandle>| {
+            handle.upgrade().is_some_and(|x| {
+                !x.connected.load(Ordering::Acquire) && !x.close.is_socket_gone()
+            })
+        };
 
         while let n = inbound.recv_many(&mut packet_buf, 32).await
             && n > 0
         {
-            let now = std::time::Instant::now();
-            if now.duration_since(last_prune_time) > SYN_TRACK_TTL {
-                syn_tracker
-                    .retain(|_, time| now.duration_since(*time) < SYN_TRACK_TTL);
-                last_prune_time = now;
-            }
-
             trace!("Received {n} packets from inbound channel");
             let mut injected = false;
             for frame in packet_buf.drain(..) {
@@ -240,10 +282,7 @@ impl TcpListener {
                 let packet = match TcpPacket::new_checked(payload) {
                     Ok(p) => p,
                     Err(err) => {
-                        error!(
-                            "invalid TCP err: {err}, src_ip: {src_ip}, dst_ip: \
-                             {dst_ip}, payload: {payload:?}"
-                        );
+                        warn!("invalid TCP packet from {src_ip} to {dst_ip}: {err}");
                         continue;
                     }
                 };
@@ -256,12 +295,7 @@ impl TcpListener {
                 if packet.syn() && !packet.ack() {
                     let conn_tuple = (src_addr, dst_addr);
 
-                    if let Some(time) = syn_tracker.get_mut(&conn_tuple)
-                        && now.duration_since(*time) < SYN_TRACK_TTL
-                    {
-                        // Refresh timestamp so the entry doesn't expire
-                        // while the connection is still retransmitting SYNs.
-                        *time = now;
+                    if syn_tracker.get(&conn_tuple).is_some_and(is_half_open) {
                         device_injector.send(frame).map_err(|e| {
                             error!("Failed to inject retransmitted SYN packet: {e}");
                             closed("Failed to inject retransmitted SYN packet")
@@ -271,7 +305,11 @@ impl TcpListener {
                     }
 
                     if syn_tracker.len() >= SYN_TRACK_MAX {
-                        continue;
+                        syn_tracker.retain(|_, handle| is_half_open(handle));
+                        if syn_tracker.len() >= SYN_TRACK_MAX {
+                            trace!("too many half-open connections, dropping SYN");
+                            continue;
+                        }
                     }
 
                     let mut socket = new_tcp_socket(buffer_size);
@@ -280,10 +318,6 @@ impl TcpListener {
                         continue;
                     }
 
-                    // Track after listen() succeeds so a failed listen
-                    // doesn't block future SYNs for the same tuple.
-                    syn_tracker.insert(conn_tuple, now);
-
                     trace!("created TCP connection for {src_addr} <-> {dst_addr}");
 
                     let handle = Arc::new(TcpStreamHandle::new(
@@ -291,6 +325,7 @@ impl TcpListener {
                         dst_addr,
                         buffer_size,
                     ));
+                    syn_tracker.insert(conn_tuple, Arc::downgrade(&handle));
 
                     tcp_stream_emitter
                         .send(TcpStream {
@@ -308,10 +343,11 @@ impl TcpListener {
                         error!("Failed to register TCP socket: {e}");
                         closed("Failed to register TCP socket")
                     })?;
-                } else {
-                    // Non-SYN packet: the connection has progressed past the
-                    // handshake, so remove the tracker entry to free the slot.
-                    syn_tracker.remove(&(src_addr, dst_addr));
+                } else if let Entry::Occupied(entry) =
+                    syn_tracker.entry((src_addr, dst_addr))
+                    && !is_half_open(entry.get())
+                {
+                    entry.remove();
                 }
 
                 device_injector.send(frame).map_err(|e| {
@@ -347,12 +383,13 @@ impl TcpListener {
         // the app-side ring was full. smoltcp drops its RX buffer when the
         // TimeWait timer expires (or on reset), so a slow reader would
         // otherwise lose the tail of the stream.
-        let mut rx_tails: HashMap<smoltcp::iface::SocketHandle, Vec<u8>> =
+        let mut rx_tails: HashMap<smoltcp::iface::SocketHandle, BytesMut> =
             HashMap::new();
-        // When each socket was added. A new socket sits in Listen until its
-        // SYN is processed, which can be delayed by TX backpressure; smoltcp
-        // reports Listen as inactive, so without this it would be reaped
-        // (and the app's TcpStream closed) before the handshake starts.
+        // When each socket in the handshake was added. A new socket sits in
+        // Listen until its SYN is processed, which can be delayed by TX
+        // backpressure; smoltcp reports Listen as inactive, so without
+        // this it would be reaped (and the app's TcpStream closed)
+        // before the handshake starts.
         let mut added_at: HashMap<smoltcp::iface::SocketHandle, std::time::Instant> =
             HashMap::new();
         // Sockets reset because they accepted a SYN no stream expects, or got
@@ -424,6 +461,13 @@ impl TcpListener {
                 // earlier one would keep the `tx_waiter` branch firing on a
                 // channel that has room, spinning just the same.
                 device.reset_tx_full();
+                // Data written before this poll leaves with it.
+                for (handle, control) in &socket_maps {
+                    fill_send_queue(
+                        sockets.get_mut::<tcp::Socket>(*handle),
+                        control,
+                    );
+                }
                 iface.poll(now, device, &mut sockets);
 
                 // smoltcp binds a listener to the local endpoint only and
@@ -551,7 +595,7 @@ impl TcpListener {
                     if let Some(tail) = rx_tails.get_mut(socket_handle) {
                         let n = buf.enqueue_slice(tail);
                         if n > 0 {
-                            tail.drain(..n);
+                            tail.advance(n);
                             notify_read = true;
                         }
                         if tail.is_empty() {
@@ -574,22 +618,16 @@ impl TcpListener {
                         socket_control.recv_waker.wake();
                     }
 
-                    let buf = &socket_control.send_buffer;
-                    let mut notify_write = false;
-                    while socket.can_send() && !buf.is_empty() {
-                        if let Ok(n) = socket.send(|buffer| {
-                            let n = buf.dequeue_slice(buffer);
-                            (n, n)
-                        }) {
-                            trace!("Sent {n} bytes to TCP socket");
-                            let _ = n;
-                        }
-                        notify_write = true;
+                    // A read makes room and then takes the flag. If it ran
+                    // before the swap, its room is visible here.
+                    if (socket.can_recv() || rx_tails.contains_key(socket_handle))
+                        && !socket_control.close.is_app_dropped()
+                    {
+                        socket_control.recv_blocked.swap(true, Ordering::AcqRel);
+                        force_poll |= !buf.is_full();
                     }
 
-                    if notify_write {
-                        socket_control.send_waker.wake();
-                    }
+                    fill_send_queue(socket, socket_control);
 
                     // Only signal EOF/close after the socket has moved past
                     // the handshake states (Listen, SynSent, SynReceived).
@@ -642,7 +680,7 @@ impl TcpListener {
                     }
 
                     if socket_control.close.is_shutdown_requested()
-                        && buf.is_empty()
+                        && socket_control.send_buffer.is_empty()
                         && socket.may_send()
                     {
                         trace!("Closing TCP socket send half after buffer drained");
@@ -691,16 +729,7 @@ impl TcpListener {
                         // remove the socket immediately — doing so discards all
                         // data still queued in smoltcp's TX ring
                         // and causes the "last ~512 KB missing" stall.
-                        let buf = &socket_control.send_buffer;
-                        while socket.can_send() && !buf.is_empty() {
-                            if let Ok(n) = socket.send(|buffer| {
-                                let n = buf.dequeue_slice(buffer);
-                                (n, n)
-                            }) {
-                                trace!("Flushing {n} bytes to closing TCP socket");
-                                let _ = n;
-                            }
-                        }
+                        fill_send_queue(socket, socket_control);
                         // Once all app data is enqueued, issue the FIN.
                         // Calling close() on an already-closing socket is a
                         // no-op in smoltcp, so this is safe to repeat each
@@ -709,7 +738,7 @@ impl TcpListener {
                         // close() there drops the listener at once. Nor before
                         // the client's ACK: smoltcp would take it for the ACK
                         // of a FIN that it then never sends.)
-                        if buf.is_empty()
+                        if socket_control.send_buffer.is_empty()
                             && !awaiting_syn
                             && socket.state() != tcp::State::SynReceived
                         {
@@ -727,8 +756,13 @@ impl TcpListener {
                     // gone and nobody will read them.
                     let unread = rx_tails.contains_key(handle)
                         && !socket_control.close.is_app_dropped();
-                    if socket.state() != tcp::State::Listen {
-                        added_at.remove(handle);
+                    if !matches!(
+                        socket.state(),
+                        tcp::State::Listen | tcp::State::SynReceived
+                    ) && added_at.remove(handle).is_some()
+                    {
+                        socket.set_timeout(Some(ESTABLISHED_TIMEOUT));
+                        socket_control.connected.store(true, Ordering::Release);
                     }
                     if socket.is_active() || unread || awaiting_syn {
                         true
@@ -784,7 +818,11 @@ impl TcpListener {
                 };
                 // A socket still waiting in Listen has no smoltcp timer, so
                 // wake up when its grace period ends to reap it.
-                if let Some(oldest) = added_at.values().min() {
+                let listening = added_at.iter().filter(|(handle, _)| {
+                    sockets.get::<tcp::Socket>(**handle).state()
+                        == tcp::State::Listen
+                });
+                if let Some(oldest) = listening.map(|(_, added)| added).min() {
                     let left = LISTEN_GRACE.saturating_sub(oldest.elapsed())
                         + Duration::from_millis(1);
                     next_poll = next_poll.map(|d| d.min(left));

@@ -11,7 +11,10 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt, stream::SplitSink};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::{
+    sync::broadcast::{Receiver, error::RecvError},
+    time::MissedTickBehavior,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -115,6 +118,9 @@ where
         // `interval` panics on a zero period.
         let mut ticker =
             tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+        // A client that stalled wants the current state, not one per tick
+        // missed.
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
             let body = match serde_json::to_string(&next().await) {
