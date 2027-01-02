@@ -64,13 +64,13 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        this.send.poll_send(Pin::new(this.framed.get_mut()), cx)
+        this.send.poll_ready(Pin::new(this.framed.get_mut()), cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
         // Refuse before encoding, so a dropped packet can't hide a broken sink.
-        this.send.check_idle()?;
+        this.send.check_ready()?;
         let mut frame = BytesMut::new();
         this.framed.decoder_mut().encode(item, &mut frame)?;
         if frame.is_empty() {

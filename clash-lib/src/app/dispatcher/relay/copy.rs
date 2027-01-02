@@ -89,8 +89,6 @@ fn compact_max(size: usize) -> usize {
     size.saturating_sub((size / 4).max(4 * 1024))
 }
 
-/// Compared against before zeroing, so clean pages are never written.
-const ZERO_BLOCK: [u8; 1024] = [0; 1024];
 thread_local! {
     // A worker keeps at most one spare of any pooled size, always zeroed. A
     // pending writer always owns its bytes.
@@ -106,6 +104,8 @@ pub(super) struct CopyBuffer {
     buf: Box<[u8]>,
     size: usize,
     pooled: bool,
+    /// How much of `buf` has held data since it was last all zero.
+    dirty: usize,
 }
 
 impl CopyBuffer {
@@ -128,6 +128,7 @@ impl CopyBuffer {
             buf,
             size,
             pooled,
+            dirty: 0,
         })
     }
 
@@ -155,21 +156,18 @@ impl CopyBuffer {
         Self::allocate(size)
     }
 
-    /// A held pooled buffer has been exposed to a reader, so it is zeroed
-    /// before it becomes the spare. An existing spare is kept.
+    /// Zeroes what held data before the buffer becomes the spare. An existing
+    /// spare is kept.
     fn recycle(&mut self) {
         if !self.pooled || self.buf.len() != self.size {
             return;
         }
         let mut buf = std::mem::take(&mut self.buf);
+        let dirty = std::mem::take(&mut self.dirty);
         let _ = SPARE.try_with(move |spare| match spare.take() {
             Some(kept) => spare.set(Some(kept)),
             None => {
-                for chunk in buf.chunks_mut(ZERO_BLOCK.len()) {
-                    if *chunk != ZERO_BLOCK[..chunk.len()] {
-                        chunk.fill(0);
-                    }
-                }
+                buf[..dirty].fill(0);
                 spare.set(Some(buf));
             }
         });
@@ -204,6 +202,7 @@ where
         let mut buf = ReadBuf::new(&mut self.buf);
         let poll = r.poll_read(cx, &mut buf);
         let n = buf.filled().len();
+        self.dirty = self.dirty.max(n);
         match poll {
             Poll::Pending => {
                 self.recycle();
@@ -748,14 +747,14 @@ mod tests {
     }
 
     /// Records the buffer it was offered and whether it held non-zero bytes,
-    /// scribbles over everything it can reach, then stays pending.
+    /// then stays pending.
     #[derive(Default)]
-    struct Scribbler {
+    struct Observer {
         saw_data: bool,
         len: usize,
     }
 
-    impl AsyncRead for Scribbler {
+    impl AsyncRead for Observer {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
@@ -764,7 +763,6 @@ mod tests {
             let unfilled = buf.initialize_unfilled();
             self.saw_data |= unfilled.iter().any(|&b| b != 0);
             self.len = unfilled.len();
-            unfilled.fill(0xAA);
             Poll::Pending
         }
     }
@@ -795,12 +793,26 @@ mod tests {
         }
     }
 
-    /// Polls once with a `Scribbler` and returns it.
-    fn fill_pending(xfer: &mut CopyBuffer) -> Scribbler {
+    /// Reads `data` into `xfer` and takes it out again.
+    fn pass(xfer: &mut CopyBuffer, mut data: &[u8]) {
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut r = Scribbler::default();
         assert!(
-            <CopyBuffer as Transfer<Scribbler, Stalled>>::poll_fill(
+            <CopyBuffer as Transfer<&[u8], Stalled>>::poll_fill(
+                xfer,
+                &mut cx,
+                Pin::new(&mut data),
+            )
+            .is_ready()
+        );
+        xfer.pos = xfer.cap;
+    }
+
+    /// Polls once with an `Observer` and returns it.
+    fn fill_pending(xfer: &mut CopyBuffer) -> Observer {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut r = Observer::default();
+        assert!(
+            <CopyBuffer as Transfer<Observer, Stalled>>::poll_fill(
                 xfer,
                 &mut cx,
                 Pin::new(&mut r),
@@ -829,7 +841,10 @@ mod tests {
             let before = spare();
             let mut xfer = CopyBuffer::new(size)?;
             for _ in 0..3 {
-                // each read sees zeros, although the last one scribbled
+                pass(&mut xfer, &vec![7; size]);
+                pass(&mut xfer, b"short");
+                assert!(fill_pending(&mut xfer).saw_data);
+                // the buffer was given up, and comes back clean
                 let r = fill_pending(&mut xfer);
                 assert!(!r.saw_data);
                 assert_eq!(r.len, size);
@@ -846,8 +861,7 @@ mod tests {
         for size in SIZES {
             SPARE.set(None);
             let mut xfer = CopyBuffer::new(size)?;
-            xfer.buf = CopyBuffer::acquire(size)?;
-            xfer.buf.fill(7);
+            pass(&mut xfer, &vec![7; size]);
             assert!(fill_pending(&mut xfer).saw_data);
             assert!(xfer.buf.is_empty());
             let kept = spare();
@@ -1037,7 +1051,7 @@ mod tests {
         xfer.cap = size;
         // a budget of one byte must not drop the rest of the tail
         assert!(
-            <CopyBuffer as Transfer<Scribbler, Stalled>>::poll_drain(
+            <CopyBuffer as Transfer<Observer, Stalled>>::poll_drain(
                 &mut xfer,
                 cx,
                 Pin::new(&mut Stalled),

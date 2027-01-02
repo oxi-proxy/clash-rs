@@ -2,24 +2,30 @@ use std::sync::Arc;
 
 use super::sink_failed;
 
+/// Less than a TLS record holds, so that what is queued and one more packet
+/// seldom need two.
+const MAX_QUEUED: usize = 14 * 1024;
+
 /// Send-side state for a `Sink<UdpPacket>` that frames packets onto a byte
 /// stream (UDP-over-TCP style outbounds).
 ///
 /// ```text
 /// Idle ──start(frame)──▶ Writing ──drained──▶ Flushing ──▶ Idle
+///                          │ ▲ start(frame)
 ///                          │                      │
 ///                          └── write err / Ok(0) ─┴─ flush err ─▶ Broken
 /// ```
 ///
 /// A frame is encoded once in `start_send` and drained across as many polls
-/// as the inner writer needs. Any write failure is terminal: even when the
-/// outer `poll_write` reported no progress, a layered stream (TLS, VMess
-/// AEAD, WebSocket) may already have pushed part of an encrypted record or
-/// kept internal write state, so the byte stream can no longer be trusted
-/// to be frame-aligned. The sink becomes `Broken` and refuses every later
-/// frame rather than let the peer misparse them. A failed flush is terminal
-/// as well: the stream is dead, and keeping the error sticky means a close
-/// that retries across a pending shutdown still reports it.
+/// as the inner writer needs. Frames queued before a flush share its writes.
+/// Any write failure is terminal: even when the outer `poll_write` reported no
+/// progress, a layered stream (TLS, VMess AEAD, WebSocket) may already have
+/// pushed part of an encrypted record or kept internal write state, so the byte
+/// stream can no longer be trusted to be frame-aligned. The sink becomes
+/// `Broken` and refuses every later frame rather than let the peer misparse
+/// them. A failed flush is terminal as well: the stream is dead, and keeping
+/// the error sticky means a close that retries across a pending shutdown still
+/// reports it.
 #[derive(Debug, Default)]
 pub(crate) enum StreamSendState {
     #[default]
@@ -52,23 +58,43 @@ impl StreamSendState {
     }
 
     /// Queue an encoded frame. Callers must only do this from `start_send`,
-    /// i.e. after `poll_ready` (and therefore `poll_send`) returned `Ready`.
+    /// i.e. after `poll_ready` returned `Ready`.
     pub(crate) fn start(&mut self, frame: bytes::BytesMut) -> std::io::Result<()> {
-        self.check_idle()?;
-        *self = Self::Writing(frame);
+        self.check_ready()?;
+        match self {
+            Self::Writing(queued) => queued.extend_from_slice(&frame),
+            _ => *self = Self::Writing(frame),
+        }
         Ok(())
     }
 
     /// The error `start` would return, if any.
-    pub(crate) fn check_idle(&self) -> std::io::Result<()> {
+    pub(crate) fn check_ready(&self) -> std::io::Result<()> {
         match self {
             Self::Idle => Ok(()),
+            Self::Writing(queued) if queued.len() < MAX_QUEUED => Ok(()),
             Self::Broken(e) => Err(broken_err(e)),
             Self::Writing(_) | Self::Flushing => Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "previous packet not yet sent",
             )),
         }
+    }
+
+    /// Waits for room for another frame. What is queued stays there until the
+    /// flush, unless it is enough for a large write.
+    pub(crate) fn poll_ready<W>(
+        &mut self,
+        w: std::pin::Pin<&mut W>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>>
+    where
+        W: tokio::io::AsyncWrite + ?Sized,
+    {
+        if self.check_ready().is_ok() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        self.poll_send(w, cx)
     }
 
     /// Drive the queued frame to completion: write it fully, then flush.
@@ -231,13 +257,26 @@ mod tests {
         let mut w = trickle(false);
         let mut st = StreamSendState::default();
         st.start(BytesMut::from(&b"hello world"[..])).unwrap();
-        assert!(st.start(BytesMut::new()).is_err(), "busy sink rejects");
+        // Joins the queued frame, and its flush.
+        std::future::poll_fn(|cx| st.poll_ready(Pin::new(&mut w), cx))
+            .await
+            .unwrap();
+        st.start(BytesMut::from(&b", again"[..])).unwrap();
+        assert!(w.out.is_empty());
 
         std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
             .await
             .unwrap();
-        assert_eq!(w.out, b"hello world");
+        assert_eq!(w.out, b"hello world, again");
         assert_eq!(w.flushes, 1);
+        assert!(st.is_idle());
+
+        st.start(BytesMut::zeroed(super::MAX_QUEUED)).unwrap();
+        assert!(st.start(BytesMut::new()).is_err(), "full sink rejects");
+        w.chunk = usize::MAX;
+        std::future::poll_fn(|cx| st.poll_ready(Pin::new(&mut w), cx))
+            .await
+            .unwrap();
         assert!(st.is_idle());
     }
 
@@ -424,7 +463,7 @@ mod tests {
             crate::common::errors::FailureReason::Timeout
         );
         // Later calls report the same cause.
-        let later = st.check_idle().err();
+        let later = st.check_ready().err();
         assert!(later.is_some_and(|e| {
             crate::common::errors::FailureReason::of(&e)
                 == crate::common::errors::FailureReason::Timeout
