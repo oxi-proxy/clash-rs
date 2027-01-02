@@ -93,6 +93,11 @@ impl TcpCloseState {
         self.load() & WRITE_SHUTDOWN != 0
     }
 
+    /// The stack removed the socket.
+    pub(crate) fn is_socket_gone(&self) -> bool {
+        self.load() & SOCKET_GONE != 0
+    }
+
     /// App-side stream is gone; the stack owns the close.
     pub(crate) fn is_app_dropped(&self) -> bool {
         self.load() & APP_DROPPED != 0

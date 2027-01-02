@@ -1379,3 +1379,67 @@ async fn test_udp_queue_is_bounded() -> std::io::Result<()> {
     assert_eq!(queued, 4096);
     Ok(())
 }
+
+/// A client whose first SYN timed out in our queue must be able to try again.
+#[tokio::test]
+async fn test_repeated_syn_after_the_listener_expired()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    init();
+
+    let (stack, mut tcp_listener, _udp) = NetStack::with_options(NetStackOptions {
+        tcp_tx_capacity: 1,
+        ..Default::default()
+    });
+    let (mut stack_sink, _stack_stream) = stack.split();
+    let syn = |sport| {
+        let syn = build_tcp_segment_ports(sport, 80, 0, 0, 0x02, u16::MAX, &[]);
+        Packet::new(syn)
+    };
+    // Nobody reads, so the first SYN-ACK keeps the second SYN queued.
+    stack_sink.send(syn(3000)).await?;
+    let _first = tcp_listener.next().await.ok_or("no stream")?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stack_sink.send(syn(3001)).await?;
+    let mut expired = tcp_listener.next().await.ok_or("no stream")?;
+    let mut byte = [0];
+    let eof = expired.read(&mut byte);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(12), eof).await??,
+        0
+    );
+
+    stack_sink.send(syn(3001)).await?;
+    let again = tokio::time::timeout(Duration::from_secs(1), tcp_listener.next())
+        .await?
+        .ok_or("no stream")?;
+    assert_eq!(again.local_addr().port(), 3001);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_half_open_connections_are_bounded()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    init();
+
+    let (stack, mut tcp_listener, _udp) = NetStack::new();
+    let (mut stack_sink, mut stack_stream) = stack.split();
+    tokio::spawn(async move { while stack_stream.next().await.is_some() {} });
+    for port in 10_000..12_000 {
+        let syn = build_tcp_segment_ports(port, 80, 0, 0, 0x02, u16::MAX, &[]);
+        stack_sink.send(Packet::new(syn)).await?;
+        // Does not answer the SYN-ACK.
+        let stray = build_tcp_segment_ports(port, 80, 1, 9, 0x10, u16::MAX, &[]);
+        stack_sink.send(Packet::new(stray)).await?;
+    }
+    let mut streams = Vec::new();
+    while let Ok(Some(stream)) =
+        tokio::time::timeout(Duration::from_millis(500), tcp_listener.next()).await
+    {
+        streams.push(stream);
+    }
+    assert_eq!(streams.len(), 1024);
+    Ok(())
+}
