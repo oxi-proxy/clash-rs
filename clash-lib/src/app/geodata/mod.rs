@@ -1,6 +1,6 @@
 use super::http_client::{HttpClient, HttpError, download_to_temp, forces_download};
 use crate::{Error, app::router::rules::geodata::DomainGroupMatcher};
-use geodata_proto::domain::Type;
+use geodata_proto::{GeoSite, GeoSiteList, domain::Type};
 use prost::Message;
 use std::{path::Path, time::Duration};
 use tempfile::NamedTempFile;
@@ -22,8 +22,14 @@ pub(crate) fn compile_domain_regex(pattern: &str) -> crate::Result<regex::Regex>
         .map_err(|e| Error::InvalidConfig(format!("invalid regex: {e}")))
 }
 
+fn decode_message<T: Message + Default>(bytes: &[u8]) -> Result<T, Error> {
+    T::decode(bytes)
+        .map_err(|x| Error::InvalidConfig(format!("geosite decode failed: {x}")))
+}
+
 pub struct GeoData {
-    cache: geodata_proto::GeoSiteList,
+    /// Country codes with their encoded `GeoSite`.
+    cache: Vec<(String, Vec<u8>)>,
 }
 
 /// Why no GeoSite database could be downloaded.
@@ -59,11 +65,12 @@ impl GeoDataLookupTrait for GeoData {
 }
 
 impl GeoData {
-    pub(crate) fn get(&self, list: &str) -> Option<&geodata_proto::GeoSite> {
+    pub(crate) fn get(&self, list: &str) -> Result<Option<GeoSite>, Error> {
         self.cache
-            .entry
             .iter()
-            .find(|x| x.country_code.eq_ignore_ascii_case(list))
+            .find(|(code, _)| code.eq_ignore_ascii_case(list))
+            .map(|(_, site)| decode_message(site))
+            .transpose()
     }
 
     pub async fn new(
@@ -126,21 +133,23 @@ impl GeoData {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let cache = geodata_proto::GeoSiteList::decode(bytes).map_err(|x| {
-            Error::InvalidConfig(format!("geosite decode failed: {x}"))
-        })?;
+        let cache = decode_message::<GeoSiteList>(bytes)?
+            .entry
+            .into_iter()
+            .map(|site| Ok((decode_message::<GeoSite>(&site)?.country_code, site)))
+            .collect::<Result<_, Error>>()?;
         Ok(Self { cache })
     }
 
     pub fn validate(&self) -> Result<(), Error> {
-        if self.cache.entry.is_empty() {
+        if self.cache.is_empty() {
             return Err(Error::InvalidConfig("empty geosite database".into()));
         }
-        for site in &self.cache.entry {
-            if site.country_code.trim().is_empty() {
+        for (code, site) in &self.cache {
+            if code.trim().is_empty() {
                 return Err(Error::InvalidConfig("invalid geosite entry".into()));
             }
-            for domain in &site.domain {
+            for domain in decode_message::<GeoSite>(site)?.domain {
                 let kind = Type::try_from(domain.r#type).map_err(|_| {
                     Error::InvalidConfig("invalid geosite entry".into())
                 })?;

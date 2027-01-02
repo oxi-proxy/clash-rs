@@ -166,10 +166,13 @@ pub fn synthetic_geosite(
             value: format!(r"^regex{category}-[0-9]+\.example$"),
             attribute: Vec::new(),
         });
-        entries.push(GeoSite {
-            country_code: format!("C{category:02}"),
-            domain: domains,
-        });
+        entries.push(
+            GeoSite {
+                country_code: format!("C{category:02}"),
+                domain: domains,
+            }
+            .encode_to_vec(),
+        );
     }
     GeoSiteList { entry: entries }.encode_to_vec()
 }
