@@ -85,7 +85,7 @@ async fn batches_retry_backpressure_and_flush_before_stack_error() {
         Ok(Packet::new(vec![255])),
     ]);
     stack_to_tun(stream::iter(packets), &mut device).await;
-    assert_eq!(device.flushes, [128, 129]);
+    assert_eq!(device.flushes, [32, 64, 96, 128, 129]);
     assert!(
         device
             .packets

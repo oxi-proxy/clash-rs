@@ -167,9 +167,9 @@ async fn stack_to_tun(
     from_stack: impl Stream<Item = io::Result<Packet>> + Unpin,
     mut to_tun: impl Sink<Bytes, Error = io::Error> + Unpin,
 ) -> Error {
-    /// Matches tun-rs's offload batch size, so a batch never forces a flush
-    /// part-way through.
-    const BATCH: usize = 128;
+    /// With offload the sink keeps a buffer of 64 KiB for each packet of the
+    /// largest batch. It flushes by itself at 128 packets.
+    const BATCH: usize = 32;
 
     let mut batches = from_stack.ready_chunks(BATCH);
     while let Some(batch) = batches.next().await {
