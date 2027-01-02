@@ -81,6 +81,7 @@ export function useWebSocket<T = unknown>(
     const update = () => {
       disconnect();
       if (!pauseHidden || !document.hidden) connect();
+      else setReadyState('CLOSED');
     };
     update();
     if (pauseHidden) document.addEventListener('visibilitychange', update);
