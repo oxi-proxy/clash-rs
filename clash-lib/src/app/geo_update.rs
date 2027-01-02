@@ -382,16 +382,16 @@ impl GeoDataLookupTrait for LiveSites {
             snapshot.sites.is_none() && !snapshot.groups.contains_key(code)
         };
         // Without the lock, so that rules keep matching.
-        let file = released
-            .then(|| GeoData::open_verified(&self.path))
-            .transpose()?;
+        let compile = || GeoData::open_verified(&self.path)?.compile(code);
+        let compiled = released.then(compile).transpose()?;
         let mut snapshot = self.live.write().ignore_poison();
         let key = if let Some((key, _)) = snapshot.groups.get_key_value(code) {
             key.clone()
         } else {
-            let group = match file.as_ref().or(snapshot.sites.as_ref()) {
-                Some(sites) => sites.compile(code)?,
-                None => GeoData::open_verified(&self.path)?.compile(code)?,
+            let group = match (compiled, &snapshot.sites) {
+                (Some(group), _) => group,
+                (None, Some(sites)) => sites.compile(code)?,
+                (None, None) => compile()?,
             };
             let key: Arc<str> = code.into();
             snapshot.groups.retain(|key, _| Arc::strong_count(key) > 1);
