@@ -421,8 +421,9 @@ async fn interface_name_binds_outbound_sockets_without_tun() {
     let name = NetworkInterface::show()
         .unwrap()
         .into_iter()
-        .find(|iface| !iface.addr.is_empty())
-        .expect("an interface with an address")
+        // Others can vanish, like those of the containers of other tests.
+        .find(|iface| iface.addr.iter().any(|addr| addr.ip().is_loopback()))
+        .expect("a loopback interface")
         .name;
     let bound = |interface: String| {
         let config = Config::Str(format!("interface: '{interface}'"))
