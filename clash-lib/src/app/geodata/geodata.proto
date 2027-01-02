@@ -62,5 +62,6 @@ message GeoSite {
 }
 
 message GeoSiteList {
-  repeated GeoSite entry = 1;
+  // Encoded GeoSite messages, which are large and mostly unused.
+  repeated bytes entry = 1;
 }

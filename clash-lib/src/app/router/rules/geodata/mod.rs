@@ -93,16 +93,15 @@ impl GeoData {
                 "invalid geosite matcher, country code is empty".into(),
             )
         })?;
-        let list = self.get(&code).ok_or_else(|| {
+        let list = self.get(&code)?.ok_or_else(|| {
             Error::InvalidConfig(format!(
                 "geosite matcher, country code {code} not found"
             ))
         })?;
         let domains = list
             .domain
-            .iter()
+            .into_iter()
             .filter(|d| attrs.matches(d))
-            .cloned()
             .collect();
         SuccinctMatcherGroup::try_new(domains, not)
     }
@@ -161,6 +160,15 @@ mod tests {
         expected_results: Vec<(&'a str, bool)>,
     }
 
+    #[test]
+    fn invalid_entry_fails_to_load() {
+        let bytes = GeoSiteList {
+            entry: vec![b"\x0a\x02CN\x12\x03\x12\x01\xff".to_vec()],
+        }
+        .encode_to_vec();
+        assert!(GeoData::decode(&bytes).is_err());
+    }
+
     #[tokio::test]
     async fn test_download_and_apply() -> anyhow::Result<()> {
         initialize();
@@ -188,14 +196,16 @@ mod tests {
                 .collect(),
         };
         let bytes = GeoSiteList {
-            entry: vec![
+            entry: [
                 group("CN", &[("bilibili.com", &[]), ("baidu.com", &[])]),
                 group(
                     "MICROSOFT",
                     &[("microsoft.com", &["cn"]), ("bing.com", &[])],
                 ),
                 group("YOUTUBE", &[("youtube.com", &[])]),
-            ],
+            ]
+            .map(|site| site.encode_to_vec())
+            .to_vec(),
         }
         .encode_to_vec();
         let server = MockServer::start();
