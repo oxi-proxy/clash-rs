@@ -110,8 +110,8 @@ struct SocketOptions {
 /// Plain UDP for the DIRECT outbound.
 ///
 /// Every destination shares the first socket, so that peers see one source
-/// port. A reply only has the address of its server, so two fake IPs whose
-/// names are on one server can't share it: the later name gets another socket.
+/// port. A reply only has the address of its server, so two names on one server
+/// can't share it: the later one gets another socket.
 /// A STUN Binding request asks for the port of the first one, so it stays there
 /// and its reply is told apart by transaction.
 ///
@@ -411,11 +411,8 @@ impl DirectUdpIo {
         {
             return (index, true);
         }
-        // Without fake IPs, two names may just be what the reverse cache has
-        // for one IP of the client.
         if self.sockets.len() < MAX_SOCKETS
             && let Some(options) = &self.options
-            && self.resolver.fake_ip_enabled()
         {
             let socket = new_udp_socket_blocking(
                 None,

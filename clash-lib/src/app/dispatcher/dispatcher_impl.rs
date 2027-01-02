@@ -846,7 +846,7 @@ async fn connect_udp_association(
         .connect_diagnostics
         .timed(
             ConnectStageName::UdpAssociation,
-            handler.connect_datagram(&sess, resolver),
+            handler.connect_datagram(&sess, resolver.clone()),
         )
         .await;
     let outbound = match association_result {
@@ -880,6 +880,7 @@ async fn connect_udp_association(
     );
 
     let real_sources = outbound.real_sources;
+    let keep_ips = real_sources && !resolver.fake_ip_enabled();
     let (remote_w, remote_r) = outbound.io.split();
     tokio::select! {
         biased;
@@ -887,6 +888,7 @@ async fn connect_udp_association(
         _ = relay_udp_session(
             remote_w, remote_r, forwarder, replies, sess, activity, tracker,
             real_sources,
+            keep_ips,
         ) => {}
     }
 }
@@ -905,7 +907,9 @@ const ORIG_MAP_MAX: usize = 256;
 /// reverse_lookup) and saves the original for src_addr restoration. Returns
 /// when the outbound stream ends, the session's forwarder is closed, or the
 /// outbound sink can never send again. With `real_sources`, a reply from an
-/// unknown IP is from a third party.
+/// unknown IP is from a third party. With `keep_ips`, packets to an IP go
+/// there: its name is only what the reverse cache has, and may change during
+/// the flow.
 #[allow(clippy::too_many_arguments)]
 async fn relay_udp_session<W, R>(
     mut remote_w: W,
@@ -916,6 +920,7 @@ async fn relay_udp_session<W, R>(
     activity: Activity,
     tracker: Tracker,
     real_sources: bool,
+    keep_ips: bool,
 ) where
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
@@ -939,7 +944,9 @@ async fn relay_udp_session<W, R>(
                 let Some((mut packet, dest)) = pkt else { break };
                 activity.touch();
                 let orig = packet.dst_addr.clone();
-                packet.dst_addr = dest;
+                if !keep_ips || orig.is_domain() {
+                    packet.dst_addr = dest;
+                }
                 if orig != packet.dst_addr {
                     if !orig_map.contains_key(&packet.dst_addr)
                         && orig_map.len() >= ORIG_MAP_MAX
@@ -1619,6 +1626,7 @@ mod tests {
             Activity::new(),
             tracker,
             false,
+            false,
         ));
         (handle, fwd_tx, closes)
     }
@@ -1764,6 +1772,7 @@ mod tests {
                     activity,
                     tracker(),
                     false,
+                    false,
                 ))
             },
         )
@@ -1803,6 +1812,7 @@ mod tests {
                 sess,
                 Activity::new(),
                 tracker(),
+                false,
                 false,
             ));
             for (fake, domain) in targets {
@@ -2371,30 +2381,35 @@ mod tests {
 
     /// The servers see one source port, except where two names share a server.
     #[tokio::test]
-    async fn fake_ips_on_one_server_keep_their_replies() -> anyhow::Result<()> {
-        let mut client = DirectClient::new(DNSMode::FakeIp).await?;
-        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let port = server.local_addr()?.port();
-        let a = client.address("a.test", port).await?;
-        let b = client.address("b.test", port).await?;
-        let first = client.source_seen(&server, b"q", &a).await?;
-        let second = client.source_seen(&server, b"q", &b).await?;
-        assert_ne!(first, second);
-        for _ in 0..2 {
-            for (mapped, name) in [(first, &a), (second, &b)] {
-                assert_eq!(client.source_seen(&server, b"q", name).await?, mapped);
-                assert_eq!(client.reply_source(&server, mapped).await?, *name);
+    async fn names_on_one_server_keep_their_replies() -> anyhow::Result<()> {
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let port = server.local_addr()?.port();
+            let a = client.address("a.test", port).await?;
+            let b = client.address("b.test", port).await?;
+            let first = client.source_seen(&server, b"q", &a).await?;
+            let second = client.source_seen(&server, b"q", &b).await?;
+            assert_ne!(first, second);
+            for _ in 0..2 {
+                for (mapped, name) in [(first, &a), (second, &b)] {
+                    assert_eq!(
+                        client.source_seen(&server, b"q", name).await?,
+                        mapped
+                    );
+                    assert_eq!(client.reply_source(&server, mapped).await?, *name);
+                }
             }
+            // Strangers reach the client on either port.
+            let stranger = SocksAddr::from(other.local_addr()?);
+            for mapped in [first, second] {
+                assert_eq!(client.reply_source(&other, mapped).await?, stranger);
+            }
+            // Another server is not affected, whatever the name.
+            let b = client.address("b.test", other.local_addr()?.port()).await?;
+            assert_eq!(client.source_seen(&other, b"q", &b).await?, first);
         }
-        // Strangers reach the client on either port.
-        let stranger = SocksAddr::from(other.local_addr()?);
-        for mapped in [first, second] {
-            assert_eq!(client.reply_source(&other, mapped).await?, stranger);
-        }
-        // Another server is not affected, whatever the name.
-        let b = client.address("b.test", other.local_addr()?.port()).await?;
-        assert_eq!(client.source_seen(&other, b"q", &b).await?, first);
         Ok(())
     }
 
@@ -2403,30 +2418,60 @@ mod tests {
     async fn stun_names_on_one_server_share_the_port() -> anyhow::Result<()> {
         let request =
             |id: u8| [&b"\x00\x01\x00\x00\x21\x12\xa4\x42"[..], &[id; 12]].concat();
-        let mut client = DirectClient::new(DNSMode::FakeIp).await?;
-        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let port = server.local_addr()?.port();
-        let a = client.address("a.test", port).await?;
-        let b = client.address("b.test", port).await?;
-        let mapped = client.source_seen(&server, &request(1), &a).await?;
-        let seen = client.source_seen(&server, &request(2), &b).await?;
-        assert_eq!(seen, mapped);
-        for (id, name) in [(1, &a), (2, &b), (1, &a)] {
-            server.send_to(&request(id), mapped).await?;
-            let reply =
-                tokio::time::timeout(Duration::from_secs(2), client.replies.recv())
-                    .await?
-                    .context("the session ended")?;
-            assert_eq!(reply.src_addr, *name);
+        for mode in [DNSMode::Normal, DNSMode::FakeIp] {
+            let mut client = DirectClient::new(mode).await?;
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let port = server.local_addr()?.port();
+            let a = client.address("a.test", port).await?;
+            let b = client.address("b.test", port).await?;
+            let mapped = client.source_seen(&server, &request(1), &a).await?;
+            let seen = client.source_seen(&server, &request(2), &b).await?;
+            assert_eq!(seen, mapped);
+            for (id, name) in [(1, &a), (2, &b), (1, &a)] {
+                server.send_to(&request(id), mapped).await?;
+                let reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.replies.recv(),
+                )
+                .await?
+                .context("the session ended")?;
+                assert_eq!(reply.src_addr, *name);
+            }
+            // It is no reason for other packets to take over the server: the
+            // flow of the first name keeps its port and replies.
+            assert_eq!(client.source_seen(&server, b"q", &a).await?, mapped);
+            let own = client.source_seen(&server, b"q", &b).await?;
+            assert_ne!(own, mapped);
+            for (mapped, name) in [(mapped, &a), (own, &b)] {
+                assert_eq!(client.source_seen(&server, b"q", name).await?, mapped);
+                assert_eq!(client.reply_source(&server, mapped).await?, *name);
+            }
         }
-        // It is no reason for other packets to take over the server: the flow
-        // of the first name keeps its port and replies.
-        assert_eq!(client.source_seen(&server, b"q", &a).await?, mapped);
-        let own = client.source_seen(&server, b"q", &b).await?;
-        assert_ne!(own, mapped);
-        for (mapped, name) in [(mapped, &a), (own, &b)] {
-            assert_eq!(client.source_seen(&server, b"q", name).await?, mapped);
-            assert_eq!(client.reply_source(&server, mapped).await?, *name);
+        Ok(())
+    }
+
+    /// Without fake IPs, the client's DNS queries give an IP a name for a
+    /// while, and then maybe another one. Its flow must not notice.
+    #[tokio::test]
+    async fn names_found_for_an_ip_keep_its_port() -> anyhow::Result<()> {
+        use hickory_proto::{op, rr};
+
+        let mut client = DirectClient::new(DNSMode::Normal).await?;
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let address = server.local_addr()?;
+        let dst = SocksAddr::from(address);
+        let mapped = client.source_seen(&server, b"q", &dst).await?;
+        for name in ["a.test", "b.test"] {
+            let mut query = op::Message::query();
+            query.add_query(op::Query::query(
+                rr::Name::from_ascii(format!("{name}."))?,
+                rr::RecordType::A,
+            ));
+            client.resolver.exchange(&query).await?;
+            let found = client.resolver.cached_for(address.ip()).await;
+            assert_eq!(found.as_deref(), Some(name));
+            assert_eq!(client.source_seen(&server, b"q", &dst).await?, mapped);
+            assert_eq!(client.reply_source(&server, mapped).await?, dst);
         }
         Ok(())
     }
