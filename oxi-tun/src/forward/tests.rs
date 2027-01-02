@@ -123,6 +123,22 @@ async fn only_consecutive_read_errors_stop_the_device() {
     assert!(matches!(input.next().await, Some(Ok(_))));
 }
 
+#[tokio::test]
+async fn a_busy_device_does_not_starve_the_other_loops() {
+    let reads = AtomicUsize::new(0);
+    let input = stream::iter((0..10_000).map(|_| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        Ok(BytesMut::new())
+    }));
+    let sink = futures::sink::drain().sink_map_err(|e| match e {});
+    tokio::select! {
+        biased;
+        _ = tun_to_stack(input, sink) => {}
+        () = tokio::task::yield_now() => {}
+    }
+    assert!(reads.load(Ordering::Relaxed) < 1000);
+}
+
 #[derive(Clone, Default)]
 struct Rebind {
     change: Arc<Notify>,

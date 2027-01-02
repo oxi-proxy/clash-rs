@@ -98,6 +98,9 @@ impl<H: TunHost> Tun<H> {
         if let Some(size) = self.cfg.tcp_buffer_size {
             stack_options.tcp_buffer_size = size;
         }
+        if let Some(mtu) = self.cfg.mtu {
+            stack_options.mtu = mtu;
+        }
         self.start_driver(System {
             host: self.host.clone(),
             stack_options,

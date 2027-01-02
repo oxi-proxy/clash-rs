@@ -83,6 +83,8 @@ pub struct NetStackOptions {
     /// Logical capacity of each TCP buffer in bytes, clamped to the range
     /// from 16 KiB to the platform default (64 KiB on iOS, 256 KiB elsewhere).
     pub tcp_buffer_size: usize,
+    /// MTU of the device. Every host handles at least 576.
+    pub mtu: u16,
 }
 
 impl Default for NetStackOptions {
@@ -90,6 +92,7 @@ impl Default for NetStackOptions {
         Self {
             tcp_tx_capacity: 4096,
             tcp_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+            mtu: 1500,
         }
     }
 }
@@ -131,6 +134,7 @@ impl NetStack {
             tcp_outbound_stack,
             tcp_packet_sender,
             options.tcp_buffer_size,
+            options.mtu.max(576).into(),
         );
 
         let stack = NetStack {

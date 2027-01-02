@@ -642,6 +642,28 @@ async fn test_no_tail_loss_when_peer_fin_lands_in_time_wait() -> std::io::Result
     tail_loss_after_peer_fin(std::time::Duration::from_millis(200)).await
 }
 
+#[tokio::test]
+async fn the_mss_follows_the_mtu() -> std::io::Result<()> {
+    for (mtu, mss) in [(1500, 1460), (9000, 8960), (100, 536)] {
+        let (stack, _listener, _udp) =
+            NetStack::with_options(watfaq_netstack::NetStackOptions {
+                mtu,
+                ..Default::default()
+            });
+        let (mut sink, mut stream) = stack.split();
+        sink.send(Packet::new(build_tcp_syn_packet())).await?;
+        let reply = stream
+            .next()
+            .await
+            .ok_or(std::io::ErrorKind::UnexpectedEof)??;
+        assert!(is_syn_ack(reply.data()));
+        // The MSS option comes first, after both 20-byte headers.
+        let [hi, lo] = u16::to_be_bytes(mss);
+        assert_eq!(reply.data()[40..44], [2, 4, hi, lo]);
+    }
+    Ok(())
+}
+
 /// Same, but the app does not read until smoltcp's TimeWait timer (10 s)
 /// has expired, which resets the socket and clears its RX buffer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

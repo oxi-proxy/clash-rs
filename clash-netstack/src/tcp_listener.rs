@@ -119,6 +119,7 @@ impl TcpListener {
         inbound: mpsc::UnboundedReceiver<Packet>,
         outbound: mpsc::Sender<Packet>,
         buffer_size: usize,
+        mtu: usize,
     ) -> Self {
         let buffer_size =
             buffer_size.clamp(MIN_TCP_BUFFER_SIZE, DEFAULT_TCP_BUFFER_SIZE);
@@ -128,7 +129,7 @@ impl TcpListener {
         let mut config =
             smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
         config.random_seed = rand::random();
-        let mut device = NetstackDevice::new(outbound);
+        let mut device = NetstackDevice::new(outbound, mtu);
         let mut iface = smoltcp::iface::Interface::new(
             config,
             &mut device,

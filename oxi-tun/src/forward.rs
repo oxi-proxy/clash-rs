@@ -228,6 +228,9 @@ async fn tun_to_stack(
 
     let mut read_errors = 0;
     while let Some(pkt) = from_tun.next().await {
+        // Reads on Windows don't spend Tokio's budget, so a steady flow of
+        // packets would starve the loops that share this task.
+        tokio::task::consume_budget().await;
         let pkt = match pkt {
             Ok(pkt) => {
                 read_errors = 0;
