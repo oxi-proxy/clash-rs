@@ -147,16 +147,11 @@ impl DhcpClient {
             inner.generation
         };
         {
+            // The network may change during the probe.
+            let iface_addr = self.iface_addr().ok();
             let dns = match probe_dns_server(&self.interface()?).await {
                 Ok(dns) => dns,
-                Err(err) => {
-                    let clients = self.inner.lock().await.clients.clone();
-                    if clients.is_empty() {
-                        return Err(err);
-                    }
-                    debug!("keeping the servers from before: {err}");
-                    return Ok(clients);
-                }
+                Err(err) => return self.servers_from_before(err).await,
             };
             let clients = make_clients(
                 dns.into_iter()
@@ -181,15 +176,31 @@ impl DhcpClient {
             .await;
             // Servers discovered across a reset may belong to the previous
             // network: use them this once, but ask DHCP again next time.
-            self.store_discovered(generation, clients.clone()).await;
+            self.store_discovered(generation, iface_addr, clients.clone())
+                .await;
             Ok(clients)
         }
     }
 
+    /// What to use when DHCP fails with `err`.
+    async fn servers_from_before(
+        &self,
+        err: io::Error,
+    ) -> io::Result<Vec<ThreadSafeDNSClient>> {
+        let clients = self.inner.lock().await.clients.clone();
+        if clients.is_empty() {
+            return Err(err);
+        }
+        debug!("keeping the servers from before: {err}");
+        Ok(clients)
+    }
+
     /// Keeps `clients` unless a reset happened since `generation`.
+    /// `iface_addr` is the address they were discovered with, if any.
     async fn store_discovered(
         &self,
         generation: u64,
+        iface_addr: Option<ipnet::IpNet>,
         clients: Vec<ThreadSafeDNSClient>,
     ) -> bool {
         let mut inner = self.inner.lock().await;
@@ -197,8 +208,7 @@ impl DhcpClient {
         if current {
             inner.clients = clients;
             inner.discoveries += 1;
-            // An interface may get its address only after this.
-            if let Ok(iface_addr) = self.iface_addr() {
+            if let Some(iface_addr) = iface_addr {
                 inner.iface_expires_at = Instant::now().add(IFACE_TTL);
                 inner.dns_expires_at = Instant::now().add(DHCP_TTL);
                 inner.iface_addr = iface_addr;
@@ -508,7 +518,7 @@ mod test {
         let probing = client.probe.lock().await;
         let mut resolve = Box::pin(client.resolve());
         assert!(futures::poll!(&mut resolve).is_pending());
-        assert!(client.store_discovered(0, vec![upstream]).await);
+        assert!(client.store_discovered(0, None, vec![upstream]).await);
         drop(probing);
         assert_eq!(resolve.await.unwrap().len(), 1);
     }
@@ -520,13 +530,17 @@ mod test {
         use network_interface::NetworkInterfaceConfig;
         let name = network_interface::NetworkInterface::show()?
             .into_iter()
-            .find(|i| i.addr.iter().any(|addr| addr.ip().is_ipv4()))
-            .context("no interface with an IPv4 address")?
-            .name;
+            .map(|i| i.name)
+            .find(|name| {
+                super::get_interface_by_name(name)
+                    .is_some_and(|i| i.addr_v4.is_some() && i.netmask_v4.is_some())
+            })
+            .context("no interface with a usable IPv4 address")?;
         let client = DhcpClient::new(&name, None, None, None).await;
         let upstream: crate::dns::ThreadSafeDNSClient =
             Arc::new(Upstream::default());
-        client.store_discovered(0, vec![upstream]).await;
+        let addr = client.iface_addr()?;
+        client.store_discovered(0, Some(addr), vec![upstream]).await;
         assert!(matches!(
             client.check_lease().await?,
             super::Lease::Valid(_)
@@ -537,15 +551,24 @@ mod test {
             inner.iface_expires_at = std::time::Instant::now();
             inner.dns_expires_at = inner.iface_expires_at;
         }
-        // No DHCP server answers here.
-        assert_eq!(client.resolve().await?.len(), 1);
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Expired { .. }
+        ));
+        let failure = || std::io::ErrorKind::TimedOut.into();
+        assert_eq!(client.servers_from_before(failure()).await?.len(), 1);
 
         {
             let mut inner = client.inner.lock().await;
             inner.iface_expires_at = std::time::Instant::now();
             inner.iface_addr = "192.0.2.1/24".parse()?;
         }
-        assert!(client.resolve().await.is_err());
+        // Another network.
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Expired { .. }
+        ));
+        assert!(client.servers_from_before(failure()).await.is_err());
         Ok(())
     }
 
@@ -564,13 +587,13 @@ mod test {
         client.reset().await;
         assert!(
             !client
-                .store_discovered(before, vec![upstream.clone()])
+                .store_discovered(before, None, vec![upstream.clone()])
                 .await
         );
         assert!(client.inner.lock().await.clients.is_empty());
 
         let after = client.inner.lock().await.generation;
-        assert!(client.store_discovered(after, vec![upstream]).await);
+        assert!(client.store_discovered(after, None, vec![upstream]).await);
         assert_eq!(client.inner.lock().await.clients.len(), 1);
     }
 
