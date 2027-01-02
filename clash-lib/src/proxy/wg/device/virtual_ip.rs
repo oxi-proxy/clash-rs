@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use smoltcp::phy::Device;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::{Instrument, error, trace_span};
@@ -52,6 +52,17 @@ impl VirtualIpDevice {
             packet_receiver: inner_packet_receiver,
         }
     }
+
+    /// Whether the tunnel is behind. Packets then wait in both directions, as a
+    /// received one may need an answer.
+    pub(super) fn is_full(&self) -> bool {
+        self.packet_sender.capacity() == 0
+    }
+
+    /// Whether received packets wait, which `receive` refuses while full.
+    pub(super) fn has_packets(&self) -> bool {
+        !self.packet_receiver.is_empty()
+    }
 }
 
 impl Device for VirtualIpDevice {
@@ -62,55 +73,23 @@ impl Device for VirtualIpDevice {
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let next = self.packet_receiver.try_recv().ok();
-        match next {
-            Some((_proto, data)) => {
-                // Convert to mutable buffer for potential checksum fix
-                let mut buffer = BytesMut::from(&data[..]);
-
-                // Fix UDP checksum if needed
-                // Some environments (NAT, checksum offload, virtualization) may
-                // corrupt the checksum We recalculate it here since
-                // WireGuard AEAD already guarantees data integrity
-                // Note: An alternative approach is to skip RX checksum
-                // verification by setting `caps.checksum.udp =
-                // smoltcp::phy::Checksum::Tx` in capabilities(), but
-                // recalculating feels cleaner than disabling verification
-                // entirely
-                use smoltcp::wire::*;
-                if let Ok(IpVersion::Ipv4) = IpVersion::of_packet(&buffer)
-                    && let Ok(ipv4) = Ipv4Packet::new_checked(&buffer[..])
-                    && ipv4.next_header() == IpProtocol::Udp
-                {
-                    let src_addr = ipv4.src_addr();
-                    let dst_addr = ipv4.dst_addr();
-                    let ip_header_len = ipv4.header_len() as usize;
-
-                    // Recalculate UDP checksum
-                    if let Ok(mut udp) =
-                        UdpPacket::new_checked(&mut buffer[ip_header_len..])
-                    {
-                        udp.fill_checksum(
-                            &IpAddress::Ipv4(src_addr),
-                            &IpAddress::Ipv4(dst_addr),
-                        );
-                    }
-                }
-
-                let rx_token = RxToken { buffer };
-                let tx_token = TxToken {
-                    sender: self.packet_sender.clone(),
-                };
-                Some((rx_token, tx_token))
-            }
-            None => None,
+        if self.is_full() {
+            return None;
         }
+        let (_proto, buffer) = self.packet_receiver.try_recv().ok()?;
+        let tx_token = TxToken {
+            sender: self.packet_sender.clone(),
+        };
+        Some((RxToken { buffer }, tx_token))
     }
 
     fn transmit(
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<Self::TxToken<'_>> {
+        if self.is_full() {
+            return None;
+        }
         Some(TxToken {
             sender: self.packet_sender.clone(),
         })
@@ -120,20 +99,23 @@ impl Device for VirtualIpDevice {
         let mut caps = smoltcp::phy::DeviceCapabilities::default();
         caps.medium = smoltcp::phy::Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        // Some peers send wrong checksums, and the encryption already protects
+        // the packets.
+        caps.checksum.udp = smoltcp::phy::Checksum::Tx;
         caps
     }
 }
 
 pub struct RxToken {
-    buffer: BytesMut,
+    buffer: Bytes,
 }
 
 impl smoltcp::phy::RxToken for RxToken {
-    fn consume<R, F>(mut self, f: F) -> R
+    fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&mut self.buffer)
+        f(&self.buffer)
     }
 }
 

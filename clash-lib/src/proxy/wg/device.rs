@@ -8,7 +8,7 @@ use std::{
 use bytes::Bytes;
 
 use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
+    iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     socket::{tcp, udp},
     time::Instant,
     wire::IpCidr,
@@ -35,7 +35,7 @@ mod udp_dns;
 mod virtual_ip;
 
 use tcp_pipe::TcpPipe;
-use udp_dns::UdpDns;
+use udp_dns::{DnsCache, UdpDns};
 pub use virtual_ip::VirtualIpDevice;
 
 const MAX_PACKET: usize = 65536;
@@ -43,6 +43,9 @@ const MAX_PACKET: usize = 65536;
 const UDP_SLOTS: usize = 256;
 /// Datagrams that wait for room in a UDP socket.
 const MAX_UDP_QUEUE: usize = 1024;
+/// Handles packets that arrive in quick succession together: one pass for each
+/// doubles the CPU use of a download.
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 #[allow(clippy::large_enum_variant)]
 enum Socket {
@@ -87,6 +90,18 @@ enum NextPoll {
     Idle,
 }
 
+impl NextPoll {
+    /// Polls at `deadline` at the latest.
+    fn by(&mut self, deadline: tokio::time::Instant) {
+        *self = match *self {
+            _ if deadline <= tokio::time::Instant::now() => Self::Now,
+            Self::Now => Self::Now,
+            Self::At(at) => Self::At(at.min(deadline)),
+            Self::Idle => Self::At(deadline),
+        };
+    }
+}
+
 async fn new_udp_socket(
     socket_notifier: &Sender<Socket>,
     resolver: Option<ThreadSafeDNSResolver>,
@@ -119,6 +134,7 @@ pub struct DeviceManager {
     addr: Ipv4Addr,
     addr_v6: Option<Ipv6Addr>,
     dns_servers: Vec<SocketAddr>,
+    dns_cache: Arc<std::sync::Mutex<DnsCache>>,
 
     socket_pairs: Mutex<HashMap<SocketHandle, SenderType>>,
 
@@ -153,6 +169,7 @@ impl DeviceManager {
             addr,
             addr_v6,
             dns_servers,
+            dns_cache: Default::default(),
 
             socket_pairs: Default::default(),
 
@@ -211,6 +228,7 @@ impl DeviceManager {
         UdpDns {
             addr_v6: self.addr_v6,
             dns_servers: self.dns_servers.clone(),
+            cache: self.dns_cache.clone(),
             socket_notifier: self.socket_notifier.clone(),
         }
     }
@@ -240,14 +258,15 @@ impl DeviceManager {
         let (device_sender, mut device_receiver) = tokio::sync::mpsc::channel(1024);
 
         let mut sockets = SocketSet::new(Vec::new());
-        let mut tcp_port_pool = PortPool::new();
-        let mut udp_port_pool = PortPool::new();
+        let mut tcp_port_pool = PortPool::default();
+        let mut udp_port_pool = PortPool::default();
         let mut udp_queue: HashMap<SocketHandle, UdpLocal> = HashMap::new();
         let mut next_generation: u64 = 0;
         // Ports we allocated, by socket. smoltcp clears a socket's endpoint
         // when it closes, so the port must be remembered here to be released.
         let mut bound_ports: HashMap<SocketHandle, u16> = HashMap::new();
         let mut next_poll = NextPoll::Now;
+        let mut last_poll = tokio::time::Instant::now();
 
         loop {
             let mut socket_pairs = self.socket_pairs.lock().await;
@@ -364,7 +383,7 @@ impl DeviceManager {
                         return;
                     }
                     trace!("lower layer packet received, polling sockets");
-                    next_poll = NextPoll::Now;
+                    next_poll.by(last_poll + POLL_INTERVAL);
                 }
 
                 Some(transfer) = device_receiver.recv() => {
@@ -384,22 +403,23 @@ impl DeviceManager {
                     }
                 }
 
-                _ = match (next_poll, socket_pairs.len()) {
-                    (NextPoll::Now, 1..) => {
-                        tokio::time::sleep(Duration::ZERO)
-                    },
-                    // An absolute deadline: rebuilding a relative sleep on
-                    // every loop pass let a stream of incoming events keep
-                    // pushing back retransmit timers.
-                    (NextPoll::At(deadline), _) => {
-                        tokio::time::sleep_until(deadline)
+                _ = async {
+                    match (next_poll, socket_pairs.len()) {
+                        // Lets other tasks add to this pass. A timer would
+                        // wait for its next tick.
+                        (NextPoll::Now, 1..) => tokio::task::yield_now().await,
+                        // An absolute deadline: rebuilding a relative sleep on
+                        // every loop pass let a stream of incoming events keep
+                        // pushing back retransmit timers.
+                        (NextPoll::At(deadline), _) => {
+                            tokio::time::sleep_until(deadline).await
+                        }
+                        // Every source of work wakes one of the other branches.
+                        _ => std::future::pending().await,
                     }
-                    // Every source of work wakes one of the other branches.
-                    _ => {
-                        tokio::time::sleep(Duration::MAX)
-                    },
                 } => {
-                    let _ = trace_span!("poll_sockets").enter();
+                    last_poll = tokio::time::Instant::now();
+                    let _span = trace_span!("poll_sockets").entered();
                     #[cfg(test)]
                     self.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -513,6 +533,12 @@ impl DeviceManager {
                         };
                     }
 
+                    // Sends what the sockets were just given, and the RST that
+                    // an aborted one needs before it can be removed.
+                    while iface.poll_egress(timestamp, &mut device, &mut sockets)
+                        != PollResult::None
+                    {}
+
                     socket_pairs.retain(|handle, sender_type| {
                         match sender_type {
                             SenderType::Tcp(pipe) => {
@@ -572,16 +598,29 @@ impl DeviceManager {
                         }
                         None => NextPoll::Idle,
                     };
+                    if device.is_full() {
+                        // Nothing signals room, and packets may wait to be
+                        // received.
+                        next_poll = NextPoll::At(last_poll + POLL_INTERVAL);
+                    } else if udp_queue.values().any(|local| !local.queue.is_empty()) {
+                        // The sockets have room again.
+                        next_poll = NextPoll::Now;
+                    } else if device.has_packets() {
+                        next_poll.by(last_poll + POLL_INTERVAL);
+                    }
                 }
             }
         }
     }
 
     fn new_client_socket() -> tcp::Socket<'static> {
-        tcp::Socket::new(
+        let mut socket = tcp::Socket::new(
             smoltcp::socket::tcp::SocketBuffer::new(vec![0; WG_TCP_BUFFER_SIZE]),
             smoltcp::socket::tcp::SocketBuffer::new(vec![0; WG_TCP_BUFFER_SIZE]),
-        )
+        );
+        // The end of a write would wait for the ACK of its start.
+        socket.set_nagle_enabled(false);
+        socket
     }
 
     fn new_client_datagram() -> udp::Socket<'static> {

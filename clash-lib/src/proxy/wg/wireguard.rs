@@ -18,7 +18,7 @@ use futures::{
 use ipnet::IpNet;
 use smoltcp::wire::{IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet};
 use tokio::sync::mpsc::{Receiver, Sender};
-use tracing::{Instrument, enabled, error, trace, trace_span, warn};
+use tracing::{Instrument, debug, enabled, error, trace, trace_span, warn};
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -31,6 +31,11 @@ use crate::{
 };
 
 use super::events::PortProtocol;
+
+/// What encryption adds to a packet.
+const DATA_OVERHEAD: usize = 32;
+/// The size of the largest message without a packet.
+const HANDSHAKE_SIZE: usize = 148;
 
 pub struct WireguardTunnel {
     pub(crate) source_peer_ip: Ipv4Addr,
@@ -142,25 +147,25 @@ impl WireguardTunnel {
             .await
     }
 
-    pub async fn send_ip_packet(
-        &self,
-        packet: &[u8],
-        send_buf: &mut [u8],
-    ) -> std::io::Result<()> {
+    pub async fn send_ip_packet(&self, packet: &[u8]) -> std::io::Result<()> {
         trace_ip_packet("Sending IP packet", packet);
 
-        let encrypted = match self.peer().encapsulate(packet, send_buf) {
+        // Without a session, this becomes a handshake message.
+        let mut encrypted =
+            vec![0; (packet.len() + DATA_OVERHEAD).max(HANDSHAKE_SIZE)];
+        let size = match self.peer().encapsulate(packet, &mut encrypted) {
             TunnResult::Done => return Ok(()),
             TunnResult::Err(e) => {
                 error!("failed to encapsulate packet: {e:?}");
                 return Ok(());
             }
-            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            TunnResult::WriteToNetwork(packet) => packet.len(),
             _ => {
                 error!("unexpected result from encapsulate");
                 return Ok(());
             }
         };
+        encrypted.truncate(size);
         self.udp_send(encrypted).await?;
         Ok(())
     }
@@ -186,12 +191,10 @@ impl WireguardTunnel {
     }
 
     async fn start_forwarding(&self, mut packet_reader: Receiver<Bytes>) {
-        let mut send_buf = vec![0u8; 65535];
         loop {
             match packet_reader.recv().await {
                 Some(packet) => {
-                    if let Err(e) = self.send_ip_packet(&packet, &mut send_buf).await
-                    {
+                    if let Err(e) = self.send_ip_packet(&packet).await {
                         error!("failed to send packet: {}", e);
                     }
                 }
@@ -204,7 +207,7 @@ impl WireguardTunnel {
     }
 
     async fn start_heartbeat(&self) {
-        let mut send_buf = vec![0u8; 65535];
+        let mut send_buf = [0; HANDSHAKE_SIZE];
 
         loop {
             let tun_result = self.peer().update_timers(&mut send_buf);
@@ -240,11 +243,10 @@ impl WireguardTunnel {
                 data[3] = 0;
             }
 
-            let _ = trace_span!("wg_decapsulate", endpoint = %self.endpoint, size = data.len())
-                .entered();
-
             let mut outgoing = Vec::new();
             let result = {
+                let _span = trace_span!("wg_decapsulate", endpoint = %self.endpoint, size = data.len())
+                    .entered();
                 let mut peer = self.peer();
                 match peer.decapsulate(None, &data, &mut send_buf) {
                     TunnResult::WriteToNetwork(packet) => {
@@ -277,7 +279,7 @@ impl WireguardTunnel {
             match result {
                 TunnResult::Done | TunnResult::WriteToNetwork(_) => {}
                 TunnResult::Err(e) => {
-                    error!("failed to decapsulate packet: {e:?}");
+                    debug!("failed to decapsulate packet: {e:?}");
                     continue;
                 }
                 TunnResult::WriteToTunnelV4(packet, addr) => {
@@ -291,20 +293,21 @@ impl WireguardTunnel {
                         continue;
                     }
 
-                    let _ =
-                        trace_span!("wg_write_stack", endpoint = %self.endpoint, size = packet.len())
-                            .entered();
-
                     if let Some(proto) = self.route_protocol(packet) {
                         if let Err(e) = self
                             .packet_writer
                             .send((proto, packet.to_owned().into())) // TODO: avoid copy
+                            .instrument(trace_span!(
+                                "wg_write_stack",
+                                endpoint = %self.endpoint,
+                                size = packet.len(),
+                            ))
                             .await
                         {
                             error!("failed to send packet to virtual device: {}", e);
                         }
                     } else {
-                        warn!("wg stack received unknown data");
+                        debug!("wg stack received unknown data");
                     }
                 }
                 TunnResult::WriteToTunnelV6(packet, addr) => {
@@ -318,19 +321,21 @@ impl WireguardTunnel {
                         continue;
                     }
 
-                    let _ =
-                        trace_span!("wg_write_stack", endpoint = %self.endpoint, size = packet.len())
-                            .entered();
                     if let Some(proto) = self.route_protocol(packet) {
                         if let Err(e) = self
                             .packet_writer
                             .send((proto, packet.to_owned().into())) // TODO: avoid copy
+                            .instrument(trace_span!(
+                                "wg_write_stack",
+                                endpoint = %self.endpoint,
+                                size = packet.len(),
+                            ))
                             .await
                         {
                             error!("failed to send packet to virtual device: {}", e);
                         }
                     } else {
-                        warn!("wg stack received unknown data");
+                        debug!("wg stack received unknown data");
                     }
                 }
             }
@@ -339,14 +344,14 @@ impl WireguardTunnel {
 
     async fn handle_routine_result(&self, result: TunnResult<'_>) {
         // Also after errors: this shares a task with the other loops.
-        const PAUSE: Duration = Duration::from_millis(100);
+        const PAUSE: Duration = Duration::from_secs(1);
         match result {
             TunnResult::Done => {
                 tokio::time::sleep(PAUSE).await;
             }
             TunnResult::Err(WireGuardError::ConnectionExpired) => {
                 warn!("wireguard connection expired");
-                let mut buf = vec![0u8; 65535];
+                let mut buf = [0; HANDSHAKE_SIZE];
                 let tun_result =
                     self.peer().format_handshake_initiation(&mut buf[..], false);
 
