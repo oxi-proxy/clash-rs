@@ -743,6 +743,9 @@ async fn udp_sharing(handler: &AnyOutboundHandler) -> UdpSharing {
         };
         let Some(group) = handler.try_as_group_handler() else {
             sharing = sharing.max(handler.udp_sharing());
+            if sharing == UdpSharing::None {
+                break;
+            }
             continue;
         };
         let members = group.get_proxies().await;
@@ -924,7 +927,7 @@ impl OnlyDomain {
             return;
         }
         match &self.sent {
-            Some((known, _)) if known == domain => {}
+            Some(known) if (&known.0, &known.1) == (domain, orig) => {}
             None if !orig.is_domain() => {
                 self.sent = Some((domain.clone(), orig.clone()));
             }
@@ -1987,7 +1990,7 @@ mod tests {
     }
 
     #[test]
-    fn replies_are_not_guessed_with_a_second_domain() {
+    fn replies_are_not_guessed_with_a_second_destination() {
         let addr = |last, port| SocketAddr::from(([192, 0, 2, last], port));
         let domain = |name: &str| SocksAddr::Domain(name.to_owned(), 443);
         let fake = SocksAddr::from(addr(1, 443));
@@ -1999,8 +2002,13 @@ mod tests {
             assert_eq!(only.answered(addr(8, 443)), None);
             only.sent(&domain("a.test"), &fake);
         }
-        for name in ["b.test", "a.test"] {
-            only.sent(&domain(name), &fake);
+        // Another name, or another IP of the same name.
+        for (name, orig) in [("b.test", 1), ("a.test", 2)] {
+            let mut only = OnlyDomain::default();
+            only.sent(&domain("a.test"), &fake);
+            only.sent(&domain(name), &addr(orig, 443).into());
+            assert_eq!(only.answered(addr(9, 443)), None);
+            only.sent(&domain("a.test"), &fake);
             assert_eq!(only.answered(addr(9, 443)), None);
         }
     }
