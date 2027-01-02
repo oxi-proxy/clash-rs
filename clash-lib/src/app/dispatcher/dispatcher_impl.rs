@@ -31,7 +31,7 @@ use std::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Weak,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
@@ -900,6 +900,47 @@ async fn connect_udp_association(
 /// destinations.
 const ORIG_MAP_MAX: usize = 256;
 
+/// Finds the replies of a domain behind a fake IP: the proxy gives their real
+/// IP, which nothing else tells us. Only while it is the one destination whose
+/// IP is unknown.
+#[derive(Default)]
+struct OnlyDomain {
+    gave_up: bool,
+    /// The domain and its fake IP.
+    sent: Option<(SocksAddr, SocksAddr)>,
+    real: Option<SocketAddr>,
+}
+
+impl OnlyDomain {
+    fn give_up(&mut self) {
+        *self = Self {
+            gave_up: true,
+            ..Default::default()
+        };
+    }
+
+    fn sent(&mut self, domain: &SocksAddr, orig: &SocksAddr) {
+        if self.gave_up {
+            return;
+        }
+        match &self.sent {
+            Some((known, _)) if known == domain => {}
+            None if !orig.is_domain() => {
+                self.sent = Some((domain.clone(), orig.clone()));
+            }
+            _ => self.give_up(),
+        }
+    }
+
+    /// The fake IP if `source` is where the domain answers from. The first IP
+    /// with its port is.
+    fn answered(&mut self, source: SocketAddr) -> Option<&SocksAddr> {
+        let (_, fake) = self.sent.as_ref()?;
+        (fake.port() == source.port() && *self.real.get_or_insert(source) == source)
+            .then_some(fake)
+    }
+}
+
 /// Per-session relay task: owns orig_map and all dst_addr substitution logic.
 /// The local -> remote arm rewrites dst_addr to the logical destination (from
 /// reverse_lookup) and saves the original for src_addr restoration. Returns
@@ -935,10 +976,10 @@ async fn relay_udp_session<W, R>(
     let mut last_orig: Option<SocksAddr> = None;
     // Sent to as they are: replies from them need no mapping.
     let mut plain: HashSet<SocksAddr> = HashSet::new();
-    // The domain behind a fake IP, while it is the only one, and that IP until
-    // a reply shows the real one.
-    let mut only_domain: Option<SocksAddr> = None;
-    let mut unanswered: Option<SocketAddr> = None;
+    let mut only_domain = OnlyDomain::default();
+    if real_sources {
+        only_domain.give_up();
+    }
     loop {
         tokio::select! {
             // local -> remote
@@ -950,20 +991,7 @@ async fn relay_udp_session<W, R>(
                     packet.dst_addr = dest;
                 }
                 if orig != packet.dst_addr {
-                    if let SocksAddr::Ip(fake) = orig
-                        && !real_sources
-                    {
-                        match &only_domain {
-                            None => {
-                                only_domain = Some(packet.dst_addr.clone());
-                                unanswered = Some(fake);
-                            }
-                            Some(only) if *only != packet.dst_addr => {
-                                unanswered = None;
-                            }
-                            Some(_) => {}
-                        }
-                    }
+                    only_domain.sent(&packet.dst_addr, &orig);
                     if !orig_map.contains_key(&packet.dst_addr)
                         && orig_map.len() >= ORIG_MAP_MAX
                         && let Some(k) =
@@ -981,6 +1009,11 @@ async fn relay_udp_session<W, R>(
                     }
                     if plain.len() < ORIG_MAP_MAX {
                         plain.insert(orig.clone());
+                    } else if !plain.contains(&orig) {
+                        only_domain.give_up();
+                    }
+                    if orig.is_domain() {
+                        only_domain.give_up();
                     }
                 }
                 let len = packet.data.len();
@@ -1028,16 +1061,14 @@ async fn relay_udp_session<W, R>(
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.
                 activity.touch();
-                if let SocksAddr::Ip(source) = packet.src_addr
-                    && !plain.contains(&packet.src_addr)
-                    && let Some(fake) =
-                        unanswered.take_if(|fake| fake.port() == source.port())
-                {
-                    orig_map.entry(source.into()).or_insert(fake.into());
-                }
                 let orig = orig_map.get(&packet.src_addr).or_else(|| {
                     match &packet.src_addr {
                         src if plain.contains(src) => None,
+                        SocksAddr::Ip(source)
+                            if let Some(fake) = only_domain.answered(*source) =>
+                        {
+                            Some(fake)
+                        }
                         SocksAddr::Domain(..) => {
                             sole_orig.as_ref().or(last_orig.as_ref())
                         }
@@ -1318,6 +1349,7 @@ impl TimeoutUdpSessionManager {
             match map
                 .get_live_sender(&shared_key, &handlers, &item.1)
                 .or_else(|| map.get_live_sender(&own_key, &handlers, &item.1))
+                .or_else(|| map.take_domain(&shared_key, &item.1))
             {
                 Some(sender) => sender,
                 None => {
@@ -1335,11 +1367,6 @@ impl TimeoutUdpSessionManager {
                     let activity = Activity::new();
                     let rw_handle = start(forwarder, activity.clone());
                     trace!("starting outbound udp session {key:?}");
-                    let domain = (sharing == UdpSharing::OneDomain).then(|| {
-                        let domain = OnceLock::new();
-                        takes_domain(&domain, &item.1);
-                        domain
-                    });
                     map.0.insert(
                         key,
                         OutboundHandleVal {
@@ -1347,7 +1374,8 @@ impl TimeoutUdpSessionManager {
                             rw_handle,
                             sender: sender.clone(),
                             activity,
-                            domain,
+                            one_domain: sharing == UdpSharing::OneDomain,
+                            domain: item.1.is_domain().then(|| item.1.clone()),
                         },
                     );
                     sender
@@ -1411,15 +1439,9 @@ struct OutboundHandleVal {
     rw_handle: JoinHandle<()>,
     sender: OutboundPacketSender,
     activity: Activity,
-    /// The only domain it may send to, for [`UdpSharing::OneDomain`].
-    domain: Option<OnceLock<SocksAddr>>,
-}
-
-/// Whether an association for one `domain` may send to `destination`. The
-/// first domain that asks gets it.
-fn takes_domain(domain: &OnceLock<SocksAddr>, destination: &SocksAddr) -> bool {
-    !destination.is_domain()
-        || domain.get_or_init(|| destination.clone()) == destination
+    /// It may send to `domain` only, see [`UdpSharing::OneDomain`].
+    one_domain: bool,
+    domain: Option<SocksAddr>,
 }
 
 struct OutboundHandleMap(HashMap<OutboundHandleKey, OutboundHandleVal>);
@@ -1441,11 +1463,23 @@ impl OutboundHandleMap {
             .get(key)
             .filter(|val| !val.sender.is_closed() && val.handlers.matches(handlers))
             .filter(|val| {
-                val.domain
-                    .as_ref()
-                    .is_none_or(|domain| takes_domain(domain, destination))
+                !val.one_domain
+                    || !destination.is_domain()
+                    || val.domain.as_ref() == Some(destination)
             })
             .map(|val| val.sender.clone())
+    }
+
+    /// Makes `domain` the one domain of the association for `key`, unless it
+    /// has one. Stale associations must be gone.
+    fn take_domain(
+        &mut self,
+        key: &OutboundHandleKey,
+        domain: &SocksAddr,
+    ) -> Option<OutboundPacketSender> {
+        let val = self.0.get_mut(key).filter(|val| val.domain.is_none())?;
+        val.domain = Some(domain.clone());
+        Some(val.sender.clone())
     }
 
     /// Ends this client's associations that are closed or were opened through
@@ -1533,6 +1567,7 @@ mod tests {
             rw_handle,
             sender,
             activity: Activity::new(),
+            one_domain: false,
             domain: None,
         }
     }
@@ -1852,7 +1887,8 @@ mod tests {
     /// Replies the proxy does not attribute (real upstream IP as source) are
     /// mapped back to the fake IP only when the session has a single target.
     #[tokio::test]
-    async fn unmatched_reply_falls_back_only_for_single_target() {
+    async fn unmatched_reply_falls_back_only_for_single_target() -> anyhow::Result<()>
+    {
         async fn reply_src(targets: &[(&str, &str)], real: SocksAddr) -> SocksAddr {
             let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel(8);
             let (mut reply_tx, reply_rx) = futures::channel::mpsc::channel(8);
@@ -1897,39 +1933,42 @@ mod tests {
             reply.src_addr
         }
 
-        let real: SocksAddr = "9.9.9.9:443".parse().unwrap();
+        let real: SocksAddr = "9.9.9.9:443".parse()?;
         let two = [
             ("198.18.0.1:443", "a.example"),
             ("198.18.0.2:443", "b.example"),
         ];
         assert_eq!(
             reply_src(&[("198.18.0.1:443", "a.example")], real.clone()).await,
-            "198.18.0.1:443".parse().unwrap()
+            "198.18.0.1:443".parse()?
         );
         assert_eq!(reply_src(&two, real.clone()).await, real);
         // A plain target answers from its own address.
         let mixed = [("198.18.0.1:443", "a.example"), ("8.8.8.8:443", "")];
-        let plain_target: SocksAddr = "8.8.8.8:443".parse().unwrap();
+        let plain_target: SocksAddr = "8.8.8.8:443".parse()?;
         assert_eq!(reply_src(&mixed, plain_target.clone()).await, plain_target);
         assert_eq!(
             reply_src(&mixed, real.clone()).await,
-            "198.18.0.1:443".parse().unwrap()
+            "198.18.0.1:443".parse()?
         );
         // Another port is a third party.
-        let third_party: SocksAddr = "9.9.9.9:5000".parse().unwrap();
+        let third_party: SocksAddr = "9.9.9.9:5000".parse()?;
         for targets in [&mixed[..1], &mixed] {
             assert_eq!(reply_src(targets, third_party.clone()).await, third_party);
         }
         let plain = [("b.example:443", ""), ("198.18.0.1:443", "a.example")];
-        let domain: SocksAddr = "b.example:443".parse().unwrap();
+        let domain: SocksAddr = "b.example:443".parse()?;
         assert_eq!(reply_src(&plain, domain.clone()).await, domain);
         // A domain in another form is mapped back, but not a real address.
         let mixed_case = [("B.Example:443", "b.example")];
         assert_eq!(reply_src(&mixed_case, real.clone()).await, real);
         assert_eq!(
             reply_src(&mixed_case, domain).await,
-            "B.Example:443".parse().unwrap()
+            "B.Example:443".parse()?
         );
+        // Such a domain may also be what answers.
+        let other = [mixed[0], ("b.example:443", "")];
+        assert_eq!(reply_src(&other, real.clone()).await, real);
         let respelled = [mixed_case[0], ("b.example:443", "")];
         let domain = SocksAddr::Domain("b.example".into(), 443);
         assert_eq!(reply_src(&respelled, domain.clone()).await, domain);
@@ -1937,13 +1976,33 @@ mod tests {
         assert_eq!(
             reply_src(&mixed[1..], SocksAddr::Domain("dns.example".into(), 443))
                 .await,
-            "8.8.8.8:443".parse().unwrap()
+            "8.8.8.8:443".parse()?
         );
         // A domain source can't be delivered to TUN: use the latest target.
         assert_eq!(
             reply_src(&two, SocksAddr::Domain("relay.example".into(), 443)).await,
-            "198.18.0.2:443".parse().unwrap()
+            "198.18.0.2:443".parse()?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn replies_are_not_guessed_with_a_second_domain() {
+        let addr = |last, port| SocketAddr::from(([192, 0, 2, last], port));
+        let domain = |name: &str| SocksAddr::Domain(name.to_owned(), 443);
+        let fake = SocksAddr::from(addr(1, 443));
+        let mut only = OnlyDomain::default();
+        only.sent(&domain("a.test"), &fake);
+        assert_eq!(only.answered(addr(9, 80)), None);
+        for _ in 0..2 {
+            assert_eq!(only.answered(addr(9, 443)), Some(&fake));
+            assert_eq!(only.answered(addr(8, 443)), None);
+            only.sent(&domain("a.test"), &fake);
+        }
+        for name in ["b.test", "a.test"] {
+            only.sent(&domain(name), &fake);
+            assert_eq!(only.answered(addr(9, 443)), None);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2127,6 +2186,42 @@ mod tests {
             }
             assert_eq!(mgr.map.read().await.0.len(), expected, "{sharing:?}");
         }
+    }
+
+    /// A new shared association must not take a domain that has its own.
+    #[tokio::test]
+    async fn a_domain_stays_on_its_own_association() {
+        let mgr = TimeoutUdpSessionManager::new();
+        let handler = outbound("proxy");
+        let send = async |dst: SocksAddr| {
+            mgr.dispatch(
+                udp_key(),
+                UdpSessionHandlers::new(std::slice::from_ref(&handler)),
+                (UdpPacket::new(vec![], src().into(), dst.clone()), dst),
+                std::future::ready(UdpSharing::OneDomain),
+                |forwarder, _| {
+                    tokio::spawn(async move {
+                        let _forwarder = forwarder;
+                        std::future::pending::<()>().await
+                    })
+                },
+            )
+            .await;
+        };
+        let domain = |name: &str| SocksAddr::Domain(name.to_owned(), 1);
+        send(domain("a.test")).await;
+        send(domain("b.test")).await;
+        mgr.map.write().await.0.remove(&udp_key());
+        send(packet().1).await;
+        send(domain("b.test")).await;
+        let shared = async || {
+            let map = mgr.map.read().await;
+            map.0.get(&udp_key()).map(|val| val.domain.clone())
+        };
+        assert_eq!(shared().await, Some(None));
+        send(domain("c.test")).await;
+        assert_eq!(shared().await, Some(Some(domain("c.test"))));
+        assert_eq!(mgr.map.read().await.0.len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
