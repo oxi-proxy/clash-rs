@@ -60,13 +60,22 @@ pub trait HandlerFactory: Send + Sync + 'static {
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
 pub(crate) async fn run(
     device: Arc<AsyncDevice>,
+    mtu: Option<u16>,
     host: impl HandlerFactory,
     network: impl NetworkBindings,
     cancellation_token: CancellationToken,
     stack_options: NetStackOptions,
 ) -> Result<(), Error> {
     forward(
-        || DeviceFramed::new(device.clone(), BytesCodec::new()),
+        || {
+            let mut framed = DeviceFramed::new(device.clone(), BytesCodec::new());
+            // The MTU of a descriptor from a VPN service can't be asked for,
+            // and the default size would cut larger packets off.
+            if let Some(mtu) = mtu {
+                framed.set_read_buffer_size(usize::from(mtu) + 64);
+            }
+            framed
+        },
         host,
         network,
         cancellation_token,
