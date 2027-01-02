@@ -817,7 +817,11 @@ impl TcpListener {
                 };
                 // A socket still waiting in Listen has no smoltcp timer, so
                 // wake up when its grace period ends to reap it.
-                if let Some(oldest) = added_at.values().min() {
+                let listening = added_at.iter().filter(|(handle, _)| {
+                    sockets.get::<tcp::Socket>(**handle).state()
+                        == tcp::State::Listen
+                });
+                if let Some(oldest) = listening.map(|(_, added)| added).min() {
                     let left = LISTEN_GRACE.saturating_sub(oldest.elapsed())
                         + Duration::from_millis(1);
                     next_poll = next_poll.map(|d| d.min(left));
