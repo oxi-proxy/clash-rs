@@ -253,31 +253,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drains_across_pending_then_flushes() {
+    async fn drains_across_pending_then_flushes() -> anyhow::Result<()> {
         let mut w = trickle(false);
         let mut st = StreamSendState::default();
-        st.start(BytesMut::from(&b"hello world"[..])).unwrap();
+        st.start(BytesMut::from(&b"hello world"[..]))?;
         // Joins the queued frame, and its flush.
-        std::future::poll_fn(|cx| st.poll_ready(Pin::new(&mut w), cx))
-            .await
-            .unwrap();
-        st.start(BytesMut::from(&b", again"[..])).unwrap();
+        std::future::poll_fn(|cx| st.poll_ready(Pin::new(&mut w), cx)).await?;
+        st.start(BytesMut::from(&b", again"[..]))?;
         assert!(w.out.is_empty());
 
-        std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| st.poll_send(Pin::new(&mut w), cx)).await?;
         assert_eq!(w.out, b"hello world, again");
         assert_eq!(w.flushes, 1);
         assert!(st.is_idle());
 
-        st.start(BytesMut::zeroed(super::MAX_QUEUED)).unwrap();
+        st.start(BytesMut::zeroed(super::MAX_QUEUED))?;
         assert!(st.start(BytesMut::new()).is_err(), "full sink rejects");
         w.chunk = usize::MAX;
-        std::future::poll_fn(|cx| st.poll_ready(Pin::new(&mut w), cx))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| st.poll_ready(Pin::new(&mut w), cx)).await?;
         assert!(st.is_idle());
+        Ok(())
     }
 
     #[tokio::test]

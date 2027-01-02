@@ -855,7 +855,7 @@ async fn connect_udp_association(
     let outbound = match association_result {
         Ok(v) => v,
         Err(err) => {
-            activity.failed.store(true, Ordering::Relaxed);
+            activity.fail();
             error!("failed to connect outbound: {}", err);
             let failure = manager.record_failed_connection(&sess, &err);
             let rule = rule
@@ -1153,8 +1153,16 @@ async fn send_packets<W>(
                 }
             }
         }
-        if !settle(remote.flush().await, taken) {
-            return;
+        // A failed packet can leave the one after it unsent.
+        for _ in 0..2 {
+            let result = remote.flush().await;
+            let flushed = result.is_ok();
+            if !settle(result, taken.take()) {
+                return;
+            }
+            if flushed {
+                break;
+            }
         }
     }
 }
@@ -1304,6 +1312,15 @@ impl Activity {
         self.last_ms.store(ms, Ordering::Relaxed);
     }
 
+    fn fail(&self) {
+        self.touch();
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
+    fn failed_lately(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) && self.idle() < UDP_RETRY_INTERVAL
+    }
+
     fn idle(&self) -> Duration {
         // Read the clock first: a `touch` after it can only shorten the
         // result, never inflate it.
@@ -1404,8 +1421,9 @@ impl TimeoutUdpSessionManager {
                 let mut alived = 0;
                 let mut expired = 0;
                 g.0.retain(|k, val| {
-                    let alive = !val.sender.is_closed()
-                        && val.activity.idle() < UDP_SESSION_TIMEOUT;
+                    let alive = val.activity.failed_lately()
+                        || !val.sender.is_closed()
+                            && val.activity.idle() < UDP_SESSION_TIMEOUT;
                     if !alive {
                         expired += 1;
                         trace!("udp session expired: {:?}", k);
@@ -1594,9 +1612,7 @@ impl OutboundHandleMap {
         handlers: &UdpSessionHandlers,
     ) -> bool {
         self.0.get(key).is_some_and(|val| {
-            val.activity.failed.load(Ordering::Relaxed)
-                && val.activity.since.elapsed() < UDP_RETRY_INTERVAL
-                && val.handlers.matches(handlers)
+            val.activity.failed_lately() && val.handlers.matches(handlers)
         })
     }
 
@@ -1613,7 +1629,7 @@ impl OutboundHandleMap {
     }
 
     /// Ends this client's associations that are closed or were opened through
-    /// handlers no longer in use.
+    /// handlers no longer in use. Keeps recent failures.
     fn evict_stale(
         &mut self,
         client: &OutboundHandleKey,
@@ -1621,7 +1637,8 @@ impl OutboundHandleMap {
     ) {
         self.0.retain(|key, val| {
             let keep = !key.same_client(client)
-                || (!val.sender.is_closed() && val.handlers.matches(handlers));
+                || val.handlers.matches(handlers)
+                    && (!val.sender.is_closed() || val.activity.failed_lately());
             if !keep {
                 trace!("evicting stale outbound udp session {key:?}");
                 val.rw_handle.abort();
@@ -2111,33 +2128,132 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_failed_send_does_not_hold_back_the_next_packet() -> anyhow::Result<()>
+    {
+        /// Sends a packet when flushed, and fails for an empty one.
+        #[derive(Default)]
+        struct Lazy {
+            pending: Option<UdpPacket>,
+            sent: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl futures::Stream for Lazy {
+            type Item = ();
+
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        impl futures::Sink<UdpPacket> for Lazy {
+            type Error = std::io::Error;
+
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.poll_flush(cx)
+            }
+
+            fn start_send(
+                mut self: std::pin::Pin<&mut Self>,
+                packet: UdpPacket,
+            ) -> std::io::Result<()> {
+                self.pending = Some(packet);
+                Ok(())
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(match self.pending.take() {
+                    Some(packet) if packet.data.is_empty() => {
+                        Err(std::io::Error::other("unreachable"))
+                    }
+                    Some(_) => {
+                        self.sent.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    None => Ok(()),
+                })
+            }
+
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        let (forwarder, queue) = tokio::sync::mpsc::channel(2);
+        let (mut bad, dest) = packet();
+        bad.data = Default::default();
+        forwarder.send((bad, dest)).await?;
+        forwarder.send(packet()).await?;
+        drop(forwarder);
+        let sink = Lazy::default();
+        let sent = sink.sent.clone();
+        let (mut sink, _stream) = futures::StreamExt::split(sink);
+        send_packets(
+            &mut sink,
+            queue,
+            &Mutex::new(ReplySources::new(false, false)),
+            &Activity::new(),
+            &tracker(),
+        )
+        .await;
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_failed_udp_connect_is_not_repeated_for_every_packet() {
+    async fn a_failed_udp_connect_is_not_repeated_for_every_packet()
+    -> anyhow::Result<()> {
+        // Fails just before a sweep.
+        const CONNECT: Duration =
+            UDP_SESSION_SWEEP.saturating_sub(Duration::from_millis(500));
         let mgr = TimeoutUdpSessionManager::new();
         let handler = outbound("proxy");
         let dials = std::cell::Cell::new(0);
-        let send = async || {
-            mgr.dispatch(
-                udp_key(),
-                UdpSessionHandlers::new(std::slice::from_ref(&handler)),
-                packet(),
-                std::future::ready(UdpSharing::All),
-                |forwarder, activity| {
-                    dials.set(dials.get() + 1);
-                    activity.failed.store(true, Ordering::Relaxed);
-                    drop(forwarder);
-                    tokio::spawn(async {})
-                },
-            )
-            .await;
+        let dests: [SocksAddr; 2] = ["1.1.1.1:53".parse()?, "8.8.8.8:53".parse()?];
+        let send = async |dests: &[SocksAddr]| {
+            for dest in dests {
+                mgr.dispatch(
+                    udp_key(),
+                    UdpSessionHandlers::new(std::slice::from_ref(&handler)),
+                    (packet().0, dest.clone()),
+                    std::future::ready(UdpSharing::None),
+                    |forwarder, activity| {
+                        dials.set(dials.get() + 1);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(CONNECT).await;
+                            activity.fail();
+                            drop(forwarder);
+                        })
+                    },
+                )
+                .await;
+            }
         };
+        send(&dests).await;
+        tokio::time::sleep(CONNECT + Duration::from_millis(100)).await;
+        // Another destination that fails later changes nothing.
+        send(&["9.9.9.9:53".parse()?]).await;
         for _ in 0..3 {
-            send().await;
+            send(&dests).await;
+            tokio::time::sleep(UDP_RETRY_INTERVAL / 4).await;
         }
-        assert_eq!(dials.get(), 1);
+        assert_eq!(dials.get(), 3);
         tokio::time::sleep(UDP_RETRY_INTERVAL).await;
-        send().await;
-        assert_eq!(dials.get(), 2);
+        send(&dests).await;
+        assert_eq!(dials.get(), 5);
+        Ok(())
     }
 
     /// Replies the proxy does not attribute (real upstream IP as source) are
