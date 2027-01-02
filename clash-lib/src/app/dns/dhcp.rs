@@ -208,9 +208,11 @@ impl DhcpClient {
         if current {
             inner.clients = clients;
             inner.discoveries += 1;
+            inner.iface_expires_at = Instant::now();
+            inner.dns_expires_at = inner.iface_expires_at;
             if let Some(iface_addr) = iface_addr {
-                inner.iface_expires_at = Instant::now().add(IFACE_TTL);
-                inner.dns_expires_at = Instant::now().add(DHCP_TTL);
+                inner.iface_expires_at += IFACE_TTL;
+                inner.dns_expires_at += DHCP_TTL;
                 inner.iface_addr = iface_addr;
             }
         }
@@ -558,12 +560,24 @@ mod test {
         let failure = || std::io::ErrorKind::TimedOut.into();
         assert_eq!(client.servers_from_before(failure()).await?.len(), 1);
 
+        // Discovered without an address: not a lease.
+        let upstream = Arc::new(Upstream::default());
+        {
+            let mut inner = client.inner.lock().await;
+            inner.iface_expires_at = std::time::Instant::now() + super::IFACE_TTL;
+        }
+        client.store_discovered(0, None, vec![upstream]).await;
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Expired { .. }
+        ));
+
+        // Another network.
         {
             let mut inner = client.inner.lock().await;
             inner.iface_expires_at = std::time::Instant::now();
             inner.iface_addr = "192.0.2.1/24".parse()?;
         }
-        // Another network.
         assert!(matches!(
             client.check_lease().await?,
             super::Lease::Expired { .. }
