@@ -1315,14 +1315,14 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clash-doc"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "clash-lib",
 ]
 
 [[package]]
 name = "clash-lib"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "aead 0.6.1",
  "aes 0.9.4",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "clash-rs"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -6093,7 +6093,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-tun"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -12387,7 +12387,7 @@ dependencies = [
 
 [[package]]
 name = "watfaq-dns"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12409,7 +12409,7 @@ dependencies = [
 
 [[package]]
 name = "watfaq-netstack"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "bytes",
  "env_logger",
