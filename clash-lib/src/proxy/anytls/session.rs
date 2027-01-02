@@ -403,6 +403,9 @@ impl Shared {
         };
         let mut app = slot.app.lock().await;
         while !data.is_empty() {
+            if slot.done.is_cancelled() {
+                return Ok(());
+            }
             // No timer as long as the app keeps up.
             let written = match app.write(data).now_or_never() {
                 Some(written) => Ok(written),
