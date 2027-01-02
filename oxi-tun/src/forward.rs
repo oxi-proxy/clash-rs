@@ -90,7 +90,6 @@ impl Encoder<Bytes> for PacketCodec {
 /// Forward until stopped or a loop exits. Rebinds reuse the open device.
 pub(crate) async fn run(
     device: Arc<AsyncDevice>,
-    mtu: Option<u16>,
     host: impl HandlerFactory,
     network: impl NetworkBindings,
     cancellation_token: CancellationToken,
@@ -101,8 +100,9 @@ pub(crate) async fn run(
             let mut framed = DeviceFramed::new(device.clone(), PacketCodec);
             // The MTU of a descriptor from a VPN service can't be asked for,
             // and the default size would cut larger packets off.
-            if let Some(mtu) = mtu {
-                framed.set_read_buffer_size(usize::from(mtu) + 64);
+            let mtu = usize::from(stack_options.mtu);
+            if framed.read_buffer_size() < mtu {
+                framed.set_read_buffer_size(mtu + 64);
             }
             framed
         },
