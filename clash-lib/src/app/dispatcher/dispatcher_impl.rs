@@ -726,7 +726,7 @@ async fn handlers_in_use(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler
             && matches!(last.proto(), OutboundType::Relay)
             && let Some(relay) = last.try_as_group_handler()
         {
-            pending.extend(relay.get_proxies().await);
+            pending.extend_from_slice(&relay.get_proxies().await);
         }
     }
     used
@@ -750,13 +750,13 @@ async fn udp_sharing(handler: &AnyOutboundHandler) -> UdpSharing {
         };
         let members = group.get_proxies().await;
         if !matches!(handler.proto(), OutboundType::Relay) {
-            pending.extend(members);
+            pending.extend_from_slice(&members);
             continue;
         }
         // Only the last hop of a relay sees the destination, but DIRECT passes
         // it on to the hop before.
-        for hop in members.into_iter().rev() {
-            let Some(hop) = active_chain(&hop).await.pop() else {
+        for hop in members.iter().rev() {
+            let Some(hop) = active_chain(hop).await.pop() else {
                 continue;
             };
             let may_be_direct = matches!(hop.proto(), OutboundType::Direct)
@@ -2092,7 +2092,9 @@ mod tests {
             let members: Vec<AnyOutboundHandler> =
                 members.into_iter().cloned().collect();
             let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || members.clone());
+            provider
+                .expect_proxies()
+                .returning(move || members.clone().into());
             let provider = Arc::new(provider);
             let balance: AnyOutboundHandler = Arc::new(loadbalance::Handler::new(
                 Group {
@@ -2114,7 +2116,9 @@ mod tests {
         // A relay ending in a selector follows the selected member.
         let provider = |members: Vec<AnyOutboundHandler>| {
             let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || members.clone());
+            provider
+                .expect_proxies()
+                .returning(move || members.clone().into());
             Arc::new(provider) as providers::proxy_provider::ArcProxyProvider
         };
         let select = async |name: &str, members, selected: &str| {

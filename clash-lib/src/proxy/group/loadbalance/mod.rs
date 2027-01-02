@@ -60,7 +60,7 @@ impl SelectingGroup for Handler {
     }
 
     async fn carries_udp(&self) -> bool {
-        for proxy in self.group.proxies(false).await {
+        for proxy in self.group.proxies(false).await.iter() {
             if proxy.support_udp().await {
                 return true;
             }

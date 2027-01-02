@@ -390,7 +390,7 @@ mod tests {
             .expect_vehicle_type()
             .return_const(ProviderVehicleType::Compatible);
         members.expect_proxies().returning(|| {
-            vec![std::sync::Arc::new(direct::Handler::new(PROXY_DIRECT))]
+            [std::sync::Arc::new(direct::Handler::new(PROXY_DIRECT)) as _].into()
         });
         // Picks its member only when it connects.
         let group = loadbalance::Handler::new(

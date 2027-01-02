@@ -9,7 +9,7 @@ use crate::{
         healthcheck::HealthCheck,
         providers::{Provider, ProviderInfo, ProviderType, ProviderVehicleType},
     },
-    proxy::AnyOutboundHandler,
+    proxy::{AnyOutboundHandler, ProxyList},
 };
 
 use super::ProxyProvider;
@@ -19,7 +19,7 @@ use super::ProxyProvider;
 /// Used in GroupOutbounds to manage proxy health checks.
 pub struct PlainProvider {
     name: String,
-    proxies: Vec<AnyOutboundHandler>,
+    proxies: ProxyList,
     hc: Arc<HealthCheck>,
 }
 
@@ -43,7 +43,11 @@ impl PlainProvider {
             });
         }
 
-        Ok(Self { name, proxies, hc })
+        Ok(Self {
+            name,
+            proxies: proxies.into(),
+            hc,
+        })
     }
 }
 
@@ -76,7 +80,7 @@ impl Provider for PlainProvider {
 
 #[async_trait]
 impl ProxyProvider for PlainProvider {
-    async fn proxies(&self) -> Vec<AnyOutboundHandler> {
+    async fn proxies(&self) -> ProxyList {
         self.proxies.clone()
     }
 

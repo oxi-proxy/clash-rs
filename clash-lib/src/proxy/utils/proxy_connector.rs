@@ -22,7 +22,7 @@ use crate::{
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
         AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
-        datagram::PacketDatagram, direct::datagram::DirectUdpIo,
+        ProxyList, datagram::PacketDatagram, direct::datagram::DirectUdpIo,
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -267,7 +267,7 @@ pub struct DialerConnector {
     /// Weak: the registry owns the handlers that own this connector.
     registry: WeakOutboundHandlerRegistry,
     /// The proxies of the provider that the dialling proxy is from.
-    siblings: Weak<RwLock<Vec<AnyOutboundHandler>>>,
+    siblings: Weak<RwLock<ProxyList>>,
 }
 
 impl DialerConnector {
@@ -275,7 +275,7 @@ impl DialerConnector {
     pub async fn register(
         handler: &AnyOutboundHandler,
         registry: WeakOutboundHandlerRegistry,
-        siblings: Weak<RwLock<Vec<AnyOutboundHandler>>>,
+        siblings: Weak<RwLock<ProxyList>>,
     ) {
         if let Some(name) = handler.support_dialer() {
             handler
@@ -306,7 +306,7 @@ impl DialerConnector {
                 return found;
             }
             if let Some(siblings) = self.siblings.upgrade()
-                && let Some(found) = named(&siblings.read().await)
+                && let Some(found) = named(&siblings.read().await[..])
             {
                 return Some(found);
             }
