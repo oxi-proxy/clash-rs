@@ -58,6 +58,11 @@ impl VirtualIpDevice {
     pub(super) fn is_full(&self) -> bool {
         self.packet_sender.capacity() == 0
     }
+
+    /// Whether received packets wait, which `receive` refuses while full.
+    pub(super) fn has_packets(&self) -> bool {
+        !self.packet_receiver.is_empty()
+    }
 }
 
 impl Device for VirtualIpDevice {

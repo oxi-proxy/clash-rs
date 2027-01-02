@@ -530,6 +530,12 @@ impl DeviceManager {
                         };
                     }
 
+                    // Sends what the sockets were just given, and the RST that
+                    // an aborted one needs before it can be removed.
+                    while iface.poll_egress(timestamp, &mut device, &mut sockets)
+                        != PollResult::None
+                    {}
+
                     socket_pairs.retain(|handle, sender_type| {
                         match sender_type {
                             SenderType::Tcp(pipe) => {
@@ -574,11 +580,6 @@ impl DeviceManager {
                         }
                     });
 
-                    // Sends what the sockets were just given.
-                    while iface.poll_egress(timestamp, &mut device, &mut sockets)
-                        != PollResult::None
-                    {}
-
                     let pipe_delay = pipe_deadline.map(|d| d - timestamp);
                     let delay = match (iface.poll_delay(timestamp, &sockets), pipe_delay) {
                         (Some(a), Some(b)) => Some(a.min(b)),
@@ -598,6 +599,8 @@ impl DeviceManager {
                         // Nothing signals room, and packets may wait to be
                         // received.
                         next_poll = NextPoll::At(last_poll + POLL_INTERVAL);
+                    } else if device.has_packets() {
+                        next_poll.by(last_poll + POLL_INTERVAL);
                     }
                 }
             }

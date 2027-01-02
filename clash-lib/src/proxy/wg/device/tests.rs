@@ -550,6 +550,51 @@ async fn an_idle_device_parks_and_wakes_for_new_data() {
 }
 
 #[tokio::test]
+async fn an_aborted_socket_is_removed_without_further_work() -> anyhow::Result<()> {
+    let (to_peer, mut from_device) = tokio::sync::mpsc::channel(1024);
+    let (_to_device, from_peer) = tokio::sync::mpsc::channel(1024);
+    let (notifier, notified) = tokio::sync::mpsc::channel(1);
+    let device = VirtualIpDevice::new(to_peer, from_peer, notifier, 1420);
+    let manager =
+        Arc::new(DeviceManager::new(Ipv4Addr::new(10, 0, 0, 2), None, vec![]));
+    let poller = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.poll_sockets(device, notified).await }
+    });
+    let idle = Arc::strong_count(&manager.kick);
+    let socket = manager.new_tcp_socket("10.0.0.1:80".parse()?).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        from_device.recv().await;
+        drop(socket);
+        from_device.recv().await;
+        while Arc::strong_count(&manager.kick) > idle {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    poller.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn packets_refused_while_the_tunnel_is_full_are_pending() -> anyhow::Result<()>
+{
+    let (to_peer, mut from_device) = tokio::sync::mpsc::channel(1);
+    let (to_device, from_peer) = tokio::sync::mpsc::channel(1);
+    let (notifier, mut notified) = tokio::sync::mpsc::channel(1);
+    let mut device =
+        VirtualIpDevice::new(to_peer.clone(), from_peer, notifier, 1420);
+    assert!(!device.has_packets());
+    to_peer.try_send(Bytes::new())?;
+    to_device.send((PortProtocol::Udp, Bytes::new())).await?;
+    notified.recv().await;
+    assert!(device.receive(Instant::now()).is_none());
+    from_device.recv().await;
+    assert!(!device.is_full() && device.has_packets());
+    Ok(())
+}
+
+#[tokio::test]
 async fn device_stops_when_the_transport_ends() {
     let (to_peer, _from_device) = tokio::sync::mpsc::channel(1024);
     let (to_device, from_peer) = tokio::sync::mpsc::channel(1024);
