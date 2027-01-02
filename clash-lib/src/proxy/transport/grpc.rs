@@ -1,11 +1,10 @@
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{Sink, Stream, ready};
-use h2::{RecvStream, SendStream, client::ResponseFuture};
+use h2::{SendStream, client::ResponseFuture};
 use http::{Request, Uri, Version};
 use prost::encoding::{decode_varint, encode_varint};
 use std::{
-    future::Future,
     io,
     io::{Error, ErrorKind},
     pin::Pin,
@@ -15,8 +14,8 @@ use tracing::warn;
 
 use super::{
     Transport,
-    h2::{H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW, H2Sink},
-    h2_io_error, http_status_error,
+    h2::{H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW, H2Recv, H2Sink},
+    h2_io_error,
     message_io::{Duplex, MessageIo},
 };
 use crate::{common::errors::ProxyError, proxy::AnyStream};
@@ -86,7 +85,7 @@ impl GrpcStream {
     pub fn new(resp: ResponseFuture, send: SendStream<Bytes>) -> Self {
         MessageIo::wrap(Duplex {
             read: GrpcRecv {
-                state: RecvState::Waiting(resp),
+                body: H2Recv::new(resp, "grpc handshake failed"),
                 buffer: BytesMut::with_capacity(1024 * 4),
                 msg: MessageState::default(),
             },
@@ -105,46 +104,12 @@ struct MessageState {
     skip: usize,
 }
 
-#[derive(Debug)]
-enum RecvState {
-    Waiting(ResponseFuture),
-    Open(RecvStream),
-    Failed,
-}
-
 /// Payload of the gRPC messages in the response body.
 #[derive(Debug)]
 pub struct GrpcRecv {
-    state: RecvState,
+    body: H2Recv,
     buffer: BytesMut,
     msg: MessageState,
-}
-
-impl GrpcRecv {
-    fn poll_body(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<&mut RecvStream>> {
-        if let RecvState::Waiting(resp) = &mut self.state {
-            let res = ready!(Pin::new(resp).poll(cx));
-            self.state = RecvState::Failed;
-            let resp = res.map_err(h2_io_error)?;
-            if resp.status() != http::StatusCode::OK {
-                return Poll::Ready(Err(http_status_error(
-                    "grpc handshake failed",
-                    resp.status(),
-                )));
-            }
-            self.state = RecvState::Open(resp.into_body());
-        }
-        match &mut self.state {
-            RecvState::Open(recv) => Poll::Ready(Ok(recv)),
-            _ => Poll::Ready(Err(Error::new(
-                ErrorKind::ConnectionReset,
-                "grpc stream failed",
-            ))),
-        }
-    }
 }
 
 impl Stream for GrpcRecv {
@@ -161,18 +126,8 @@ impl Stream for GrpcRecv {
             {
                 return Poll::Ready(Some(chunk));
             }
-            let recv = match ready!(this.poll_body(cx)) {
-                Ok(recv) => recv,
-                Err(e) => return Poll::Ready(Some(Err(e))),
-            };
-            match ready!(recv.poll_data(cx)) {
+            match ready!(Pin::new(&mut this.body).poll_next(cx)) {
                 Some(Ok(b)) => {
-                    if let Err(e) = recv.flow_control().release_capacity(b.len()) {
-                        return Poll::Ready(Some(Err(Error::new(
-                            ErrorKind::ConnectionReset,
-                            e,
-                        ))));
-                    }
                     if this.buffer.is_empty()
                         && this.msg.payload >= b.len()
                         && !b.is_empty()
@@ -182,12 +137,7 @@ impl Stream for GrpcRecv {
                     }
                     this.buffer.extend_from_slice(&b);
                 }
-                Some(Err(e)) => {
-                    return Poll::Ready(Some(Err(Error::new(
-                        ErrorKind::ConnectionReset,
-                        e,
-                    ))));
-                }
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                 // A clean EOF only on a message boundary.
                 None if this.msg.payload == 0
                     && this.msg.skip == 0
@@ -371,7 +321,7 @@ fn next_payload(
 #[cfg(any(test, feature = "bench"))]
 pub(crate) async fn pair_with_status(
     status: http::StatusCode,
-) -> io::Result<(AnyStream, RecvStream, SendStream<Bytes>)> {
+) -> io::Result<(AnyStream, h2::RecvStream, SendStream<Bytes>)> {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let server = async move {
         let mut conn = h2::server::handshake(server_io)
@@ -404,6 +354,8 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use h2::RecvStream;
 
     use super::*;
     use crate::common::errors::FailureReason;

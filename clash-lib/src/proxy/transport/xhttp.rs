@@ -5,7 +5,11 @@ use std::{collections::HashMap, fmt::Debug, ops::RangeInclusive};
 use tracing::error;
 use url::form_urlencoded;
 
-use super::{Transport, h2::Http2Stream, h2_io_error, http_status_error};
+use super::{
+    Transport,
+    h2::{H2Recv, Http2Stream},
+    h2_io_error,
+};
 use crate::{common::utils::rand_range, proxy::AnyStream};
 
 #[derive(Clone, Debug)]
@@ -296,16 +300,8 @@ impl Transport for Client {
             }
         });
 
-        let response = resp.await.map_err(h2_io_error)?;
-        if !response.status().is_success() {
-            return Err(http_status_error(
-                "xhttp request failed with status",
-                response.status(),
-            ));
-        }
-        let recv_stream = response.into_body();
-
-        Ok(Box::new(Http2Stream::new(recv_stream, send_stream)))
+        let recv = H2Recv::new(resp, "xhttp request failed with status");
+        Ok(Box::new(Http2Stream::new(recv, send_stream)))
     }
 }
 

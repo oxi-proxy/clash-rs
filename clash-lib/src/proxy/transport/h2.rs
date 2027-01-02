@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Sink, Stream, ready};
-use h2::{RecvStream, SendStream};
+use h2::{RecvStream, SendStream, client::ResponseFuture};
 use http::Request;
 use rand::seq::IndexedRandom;
 use std::{
@@ -13,7 +13,7 @@ use std::{
 use tracing::error;
 
 use super::{
-    Transport, h2_io_error,
+    Transport, h2_io_error, http_status_error,
     message_io::{Duplex, MAX_WRITE, MessageIo},
 };
 use crate::proxy::AnyStream;
@@ -101,26 +101,73 @@ impl Transport for Client {
             }
         });
 
-        let recv_stream = resp.await.map_err(h2_io_error)?.into_body();
-
-        Ok(Box::new(Http2Stream::new(recv_stream, send_stream)))
+        let recv = H2Recv::new(resp, "h2 handshake failed");
+        Ok(Box::new(Http2Stream::new(recv, send_stream)))
     }
 }
 
 pub type Http2Stream = MessageIo<Duplex<H2Recv, H2Sink>>;
 
 impl Http2Stream {
-    pub fn new(recv: RecvStream, send: SendStream<Bytes>) -> Self {
+    pub fn new(read: H2Recv, send: SendStream<Bytes>) -> Self {
         MessageIo::wrap(Duplex {
-            read: H2Recv(recv),
+            read,
             write: H2Sink::new(send),
         })
     }
 }
 
-/// DATA frames of an h2 body as a stream; a reset is an error, not EOF.
 #[derive(Debug)]
-pub struct H2Recv(pub RecvStream);
+enum RecvState {
+    Waiting(ResponseFuture),
+    Open(RecvStream),
+    Failed,
+}
+
+/// DATA frames of an h2 response as a stream; a reset is an error, not EOF.
+///
+/// The response is awaited on the first read. Waiting for it before sending
+/// costs a round trip, and some servers only respond once they get data.
+#[derive(Debug)]
+pub struct H2Recv {
+    state: RecvState,
+    /// What a response without a success status means.
+    failure: &'static str,
+}
+
+impl H2Recv {
+    pub fn new(resp: ResponseFuture, failure: &'static str) -> Self {
+        Self {
+            state: RecvState::Waiting(resp),
+            failure,
+        }
+    }
+
+    fn poll_body(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<&mut RecvStream>> {
+        if let RecvState::Waiting(resp) = &mut self.state {
+            let res = ready!(Pin::new(resp).poll(cx));
+            self.state = RecvState::Failed;
+            let resp = res.map_err(h2_io_error)?;
+            if !resp.status().is_success() {
+                return Poll::Ready(Err(http_status_error(
+                    self.failure,
+                    resp.status(),
+                )));
+            }
+            self.state = RecvState::Open(resp.into_body());
+        }
+        match &mut self.state {
+            RecvState::Open(recv) => Poll::Ready(Ok(recv)),
+            _ => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "h2 stream failed",
+            ))),
+        }
+    }
+}
 
 impl Stream for H2Recv {
     type Item = io::Result<Bytes>;
@@ -129,7 +176,10 @@ impl Stream for H2Recv {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        let recv = &mut self.0;
+        let recv = match ready!(self.poll_body(cx)) {
+            Ok(recv) => recv,
+            Err(e) => return Poll::Ready(Some(Err(e))),
+        };
         Poll::Ready(match ready!(recv.poll_data(cx)) {
             Some(Ok(data)) => {
                 // Released on receipt so a slow reader doesn't stall the
@@ -284,8 +334,63 @@ mod tests {
             .unwrap();
         let (resp, send) = client.send_request(req, false).unwrap();
         let (server_body, server_send) = server.await.unwrap();
-        let recv = resp.await.unwrap().into_body();
-        (Http2Stream::new(recv, send), server_body, server_send)
+        (
+            Http2Stream::new(H2Recv::new(resp, "failed"), send),
+            server_body,
+            server_send,
+        )
+    }
+
+    /// Some servers only respond once they have read a part of the request.
+    #[tokio::test]
+    async fn response_may_follow_the_first_data() -> anyhow::Result<()> {
+        use crate::common::errors::FailureReason;
+
+        for status in [http::StatusCode::OK, http::StatusCode::FORBIDDEN] {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(server_io).await?;
+                let (mut req, mut respond) = conn
+                    .accept()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("no request"))??;
+                tokio::spawn(async move { while conn.accept().await.is_some() {} });
+                let data = req
+                    .body_mut()
+                    .data()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("no data"))??;
+                let mut response = http::Response::new(());
+                *response.status_mut() = status;
+                respond
+                    .send_response(response, false)?
+                    .send_data(data, true)?;
+                anyhow::Ok(())
+            });
+            let client = Client::new(
+                vec!["example.com".to_owned()],
+                HashMap::new(),
+                http::Method::PUT,
+                "/".try_into()?,
+            );
+            let exchange = async {
+                let mut stream = client.proxy_stream(Box::new(client_io)).await?;
+                stream.write_all(b"hello").await?;
+                let mut got = Vec::new();
+                stream.read_to_end(&mut got).await.map(|_| got)
+            };
+            let got = tokio::time::timeout(Duration::from_secs(5), exchange).await?;
+            if status.is_success() {
+                assert_eq!(got?, b"hello");
+            } else {
+                assert_eq!(
+                    got.as_ref().err().map(|e| FailureReason::of(e)),
+                    Some(FailureReason::AuthenticationFailed)
+                );
+            }
+            server.await??;
+        }
+        Ok(())
     }
 
     #[tokio::test]
