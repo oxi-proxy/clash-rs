@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::{BufMut, BytesMut};
+use futures::FutureExt;
 use portable_atomic::AtomicU64;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -402,10 +403,14 @@ impl Shared {
         };
         let mut app = slot.app.lock().await;
         while !data.is_empty() {
-            let written = tokio::select! {
-                biased;
-                _ = slot.done.cancelled() => return Ok(()),
-                written = tokio::time::timeout(STALL_TIMEOUT, app.write(data)) => written,
+            // No timer as long as the app keeps up.
+            let written = match app.write(data).now_or_never() {
+                Some(written) => Ok(written),
+                None => tokio::select! {
+                    biased;
+                    _ = slot.done.cancelled() => return Ok(()),
+                    written = tokio::time::timeout(STALL_TIMEOUT, app.write(data)) => written,
+                },
             };
             match written {
                 Ok(Ok(n)) => data = &data[n..],
