@@ -832,13 +832,13 @@ impl ClashResolver for EnhancedResolver {
         Some(self.provider_resolver.clone()?)
     }
 
-    /// Clear DNS caches under memory pressure.
-    /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
-    /// - lru_cache: ResponseCache replaced with a clean instance.
     async fn reset_connections(&self) {
         futures::future::join_all(self.clients().iter().map(|c| c.reset())).await;
     }
 
+    /// Clear DNS caches under memory pressure.
+    /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
+    /// - lru_cache: ResponseCache replaced with a clean instance.
     async fn clear_cache(&self) {
         if let Some(lru) = &self.reverse_lookup_cache {
             let mut guard = lru.write().await;

@@ -17,6 +17,10 @@ pub trait Store: Sync + Send {
     async fn get_by_ip(&self, ip: net::IpAddr) -> Option<String>;
     async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
     async fn exist(&self, ip: net::IpAddr) -> bool;
+    /// The latest lease of an earlier run, and how many it left.
+    async fn newest(&self) -> Option<(net::IpAddr, usize)> {
+        None
+    }
     #[allow(dead_code)]
     async fn copy_to(&self, store: &mut Box<dyn Store>);
     async fn flush(&mut self);
@@ -71,6 +75,8 @@ pub struct Pool {
 
 struct Leased {
     next: u128,
+    /// Whether `next` takes the leases of an earlier run into account.
+    resumed: bool,
     /// Set once a scan finds no free lease; new hosts then recycle `next`.
     full: bool,
     store: Box<dyn Store>,
@@ -102,6 +108,7 @@ impl Pool {
             reserved: Vec::new(),
             leased: RwLock::new(Leased {
                 next: first,
+                resumed: false,
                 full: false,
                 store,
             }),
@@ -149,13 +156,19 @@ impl Pool {
         }
     }
 
-    fn allocatable(&self, ip: net::IpAddr) -> bool {
+    /// `ip` as an integer, if the pool can hand it out.
+    fn lease(&self, ip: net::IpAddr) -> Option<u128> {
         let addr = match (self.ipnet, ip) {
             (ipnet::IpNet::V4(_), net::IpAddr::V4(ip)) => u128::from(ip.to_bits()),
             (ipnet::IpNet::V6(_), net::IpAddr::V6(ip)) => ip.to_bits(),
-            _ => return false,
+            _ => return None,
         };
-        (self.first..=self.last).contains(&addr) && !self.reserved.contains(&ip)
+        ((self.first..=self.last).contains(&addr) && !self.reserved.contains(&ip))
+            .then_some(addr)
+    }
+
+    fn allocatable(&self, ip: net::IpAddr) -> bool {
+        self.lease(ip).is_some()
     }
 
     pub async fn lookup(&self, host: &str) -> net::IpAddr {
@@ -167,6 +180,16 @@ impl Pool {
             return ip;
         }
 
+        // Goes on after the newest saved lease: the one that follows is free or
+        // the oldest.
+        if !std::mem::replace(&mut leased.resumed, true)
+            && let Some((newest, count)) = leased.store.newest().await
+            && let Some(newest) = self.lease(newest)
+        {
+            leased.next = newest;
+            self.take_next(&mut leased);
+            leased.full = count as u128 > self.last - self.first;
+        }
         if !leased.full {
             let start = leased.next;
             loop {
@@ -223,6 +246,37 @@ mod tests {
     use crate::{app::dns::fakeip::mem_store::InMemStore, common::trie};
 
     use super::{FakeDns, Pool};
+
+    #[tokio::test]
+    async fn a_restart_goes_on_after_the_newest_lease() -> anyhow::Result<()> {
+        use super::FileStore;
+        use crate::app::profile::ThreadSafeCacheFile;
+        let dir = tempfile::tempdir()?;
+        let cache = ThreadSafeCacheFile::new(
+            &dir.path().join("cache.db").to_string_lossy(),
+            false,
+        );
+        let pool = || {
+            let store = FileStore::new(cache.clone(), false);
+            anyhow::Ok(Pool::new("198.18.0.0/29".parse()?, Box::new(store)))
+        };
+        let before = pool()?;
+        let a = before.lookup("a").await;
+        let b = before.lookup("b").await;
+        drop(before);
+
+        // The pool has six leases. `g` takes the oldest one.
+        let after = pool()?;
+        for host in ["c", "d", "e", "f"] {
+            after.lookup(host).await;
+        }
+        assert_eq!(after.lookup("a").await, a);
+        assert_eq!(after.lookup("g").await, a);
+        drop(after);
+
+        assert_eq!(pool()?.lookup("h").await, b);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn tun_broadcast_is_skipped_for_cached_new_and_recycled_leases() {

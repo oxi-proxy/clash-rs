@@ -31,6 +31,10 @@ impl Store for FileStore {
         self.cache.set_fake_ip(ip, host).await;
     }
 
+    async fn newest(&self) -> Option<(IpAddr, usize)> {
+        self.cache.newest_fake_ip(self.ipv6).await
+    }
+
     async fn exist(&self, ip: IpAddr) -> bool {
         self.cache.fake_host_for(ip).await.is_some()
     }

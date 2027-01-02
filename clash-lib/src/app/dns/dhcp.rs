@@ -81,11 +81,7 @@ impl Client for DhcpClient {
 
     async fn exchange(&self, msg: &Message) -> Result<Message, DnsError> {
         let clients = self.resolve().await?;
-        let mut dbg_str = vec![];
-        for c in &clients {
-            dbg_str.push(format!("{c:?}"));
-        }
-        debug!("using clients: {:?}", dbg_str);
+        debug!("using clients: {clients:?}");
         tokio::time::timeout(
             DHCP_TIMEOUT,
             EnhancedResolver::batch_exchange(&clients, msg),
@@ -151,7 +147,17 @@ impl DhcpClient {
             inner.generation
         };
         {
-            let dns = probe_dns_server(&self.interface()?).await?;
+            let dns = match probe_dns_server(&self.interface()?).await {
+                Ok(dns) => dns,
+                Err(err) => {
+                    let clients = self.inner.lock().await.clients.clone();
+                    if clients.is_empty() {
+                        return Err(err);
+                    }
+                    debug!("keeping the servers from before: {err}");
+                    return Ok(clients);
+                }
+            };
             let clients = make_clients(
                 dns.into_iter()
                     .map(|s| NameServer {
@@ -191,6 +197,12 @@ impl DhcpClient {
         if current {
             inner.clients = clients;
             inner.discoveries += 1;
+            // An interface may get its address only after this.
+            if let Ok(iface_addr) = self.iface_addr() {
+                inner.iface_expires_at = Instant::now().add(IFACE_TTL);
+                inner.dns_expires_at = Instant::now().add(DHCP_TTL);
+                inner.iface_addr = iface_addr;
+            }
         }
         current
     }
@@ -203,6 +215,19 @@ impl DhcpClient {
                 format!("can not find interface: {}", self.iface),
             )
         })
+    }
+
+    /// The address of the interface as it is now.
+    fn iface_addr(&self) -> io::Result<ipnet::IpNet> {
+        let iface = self.interface()?;
+        let addr = iface
+            .addr_v4
+            .ok_or_else(|| unusable(&self.iface, "no address"))?;
+        let netmask = iface
+            .netmask_v4
+            .ok_or_else(|| unusable(&self.iface, "no netmask"))?;
+        ipnet::IpNet::with_netmask(addr.into(), netmask.into())
+            .map_err(|_| unusable(&self.iface, "invalid netmask"))
     }
 
     /// Check if interface updated or DHCP changed and update if necessary.
@@ -224,25 +249,12 @@ impl DhcpClient {
 
         inner.iface_expires_at = Instant::now().add(IFACE_TTL);
 
-        let iface = &self.interface()?;
-
-        let addr = iface
-            .addr_v4
-            .ok_or_else(|| unusable(&self.iface, "no address"))?;
-        let netmask = iface
-            .netmask_v4
-            .ok_or_else(|| unusable(&self.iface, "no netmask"))?;
-
-        if Instant::now() < inner.dns_expires_at
-            && inner.iface_addr.addr() == addr
-            && inner.iface_addr.netmask() == netmask
-        {
+        let iface_addr = self.iface_addr()?;
+        if Instant::now() < inner.dns_expires_at && inner.iface_addr == iface_addr {
             Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
-            inner.iface_addr =
-                ipnet::IpNet::with_netmask(addr.into(), netmask.into())
-                    .map_err(|_| unusable(&self.iface, "invalid netmask"))?;
+            inner.iface_addr = iface_addr;
             Ok(expired)
         }
     }
@@ -495,6 +507,35 @@ mod test {
         assert!(client.store_discovered(0, vec![upstream]).await);
         drop(probing);
         assert_eq!(resolve.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lease_lasts_from_its_discovery_and_survives_a_failed_one()
+    -> anyhow::Result<()> {
+        use anyhow::Context;
+        use network_interface::NetworkInterfaceConfig;
+        let name = network_interface::NetworkInterface::show()?
+            .into_iter()
+            .find(|i| i.addr.iter().any(|addr| addr.ip().is_ipv4()))
+            .context("no interface with an IPv4 address")?
+            .name;
+        let client = DhcpClient::new(&name, None, None, None).await;
+        let upstream: crate::dns::ThreadSafeDNSClient =
+            Arc::new(Upstream::default());
+        client.store_discovered(0, vec![upstream]).await;
+        assert!(matches!(
+            client.check_lease().await?,
+            super::Lease::Valid(_)
+        ));
+
+        {
+            let mut inner = client.inner.lock().await;
+            inner.iface_expires_at = std::time::Instant::now();
+            inner.dns_expires_at = inner.iface_expires_at;
+        }
+        // No DHCP server answers here.
+        assert_eq!(client.resolve().await?.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]

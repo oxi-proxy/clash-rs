@@ -234,6 +234,16 @@ impl ThreadSafeCacheFile {
         (mappings.host_to_ip.get(host) == Some(&ip)).then(|| host.clone())
     }
 
+    /// The fake IP given out last, and how many there are.
+    pub(crate) async fn newest_fake_ip(
+        &self,
+        ipv6: bool,
+    ) -> Option<(std::net::IpAddr, usize)> {
+        let db = self.0.read().await;
+        let leases = &db.db.fake_ips(ipv6).ip_to_host;
+        Some((leases.back()?.0.parse().ok()?, leases.len()))
+    }
+
     pub(crate) async fn flush_fake_ip_family(&self, ipv6: bool) {
         *self.db_mut().await.fake_ips_mut(ipv6) = FakeIpMappings::default();
     }
