@@ -216,14 +216,13 @@ pub fn setup_logging(
 }
 
 /// Writes what is still queued and ends logging. Call it before the process
-/// exits.
+/// exits. Waits for another call that is not done.
 pub fn finish_logging() {
     let Some(Ok(guard)) = LOGGING.get() else {
         return;
     };
-    let writers = std::mem::take(
-        &mut *guard.writers.lock().unwrap_or_else(PoisonError::into_inner),
-    );
+    let mut active = guard.writers.lock().unwrap_or_else(PoisonError::into_inner);
+    let writers = std::mem::take(&mut *active);
     let (done, finished) = std::sync::mpsc::channel::<()>();
     // A reader of stdout that has stopped must not keep the process alive.
     std::thread::spawn(move || {

@@ -335,7 +335,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     signals::handle()?;
-    let result = clash::start_scaffold_with_overrides(
+    let _finish = FinishLogging;
+    clash::start_scaffold_with_overrides(
         clash::Options {
             config: clash::Config::Internal(config),
             cwd: Some(directory.to_string_lossy().into_owned()),
@@ -352,9 +353,17 @@ fn main() -> anyhow::Result<()> {
             launch_dir,
         },
     )
-    .inspect_err(|err| eprintln!("Failed to start clash: {err}"));
-    clash::finish_logging();
-    Ok(result?)
+    .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;
+    Ok(())
+}
+
+/// Ends logging when `main` returns or unwinds.
+struct FinishLogging;
+
+impl Drop for FinishLogging {
+    fn drop(&mut self) {
+        clash::finish_logging();
+    }
 }
 
 #[cfg(all(windows, test))]

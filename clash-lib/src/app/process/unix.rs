@@ -11,6 +11,7 @@ pub(super) fn exec(mut command: Command, launch_dir: Option<&Path>) -> io::Error
     {
         tracing::warn!("cannot return to {}: {e}", dir.display());
     }
+    crate::finish_logging();
     let e = command.exec();
     if launch_dir.is_some()
         && let Ok(dir) = previous
