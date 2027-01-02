@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -142,7 +142,7 @@ pub struct OpenTraffic {
 #[serde(rename_all = "camelCase")]
 pub struct ProxyQualitySample {
     #[serde(skip)]
-    proxy: ProxyName,
+    proxy: Arc<ProxyName>,
     /// The connection.
     pub id: uuid::Uuid,
     pub recorded_at: DateTime<Utc>,
@@ -175,13 +175,14 @@ struct State {
     run_id: String,
     started_at: DateTime<Utc>,
     updated_at: Option<DateTime<Utc>>,
-    proxies: HashMap<ProxyName, Totals>,
+    /// The samples share these names.
+    proxies: HashMap<Arc<ProxyName>, Totals>,
     samples: VecDeque<ProxyQualitySample>,
     /// Monotonic sequence number of `samples.front()`.
     head_seq: u64,
     /// Maps `(connection_id, proxy)` to the latest sample sequence number for
     /// O(1) `record_first_response` updates without scanning `samples`.
-    sample_index: HashMap<(uuid::Uuid, ProxyName), u64>,
+    sample_index: HashMap<(uuid::Uuid, Arc<ProxyName>), u64>,
 }
 
 impl State {
@@ -193,6 +194,10 @@ impl State {
         success: bool,
     ) {
         let now = Utc::now();
+        let proxy = match self.proxies.get_key_value(proxy) {
+            Some((known, _)) => known.clone(),
+            None => Arc::new(proxy.clone()),
+        };
         let entry = self
             .proxies
             .entry(proxy.clone())
@@ -221,7 +226,7 @@ impl State {
         let seq = self.head_seq + self.samples.len() as u64;
         self.sample_index.insert((connection, proxy.clone()), seq);
         self.samples.push_back(ProxyQualitySample {
-            proxy: proxy.clone(),
+            proxy,
             id: connection,
             recorded_at: now,
             success,
@@ -310,12 +315,16 @@ impl ProxyQualityStats {
             return;
         };
         for (proxy, _) in proxies {
-            let Some(entry) = state.proxies.get_mut(proxy) else {
+            let Some(known) =
+                state.proxies.get_key_value(proxy).map(|(k, _)| k.clone())
+            else {
                 continue;
             };
-            entry.first_response_samples += 1;
-            entry.first_response_ms += duration_ms;
-            let key = (connection, proxy.clone());
+            if let Some(entry) = state.proxies.get_mut(proxy) {
+                entry.first_response_samples += 1;
+                entry.first_response_ms += duration_ms;
+            }
+            let key = (connection, known);
             if let Some(&seq) = state.sample_index.get(&key)
                 && let Some(pos) = seq.checked_sub(state.head_seq)
                 && let Some(sample) = state.samples.get_mut(pos as usize)
@@ -378,7 +387,7 @@ impl ProxyQualityStats {
             samples: state
                 .samples
                 .iter()
-                .filter(|s| s.proxy == *proxy)
+                .filter(|s| *s.proxy == *proxy)
                 .cloned()
                 .collect(),
         })

@@ -120,6 +120,11 @@ impl Manager {
         self.mem_limit_bytes.load(Ordering::Relaxed)
     }
 
+    /// Hard mode closes connections, the longest idle first.
+    pub(super) fn evicts_connections(&self) -> bool {
+        self.mem_limit_mode.load(Ordering::Relaxed) == MemLimitMode::Hard as u8
+    }
+
     pub fn memory_usage(&self) -> usize {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
