@@ -351,29 +351,41 @@ fn set_bit(bm: &mut Vec<u64>, i: usize, v: bool) {
     bm[i >> 6] |= (v as u64) << (i & 63);
 }
 
+/// The position of the `1` that has `i` of them before it.
 fn select_ith_one(bm: &[u64], ranks: &[i32], selects: &[i32], i: usize) -> usize {
-    let base = selects[i >> 6] & !63;
-    let mut find_ith_one = i as isize - ranks[base as usize >> 6] as isize;
-    for (i, w) in bm.iter().enumerate().skip(base as usize >> 6) {
-        let mut bit_idx = 0;
-        let mut w = *w;
-        while w > 0 {
-            find_ith_one -= (w & 1) as isize;
-            if find_ith_one < 0 {
-                return (i << 6) + bit_idx;
-            }
-
-            let t0 = (w & !1).trailing_zeros();
-            w = w.unbounded_shr(t0);
-            bit_idx += t0 as usize;
-        }
+    let mut word = selects[i >> 6] as usize >> 6;
+    while ranks[word + 1] as usize <= i {
+        word += 1;
     }
-
-    unreachable!("invalid data");
+    let mut w = bm[word];
+    for _ in ranks[word] as usize..i {
+        w &= w - 1;
+    }
+    (word << 6) + w.trailing_zeros() as usize
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_finds_every_one() {
+        let mut set = super::DomainSet {
+            label_bit_map: vec![0, 1 << 63 | 1, u64::MAX, 0, 0, 0b1010, u64::MAX],
+            ..Default::default()
+        };
+        set.init();
+        let ones = (0..set.label_bit_map.len() * 64)
+            .filter(|i| super::get_bit(&set.label_bit_map, *i as isize));
+        for (i, position) in ones.enumerate() {
+            let found = super::select_ith_one(
+                &set.label_bit_map,
+                &set.ranks,
+                &set.selects,
+                i,
+            );
+            assert_eq!(found, position);
+        }
+    }
+
     #[test]
     fn test_domain_set_complex_wildcard() {
         let mut builder = super::DomainSetBuilder::default();

@@ -1,5 +1,3 @@
-use tracing::warn;
-
 use std::net::IpAddr;
 
 use super::RuleMatcher;
@@ -54,10 +52,6 @@ impl RuleMatcher for GeoIP {
                 mmdb.lookup_country(ip)
                     .is_ok_and(|country| country.matches(&self.country_code))
             } else {
-                warn!(
-                    "GeoIP lookup failed: MMDB not available. Maybe config.mmdb is \
-                     not set?"
-                );
                 false
             }
         } else {
