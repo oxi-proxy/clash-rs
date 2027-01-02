@@ -1,6 +1,6 @@
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo, UdpSharing,
     transport::TransportLayer, utils::RemoteConnector,
 };
 use crate::{
@@ -92,8 +92,8 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
-    fn single_udp_destination(&self) -> bool {
-        true
+    fn udp_sharing(&self) -> UdpSharing {
+        UdpSharing::None
     }
 
     async fn support_connector(&self) -> ConnectorType {

@@ -16,7 +16,8 @@ use crate::{
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo, UdpSharing,
+    datagram::FramedDatagram,
     utils::{DirectConnector, RemoteConnector},
 };
 pub use pool::PoolOptions;
@@ -28,19 +29,7 @@ pub mod inbound;
 mod padding;
 mod pool;
 mod session;
-
-/// UoT v2 connect mode: `u16 BE len | payload`; empty packets are valid.
-pub(crate) fn new_datagram(
-    stream: AnyStream,
-    peer: crate::session::SocksAddr,
-) -> super::datagram::FramedDatagram<super::datagram::LengthPacketCodec> {
-    use super::datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec};
-    FramedDatagram::new(
-        stream,
-        LengthPacketCodec::new(peer, EmptyPacket::Deliver),
-        "anytls",
-    )
-}
+mod uot;
 
 /// Default duplex buffer size (256KB). Can be overridden via
 /// `experimental.anytls-duplex-buffer-size` in config.
@@ -222,8 +211,8 @@ impl Handler {
 
     /// AnyTLS UDP follows udp-over-tcp v2:
     /// 1) open stream to sp.v2.udp-over-tcp.arpa
-    /// 2) send connect request (isConnect + real udp destination)
-    /// 3) exchange length-prefixed udp payloads.
+    /// 2) send a request (isConnect + the first destination)
+    /// 3) exchange packets that carry their address.
     async fn start_uot(
         stream: ConnectedStream,
         destination: &SocksAddr,
@@ -234,11 +223,11 @@ impl Handler {
             carrier_len,
             real_sources,
         } = stream;
-        let request = Self::encode_uot_connect_request(destination);
+        let request = Self::encode_uot_request(destination);
         stream.write_all(&request).await?;
         stream.flush().await?;
         Ok(Connected {
-            io: Box::new(new_datagram(stream, destination.clone())),
+            io: Box::new(FramedDatagram::new(stream, uot::ClientCodec, "anytls")),
             chain,
             carrier_len,
             real_sources,
@@ -249,9 +238,9 @@ impl Handler {
         SocksAddr::try_from((Self::UDP_OVER_TCP_V2_MAGIC_ADDR.to_owned(), 0))
     }
 
-    fn encode_uot_connect_request(dst_addr: &crate::session::SocksAddr) -> BytesMut {
+    fn encode_uot_request(dst_addr: &crate::session::SocksAddr) -> BytesMut {
         let mut request = BytesMut::new();
-        request.put_u8(1); // isConnect = true (UoT v2 connect mode)
+        request.put_u8(0); // isConnect = false: each packet has its address
         dst_addr.write_buf(&mut request);
         request
     }
@@ -275,8 +264,8 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
-    fn single_udp_destination(&self) -> bool {
-        true
+    fn udp_sharing(&self) -> UdpSharing {
+        UdpSharing::OneDomain
     }
 
     async fn connect_stream(
@@ -467,21 +456,21 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_uot_connect_request() {
+    fn test_encode_uot_request() {
         let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
-        let req = Handler::encode_uot_connect_request(&dst);
+        let req = Handler::encode_uot_request(&dst);
 
-        assert_eq!(req[0], 1);
+        assert_eq!(req[0], 0);
         let parsed = SocksAddr::try_from(&req[1..]).unwrap();
         assert_eq!(parsed, dst);
     }
 
     #[test]
-    fn test_encode_uot_connect_request_domain() {
+    fn test_encode_uot_request_domain() {
         let dst = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let req = Handler::encode_uot_connect_request(&dst);
+        let req = Handler::encode_uot_request(&dst);
 
-        assert_eq!(req[0], 1);
+        assert_eq!(req[0], 0);
         let parsed = SocksAddr::try_from(&req[1..]).unwrap();
         assert_eq!(parsed, dst);
     }
@@ -671,7 +660,7 @@ mod tests {
         let (addr, mut opened) = echo_server(2).await?;
         let handler = handler_for(addr);
         let sess = Session {
-            destination: SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?,
+            destination: SocksAddr::try_from(("1.1.1.1".to_owned(), 1))?,
             ..Default::default()
         };
         for id in 1..=2 {
@@ -683,8 +672,8 @@ mod tests {
                     ..Default::default()
                 })
                 .await?;
-            // The server echoes the connect request too. Its first two bytes
-            // read as a length of 257, which this packet fills.
+            // The server echoes the request too. It reads as the address and
+            // length of a packet of 256 bytes, which this one fills.
             assert!(datagram.next().await.is_some());
             assert_eq!(opened.recv().await, Some((0, id)));
             drop(datagram);
@@ -762,81 +751,6 @@ mod tests {
         assert_eq!(handler.pool.len(), 1);
     }
 
-    // ---- datagram framing tests ----
-
-    #[tokio::test]
-    async fn test_datagram_write_length_prefix() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
-        let (client, mut server) = duplex(4096);
-        let mut dg = new_datagram(Box::new(client), target);
-
-        let payload = b"hello world";
-        dg.send(UdpPacket {
-            data: payload.to_vec(),
-            src_addr: SocksAddr::any_ipv4(),
-            dst_addr: SocksAddr::any_ipv4(),
-            inbound_user: None,
-        })
-        .await
-        .unwrap();
-
-        // The wire format is: 2-byte big-endian length followed by payload.
-        let mut raw = vec![0u8; 2 + payload.len()];
-        server.read_exact(&mut raw).await.unwrap();
-        assert_eq!(u16::from_be_bytes([raw[0], raw[1]]) as usize, payload.len());
-        assert_eq!(&raw[2..], payload);
-    }
-
-    #[tokio::test]
-    async fn test_datagram_roundtrip() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
-        let payload = b"roundtrip payload";
-
-        // Build a raw response (length-prefixed) that the server "sends back".
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        wire.extend_from_slice(payload);
-
-        let (client, mut server) = duplex(4096);
-        let mut dg = new_datagram(Box::new(client), target.clone());
-
-        server.write_all(&wire).await.unwrap();
-
-        let pkt = dg.next().await.expect("should receive a packet");
-        assert_eq!(pkt.data, payload);
-        assert_eq!(pkt.src_addr, target);
-    }
-
-    #[tokio::test]
-    async fn test_datagram_oversized_packet_dropped() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
-        let (client, mut server) = duplex(1 << 17);
-        let mut dg = new_datagram(Box::new(client), target);
-
-        dg.send(UdpPacket {
-            data: vec![0u8; u16::MAX as usize + 1],
-            ..Default::default()
-        })
-        .await
-        .expect("oversized packet is dropped, not an error");
-        dg.send(UdpPacket::default()).await.unwrap();
-        dg.close().await.unwrap();
-
-        let mut raw = Vec::new();
-        server.read_to_end(&mut raw).await.unwrap();
-        assert_eq!(raw, [0, 0], "only the empty packet is on the wire");
-    }
-
-    #[tokio::test]
-    async fn test_datagram_reads_empty_packet() {
-        let target = SocksAddr::try_from(("1.1.1.1".to_owned(), 53)).unwrap();
-        let (client, mut server) = duplex(4096);
-        let mut dg = new_datagram(Box::new(client), target);
-        server.write_all(&[0, 0, 0, 1, b'x']).await.unwrap();
-        assert!(dg.next().await.unwrap().data.is_empty());
-        assert_eq!(dg.next().await.unwrap().data, b"x");
-    }
-
     // ---- docker integration tests ----
 
     #[cfg(docker_test)]
@@ -891,7 +805,8 @@ mod tests {
             pool: Default::default(),
         };
         let handler = Arc::new(Handler::new(opts));
-        run_test_suites_and_cleanup(handler, runner, Suite::all()).await
+        let suites = [Suite::all(), &[Suite::FullConeUdp]].concat();
+        run_test_suites_and_cleanup(handler, runner, &suites).await
     }
 }
 

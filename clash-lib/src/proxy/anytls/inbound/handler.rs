@@ -16,13 +16,13 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
-use super::{datagram::UotCodec, user::UserMap};
+use super::user::UserMap;
 use crate::{
     Dispatcher,
     common::socket_mark::SocketMark,
     proxy::{
         AnyStream,
-        anytls::{framing::UDP_OVER_TCP_V2_MAGIC_HOST, session},
+        anytls::{framing::UDP_OVER_TCP_V2_MAGIC_HOST, session, uot::ServerCodec},
         datagram::FramedDatagram,
     },
     session::{Network, Session, SocksAddr, Type},
@@ -219,7 +219,7 @@ async fn handle_stream(
 async fn read_request(
     stream: &mut AnyStream,
     sess: &Session,
-) -> io::Result<(SocksAddr, Option<UotCodec>)> {
+) -> io::Result<(SocksAddr, Option<ServerCodec>)> {
     let destination = SocksAddr::read_from(stream).await?;
     if destination.host() != UDP_OVER_TCP_V2_MAGIC_HOST {
         return Ok((destination, None));
@@ -227,7 +227,7 @@ async fn read_request(
     // UDP over TCP v2: `isConnect | destination`.
     let is_connect = stream.read_u8().await? != 0;
     let destination = SocksAddr::read_from(stream).await?;
-    let codec = UotCodec {
+    let codec = ServerCodec {
         user: sess.inbound_user.clone(),
         source: sess.source.into(),
         destination: is_connect.then(|| destination.clone()),

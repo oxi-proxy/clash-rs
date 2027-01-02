@@ -1,7 +1,7 @@
 use self::{stream::VlessStream, vision::new_vision_stream};
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo, UdpSharing,
     transport::TransportLayer, utils::RemoteConnector,
 };
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     impl_default_connector,
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream,
-        datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
+        datagram::{FramedDatagram, LengthPacketCodec},
     },
     session::{ConnectStageName, ProxyName, Session},
 };
@@ -129,8 +129,8 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
-    fn single_udp_destination(&self) -> bool {
-        true
+    fn udp_sharing(&self) -> UdpSharing {
+        UdpSharing::None
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -180,7 +180,7 @@ impl OutboundHandler for Handler {
         let stream = self.inner_proxy_stream(stream, sess, true).await?;
         let d = FramedDatagram::new(
             stream,
-            LengthPacketCodec::new(sess.destination.clone(), EmptyPacket::Skip),
+            LengthPacketCodec::new(sess.destination.clone()),
             "vless",
         );
 

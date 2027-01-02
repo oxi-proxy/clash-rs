@@ -318,6 +318,17 @@ pub enum ConnectorType {
     None,
 }
 
+/// The destinations that may share a UDP association, widest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UdpSharing {
+    All,
+    /// Any IPs and one domain: replies carry an IP, which does not tell two
+    /// domains on one server apart.
+    OneDomain,
+    /// The protocol does not address each packet.
+    None,
+}
+
 #[async_trait]
 pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     /// Its name, and the proxy provider that loaded it
@@ -341,10 +352,9 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     /// whether the outbound handler support UDP
     async fn support_udp(&self) -> bool;
 
-    /// Whether a datagram from `connect_datagram` can only reach the session's
-    /// destination, because the protocol does not address each packet.
-    fn single_udp_destination(&self) -> bool {
-        false
+    /// Which destinations may share a datagram from `connect_datagram`.
+    fn udp_sharing(&self) -> UdpSharing {
+        UdpSharing::All
     }
 
     /// connect to remote target via TCP

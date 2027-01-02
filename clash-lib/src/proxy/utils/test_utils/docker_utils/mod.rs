@@ -4,9 +4,10 @@ use crate::{
     proxy::{AnyDatagram, AnyStream, OutboundHandler, datagram::UdpPacket},
     session::{Session, SocksAddr},
 };
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use futures::{SinkExt, StreamExt, future::select_all};
 use std::{
+    io,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -509,12 +510,69 @@ pub async fn dns_test(handler: Arc<dyn OutboundHandler>) -> anyhow::Result<()> {
     bail!("Failed to receive DNS response after 3 attempts")
 }
 
+/// One datagram reaches two servers from the same address, and a third one that
+/// was never sent to can send to that address.
+pub async fn full_cone_test(
+    handler: Arc<dyn OutboundHandler>,
+    gateway_ip: Option<String>,
+) -> anyhow::Result<()> {
+    let ip: std::net::IpAddr = gateway_ip.context("no gateway IP")?.parse()?;
+    let servers = [
+        UdpSocket::bind("0.0.0.0:0").await?,
+        UdpSocket::bind("0.0.0.0:0").await?,
+    ];
+    let stranger = UdpSocket::bind("0.0.0.0:0").await?;
+    let address = |socket: &UdpSocket| {
+        io::Result::Ok(SocksAddr::from((ip, socket.local_addr()?.port())))
+    };
+
+    let sess = Session {
+        destination: address(&servers[0])?,
+        ..Default::default()
+    };
+    let resolver = config_helper::build_dns_resolver().await?;
+    let mut datagram = handler.connect_datagram(&sess, resolver).await?.io;
+    let test = async {
+        let mut seen = Vec::new();
+        for server in &servers {
+            let destination = address(server)?;
+            let request = UdpPacket::new(
+                b"hello".to_vec(),
+                SocksAddr::any_ipv4(),
+                destination.clone(),
+            );
+            datagram.send(request).await?;
+            let mut buf = [0; 16];
+            let (n, client) = server.recv_from(&mut buf).await?;
+            ensure!(buf[..n] == *b"hello", "another request");
+            server.send_to(b"world", client).await?;
+            let reply = datagram.next().await.context("closed")?;
+            ensure!(reply.data == b"world", "another reply");
+            ensure!(reply.src_addr == destination, "from {}", reply.src_addr);
+            seen.push(client);
+        }
+        ensure!(seen[0] == seen[1], "seen as {seen:?}");
+
+        stranger.send_to(b"hi", seen[0]).await?;
+        let packet = datagram.next().await.context("closed")?;
+        ensure!(packet.data == b"hi", "another packet");
+        ensure!(
+            packet.src_addr == address(&stranger)?,
+            "from {}",
+            packet.src_addr
+        );
+        Ok(())
+    };
+    tokio::time::timeout(ATTEMPT_TIMEOUT * 2, test).await?
+}
+
 #[derive(Clone, Copy)]
 pub enum Suite {
     PingPongTcp,
     PingPongUdp,
     LatencyTcp,
     DnsUdp,
+    FullConeUdp,
 }
 
 impl Suite {
@@ -582,6 +640,9 @@ pub async fn run_test_suites_and_cleanup(
                         } else {
                             tracing::info!("dns_test success");
                         }
+                    }
+                    Suite::FullConeUdp => {
+                        full_cone_test(handler.clone(), gateway_ip.clone()).await?
                     }
                 }
             }

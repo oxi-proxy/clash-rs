@@ -9,7 +9,7 @@ mod stream_send;
 pub(crate) use channel::ChannelDatagram;
 #[cfg(test)]
 pub(crate) use framed::tests::SplitStream;
-pub(crate) use framed::{EmptyPacket, FramedDatagram, LengthPacketCodec};
+pub(crate) use framed::{FramedDatagram, LengthPacketCodec};
 pub(crate) use packet::{PacketDatagram, PacketIo, check_sent};
 pub(crate) use stream_send::StreamSendState;
 
